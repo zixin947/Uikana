@@ -35,14 +35,7 @@ function getNumberValue(event: Event): number {
           <p>Configure your OpenAI-compatible provider.</p>
         </div>
 
-        <button
-          type="button"
-          class="primary-button"
-          :disabled="isSavingSettings"
-          @click="handleSaveSettings"
-        >
-          {{ isSavingSettings ? 'Saving...' : 'Done' }}
-        </button>
+        <button type="button" class="icon-button" @click="settingsStore.closeSettings">×</button>
       </header>
 
       <section class="settings-body">
@@ -101,10 +94,11 @@ function getNumberValue(event: Event): number {
                 : 'API Key, Base URL and Model are required.'
             }}
           </p>
-          <p v-if="settingsError" class="error-text">
-            {{ settingsError }}
-          </p>
         </div>
+
+        <p v-if="settingsError" class="error-text">
+          {{ settingsError }}
+        </p>
       </section>
 
       <footer class="settings-footer">
@@ -112,8 +106,13 @@ function getNumberValue(event: Event): number {
           Reset
         </button>
 
-        <button type="button" class="primary-button" @click="settingsStore.closeSettings">
-          Done
+        <button
+          type="button"
+          class="primary-button"
+          :disabled="isSavingSettings"
+          @click="handleSaveSettings"
+        >
+          {{ isSavingSettings ? 'Saving...' : 'Done' }}
         </button>
       </footer>
     </aside>

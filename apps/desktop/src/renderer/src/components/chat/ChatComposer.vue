@@ -1,80 +1,795 @@
 <script setup lang="ts">
+import {
+  ArrowUp,
+  Check,
+  ChevronsUpDown,
+  Gauge,
+  List,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Square,
+  Target
+} from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
+import { useSettingsStore } from '../../stores/settings'
+
+type ApprovalMode = 'ask' | 'auto' | 'yolo'
+type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
+const settingsStore = useSettingsStore()
 
-const { draft, isGenerating } = storeToRefs(chatStore)
+const { draft, generatedTokenCount, generationStartedAt, isGenerating } = storeToRefs(chatStore)
+const { settings } = storeToRefs(settingsStore)
+
+// Demo 阶段的 Composer 控制状态，后续接 Agent 时可以迁移到 Pinia。
+const approvalMode = ref<ApprovalMode>('ask')
+const isCollaborationMenuOpen = ref(false)
+const isPlanModeEnabled = ref(false)
+const isGoalModeEnabled = ref(false)
+const isEffortMenuOpen = ref(false)
+const effortLevel = ref<EffortLevel>('high')
+const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
+const generationNow = ref(Date.now())
+let generationTimer: number | null = null
+
+const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
+const generationElapsedSeconds = computed(() => {
+  if (!generationStartedAt.value) {
+    return 0
+  }
+
+  return Math.max(0, Math.floor((generationNow.value - generationStartedAt.value) / 1000))
+})
+
+// 生成中启动计时器，结束后立即清理，避免后台一直刷新。
+watch(
+  isGenerating,
+  (value) => {
+    stopGenerationTimer()
+
+    if (!value) {
+      return
+    }
+
+    generationNow.value = Date.now()
+    generationTimer = window.setInterval(() => {
+      generationNow.value = Date.now()
+    }, 1000)
+  },
+  {
+    immediate: true
+  }
+)
+
+onBeforeUnmount(() => {
+  stopGenerationTimer()
+})
 
 // 发送当前输入框内容。
 function handleSend(): void {
   chatStore.sendDraft()
 }
+
+// 停止当前正在进行的流式生成。
+function handleStopGeneration(): void {
+  chatStore.stopGeneration()
+}
+
+// 切换询问 / 自动 / Yolo 模式的选中态。
+function setApprovalMode(mode: ApprovalMode): void {
+  approvalMode.value = mode
+}
+
+// 打开或关闭协作方式浮层。
+function toggleCollaborationMenu(): void {
+  isCollaborationMenuOpen.value = !isCollaborationMenuOpen.value
+
+  if (isCollaborationMenuOpen.value) {
+    isEffortMenuOpen.value = false
+  }
+}
+
+// 打开或关闭推理力度浮层。
+function toggleEffortMenu(): void {
+  isEffortMenuOpen.value = !isEffortMenuOpen.value
+
+  if (isEffortMenuOpen.value) {
+    isCollaborationMenuOpen.value = false
+  }
+}
+
+// 选择 Demo 阶段的推理力度；后续接模型参数时再发送给主进程。
+function setEffortLevel(level: EffortLevel): void {
+  effortLevel.value = level
+  isEffortMenuOpen.value = false
+}
+
+// 清理生成计时器。
+function stopGenerationTimer(): void {
+  if (!generationTimer) {
+    return
+  }
+
+  window.clearInterval(generationTimer)
+  generationTimer = null
+}
 </script>
 
 <template>
   <footer class="composer">
-    <textarea
-      v-model="draft"
-      placeholder="Ask Uikana anything..."
-      @keydown.enter.exact.prevent="handleSend"
-    />
+    <section class="composer-panel">
+      <div v-if="isGenerating" class="generation-control" role="status" aria-live="polite">
+        <span class="singing-pill">
+          <span class="singing-dot" />
+          <span>歌う... {{ generationElapsedSeconds }}s</span>
+          <span v-if="generatedTokenCount > 0" class="token-count">
+            ~{{ generatedTokenCount }} tokens
+          </span>
+        </span>
 
-    <button type="button" :disabled="isGenerating || !draft.trim()" @click="handleSend">
-      Send
-    </button>
+        <button
+          class="stop-button"
+          type="button"
+          aria-label="停止生成"
+          @click="handleStopGeneration"
+        >
+          <Square class="stop-icon" :size="13" />
+          停止
+        </button>
+      </div>
+
+      <div v-if="isCollaborationMenuOpen" class="collaboration-popover">
+        <div class="popover-title">协作方式</div>
+
+        <button
+          class="collaboration-item"
+          type="button"
+          @click="isPlanModeEnabled = !isPlanModeEnabled"
+        >
+          <span class="collaboration-icon" aria-hidden="true">
+            <List :size="20" />
+          </span>
+          <span class="collaboration-copy">
+            <strong>计划</strong>
+            <span>先只读产出计划，确认后再写。</span>
+          </span>
+          <span class="switch" :class="{ on: isPlanModeEnabled }" />
+        </button>
+
+        <button
+          class="collaboration-item"
+          type="button"
+          @click="isGoalModeEnabled = !isGoalModeEnabled"
+        >
+          <span class="collaboration-icon" aria-hidden="true">
+            <Target :size="20" />
+          </span>
+          <span class="collaboration-copy">
+            <strong>目标</strong>
+            <span>先输入目标，再点目标启动。</span>
+          </span>
+          <span class="switch" :class="{ on: isGoalModeEnabled }" />
+        </button>
+      </div>
+
+      <div class="input-row">
+        <textarea
+          v-model="draft"
+          :placeholder="isGenerating ? '' : '给 Uikana 发消息...（/ 命令 · @ 文件 · ! 终端）'"
+          @keydown.enter.exact.prevent="handleSend"
+        />
+
+        <button
+          v-if="!isGenerating"
+          class="send-button"
+          type="button"
+          :disabled="!draft.trim()"
+          aria-label="发送消息"
+          @click="handleSend"
+        >
+          <ArrowUp class="send-icon" :size="20" />
+        </button>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <button
+            class="tool-button icon-only"
+            type="button"
+            aria-label="协作方式"
+            :class="{ active: isCollaborationMenuOpen }"
+            @click="toggleCollaborationMenu"
+          >
+            <SlidersHorizontal :size="17" />
+          </button>
+
+          <button
+            class="tool-button"
+            type="button"
+            :class="{ active: approvalMode === 'ask' }"
+            @click="setApprovalMode('ask')"
+          >
+            <Shield class="tool-icon" :size="14" />
+            询问
+          </button>
+
+          <button
+            class="tool-button"
+            type="button"
+            :class="{ active: approvalMode === 'auto' }"
+            @click="setApprovalMode('auto')"
+          >
+            <ShieldCheck class="tool-icon" :size="14" />
+            自动
+          </button>
+
+          <button
+            class="tool-button danger"
+            type="button"
+            :class="{ active: approvalMode === 'yolo' }"
+            @click="setApprovalMode('yolo')"
+          >
+            <ShieldAlert class="tool-icon" :size="14" />
+            Yolo
+          </button>
+
+          <button class="tool-select" type="button">
+            <Gauge class="tool-icon" :size="14" />
+            <span class="tool-label">{{ modelLabel }}</span>
+            <ChevronsUpDown class="chevron" :size="12" />
+          </button>
+
+          <div class="tool-popover-anchor">
+            <button
+              class="tool-select compact"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="isEffortMenuOpen"
+              :class="{ active: isEffortMenuOpen }"
+              @click="toggleEffortMenu"
+            >
+              <Gauge class="tool-icon" :size="14" />
+              {{ effortLevel }}
+              <ChevronsUpDown class="chevron" :size="12" />
+            </button>
+
+            <div
+              v-if="isEffortMenuOpen"
+              class="effort-popover"
+              role="listbox"
+              aria-label="推理力度"
+            >
+              <div class="effort-title">推理力度</div>
+
+              <button
+                v-for="level in effortLevels"
+                :key="level"
+                class="effort-item"
+                type="button"
+                role="option"
+                :aria-selected="level === effortLevel"
+                :class="{ active: level === effortLevel }"
+                @click="setEffortLevel(level)"
+              >
+                <Gauge class="effort-icon" :size="14" />
+                <span>{{ level }}</span>
+                <Check v-if="level === effortLevel" class="effort-check" :size="14" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </footer>
 </template>
 
 <style scoped>
 .composer {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 88px;
-  gap: 12px;
+  position: relative;
+  z-index: 8;
+  overflow: visible;
   border-top: 1px solid rgba(187, 153, 85, 0.16);
   padding: clamp(14px, 2vw, 18px) clamp(16px, 2.4vw, 24px);
 }
 
-.composer textarea {
+.composer-panel {
   box-sizing: border-box;
+  position: relative;
+  display: grid;
   width: 100%;
   min-width: 0;
-  min-height: 56px;
-  resize: none;
-  border: 1px solid rgba(187, 153, 85, 0.22);
-  border-radius: 10px;
-  background: #111318;
-  color: #f5efe2;
-  outline: none;
-  padding: 12px;
+  overflow: visible;
+  border: 1px solid rgba(187, 153, 85, 0.26);
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.07), transparent 64px), #111318;
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
-.composer textarea:focus {
-  border-color: rgba(187, 153, 85, 0.72);
+.collaboration-popover {
+  position: absolute;
+  bottom: 64px;
+  left: 14px;
+  z-index: 20;
+  box-sizing: border-box;
+  display: grid;
+  width: min(360px, calc(100% - 28px));
+  gap: 12px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 120px), #17191f;
+  box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
+  padding: 16px;
 }
 
-.composer button {
-  min-width: 0;
-  border: 0;
-  border-radius: 10px;
-  background: #bb9955;
-  color: #111318;
-  cursor: pointer;
+.popover-title {
+  color: #a79e90;
+  font-size: 13px;
   font-weight: 800;
 }
 
-.composer button:disabled {
+.collaboration-item {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 50px;
+  gap: 12px;
+  align-items: center;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #f5efe2;
+  cursor: pointer;
+  padding: 4px;
+  text-align: left;
+}
+
+.collaboration-item:hover {
+  background: rgba(187, 153, 85, 0.08);
+}
+
+.collaboration-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border: 1px solid rgba(187, 153, 85, 0.18);
+  border-radius: 10px;
+  background: rgba(187, 153, 85, 0.1);
+  color: #bb9955;
+}
+
+.collaboration-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.collaboration-copy strong {
+  color: #e7dece;
+  font-size: 15px;
+}
+
+.collaboration-copy span {
+  overflow: hidden;
+  color: #9d9483;
+  font-size: 13px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.switch {
+  position: relative;
+  width: 46px;
+  height: 28px;
+  border: 1px solid rgba(187, 153, 85, 0.18);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+.switch::after {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #f4efe4;
+  content: '';
+  transition:
+    background 160ms ease,
+    transform 160ms ease;
+}
+
+.switch.on {
+  border-color: rgba(187, 153, 85, 0.54);
+  background: rgba(187, 153, 85, 0.36);
+}
+
+.switch.on::after {
+  background: #bb9955;
+  transform: translateX(18px);
+}
+
+.input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+}
+
+.input-row textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 70px;
+  max-height: 180px;
+  resize: none;
+  border: 0;
+  background: transparent;
+  color: #f5efe2;
+  outline: none;
+  padding: 2px 0;
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.input-row textarea::placeholder {
+  color: #9d9483;
+}
+
+.send-button {
+  display: grid;
+  width: 52px;
+  height: 52px;
+  align-self: start;
+  place-items: center;
+  border: 0;
+  border-radius: 14px;
+  background: #bb9955;
+  color: #111318;
+  cursor: pointer;
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease,
+    background 160ms ease;
+}
+
+.send-icon {
+  display: block;
+  stroke-width: 2.7;
+}
+
+.loading-icon {
+  animation: spin 900ms linear infinite;
+}
+
+.send-button:not(:disabled):hover {
+  background: #d0ad64;
+  transform: translateY(-1px);
+}
+
+.send-button:disabled {
   cursor: not-allowed;
   opacity: 0.45;
 }
 
+.generation-control {
+  position: absolute;
+  top: -38px;
+  right: 12px;
+  z-index: 28;
+  display: inline-flex;
+  gap: 8px;
+  min-width: 0;
+}
+
+.singing-pill,
+.stop-button {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.singing-pill {
+  min-width: 0;
+  border: 1px solid rgba(142, 123, 255, 0.62);
+  background: rgba(142, 123, 255, 0.1);
+  color: #a89cff;
+  padding: 0 12px;
+}
+
+.singing-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: #9a8bff;
+  box-shadow: 0 0 0 4px rgba(154, 139, 255, 0.12);
+}
+
+.token-count {
+  overflow: hidden;
+  max-width: 116px;
+  color: #8f86d8;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.stop-button {
+  border: 1px solid rgba(234, 104, 82, 0.58);
+  background: rgba(234, 104, 82, 0.12);
+  color: #ef705d;
+  cursor: pointer;
+  padding: 0 14px;
+  transition:
+    border-color 160ms ease,
+    background 160ms ease,
+    color 160ms ease;
+}
+
+.stop-button:hover {
+  border-color: rgba(255, 154, 134, 0.78);
+  background: rgba(234, 104, 82, 0.2);
+  color: #ff9a86;
+}
+
+.stop-icon {
+  fill: currentColor;
+  stroke-width: 0;
+}
+
+.toolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid rgba(187, 153, 85, 0.14);
+  background: rgba(255, 255, 255, 0.018);
+  padding: 10px 14px 12px;
+}
+
+.toolbar-left {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.tool-button,
+.tool-select {
+  display: inline-flex;
+  min-height: 38px;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid rgba(187, 153, 85, 0.18);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  color: #d8d0c2;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 750;
+  padding: 0 14px;
+  white-space: nowrap;
+  transition:
+    border-color 160ms ease,
+    background 160ms ease,
+    color 160ms ease;
+}
+
+.tool-button:hover,
+.tool-select:hover {
+  border-color: rgba(187, 153, 85, 0.44);
+  background: rgba(187, 153, 85, 0.1);
+  color: #f5efe2;
+}
+
+.tool-button.active,
+.tool-select.active {
+  border-color: rgba(187, 153, 85, 0.5);
+  background: rgba(187, 153, 85, 0.16);
+  color: #f5efe2;
+}
+
+.tool-button.icon-only {
+  width: 42px;
+  justify-content: center;
+  padding: 0;
+  color: #bb9955;
+}
+
+.tool-button.danger {
+  border-color: rgba(231, 77, 83, 0.38);
+  background: rgba(231, 77, 83, 0.1);
+  color: #ffcdcd;
+}
+
+.tool-button.danger:hover {
+  border-color: rgba(255, 170, 170, 0.65);
+  background: rgba(231, 77, 83, 0.18);
+}
+
+.tool-button.danger.active {
+  border-color: rgba(255, 170, 170, 0.72);
+  background: #d94f54;
+  color: #fff5f0;
+  box-shadow: 0 8px 22px rgba(217, 79, 84, 0.2);
+}
+
+.tool-select {
+  max-width: min(280px, 100%);
+  overflow: hidden;
+}
+
+.tool-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-select.compact {
+  max-width: 150px;
+}
+
+.tool-popover-anchor {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.effort-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 24;
+  box-sizing: border-box;
+  display: grid;
+  width: 168px;
+  gap: 4px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
+  padding: 10px;
+}
+
+.effort-title {
+  color: #a79e90;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 2px 8px 6px;
+}
+
+.effort-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 18px;
+  gap: 8px;
+  align-items: center;
+  min-height: 34px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #d8d0c2;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 750;
+  padding: 0 8px;
+  text-align: left;
+}
+
+.effort-item:hover,
+.effort-item.active {
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.effort-item.active {
+  color: #bb9955;
+}
+
+.effort-icon,
+.effort-check {
+  color: #bb9955;
+  stroke-width: 2.2;
+}
+
+.tool-icon,
+.chevron {
+  flex: 0 0 auto;
+  color: #bb9955;
+  stroke-width: 2.2;
+}
+
+.chevron {
+  margin-left: auto;
+  color: #9d9483;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (max-width: 640px) {
-  .composer {
-    grid-template-columns: minmax(0, 1fr);
+  .collaboration-popover {
+    right: 14px;
+    left: 14px;
+    width: auto;
   }
 
-  .composer button {
-    min-height: 40px;
+  .input-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 14px;
+  }
+
+  .send-button {
+    width: 46px;
+    height: 46px;
+    justify-self: end;
+  }
+
+  .generation-control {
+    top: -38px;
+    right: 8px;
+    left: auto;
+  }
+
+  .singing-pill {
+    flex: 1 1 auto;
+  }
+
+  .token-count {
+    display: none;
+  }
+
+  .tool-select {
+    width: 100%;
+    max-width: none;
+    justify-content: flex-start;
+  }
+
+  .tool-popover-anchor {
+    width: 100%;
+  }
+
+  .effort-popover {
+    right: 0;
+    left: auto;
+    width: min(220px, 100%);
+  }
+}
+
+@media (max-width: 520px) {
+  .collaboration-item {
+    grid-template-columns: 28px minmax(0, 1fr) 46px;
+  }
+
+  .collaboration-copy span {
+    white-space: normal;
+  }
+
+  .toolbar-left {
+    gap: 8px;
+  }
+
+  .tool-button,
+  .tool-select {
+    min-height: 34px;
+    font-size: 13px;
+    padding: 0 10px;
   }
 }
 </style>
