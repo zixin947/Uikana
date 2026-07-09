@@ -1,0 +1,133 @@
+import { computed, ref } from 'vue'
+import { defineStore } from 'pinia'
+
+export interface ModelSettings {
+  apiKey: string
+  baseUrl: string
+  model: string
+  temperature: number
+}
+
+const defaultSettings: ModelSettings = {
+  apiKey: '',
+  baseUrl: 'https://api.deepseek.com/v1',
+  model: 'deepseek-chat',
+  temperature: 0.7
+}
+
+export const useSettingsStore = defineStore('settings', () => {
+  // 控制设置面板是否打开。
+  const isSettingsOpen = ref(false)
+
+  // 当前模型配置。现在会从 Electron 本地文件读取，也会保存到本地文件。
+  const settings = ref<ModelSettings>({
+    ...defaultSettings
+  })
+
+  // 标记配置是否正在从本地读取。
+  const isLoadingSettings = ref(false)
+
+  // 标记配置是否正在保存到本地。
+  const isSavingSettings = ref(false)
+
+  // 保存读取或保存时出现的错误信息。
+  const settingsError = ref('')
+
+  // 判断用户是否已经填了 API Key。
+  const hasApiKey = computed(() => {
+    return settings.value.apiKey.trim().length > 0
+  })
+
+  // 判断当前配置是否具备调用模型的基本条件。
+  const isModelReady = computed(() => {
+    return (
+      settings.value.apiKey.trim().length > 0 &&
+      settings.value.baseUrl.trim().length > 0 &&
+      settings.value.model.trim().length > 0
+    )
+  })
+
+  // 从 Electron 主进程读取本地 settings.json。
+  async function loadSettings(): Promise<void> {
+    isLoadingSettings.value = true
+    settingsError.value = ''
+
+    try {
+      settings.value = await window.api.settings.load()
+    } catch (error) {
+      settingsError.value = error instanceof Error ? error.message : '读取设置失败'
+    } finally {
+      isLoadingSettings.value = false
+    }
+  }
+
+  // 通过 Electron 主进程保存 settings.json。
+  async function saveSettings(): Promise<void> {
+    isSavingSettings.value = true
+    settingsError.value = ''
+
+    try {
+      settings.value = await window.api.settings.save(settings.value)
+    } catch (error) {
+      settingsError.value = error instanceof Error ? error.message : '保存设置失败'
+    } finally {
+      isSavingSettings.value = false
+    }
+  }
+
+  // 打开设置面板。
+  function openSettings(): void {
+    isSettingsOpen.value = true
+  }
+
+  // 关闭设置面板。
+  function closeSettings(): void {
+    isSettingsOpen.value = false
+  }
+
+  // 更新 API Key。
+  function updateApiKey(apiKey: string): void {
+    settings.value.apiKey = apiKey
+  }
+
+  // 更新 Base URL。
+  function updateBaseUrl(baseUrl: string): void {
+    settings.value.baseUrl = baseUrl
+  }
+
+  // 更新模型名称。
+  function updateModel(model: string): void {
+    settings.value.model = model
+  }
+
+  // 更新温度参数，范围限制在 0 到 2。
+  function updateTemperature(temperature: number): void {
+    settings.value.temperature = Math.min(2, Math.max(0, temperature))
+  }
+
+  // 恢复默认模型配置。注意：这里只改内存，点击 Done 后才会保存到本地。
+  function resetSettings(): void {
+    settings.value = {
+      ...defaultSettings
+    }
+  }
+
+  return {
+    isSettingsOpen,
+    settings,
+    isLoadingSettings,
+    isSavingSettings,
+    settingsError,
+    hasApiKey,
+    isModelReady,
+    loadSettings,
+    saveSettings,
+    openSettings,
+    closeSettings,
+    updateApiKey,
+    updateBaseUrl,
+    updateModel,
+    updateTemperature,
+    resetSettings
+  }
+})
