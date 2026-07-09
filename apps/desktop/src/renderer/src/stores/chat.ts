@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { useSettingsStore } from './settings'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 
@@ -48,6 +49,12 @@ export const useChatStore = defineStore('chat', () => {
   // 标记助手当前是否正在生成回复。
   const isGenerating = ref(false)
 
+  // 当前这一轮生成开始的时间；Composer 用它展示“歌う... 3s”。
+  const generationStartedAt = ref<number | null>(null)
+
+  // 标记用户是否主动点击了停止生成，用于区分真实报错和主动中断。
+  const isStopRequested = ref(false)
+
   // 根据当前会话 ID 找到当前会话对象。
   const activeConversation = computed(() => {
     return conversations.value.find(
@@ -62,6 +69,23 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     return messages.value[activeConversationId.value] ?? []
+  })
+
+  // 粗略估算当前正在生成内容的 token 数，Demo 阶段用于状态条展示。
+  const generatedTokenCount = computed(() => {
+    if (!isGenerating.value) {
+      return 0
+    }
+
+    const latestAssistantMessage = [...activeMessages.value]
+      .reverse()
+      .find((message) => message.role === 'assistant')
+
+    if (!latestAssistantMessage) {
+      return 0
+    }
+
+    return estimateTokenCount(latestAssistantMessage.content)
   })
 
   // 创建一个新会话，并立即切换到这个新会话。
@@ -108,8 +132,8 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  // 向当前会话添加一条用户、助手或系统消息。
-  function addMessage(role: MessageRole, content: string): void {
+  // 向当前会话添加一条用户、助手或系统消息，并返回这条消息，方便后续继续更新。
+  function addMessage(role: MessageRole, content: string): ChatMessage {
     if (!activeConversationId.value) {
       createConversation()
     }
@@ -129,20 +153,170 @@ export const useChatStore = defineStore('chat', () => {
     if (conversation) {
       conversation.updatedAt = Date.now()
     }
+
+    return message
   }
 
-  // 发送当前输入框草稿，并追加一条临时模拟助手回复。
-  function sendDraft(): void {
+  // 追加更新某条消息内容；流式输出时每收到一段 delta 就调用一次。
+  function appendMessageContent(messageId: string, delta: string): void {
+    const conversationId = activeConversationId.value
+    const message = messages.value[conversationId]?.find((item) => item.id === messageId)
+
+    if (!message) {
+      return
+    }
+
+    message.content += delta
+
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (conversation) {
+      conversation.updatedAt = Date.now()
+    }
+  }
+
+  // 直接替换某条消息内容；常用于把空回复替换为错误提示。
+  function replaceMessageContent(messageId: string, content: string): void {
+    const conversationId = activeConversationId.value
+    const message = messages.value[conversationId]?.find((item) => item.id === messageId)
+
+    if (!message) {
+      return
+    }
+
+    message.content = content
+  }
+
+  // 粗略估算 token：CJK 字符近似 1 token，英文按 4 个字符约 1 token。
+  function estimateTokenCount(content: string): number {
+    const trimmedContent = content.trim()
+
+    if (!trimmedContent) {
+      return 0
+    }
+
+    const cjkCount = (trimmedContent.match(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? [])
+      .length
+    const latinContent = trimmedContent.replace(/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, '')
+    const latinTokenCount = Math.ceil(latinContent.replace(/\s+/g, ' ').trim().length / 4)
+
+    return cjkCount + Math.max(latinTokenCount, 0)
+  }
+
+  // 停止当前流式生成；已经输出的内容会保留在对话里。
+  function stopGeneration(): void {
+    if (!isGenerating.value) {
+      return
+    }
+
+    isStopRequested.value = true
+    window.api.llm.abortChatStream().catch(() => {})
+  }
+
+  // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
+  async function sendDraft(): Promise<void> {
     const content = draft.value.trim()
 
     if (!content || isGenerating.value) {
       return
     }
 
+    const settingsStore = useSettingsStore()
+
     addMessage('user', content)
     draft.value = ''
 
-    addMessage('assistant', '这里先显示一条模拟回复。下一阶段我们再接入真实的大模型流式输出。')
+    if (!settingsStore.isModelReady) {
+      addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
+      return
+    }
+
+    isGenerating.value = true
+    generationStartedAt.value = Date.now()
+    isStopRequested.value = false
+
+    try {
+      const requestMessages = activeMessages.value.map((message) => ({
+        role: message.role,
+        content: message.content
+      }))
+
+      const assistantMessage = addMessage('assistant', '')
+
+      await window.api.llm.chatStream(
+        {
+          apiKey: settingsStore.settings.apiKey,
+          baseUrl: settingsStore.settings.baseUrl,
+          model: settingsStore.settings.model,
+          temperature: settingsStore.settings.temperature,
+          messages: requestMessages
+        },
+        {
+          onDelta: (delta) => {
+            appendMessageContent(assistantMessage.id, delta)
+          }
+        }
+      )
+
+      if (!assistantMessage.content.trim()) {
+        replaceMessageContent(
+          assistantMessage.id,
+          isStopRequested.value ? '已停止生成。' : '模型没有返回内容。'
+        )
+      }
+    } catch (error) {
+      if (!isStopRequested.value) {
+        const message = error instanceof Error ? error.message : '模型调用失败'
+        addMessage('assistant', message)
+      }
+    } finally {
+      isGenerating.value = false
+      generationStartedAt.value = null
+      isStopRequested.value = false
+    }
+  }
+
+  // 发送当前输入框草稿，并使用非流式 API 生成助手回复；保留作调试备用。
+  async function sendDraftOnce(): Promise<void> {
+    const content = draft.value.trim()
+
+    if (!content || isGenerating.value) {
+      return
+    }
+
+    const settingsStore = useSettingsStore()
+
+    addMessage('user', content)
+    draft.value = ''
+
+    if (!settingsStore.isModelReady) {
+      addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
+      return
+    }
+
+    isGenerating.value = true
+    generationStartedAt.value = Date.now()
+
+    try {
+      const response = await window.api.llm.chat({
+        apiKey: settingsStore.settings.apiKey,
+        baseUrl: settingsStore.settings.baseUrl,
+        model: settingsStore.settings.model,
+        temperature: settingsStore.settings.temperature,
+        messages: activeMessages.value.map((message) => ({
+          role: message.role,
+          content: message.content
+        }))
+      })
+
+      addMessage('assistant', response.content)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '模型调用失败'
+      addMessage('assistant', message)
+    } finally {
+      isGenerating.value = false
+      generationStartedAt.value = null
+    }
   }
 
   // 从输入框组件更新草稿内容。
@@ -165,6 +339,8 @@ export const useChatStore = defineStore('chat', () => {
     activeConversationId,
     draft,
     isGenerating,
+    generationStartedAt,
+    generatedTokenCount,
     activeConversation,
     activeMessages,
     createConversation,
@@ -172,7 +348,11 @@ export const useChatStore = defineStore('chat', () => {
     renameConversation,
     deleteConversation,
     addMessage,
+    appendMessageContent,
+    replaceMessageContent,
     sendDraft,
+    sendDraftOnce,
+    stopGeneration,
     setDraft,
     initializeChat
   }

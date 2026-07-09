@@ -62,12 +62,20 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   // 通过 Electron 主进程保存 settings.json。
+  // 注意：IPC 不能直接发送 Vue 响应式对象，所以这里先拷贝成普通对象。
   async function saveSettings(): Promise<void> {
     isSavingSettings.value = true
     settingsError.value = ''
 
     try {
-      settings.value = await window.api.settings.save(settings.value)
+      const plainSettings: ModelSettings = {
+        apiKey: settings.value.apiKey,
+        baseUrl: settings.value.baseUrl,
+        model: settings.value.model,
+        temperature: settings.value.temperature
+      }
+
+      settings.value = await window.api.settings.save(plainSettings)
     } catch (error) {
       settingsError.value = error instanceof Error ? error.message : '保存设置失败'
     } finally {
