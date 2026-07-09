@@ -1,26 +1,46 @@
 <script setup lang="ts">
-import Versions from './components/Versions.vue'
+import { onMounted } from 'vue'
+import { useChatStore } from './stores/chat'
+import AppSidebar from './components/AppSidebar.vue'
+import ChatView from './views/ChatView.vue'
+import SettingsPanel from './components/settings/SettingsPanel.vue'
+import { useSettingsStore } from './stores/settings'
 
-const ipcHandle = (): void => window.electron.ipcRenderer.send('ping')
+const settingsStore = useSettingsStore()
+
+const chatStore = useChatStore()
+
+// 应用启动时初始化默认会话，保证界面一打开就有内容。
+onMounted(() => {
+  chatStore.initializeChat()
+  settingsStore.loadSettings()
+})
 </script>
 
 <template>
-  <img alt="logo" class="logo" src="./assets/electron.svg" />
-  <div class="creator">Powered by electron-vite</div>
-  <div class="text">
-    Build an Electron app with
-    <span class="vue">Vue</span>
-    and
-    <span class="ts">TypeScript</span>
-  </div>
-  <p class="tip">Please try pressing <code>F12</code> to open the devTool</p>
-  <div class="actions">
-    <div class="action">
-      <a href="https://electron-vite.org/" target="_blank" rel="noreferrer">Documentation</a>
-    </div>
-    <div class="action">
-      <a target="_blank" rel="noreferrer" @click="ipcHandle">Send IPC</a>
-    </div>
-  </div>
-  <Versions />
+  <main class="app-shell">
+    <AppSidebar />
+    <ChatView />
+    <SettingsPanel />
+  </main>
 </template>
+
+<style scoped>
+.app-shell {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: clamp(232px, 24vw, 292px) minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #111318;
+  color: #f5efe2;
+}
+
+@media (max-width: 760px) {
+  .app-shell {
+    grid-template-columns: 76px minmax(0, 1fr);
+  }
+}
+</style>

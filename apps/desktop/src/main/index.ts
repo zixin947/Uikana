@@ -1,6 +1,7 @@
 import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
+import { registerSettingsIpc } from './settings'
 import icon from '../../resources/icon.png?asset'
 
 function createWindow(): void {
@@ -51,6 +52,8 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
+  // 注册模型配置读写 IPC。
+  registerSettingsIpc()
 
   createWindow()
 
