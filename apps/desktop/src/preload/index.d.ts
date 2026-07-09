@@ -29,10 +29,35 @@ export interface ChatStreamHandlers {
   onDelta: (delta: string) => void
 }
 
+export interface PersistedChatData {
+  conversations: PersistedConversation[]
+  messages: Record<string, PersistedChatMessage[]>
+  activeConversationId: string
+}
+
+export interface PersistedConversation {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface PersistedChatMessage {
+  id: string
+  role: LlmMessageRole
+  content: string
+  createdAt: number
+}
+
 export interface UikanaAPI {
   settings: {
     load: () => Promise<ModelSettings>
     save: (settings: ModelSettings) => Promise<ModelSettings>
+  }
+
+  chat: {
+    load: () => Promise<PersistedChatData>
+    save: (chatData: PersistedChatData) => Promise<PersistedChatData>
   }
 
   llm: {

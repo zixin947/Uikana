@@ -3,6 +3,7 @@ import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerSettingsIpc } from './settings'
 import { registerLlmIpc } from './llm'
+import { registerChatPersistenceIpc } from './chatPersistence'
 import icon from '../../resources/icon.png?asset'
 
 function createWindow(): void {
@@ -57,6 +58,8 @@ app.whenReady().then(() => {
   registerSettingsIpc()
   // 注册大模型调用 IPC。
   registerLlmIpc()
+  // 注册聊天记录本地持久化 IPC。
+  registerChatPersistenceIpc()
 
   createWindow()
 

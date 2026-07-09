@@ -10,10 +10,10 @@ const settingsStore = useSettingsStore()
 
 const chatStore = useChatStore()
 
-// 应用启动时初始化默认会话，保证界面一打开就有内容。
-onMounted(() => {
+// 应用启动时先读取本地数据；没有历史会话时再创建默认 Demo 会话。
+onMounted(async () => {
+  await Promise.all([chatStore.loadChatHistory(), settingsStore.loadSettings()])
   chatStore.initializeChat()
-  settingsStore.loadSettings()
 })
 </script>
 
