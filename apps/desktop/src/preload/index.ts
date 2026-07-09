@@ -19,6 +19,14 @@ const api = {
     save: (settings: unknown) => ipcRenderer.invoke('settings:save', settings)
   },
 
+  chat: {
+    // 从 Electron 主进程读取本地 chat-data.json。
+    load: () => ipcRenderer.invoke('chat:load'),
+
+    // 通过 Electron 主进程保存 chat-data.json。
+    save: (chatData: unknown) => ipcRenderer.invoke('chat:save', chatData)
+  },
+
   llm: {
     // 通过 Electron 主进程调用大模型。
     chat: (request: unknown) => ipcRenderer.invoke('llm:chat', request),

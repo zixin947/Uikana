@@ -18,6 +18,15 @@ export interface Conversation {
   updatedAt: number
 }
 
+export interface ChatPersistenceData {
+  conversations: Conversation[]
+  messages: Record<string, ChatMessage[]>
+  activeConversationId: string
+}
+
+const defaultConversationTitle = '新的会话'
+const autoTitleCandidates = new Set(['New Chat', '新的会话', 'Uikana Demo', 'Untitled Chat'])
+
 // 为 Demo 数据创建一个轻量级唯一 ID。
 function createId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`
@@ -55,6 +64,15 @@ export const useChatStore = defineStore('chat', () => {
   // 标记用户是否主动点击了停止生成，用于区分真实报错和主动中断。
   const isStopRequested = ref(false)
 
+  // 标记聊天记录是否正在从本地读取。
+  const isLoadingChatHistory = ref(false)
+
+  // 保存聊天持久化读写错误，方便后续在 UI 上提示。
+  const chatHistoryError = ref('')
+
+  // 串行化本地保存，避免连续写入时旧数据后完成并覆盖新数据。
+  let chatHistorySaveQueue: Promise<void> = Promise.resolve()
+
   // 根据当前会话 ID 找到当前会话对象。
   const activeConversation = computed(() => {
     return conversations.value.find(
@@ -89,7 +107,7 @@ export const useChatStore = defineStore('chat', () => {
   })
 
   // 创建一个新会话，并立即切换到这个新会话。
-  function createConversation(title = 'New Chat'): void {
+  function createConversation(title = defaultConversationTitle): void {
     const now = Date.now()
     const conversation: Conversation = {
       id: createId('conv'),
@@ -101,11 +119,13 @@ export const useChatStore = defineStore('chat', () => {
     conversations.value.unshift(conversation)
     messages.value[conversation.id] = [createWelcomeMessage()]
     activeConversationId.value = conversation.id
+    persistChatHistory()
   }
 
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
     activeConversationId.value = conversationId
+    persistChatHistory()
   }
 
   // 重命名会话标题；如果标题为空，则使用默认标题。
@@ -118,6 +138,7 @@ export const useChatStore = defineStore('chat', () => {
 
     conversation.title = title.trim() || 'Untitled Chat'
     conversation.updatedAt = Date.now()
+    persistChatHistory()
   }
 
   // 删除一个会话，并在必要时切换到下一个可用会话。
@@ -130,6 +151,13 @@ export const useChatStore = defineStore('chat', () => {
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
     }
+
+    if (conversations.value.length === 0) {
+      createConversation()
+      return
+    }
+
+    persistChatHistory()
   }
 
   // 向当前会话添加一条用户、助手或系统消息，并返回这条消息，方便后续继续更新。
@@ -153,6 +181,8 @@ export const useChatStore = defineStore('chat', () => {
     if (conversation) {
       conversation.updatedAt = Date.now()
     }
+
+    persistChatHistory()
 
     return message
   }
@@ -185,6 +215,102 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     message.content = content
+    persistChatHistory()
+  }
+
+  // 根据用户第一条消息生成一个简短会话标题。
+  function createConversationTitleFromMessage(content: string): string {
+    const normalizedContent = content.replace(/\s+/g, ' ').trim()
+
+    if (!normalizedContent) {
+      return defaultConversationTitle
+    }
+
+    return normalizedContent.length > 18
+      ? `${normalizedContent.slice(0, 18)}...`
+      : normalizedContent
+  }
+
+  // 如果当前会话还是默认标题，就用第一条用户消息自动命名。
+  function renameActiveConversationFromFirstMessage(content: string): void {
+    const conversation = activeConversation.value
+
+    if (!conversation || !autoTitleCandidates.has(conversation.title)) {
+      return
+    }
+
+    const hasUserMessage = activeMessages.value.some((message) => message.role === 'user')
+
+    if (hasUserMessage) {
+      return
+    }
+
+    conversation.title = createConversationTitleFromMessage(content)
+    conversation.updatedAt = Date.now()
+  }
+
+  // 把当前聊天状态整理成普通对象，避免把 Vue 响应式对象直接传给 IPC。
+  function createPersistenceData(): ChatPersistenceData {
+    const plainMessages = Object.fromEntries(
+      Object.entries(messages.value).map(([conversationId, conversationMessages]) => [
+        conversationId,
+        conversationMessages.map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content,
+          createdAt: message.createdAt
+        }))
+      ])
+    )
+
+    return {
+      conversations: conversations.value.map((conversation) => ({
+        id: conversation.id,
+        title: conversation.title,
+        createdAt: conversation.createdAt,
+        updatedAt: conversation.updatedAt
+      })),
+      messages: plainMessages,
+      activeConversationId: activeConversationId.value
+    }
+  }
+
+  // 从 Electron 本地文件读取聊天记录。
+  async function loadChatHistory(): Promise<void> {
+    isLoadingChatHistory.value = true
+    chatHistoryError.value = ''
+
+    try {
+      const chatData = await window.api.chat.load()
+
+      conversations.value = chatData.conversations
+      messages.value = chatData.messages
+      activeConversationId.value = chatData.activeConversationId
+
+      if (
+        !conversations.value.some((conversation) => conversation.id === activeConversationId.value)
+      ) {
+        activeConversationId.value = conversations.value[0]?.id ?? ''
+      }
+    } catch (error) {
+      chatHistoryError.value = error instanceof Error ? error.message : '读取聊天记录失败'
+    } finally {
+      isLoadingChatHistory.value = false
+    }
+  }
+
+  // 保存聊天记录到 Electron 本地文件。
+  function persistChatHistory(): void {
+    const chatData = createPersistenceData()
+
+    chatHistorySaveQueue = chatHistorySaveQueue
+      .catch(() => {})
+      .then(async () => {
+        await window.api.chat.save(chatData)
+      })
+      .catch((error) => {
+        chatHistoryError.value = error instanceof Error ? error.message : '保存聊天记录失败'
+      })
   }
 
   // 粗略估算 token：CJK 字符近似 1 token，英文按 4 个字符约 1 token。
@@ -223,6 +349,7 @@ export const useChatStore = defineStore('chat', () => {
 
     const settingsStore = useSettingsStore()
 
+    renameActiveConversationFromFirstMessage(content)
     addMessage('user', content)
     draft.value = ''
 
@@ -264,6 +391,8 @@ export const useChatStore = defineStore('chat', () => {
           isStopRequested.value ? '已停止生成。' : '模型没有返回内容。'
         )
       }
+
+      persistChatHistory()
     } catch (error) {
       if (!isStopRequested.value) {
         const message = error instanceof Error ? error.message : '模型调用失败'
@@ -286,6 +415,7 @@ export const useChatStore = defineStore('chat', () => {
 
     const settingsStore = useSettingsStore()
 
+    renameActiveConversationFromFirstMessage(content)
     addMessage('user', content)
     draft.value = ''
 
@@ -330,7 +460,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    createConversation('Uikana Demo')
+    createConversation()
   }
 
   return {
@@ -341,6 +471,8 @@ export const useChatStore = defineStore('chat', () => {
     isGenerating,
     generationStartedAt,
     generatedTokenCount,
+    isLoadingChatHistory,
+    chatHistoryError,
     activeConversation,
     activeMessages,
     createConversation,
@@ -350,6 +482,8 @@ export const useChatStore = defineStore('chat', () => {
     addMessage,
     appendMessageContent,
     replaceMessageContent,
+    loadChatHistory,
+    persistChatHistory,
     sendDraft,
     sendDraftOnce,
     stopGeneration,

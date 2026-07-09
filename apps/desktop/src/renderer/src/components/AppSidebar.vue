@@ -1,10 +1,16 @@
 <script setup lang="ts">
+import { nextTick, ref } from 'vue'
+import { Trash2 } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
+import type { Conversation } from '../stores/chat'
 import { useChatStore } from '../stores/chat'
 
 const chatStore = useChatStore()
 
 const { conversations, activeConversationId } = storeToRefs(chatStore)
+
+const editingConversationId = ref('')
+const editingTitle = ref('')
 
 function handleCreateConversation(): void {
   chatStore.createConversation()
@@ -12,6 +18,42 @@ function handleCreateConversation(): void {
 
 function handleSelectConversation(conversationId: string): void {
   chatStore.selectConversation(conversationId)
+}
+
+// 双击会话标题时进入重命名状态，并自动聚焦输入框。
+function startRenameConversation(conversation: Conversation): void {
+  editingConversationId.value = conversation.id
+  editingTitle.value = conversation.title
+
+  nextTick(() => {
+    const input = document.querySelector<HTMLInputElement>(
+      `[data-rename-input="${conversation.id}"]`
+    )
+    input?.focus()
+    input?.select()
+  })
+}
+
+// 保存当前重命名输入。
+function commitRenameConversation(): void {
+  if (!editingConversationId.value) {
+    return
+  }
+
+  chatStore.renameConversation(editingConversationId.value, editingTitle.value)
+  editingConversationId.value = ''
+  editingTitle.value = ''
+}
+
+// 取消当前重命名输入。
+function cancelRenameConversation(): void {
+  editingConversationId.value = ''
+  editingTitle.value = ''
+}
+
+// 删除会话；如果删到没有会话，store 会自动创建一个新会话。
+function handleDeleteConversation(conversationId: string): void {
+  chatStore.deleteConversation(conversationId)
 }
 </script>
 
@@ -27,22 +69,47 @@ function handleSelectConversation(conversationId: string): void {
     </header>
 
     <button class="new-chat-button" type="button" @click="handleCreateConversation">
-      New Chat
+      新建会话
     </button>
 
     <section class="conversation-section">
-      <div class="section-title">Conversations</div>
+      <div class="section-title">会话</div>
 
-      <button
+      <div
         v-for="conversation in conversations"
         :key="conversation.id"
         class="conversation-item"
         :class="{ active: conversation.id === activeConversationId }"
-        type="button"
-        @click="handleSelectConversation(conversation.id)"
       >
-        <span class="conversation-title">{{ conversation.title }}</span>
-      </button>
+        <input
+          v-if="editingConversationId === conversation.id"
+          v-model="editingTitle"
+          class="conversation-title-input"
+          :data-rename-input="conversation.id"
+          @blur="commitRenameConversation"
+          @keydown.enter.prevent="commitRenameConversation"
+          @keydown.esc.prevent="cancelRenameConversation"
+        />
+
+        <button
+          v-else
+          class="conversation-select"
+          type="button"
+          @click="handleSelectConversation(conversation.id)"
+          @dblclick="startRenameConversation(conversation)"
+        >
+          <span class="conversation-title">{{ conversation.title }}</span>
+        </button>
+
+        <button
+          class="delete-conversation-button"
+          type="button"
+          aria-label="删除会话"
+          @click.stop="handleDeleteConversation(conversation.id)"
+        >
+          <Trash2 :size="14" />
+        </button>
+      </div>
     </section>
   </aside>
 </template>
@@ -151,7 +218,8 @@ function handleSelectConversation(conversationId: string): void {
 
 .conversation-item {
   flex: 0 0 auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30px;
   min-height: 38px;
   min-width: 0;
   width: 100%;
@@ -160,9 +228,7 @@ function handleSelectConversation(conversationId: string): void {
   border-radius: 8px;
   background: transparent;
   color: #c9c2b6;
-  cursor: pointer;
-  padding: 0 10px;
-  text-align: left;
+  padding: 0 4px 0 10px;
 }
 
 .conversation-item:hover {
@@ -176,11 +242,65 @@ function handleSelectConversation(conversationId: string): void {
   color: #f5efe2;
 }
 
+.conversation-select {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  height: 36px;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
 .conversation-title {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.conversation-title-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  border: 1px solid rgba(187, 153, 85, 0.44);
+  border-radius: 7px;
+  background: rgba(17, 19, 24, 0.72);
+  color: #f5efe2;
+  outline: none;
+  padding: 0 8px;
+}
+
+.delete-conversation-button {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #8d8576;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    background 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease;
+}
+
+.conversation-item:hover .delete-conversation-button,
+.conversation-item.active .delete-conversation-button {
+  opacity: 1;
+}
+
+.delete-conversation-button:hover {
+  background: rgba(231, 77, 83, 0.12);
+  color: #ffb2a8;
 }
 
 @media (max-width: 760px) {
@@ -218,12 +338,23 @@ function handleSelectConversation(conversationId: string): void {
 
   .conversation-item {
     width: 44px;
+    grid-template-columns: 1fr;
     justify-content: center;
     padding: 0;
   }
 
   .conversation-title {
     max-width: 1ch;
+  }
+
+  .conversation-select {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .delete-conversation-button,
+  .conversation-title-input {
+    display: none;
   }
 }
 </style>
