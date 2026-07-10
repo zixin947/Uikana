@@ -12,7 +12,7 @@ import {
   Square,
   Target
 } from '@lucide/vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
@@ -34,6 +34,10 @@ const isGoalModeEnabled = ref(false)
 const isEffortMenuOpen = ref(false)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
+const collaborationButtonRef = ref<HTMLElement | null>(null)
+const collaborationPopoverRef = ref<HTMLElement | null>(null)
+const effortMenuRef = ref<HTMLElement | null>(null)
+const isInputComposing = ref(false)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
 
@@ -66,13 +70,48 @@ watch(
   }
 )
 
+onMounted(() => {
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+  document.addEventListener('keydown', handleDocumentKeydown)
+})
+
 onBeforeUnmount(() => {
   stopGenerationTimer()
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
 })
 
 // 发送当前输入框内容。
 function handleSend(): void {
   chatStore.sendDraft()
+}
+
+// 输入法开始组合文字时进入保护状态，避免确认候选词的 Enter 触发发送。
+function handleCompositionStart(): void {
+  isInputComposing.value = true
+}
+
+// 每轮输入法组合结束后恢复普通 Enter 发送行为。
+function handleCompositionEnd(): void {
+  isInputComposing.value = false
+}
+
+// 仅让普通 Enter 发送；输入法确认和带修饰键的 Enter 保留给输入框处理。
+function handleComposerKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Enter') {
+    return
+  }
+
+  const hasModifier = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
+  const isConfirmingComposition =
+    event.isComposing || isInputComposing.value || event.keyCode === 229
+
+  if (hasModifier || isConfirmingComposition) {
+    return
+  }
+
+  event.preventDefault()
+  handleSend()
 }
 
 // 停止当前正在进行的流式生成。
@@ -106,6 +145,38 @@ function toggleEffortMenu(): void {
 // 选择 Demo 阶段的推理力度；后续接模型参数时再发送给主进程。
 function setEffortLevel(level: EffortLevel): void {
   effortLevel.value = level
+  isEffortMenuOpen.value = false
+}
+
+// 点击浮层和对应触发按钮之外的区域时，关闭所有工具浮层。
+function handleDocumentPointerDown(event: PointerEvent): void {
+  const target = event.target
+
+  if (!(target instanceof Node)) {
+    return
+  }
+
+  const isInsideCollaborationMenu =
+    collaborationButtonRef.value?.contains(target) ||
+    collaborationPopoverRef.value?.contains(target)
+  const isInsideEffortMenu = effortMenuRef.value?.contains(target)
+
+  if (!isInsideCollaborationMenu) {
+    isCollaborationMenuOpen.value = false
+  }
+
+  if (!isInsideEffortMenu) {
+    isEffortMenuOpen.value = false
+  }
+}
+
+// Escape 键提供与桌面应用一致的快速关闭行为。
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') {
+    return
+  }
+
+  isCollaborationMenuOpen.value = false
   isEffortMenuOpen.value = false
 }
 
@@ -143,7 +214,11 @@ function stopGenerationTimer(): void {
         </button>
       </div>
 
-      <div v-if="isCollaborationMenuOpen" class="collaboration-popover">
+      <div
+        v-if="isCollaborationMenuOpen"
+        ref="collaborationPopoverRef"
+        class="collaboration-popover"
+      >
         <div class="popover-title">协作方式</div>
 
         <button
@@ -181,7 +256,9 @@ function stopGenerationTimer(): void {
         <textarea
           v-model="draft"
           :placeholder="isGenerating ? '' : '给 Uikana 发消息...（/ 命令 · @ 文件 · ! 终端）'"
-          @keydown.enter.exact.prevent="handleSend"
+          @compositionstart="handleCompositionStart"
+          @compositionend="handleCompositionEnd"
+          @keydown="handleComposerKeydown"
         />
 
         <button
@@ -199,6 +276,7 @@ function stopGenerationTimer(): void {
       <div class="toolbar">
         <div class="toolbar-left">
           <button
+            ref="collaborationButtonRef"
             class="tool-button icon-only"
             type="button"
             aria-label="协作方式"
@@ -244,7 +322,7 @@ function stopGenerationTimer(): void {
             <ChevronsUpDown class="chevron" :size="12" />
           </button>
 
-          <div class="tool-popover-anchor">
+          <div ref="effortMenuRef" class="tool-popover-anchor">
             <button
               class="tool-select compact"
               type="button"
