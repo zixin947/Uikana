@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
@@ -8,9 +8,24 @@ import ChatComposer from '../components/chat/ChatComposer.vue'
 
 const chatStore = useChatStore()
 
-const { activeMessages } = storeToRefs(chatStore)
+const { activeMessages, isGenerating } = storeToRefs(chatStore)
 
 const messageListRef = ref<HTMLElement | null>(null)
+
+// 只有最后一条有用户上下文的助手消息允许重新生成，避免中间消息重试破坏上下文。
+const retryableAssistantMessageId = computed(() => {
+  const messages = activeMessages.value
+  const latestMessage = messages[messages.length - 1]
+
+  if (
+    latestMessage?.role === 'assistant' &&
+    messages.slice(0, -1).some((item) => item.role === 'user')
+  ) {
+    return latestMessage.id
+  }
+
+  return ''
+})
 
 // 消息变化后，等待页面更新完成，再把消息列表滚动到底部。
 async function scrollToBottom(): Promise<void> {
@@ -36,6 +51,25 @@ watch(
     flush: 'post'
   }
 )
+
+// 删除单条消息，并由 Store 负责同步本地聊天记录。
+function handleDeleteMessage(messageId: string): void {
+  chatStore.deleteMessage(messageId)
+}
+
+// 重新生成最后一条助手回复。
+function handleRetryMessage(messageId: string): void {
+  if (messageId !== retryableAssistantMessageId.value) {
+    return
+  }
+
+  chatStore.retryLastAssistantMessage()
+}
+
+// 编辑已发送的用户消息后重发，并截断这条消息之后的上下文。
+function handleEditMessage(messageId: string, content: string): void {
+  chatStore.resendEditedUserMessage(messageId, content)
+}
 </script>
 
 <template>
@@ -43,7 +77,17 @@ watch(
     <ChatHeader />
 
     <main ref="messageListRef" class="message-list">
-      <ChatMessage v-for="message in activeMessages" :key="message.id" :message="message" />
+      <ChatMessage
+        v-for="message in activeMessages"
+        :key="message.id"
+        :message="message"
+        :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
+        :can-edit="!isGenerating && message.role === 'user'"
+        :can-delete="!isGenerating"
+        @delete="handleDeleteMessage"
+        @edit="handleEditMessage"
+        @retry="handleRetryMessage"
+      />
     </main>
 
     <ChatComposer />

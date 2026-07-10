@@ -1,9 +1,78 @@
 <script setup lang="ts">
+import { Check, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
+import { ref } from 'vue'
 import type { ChatMessage } from '../../stores/chat'
+import CopyButton from './CopyButton.vue'
 
-defineProps<{
+const props = defineProps<{
   message: ChatMessage
+  canRetry: boolean
+  canEdit: boolean
+  canDelete: boolean
 }>()
+
+const emit = defineEmits<{
+  delete: [messageId: string]
+  edit: [messageId: string, content: string]
+  retry: [messageId: string]
+}>()
+
+const isDeleteDialogOpen = ref(false)
+const isEditing = ref(false)
+const editDraft = ref('')
+
+// 打开删除确认弹窗，避免误删消息。
+function openDeleteDialog(): void {
+  if (!props.canDelete) {
+    return
+  }
+
+  isDeleteDialogOpen.value = true
+}
+
+// 关闭删除确认弹窗。
+function closeDeleteDialog(): void {
+  isDeleteDialogOpen.value = false
+}
+
+// 确认后通知上层删除这条消息，真正的数据更新放在 Store 中完成。
+function confirmDelete(): void {
+  emit('delete', props.message.id)
+  closeDeleteDialog()
+}
+
+// 进入原地编辑状态，并用当前消息内容初始化草稿。
+function startEdit(): void {
+  if (!props.canEdit) {
+    return
+  }
+
+  editDraft.value = props.message.content
+  isEditing.value = true
+}
+
+// 取消编辑，恢复普通消息展示。
+function cancelEdit(): void {
+  editDraft.value = ''
+  isEditing.value = false
+}
+
+// 提交编辑后的用户消息，由上层负责截断后续上下文并重发。
+function submitEdit(): void {
+  const content = editDraft.value.trim()
+
+  if (!content) {
+    return
+  }
+
+  emit('edit', props.message.id, content)
+  cancelEdit()
+}
+
+// 通知上层重新生成最后一条助手回复。
+function handleRetry(): void {
+  emit('retry', props.message.id)
+}
 </script>
 
 <template>
@@ -12,7 +81,84 @@ defineProps<{
       {{ message.role }}
     </div>
 
-    <p>{{ message.content || 'Thinking...' }}</p>
+    <form v-if="isEditing" class="edit-form" @submit.prevent="submitEdit">
+      <textarea v-model="editDraft" aria-label="编辑用户消息" />
+
+      <div class="edit-actions">
+        <button class="edit-button ghost" type="button" @click="cancelEdit">
+          <X :size="14" />
+          取消
+        </button>
+        <button class="edit-button primary" type="submit" :disabled="!editDraft.trim()">
+          <Check :size="14" />
+          发送
+        </button>
+      </div>
+    </form>
+
+    <p v-else>{{ message.content || 'Thinking...' }}</p>
+
+    <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
+      <CopyButton :content="message.content" />
+
+      <button
+        v-if="canEdit"
+        class="message-action"
+        type="button"
+        aria-label="编辑后重发"
+        @click="startEdit"
+      >
+        <Pencil :size="14" />
+      </button>
+
+      <button
+        v-if="canRetry"
+        class="message-action"
+        type="button"
+        aria-label="重新生成"
+        @click="handleRetry"
+      >
+        <RotateCcw :size="14" />
+      </button>
+
+      <button
+        class="message-action danger"
+        type="button"
+        aria-label="删除消息"
+        :disabled="!canDelete"
+        @click="openDeleteDialog"
+      >
+        <Trash2 :size="14" />
+      </button>
+    </div>
+
+    <Teleport to="body">
+      <div
+        v-if="isDeleteDialogOpen"
+        class="delete-dialog-backdrop"
+        role="presentation"
+        @click.self="closeDeleteDialog"
+      >
+        <section
+          class="delete-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-dialog-title"
+        >
+          <h2 id="delete-dialog-title">删除这条消息？</h2>
+          <p>删除后会立即同步到本地聊天记录。</p>
+
+          <div class="delete-dialog-actions">
+            <button class="dialog-button ghost" type="button" @click="closeDeleteDialog">
+              取消
+            </button>
+            <button class="dialog-button danger" type="button" @click="confirmDelete">
+              确认删除
+            </button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
   </article>
 </template>
 
@@ -26,13 +172,62 @@ defineProps<{
   background: #1d2028;
   color: #ebe4d6;
   overflow-wrap: anywhere;
-  padding: 14px 16px;
+  padding: 14px 16px 10px;
+  position: relative;
 }
 
 .message.user {
   align-self: flex-end;
   border-color: rgba(187, 153, 85, 0.28);
   background: rgba(187, 153, 85, 0.12);
+}
+
+.message-actions {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  color: #8b887f;
+  opacity: 0.68;
+  transition:
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.message:hover .message-actions,
+.message:focus-within .message-actions {
+  opacity: 1;
+}
+
+.message-action {
+  display: grid;
+  width: 24px;
+  height: 28px;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: currentColor;
+  cursor: pointer;
+  padding: 0;
+  transition: color 140ms ease;
+}
+
+.message-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.36;
+}
+
+.message-action:hover {
+  color: #bb9955;
+}
+
+.message-action.danger {
+  color: currentColor;
+}
+
+.message-action.danger:hover {
+  color: #e67665;
 }
 
 .message-role {
@@ -55,9 +250,156 @@ defineProps<{
   font-style: italic;
 }
 
+.edit-form {
+  display: grid;
+  gap: 10px;
+  min-width: min(520px, 72vw);
+}
+
+.edit-form textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 10px;
+  background: rgba(17, 19, 24, 0.72);
+  color: #f5efe2;
+  font: inherit;
+  line-height: 1.6;
+  outline: none;
+  padding: 10px 12px;
+}
+
+.edit-form textarea:focus {
+  border-color: rgba(187, 153, 85, 0.58);
+  box-shadow: 0 0 0 3px rgba(187, 153, 85, 0.1);
+}
+
+.edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.edit-button {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #e7dece;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+  padding: 0 12px;
+  transition:
+    border-color 140ms ease,
+    background 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.edit-button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.44);
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.edit-button.primary {
+  border-color: rgba(187, 153, 85, 0.52);
+  background: rgba(187, 153, 85, 0.18);
+  color: #f0d9a6;
+}
+
+.edit-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
+.delete-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.58);
+  padding: 20px;
+}
+
+.delete-dialog {
+  box-sizing: border-box;
+  width: min(360px, 100%);
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.42);
+  color: #f5efe2;
+  padding: 18px;
+}
+
+.delete-dialog h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.delete-dialog p {
+  margin: 10px 0 0;
+  color: #a79e90;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.delete-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.dialog-button {
+  min-height: 36px;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #e7dece;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+  padding: 0 14px;
+  transition:
+    border-color 140ms ease,
+    background 140ms ease,
+    color 140ms ease;
+}
+
+.dialog-button:hover {
+  border-color: rgba(187, 153, 85, 0.44);
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.dialog-button.danger {
+  border-color: rgba(230, 118, 101, 0.52);
+  background: rgba(230, 118, 101, 0.14);
+  color: #ff9b8d;
+}
+
+.dialog-button.danger:hover {
+  border-color: rgba(230, 118, 101, 0.78);
+  background: rgba(230, 118, 101, 0.22);
+}
+
 @media (max-width: 640px) {
   .message {
     max-width: 100%;
+  }
+
+  .message-actions {
+    opacity: 1;
   }
 }
 </style>

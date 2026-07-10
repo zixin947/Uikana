@@ -218,6 +218,28 @@ export const useChatStore = defineStore('chat', () => {
     persistChatHistory()
   }
 
+  // 删除当前会话里的一条消息；生成中不允许删除，避免流式写入目标丢失。
+  function deleteMessage(messageId: string): void {
+    if (isGenerating.value) {
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const conversationMessages = messages.value[conversationId] ?? []
+
+    messages.value[conversationId] = conversationMessages.filter(
+      (message) => message.id !== messageId
+    )
+
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (conversation) {
+      conversation.updatedAt = Date.now()
+    }
+
+    persistChatHistory()
+  }
+
   // 根据用户第一条消息生成一个简短会话标题。
   function createConversationTitleFromMessage(content: string): string {
     const normalizedContent = content.replace(/\s+/g, ' ').trim()
@@ -339,19 +361,13 @@ export const useChatStore = defineStore('chat', () => {
     window.api.llm.abortChatStream().catch(() => {})
   }
 
-  // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
-  async function sendDraft(): Promise<void> {
-    const content = draft.value.trim()
-
-    if (!content || isGenerating.value) {
+  // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
+  async function generateAssistantReply(): Promise<void> {
+    if (isGenerating.value) {
       return
     }
 
     const settingsStore = useSettingsStore()
-
-    renameActiveConversationFromFirstMessage(content)
-    addMessage('user', content)
-    draft.value = ''
 
     if (!settingsStore.isModelReady) {
       addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
@@ -362,14 +378,13 @@ export const useChatStore = defineStore('chat', () => {
     generationStartedAt.value = Date.now()
     isStopRequested.value = false
 
+    const requestMessages = activeMessages.value.map((message) => ({
+      role: message.role,
+      content: message.content
+    }))
+    const assistantMessage = addMessage('assistant', '')
+
     try {
-      const requestMessages = activeMessages.value.map((message) => ({
-        role: message.role,
-        content: message.content
-      }))
-
-      const assistantMessage = addMessage('assistant', '')
-
       await window.api.llm.chatStream(
         {
           apiKey: settingsStore.settings.apiKey,
@@ -396,13 +411,90 @@ export const useChatStore = defineStore('chat', () => {
     } catch (error) {
       if (!isStopRequested.value) {
         const message = error instanceof Error ? error.message : '模型调用失败'
-        addMessage('assistant', message)
+        replaceMessageContent(assistantMessage.id, `模型调用失败：${message}`)
+      } else if (!assistantMessage.content.trim()) {
+        replaceMessageContent(assistantMessage.id, '已停止生成。')
       }
     } finally {
       isGenerating.value = false
       generationStartedAt.value = null
       isStopRequested.value = false
     }
+  }
+
+  // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
+  async function sendDraft(): Promise<void> {
+    const content = draft.value.trim()
+
+    if (!content || isGenerating.value) {
+      return
+    }
+
+    renameActiveConversationFromFirstMessage(content)
+    addMessage('user', content)
+    draft.value = ''
+
+    await generateAssistantReply()
+  }
+
+  // 删除最后一条助手回复，并基于剩余上下文重新生成。
+  async function retryLastAssistantMessage(): Promise<void> {
+    if (isGenerating.value) {
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const conversationMessages = messages.value[conversationId] ?? []
+    const latestAssistantIndex = conversationMessages.length - 1
+    const latestMessage = conversationMessages[latestAssistantIndex]
+    const hasUserBeforeAssistant = conversationMessages
+      .slice(0, latestAssistantIndex)
+      .some((message) => message.role === 'user')
+
+    if (!latestMessage || latestMessage.role !== 'assistant' || !hasUserBeforeAssistant) {
+      return
+    }
+
+    messages.value[conversationId] = conversationMessages.slice(0, latestAssistantIndex)
+
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (conversation) {
+      conversation.updatedAt = Date.now()
+    }
+
+    persistChatHistory()
+    await generateAssistantReply()
+  }
+
+  // 编辑已发送的用户消息后重发：从该用户消息开始截断，再用新内容继续生成。
+  async function resendEditedUserMessage(messageId: string, content: string): Promise<void> {
+    const normalizedContent = content.trim()
+
+    if (!normalizedContent || isGenerating.value) {
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const conversationMessages = messages.value[conversationId] ?? []
+    const targetMessageIndex = conversationMessages.findIndex(
+      (message) => message.id === messageId && message.role === 'user'
+    )
+
+    if (targetMessageIndex < 0) {
+      return
+    }
+
+    messages.value[conversationId] = conversationMessages.slice(0, targetMessageIndex)
+
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (conversation) {
+      conversation.updatedAt = Date.now()
+    }
+
+    addMessage('user', normalizedContent)
+    await generateAssistantReply()
   }
 
   // 发送当前输入框草稿，并使用非流式 API 生成助手回复；保留作调试备用。
@@ -482,10 +574,13 @@ export const useChatStore = defineStore('chat', () => {
     addMessage,
     appendMessageContent,
     replaceMessageContent,
+    deleteMessage,
     loadChatHistory,
     persistChatHistory,
     sendDraft,
     sendDraftOnce,
+    retryLastAssistantMessage,
+    resendEditedUserMessage,
     stopGeneration,
     setDraft,
     initializeChat
