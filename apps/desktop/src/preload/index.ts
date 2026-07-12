@@ -11,22 +11,6 @@ let activeStreamId: string | null = null
 
 // Custom APIs for renderer
 const api = {
-  settings: {
-    // 从 Electron 主进程读取本地 settings.json。
-    load: () => ipcRenderer.invoke('settings:load'),
-
-    // 通过 Electron 主进程保存 settings.json。
-    save: (settings: unknown) => ipcRenderer.invoke('settings:save', settings)
-  },
-
-  chat: {
-    // 从 Electron 主进程读取本地 chat-data.json。
-    load: () => ipcRenderer.invoke('chat:load'),
-
-    // 通过 Electron 主进程保存 chat-data.json。
-    save: (chatData: unknown) => ipcRenderer.invoke('chat:save', chatData)
-  },
-
   fileContext: {
     // 通过系统文件选择器读取单个文本文件，渲染进程不能直接访问任意路径。
     selectTextFile: () => ipcRenderer.invoke('file-context:select')

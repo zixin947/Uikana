@@ -1,0 +1,8 @@
+alembic<2.0,>=1.14
+asyncpg<1.0,>=0.30
+fastapi<1.0,>=0.115
+greenlet<4.0,>=3.1
+httpx<1.0,>=0.28
+pydantic-settings<3.0,>=2.8
+sqlalchemy<3,>=2
+uvicorn<1.0,>=0.34
