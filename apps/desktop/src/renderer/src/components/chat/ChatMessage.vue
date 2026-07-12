@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { Check, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
+import { Check, FileText, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
 import { ref } from 'vue'
 import type { ChatMessage } from '../../stores/chat'
 import CopyButton from './CopyButton.vue'
+import MarkdownRenderer from './MarkdownRenderer.vue'
 
 const props = defineProps<{
   message: ChatMessage
@@ -73,6 +74,11 @@ function submitEdit(): void {
 function handleRetry(): void {
   emit('retry', props.message.id)
 }
+
+// 在消息附件中使用紧凑格式展示文件大小。
+function formatFileSize(size: number): string {
+  return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
+}
 </script>
 
 <template>
@@ -96,7 +102,21 @@ function handleRetry(): void {
       </div>
     </form>
 
-    <p v-else>{{ message.content || 'Thinking...' }}</p>
+    <MarkdownRenderer v-else-if="message.content" :content="message.content" />
+    <p v-else class="message-placeholder">Thinking...</p>
+
+    <div v-if="message.attachments?.length" class="message-attachments" aria-label="上下文文件">
+      <div
+        v-for="attachment in message.attachments"
+        :key="`${message.id}-${attachment.name}`"
+        class="message-attachment"
+        :title="attachment.name"
+      >
+        <FileText :size="15" />
+        <span>{{ attachment.name }}</span>
+        <small>{{ formatFileSize(attachment.size) }}</small>
+      </div>
+    </div>
 
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
       <CopyButton :content="message.content" />
@@ -239,15 +259,56 @@ function handleRetry(): void {
   text-transform: uppercase;
 }
 
-.message p {
+.message-placeholder {
   margin: 0;
   line-height: 1.65;
   white-space: pre-wrap;
 }
 
-.message.empty p {
+.message.empty .message-placeholder {
   color: #9d9483;
   font-style: italic;
+}
+
+.message-attachments {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.message-attachment {
+  display: inline-grid;
+  max-width: min(320px, 100%);
+  min-width: 0;
+  min-height: 32px;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 8px;
+  background: rgba(17, 19, 24, 0.34);
+  color: #d8d0c2;
+  padding: 0 9px;
+}
+
+.message-attachment svg {
+  color: #bb9955;
+}
+
+.message-attachment span {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-attachment small {
+  color: #9d9483;
+  font-size: 10px;
+  white-space: nowrap;
 }
 
 .edit-form {

@@ -5,6 +5,7 @@ export interface ModelSettings {
   baseUrl: string
   model: string
   temperature: number
+  availableModels: string[]
 }
 export type LlmMessageRole = 'system' | 'user' | 'assistant'
 
@@ -29,6 +30,11 @@ export interface ChatStreamHandlers {
   onDelta: (delta: string) => void
 }
 
+export interface ListModelsRequest {
+  apiKey: string
+  baseUrl: string
+}
+
 export interface PersistedChatData {
   conversations: PersistedConversation[]
   messages: Record<string, PersistedChatMessage[]>
@@ -47,6 +53,13 @@ export interface PersistedChatMessage {
   role: LlmMessageRole
   content: string
   createdAt: number
+  attachments?: TextFileAttachment[]
+}
+
+export interface TextFileAttachment {
+  name: string
+  size: number
+  content: string
 }
 
 export interface UikanaAPI {
@@ -60,7 +73,12 @@ export interface UikanaAPI {
     save: (chatData: PersistedChatData) => Promise<PersistedChatData>
   }
 
+  fileContext: {
+    selectTextFile: () => Promise<TextFileAttachment | null>
+  }
+
   llm: {
+    listModels: (request: ListModelsRequest) => Promise<string[]>
     chat: (request: SendChatRequest) => Promise<SendChatResponse>
     chatStream: (request: SendChatRequest, handlers: ChatStreamHandlers) => Promise<void>
     abortChatStream: () => Promise<void>

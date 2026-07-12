@@ -4,11 +4,18 @@ import { useSettingsStore } from './settings'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 
+export interface TextFileAttachment {
+  name: string
+  size: number
+  content: string
+}
+
 export interface ChatMessage {
   id: string
   role: MessageRole
   content: string
   createdAt: number
+  attachments?: TextFileAttachment[]
 }
 
 export interface Conversation {
@@ -54,6 +61,15 @@ export const useChatStore = defineStore('chat', () => {
 
   // 用户当前在输入框里输入的草稿内容。
   const draft = ref('')
+
+  // 用户准备随下一条消息发送的本地文本文件快照。
+  const selectedContextFile = ref<TextFileAttachment | null>(null)
+
+  // 标记系统文件选择器是否正在读取文件。
+  const isSelectingContextFile = ref(false)
+
+  // 保存文件选择、类型或大小校验错误。
+  const contextFileError = ref('')
 
   // 标记助手当前是否正在生成回复。
   const isGenerating = ref(false)
@@ -161,7 +177,11 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 向当前会话添加一条用户、助手或系统消息，并返回这条消息，方便后续继续更新。
-  function addMessage(role: MessageRole, content: string): ChatMessage {
+  function addMessage(
+    role: MessageRole,
+    content: string,
+    attachments?: TextFileAttachment[]
+  ): ChatMessage {
     if (!activeConversationId.value) {
       createConversation()
     }
@@ -171,7 +191,12 @@ export const useChatStore = defineStore('chat', () => {
       id: createId('msg'),
       role,
       content,
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      ...(attachments?.length
+        ? {
+            attachments: attachments.map((attachment) => ({ ...attachment }))
+          }
+        : {})
     }
 
     messages.value[conversationId] = [...(messages.value[conversationId] ?? []), message]
@@ -280,7 +305,12 @@ export const useChatStore = defineStore('chat', () => {
           id: message.id,
           role: message.role,
           content: message.content,
-          createdAt: message.createdAt
+          createdAt: message.createdAt,
+          ...(message.attachments?.length
+            ? {
+                attachments: message.attachments.map((attachment) => ({ ...attachment }))
+              }
+            : {})
         }))
       ])
     )
@@ -361,6 +391,56 @@ export const useChatStore = defineStore('chat', () => {
     window.api.llm.abortChatStream().catch(() => {})
   }
 
+  // 打开系统文件选择器，并把校验后的文本快照放入当前输入框。
+  async function selectContextFile(): Promise<void> {
+    if (isSelectingContextFile.value || isGenerating.value) {
+      return
+    }
+
+    isSelectingContextFile.value = true
+    contextFileError.value = ''
+
+    try {
+      const file = await window.api.fileContext.selectTextFile()
+
+      if (file) {
+        selectedContextFile.value = file
+      }
+    } catch (error) {
+      contextFileError.value = getReadableErrorMessage(error, '读取文件失败')
+    } finally {
+      isSelectingContextFile.value = false
+    }
+  }
+
+  // 从下一条待发送消息中移除文件，不会删除磁盘上的原文件。
+  function removeContextFile(): void {
+    selectedContextFile.value = null
+    contextFileError.value = ''
+  }
+
+  // 给模型请求追加文件快照；界面中的用户消息正文仍保持原样。
+  function createRequestMessageContent(message: ChatMessage): string {
+    if (message.role !== 'user' || !message.attachments?.length) {
+      return message.content
+    }
+
+    const fileContexts = message.attachments.map((attachment) => {
+      return [
+        `--- BEGIN LOCAL FILE: ${attachment.name} ---`,
+        attachment.content,
+        `--- END LOCAL FILE: ${attachment.name} ---`
+      ].join('\n')
+    })
+
+    return [
+      message.content,
+      '',
+      '以下内容来自用户主动添加的本地文件快照，请基于它回答问题：',
+      ...fileContexts
+    ].join('\n')
+  }
+
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
   async function generateAssistantReply(): Promise<void> {
     if (isGenerating.value) {
@@ -380,7 +460,7 @@ export const useChatStore = defineStore('chat', () => {
 
     const requestMessages = activeMessages.value.map((message) => ({
       role: message.role,
-      content: message.content
+      content: createRequestMessageContent(message)
     }))
     const assistantMessage = addMessage('assistant', '')
 
@@ -425,14 +505,19 @@ export const useChatStore = defineStore('chat', () => {
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(): Promise<void> {
     const content = draft.value.trim()
+    const contextFile = selectedContextFile.value
 
-    if (!content || isGenerating.value) {
+    if ((!content && !contextFile) || isGenerating.value) {
       return
     }
 
-    renameActiveConversationFromFirstMessage(content)
-    addMessage('user', content)
+    const messageContent = content || `请阅读并总结文件“${contextFile?.name}”。`
+
+    renameActiveConversationFromFirstMessage(messageContent)
+    addMessage('user', messageContent, contextFile ? [contextFile] : undefined)
     draft.value = ''
+    selectedContextFile.value = null
+    contextFileError.value = ''
 
     await generateAssistantReply()
   }
@@ -485,6 +570,8 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    const targetAttachments = conversationMessages[targetMessageIndex]?.attachments
+
     messages.value[conversationId] = conversationMessages.slice(0, targetMessageIndex)
 
     const conversation = conversations.value.find((item) => item.id === conversationId)
@@ -493,23 +580,28 @@ export const useChatStore = defineStore('chat', () => {
       conversation.updatedAt = Date.now()
     }
 
-    addMessage('user', normalizedContent)
+    addMessage('user', normalizedContent, targetAttachments)
     await generateAssistantReply()
   }
 
   // 发送当前输入框草稿，并使用非流式 API 生成助手回复；保留作调试备用。
   async function sendDraftOnce(): Promise<void> {
     const content = draft.value.trim()
+    const contextFile = selectedContextFile.value
 
-    if (!content || isGenerating.value) {
+    if ((!content && !contextFile) || isGenerating.value) {
       return
     }
 
     const settingsStore = useSettingsStore()
 
-    renameActiveConversationFromFirstMessage(content)
-    addMessage('user', content)
+    const messageContent = content || `请阅读并总结文件“${contextFile?.name}”。`
+
+    renameActiveConversationFromFirstMessage(messageContent)
+    addMessage('user', messageContent, contextFile ? [contextFile] : undefined)
     draft.value = ''
+    selectedContextFile.value = null
+    contextFileError.value = ''
 
     if (!settingsStore.isModelReady) {
       addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
@@ -527,7 +619,7 @@ export const useChatStore = defineStore('chat', () => {
         temperature: settingsStore.settings.temperature,
         messages: activeMessages.value.map((message) => ({
           role: message.role,
-          content: message.content
+          content: createRequestMessageContent(message)
         }))
       })
 
@@ -546,6 +638,20 @@ export const useChatStore = defineStore('chat', () => {
     draft.value = value
   }
 
+  // 去掉 Electron IPC 包装前缀，让界面只显示有用的错误原因。
+  function getReadableErrorMessage(error: unknown, fallback: string): string {
+    if (!(error instanceof Error)) {
+      return fallback
+    }
+
+    const remoteErrorMarker = 'Error: '
+    const markerIndex = error.message.lastIndexOf(remoteErrorMarker)
+
+    return markerIndex >= 0
+      ? error.message.slice(markerIndex + remoteErrorMarker.length)
+      : error.message || fallback
+  }
+
   // 确保应用启动时至少有一个可用的 Demo 会话。
   function initializeChat(): void {
     if (conversations.value.length > 0) {
@@ -560,6 +666,9 @@ export const useChatStore = defineStore('chat', () => {
     messages,
     activeConversationId,
     draft,
+    selectedContextFile,
+    isSelectingContextFile,
+    contextFileError,
     isGenerating,
     generationStartedAt,
     generatedTokenCount,
@@ -579,6 +688,8 @@ export const useChatStore = defineStore('chat', () => {
     persistChatHistory,
     sendDraft,
     sendDraftOnce,
+    selectContextFile,
+    removeContextFile,
     retryLastAssistantMessage,
     resendEditedUserMessage,
     stopGeneration,

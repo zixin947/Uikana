@@ -4,7 +4,19 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerSettingsIpc } from './settings'
 import { registerLlmIpc } from './llm'
 import { registerChatPersistenceIpc } from './chatPersistence'
+import { registerFileContextIpc } from './fileContext'
 import icon from '../../resources/icon.png?asset'
+
+// 只允许在系统浏览器中打开常规网页，避免不受信任内容触发本机自定义协议。
+function isAllowedExternalUrl(url: string): boolean {
+  try {
+    const protocol = new URL(url).protocol
+
+    return protocol === 'https:' || protocol === 'http:'
+  } catch {
+    return false
+  }
+}
 
 function createWindow(): void {
   // Create the browser window.
@@ -25,7 +37,10 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    if (isAllowedExternalUrl(details.url)) {
+      void shell.openExternal(details.url)
+    }
+
     return { action: 'deny' }
   })
 
@@ -60,6 +75,8 @@ app.whenReady().then(() => {
   registerLlmIpc()
   // 注册聊天记录本地持久化 IPC。
   registerChatPersistenceIpc()
+  // 注册本地文本文件选择与读取 IPC。
+  registerFileContextIpc()
 
   createWindow()
 

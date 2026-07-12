@@ -24,11 +24,80 @@ export interface StreamChatPayload {
   request: SendChatRequest
 }
 
+export interface ListModelsRequest {
+  apiKey: string
+  baseUrl: string
+}
+
 const streamControllers = new Map<string, AbortController>()
 
 // 拼出 OpenAI-compatible chat completions 地址。
 function createChatCompletionsUrl(baseUrl: string): string {
   return `${baseUrl.replace(/\/$/, '')}/chat/completions`
+}
+
+// 拼出 OpenAI-compatible 模型列表地址。
+function createModelsUrl(baseUrl: string): string {
+  return `${baseUrl.replace(/\/$/, '')}/models`
+}
+
+// 使用当前 Base URL 与 API Key 获取供应商提供的模型 ID。
+async function listModels(request: ListModelsRequest): Promise<string[]> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 15_000)
+
+  try {
+    const response = await fetch(createModelsUrl(request.baseUrl), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${request.apiKey}`,
+        Accept: 'application/json'
+      },
+      signal: controller.signal
+    })
+
+    if (!response.ok) {
+      const errorText = (await response.text()).slice(0, 500)
+      throw new Error(`获取模型失败：${response.status} ${errorText}`)
+    }
+
+    const data = (await response.json()) as {
+      data?: Array<{ id?: unknown; name?: unknown }>
+      models?: Array<{ id?: unknown; name?: unknown }>
+    }
+    const items = Array.isArray(data.data)
+      ? data.data
+      : Array.isArray(data.models)
+        ? data.models
+        : []
+    const models = items
+      .map((item) => {
+        if (typeof item.id === 'string') {
+          return item.id.trim()
+        }
+
+        return typeof item.name === 'string' ? item.name.trim().replace(/^models\//, '') : ''
+      })
+      .filter((model): model is string => model.length > 0)
+
+    const uniqueModels = [...new Set(models)].sort((left, right) =>
+      left.localeCompare(right, undefined, { numeric: true })
+    )
+
+    if (uniqueModels.length === 0) {
+      throw new Error('接口没有返回可用模型，请手动填写模型名称。')
+    }
+
+    return uniqueModels
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('获取模型超时，请检查 Base URL 或网络连接。')
+    }
+
+    throw error
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 // 调用 OpenAI-compatible API，第一版先使用非流式响应。
@@ -144,6 +213,10 @@ function isAbortError(error: unknown): boolean {
 
 // 注册 LLM 相关 IPC，让 renderer 可以请求主进程调用模型。
 export function registerLlmIpc(): void {
+  ipcMain.handle('llm:list-models', async (_, request: ListModelsRequest) => {
+    return listModels(request)
+  })
+
   ipcMain.handle('llm:chat', async (_, request: SendChatRequest) => {
     return sendChat(request)
   })
