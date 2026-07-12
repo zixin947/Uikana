@@ -7,13 +7,15 @@ export interface ModelSettings {
   baseUrl: string
   model: string
   temperature: number
+  availableModels: string[]
 }
 
 const defaultSettings: ModelSettings = {
   apiKey: '',
   baseUrl: 'https://api.deepseek.com/v1',
   model: 'deepseek-chat',
-  temperature: 0.7
+  temperature: 0.7,
+  availableModels: []
 }
 
 // 获取 Uikana 的本地配置文件路径。
@@ -31,7 +33,10 @@ async function loadSettings(): Promise<ModelSettings> {
 
     return {
       ...defaultSettings,
-      ...parsed
+      ...parsed,
+      availableModels: Array.isArray(parsed.availableModels)
+        ? parsed.availableModels.filter((model): model is string => typeof model === 'string')
+        : []
     }
   } catch {
     return {

@@ -27,7 +27,15 @@ const api = {
     save: (chatData: unknown) => ipcRenderer.invoke('chat:save', chatData)
   },
 
+  fileContext: {
+    // 通过系统文件选择器读取单个文本文件，渲染进程不能直接访问任意路径。
+    selectTextFile: () => ipcRenderer.invoke('file-context:select')
+  },
+
   llm: {
+    // 使用当前供应商配置获取 OpenAI-compatible 模型列表。
+    listModels: (request: unknown) => ipcRenderer.invoke('llm:list-models', request),
+
     // 通过 Electron 主进程调用大模型。
     chat: (request: unknown) => ipcRenderer.invoke('llm:chat', request),
 

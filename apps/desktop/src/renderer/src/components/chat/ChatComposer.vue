@@ -3,14 +3,18 @@ import {
   ArrowUp,
   Check,
   ChevronsUpDown,
+  FileText,
   Gauge,
   List,
+  LoaderCircle,
+  Paperclip,
   Shield,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Square,
-  Target
+  Target,
+  X
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -23,25 +27,39 @@ type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
 
-const { draft, generatedTokenCount, generationStartedAt, isGenerating } = storeToRefs(chatStore)
-const { settings } = storeToRefs(settingsStore)
+const {
+  contextFileError,
+  draft,
+  generatedTokenCount,
+  generationStartedAt,
+  isGenerating,
+  isSelectingContextFile,
+  selectedContextFile
+} = storeToRefs(chatStore)
+const { availableModels, settings } = storeToRefs(settingsStore)
 
 // Demo 阶段的 Composer 控制状态，后续接 Agent 时可以迁移到 Pinia。
 const approvalMode = ref<ApprovalMode>('ask')
 const isCollaborationMenuOpen = ref(false)
 const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
+const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
 const collaborationButtonRef = ref<HTMLElement | null>(null)
 const collaborationPopoverRef = ref<HTMLElement | null>(null)
+const modelMenuRef = ref<HTMLElement | null>(null)
 const effortMenuRef = ref<HTMLElement | null>(null)
 const isInputComposing = ref(false)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
 
 const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
+const modelOptions = computed(() => {
+  return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
+})
+const canSend = computed(() => Boolean(draft.value.trim() || selectedContextFile.value))
 const generationElapsedSeconds = computed(() => {
   if (!generationStartedAt.value) {
     return 0
@@ -84,6 +102,21 @@ onBeforeUnmount(() => {
 // 发送当前输入框内容。
 function handleSend(): void {
   chatStore.sendDraft()
+}
+
+// 通过主进程打开系统文件选择器，并添加一个文本文件快照。
+function handleSelectContextFile(): void {
+  chatStore.selectContextFile()
+}
+
+// 移除待发送的文件快照，不会修改或删除磁盘原文件。
+function handleRemoveContextFile(): void {
+  chatStore.removeContextFile()
+}
+
+// 使用紧凑格式展示文件大小。
+function formatFileSize(size: number): string {
+  return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
 }
 
 // 输入法开始组合文字时进入保护状态，避免确认候选词的 Enter 触发发送。
@@ -129,8 +162,26 @@ function toggleCollaborationMenu(): void {
   isCollaborationMenuOpen.value = !isCollaborationMenuOpen.value
 
   if (isCollaborationMenuOpen.value) {
+    isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
   }
+}
+
+// 打开或关闭模型选择浮层。
+function toggleModelMenu(): void {
+  isModelMenuOpen.value = !isModelMenuOpen.value
+
+  if (isModelMenuOpen.value) {
+    isCollaborationMenuOpen.value = false
+    isEffortMenuOpen.value = false
+  }
+}
+
+// 切换当前模型并立即保存，确保下一条消息和下次启动都使用该模型。
+function setModel(model: string): void {
+  settingsStore.updateModel(model)
+  isModelMenuOpen.value = false
+  settingsStore.saveSettings()
 }
 
 // 打开或关闭推理力度浮层。
@@ -139,6 +190,7 @@ function toggleEffortMenu(): void {
 
   if (isEffortMenuOpen.value) {
     isCollaborationMenuOpen.value = false
+    isModelMenuOpen.value = false
   }
 }
 
@@ -160,6 +212,7 @@ function handleDocumentPointerDown(event: PointerEvent): void {
     collaborationButtonRef.value?.contains(target) ||
     collaborationPopoverRef.value?.contains(target)
   const isInsideEffortMenu = effortMenuRef.value?.contains(target)
+  const isInsideModelMenu = modelMenuRef.value?.contains(target)
 
   if (!isInsideCollaborationMenu) {
     isCollaborationMenuOpen.value = false
@@ -167,6 +220,10 @@ function handleDocumentPointerDown(event: PointerEvent): void {
 
   if (!isInsideEffortMenu) {
     isEffortMenuOpen.value = false
+  }
+
+  if (!isInsideModelMenu) {
+    isModelMenuOpen.value = false
   }
 }
 
@@ -177,6 +234,7 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
   }
 
   isCollaborationMenuOpen.value = false
+  isModelMenuOpen.value = false
   isEffortMenuOpen.value = false
 }
 
@@ -252,6 +310,32 @@ function stopGenerationTimer(): void {
         </button>
       </div>
 
+      <div v-if="selectedContextFile || contextFileError" class="context-file-area">
+        <div v-if="selectedContextFile" class="context-file" :title="selectedContextFile.name">
+          <span class="context-file-icon" aria-hidden="true">
+            <FileText :size="17" />
+          </span>
+
+          <span class="context-file-copy">
+            <strong>{{ selectedContextFile.name }}</strong>
+            <small>{{ formatFileSize(selectedContextFile.size) }} · 本地快照</small>
+          </span>
+
+          <button
+            class="context-file-remove"
+            type="button"
+            aria-label="移除上下文文件"
+            @click="handleRemoveContextFile"
+          >
+            <X :size="15" />
+          </button>
+        </div>
+
+        <p v-if="contextFileError" class="context-file-error" role="alert">
+          {{ contextFileError }}
+        </p>
+      </div>
+
       <div class="input-row">
         <textarea
           v-model="draft"
@@ -265,7 +349,7 @@ function stopGenerationTimer(): void {
           v-if="!isGenerating"
           class="send-button"
           type="button"
-          :disabled="!draft.trim()"
+          :disabled="!canSend"
           aria-label="发送消息"
           @click="handleSend"
         >
@@ -275,6 +359,18 @@ function stopGenerationTimer(): void {
 
       <div class="toolbar">
         <div class="toolbar-left">
+          <button
+            class="tool-button icon-only"
+            type="button"
+            title="添加文本文件"
+            aria-label="添加文本文件"
+            :disabled="isGenerating || isSelectingContextFile"
+            @click="handleSelectContextFile"
+          >
+            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
+            <Paperclip v-else :size="17" />
+          </button>
+
           <button
             ref="collaborationButtonRef"
             class="tool-button icon-only"
@@ -316,11 +412,49 @@ function stopGenerationTimer(): void {
             Yolo
           </button>
 
-          <button class="tool-select" type="button">
-            <Gauge class="tool-icon" :size="14" />
-            <span class="tool-label">{{ modelLabel }}</span>
-            <ChevronsUpDown class="chevron" :size="12" />
-          </button>
+          <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
+            <button
+              class="tool-select"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="isModelMenuOpen"
+              :class="{ active: isModelMenuOpen }"
+              :disabled="isGenerating"
+              @click="toggleModelMenu"
+            >
+              <Gauge class="tool-icon" :size="14" />
+              <span class="tool-label">{{ modelLabel }}</span>
+              <ChevronsUpDown class="chevron" :size="12" />
+            </button>
+
+            <div v-if="isModelMenuOpen" class="model-popover" role="listbox" aria-label="选择模型">
+              <div class="model-popover-title">
+                <span>模型</span>
+                <small v-if="availableModels.length">{{ availableModels.length }} available</small>
+              </div>
+
+              <div class="model-options">
+                <button
+                  v-for="model in modelOptions"
+                  :key="model"
+                  class="model-item"
+                  type="button"
+                  role="option"
+                  :aria-selected="model === settings.model"
+                  :class="{ active: model === settings.model }"
+                  @click="setModel(model)"
+                >
+                  <Gauge :size="14" />
+                  <span>{{ model }}</span>
+                  <Check v-if="model === settings.model" :size="14" />
+                </button>
+              </div>
+
+              <p v-if="!availableModels.length" class="model-popover-empty">
+                在 Settings 中获取模型后，可在这里快速切换。
+              </p>
+            </div>
+          </div>
 
           <div ref="effortMenuRef" class="tool-popover-anchor">
             <button
@@ -503,6 +637,84 @@ function stopGenerationTimer(): void {
   padding: 16px;
 }
 
+.context-file-area {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 16px 0;
+}
+
+.context-file {
+  display: grid;
+  width: min(360px, 100%);
+  min-width: 0;
+  grid-template-columns: 34px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.08);
+  padding: 8px 9px;
+}
+
+.context-file-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(187, 153, 85, 0.14);
+  color: #bb9955;
+}
+
+.context-file-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.context-file-copy strong,
+.context-file-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-file-copy strong {
+  color: #e7dece;
+  font-size: 13px;
+}
+
+.context-file-copy small {
+  color: #9d9483;
+  font-size: 11px;
+}
+
+.context-file-remove {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #9d9483;
+  cursor: pointer;
+  padding: 0;
+}
+
+.context-file-remove:hover {
+  background: rgba(231, 77, 83, 0.12);
+  color: #ef705d;
+}
+
+.context-file-error {
+  margin: 0;
+  color: #ef705d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .input-row textarea {
   box-sizing: border-box;
   width: 100%;
@@ -668,6 +880,11 @@ function stopGenerationTimer(): void {
     color 160ms ease;
 }
 
+.tool-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
 .tool-button:hover,
 .tool-select:hover {
   border-color: rgba(187, 153, 85, 0.44);
@@ -693,6 +910,11 @@ function stopGenerationTimer(): void {
   border-color: rgba(231, 77, 83, 0.38);
   background: rgba(231, 77, 83, 0.1);
   color: #ffcdcd;
+}
+
+.tool-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
 }
 
 .tool-button.danger:hover {
@@ -727,7 +949,8 @@ function stopGenerationTimer(): void {
   min-width: 0;
 }
 
-.effort-popover {
+.effort-popover,
+.model-popover {
   position: absolute;
   right: 0;
   bottom: calc(100% + 10px);
@@ -741,6 +964,78 @@ function stopGenerationTimer(): void {
   background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 10px;
+}
+
+.model-popover {
+  right: auto;
+  left: 0;
+  width: min(300px, calc(100vw - 48px));
+}
+
+.model-popover-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #a79e90;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 2px 8px 6px;
+}
+
+.model-popover-title small {
+  color: #7f796e;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.model-options {
+  display: grid;
+  max-height: 260px;
+  gap: 4px;
+  overflow: auto;
+}
+
+.model-item {
+  display: grid;
+  min-height: 36px;
+  min-width: 0;
+  grid-template-columns: 18px minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #d8d0c2;
+  cursor: pointer;
+  padding: 0 8px;
+  text-align: left;
+}
+
+.model-item:hover,
+.model-item.active {
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.model-item.active,
+.model-item svg {
+  color: #bb9955;
+}
+
+.model-item span {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-popover-empty {
+  margin: 6px 8px 2px;
+  color: #8f887c;
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .effort-title {
@@ -847,6 +1142,12 @@ function stopGenerationTimer(): void {
     right: 0;
     left: auto;
     width: min(220px, 100%);
+  }
+
+  .model-popover {
+    right: 0;
+    left: auto;
+    width: min(300px, 100%);
   }
 }
 

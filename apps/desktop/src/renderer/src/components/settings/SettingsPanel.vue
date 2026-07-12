@@ -1,11 +1,45 @@
 <script setup lang="ts">
+import { Check, ChevronsUpDown, RefreshCw } from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useSettingsStore } from '../../stores/settings'
 
 const settingsStore = useSettingsStore()
 
-const { isSettingsOpen, settings, isModelReady, isSavingSettings, settingsError } =
-  storeToRefs(settingsStore)
+const {
+  availableModels,
+  isFetchingModels,
+  isSettingsOpen,
+  settings,
+  isModelReady,
+  isSavingSettings,
+  modelFetchError,
+  modelFetchStatus,
+  settingsError
+} = storeToRefs(settingsStore)
+
+const isModelMenuOpen = ref(false)
+const modelPickerRef = ref<HTMLElement | null>(null)
+const modelOptions = computed(() => {
+  return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
+})
+
+onMounted(() => {
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+  document.addEventListener('keydown', handleDocumentKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
+})
+
+// 设置面板关闭或模型列表被清空时，同时收起模型浮层。
+watch([isSettingsOpen, availableModels], ([isOpen, models]) => {
+  if (!isOpen || models.length === 0) {
+    isModelMenuOpen.value = false
+  }
+})
 
 // 保存设置并关闭面板。
 async function handleSaveSettings(): Promise<void> {
@@ -15,9 +49,44 @@ async function handleSaveSettings(): Promise<void> {
     settingsStore.closeSettings()
   }
 }
+
+// 用户确认配置后，再主动请求供应商的模型列表。
+function handleFetchModels(): void {
+  settingsStore.fetchModels()
+}
+
 // 从 input 事件里取出字符串值。
 function getInputValue(event: Event): string {
   return (event.target as HTMLInputElement).value
+}
+
+// 打开或关闭 Settings 中的模型选择浮层。
+function toggleModelMenu(): void {
+  isModelMenuOpen.value = !isModelMenuOpen.value
+}
+
+// 更新当前模型并收起 Settings 模型浮层，最终由 Done 统一保存配置。
+function selectModel(model: string): void {
+  settingsStore.updateModel(model)
+  isModelMenuOpen.value = false
+}
+
+// 点击模型控件之外的区域时收起浮层。
+function handleDocumentPointerDown(event: PointerEvent): void {
+  const target = event.target
+
+  if (!(target instanceof Node) || modelPickerRef.value?.contains(target)) {
+    return
+  }
+
+  isModelMenuOpen.value = false
+}
+
+// Escape 只关闭模型浮层，不会误关整个 Settings 面板。
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    isModelMenuOpen.value = false
+  }
 }
 
 // 从 range 事件里取出数字值。
@@ -59,15 +128,80 @@ function getNumberValue(event: Event): number {
           />
         </label>
 
-        <label class="field">
-          <span>Model</span>
+        <div class="field">
+          <div class="field-row">
+            <label for="model-name">Model</label>
+
+            <button
+              class="fetch-models-button"
+              type="button"
+              :disabled="!settings.apiKey.trim() || !settings.baseUrl.trim() || isFetchingModels"
+              @click="handleFetchModels"
+            >
+              <RefreshCw :class="{ spinning: isFetchingModels }" :size="13" />
+              {{ isFetchingModels ? '获取中...' : '获取模型' }}
+            </button>
+          </div>
+
+          <div v-if="availableModels.length" ref="modelPickerRef" class="model-picker">
+            <button
+              id="model-name"
+              class="model-trigger"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="isModelMenuOpen"
+              :class="{ active: isModelMenuOpen }"
+              @click="toggleModelMenu"
+            >
+              <span>{{ settings.model || '选择模型' }}</span>
+              <ChevronsUpDown :size="15" />
+            </button>
+
+            <div
+              v-if="isModelMenuOpen"
+              class="settings-model-popover"
+              role="listbox"
+              aria-label="模型列表"
+            >
+              <div class="settings-model-popover-header">
+                <span>可用模型</span>
+                <small>{{ availableModels.length }}</small>
+              </div>
+
+              <div class="settings-model-options">
+                <button
+                  v-for="model in modelOptions"
+                  :key="model"
+                  class="settings-model-option"
+                  type="button"
+                  role="option"
+                  :aria-selected="model === settings.model"
+                  :class="{ active: model === settings.model }"
+                  @click="selectModel(model)"
+                >
+                  <span>{{ model }}</span>
+                  <Check v-if="model === settings.model" :size="15" />
+                </button>
+              </div>
+            </div>
+          </div>
+
           <input
+            v-else
+            id="model-name"
             type="text"
             :value="settings.model"
             placeholder="deepseek-chat"
             @input="settingsStore.updateModel(getInputValue($event))"
           />
-        </label>
+
+          <p v-if="modelFetchStatus" class="model-fetch-status">
+            {{ modelFetchStatus }}
+          </p>
+          <p v-if="modelFetchError" class="model-fetch-error" role="alert">
+            {{ modelFetchError }}
+          </p>
+        </div>
 
         <label class="field">
           <div class="field-row">
@@ -206,10 +340,55 @@ function getNumberValue(event: Event): number {
 }
 
 .field span,
-.field-row span {
+.field-row span,
+.field-row label {
   color: #cfc5b5;
   font-size: 13px;
   font-weight: 700;
+}
+
+.fetch-models-button {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.3);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.1);
+  color: #dcc58f;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 750;
+  padding: 0 10px;
+}
+
+.fetch-models-button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.58);
+  background: rgba(187, 153, 85, 0.16);
+}
+
+.fetch-models-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.spinning {
+  animation: spin 800ms linear infinite;
+}
+
+.model-fetch-status,
+.model-fetch-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.model-fetch-status {
+  color: #bb9955;
+}
+
+.model-fetch-error {
+  color: #ffb4a8;
 }
 
 .field input[type='text'],
@@ -224,6 +403,117 @@ function getNumberValue(event: Event): number {
   color: #f5efe2;
   outline: none;
   padding: 0 12px;
+}
+
+.model-picker {
+  position: relative;
+  min-width: 0;
+}
+
+.model-trigger {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  grid-template-columns: minmax(0, 1fr) 20px;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid rgba(187, 153, 85, 0.22);
+  border-radius: 8px;
+  background: #101218;
+  color: #f5efe2;
+  cursor: pointer;
+  padding: 0 12px;
+  text-align: left;
+}
+
+.model-trigger:hover,
+.model-trigger.active {
+  border-color: rgba(187, 153, 85, 0.62);
+  background: rgba(187, 153, 85, 0.08);
+}
+
+.model-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-trigger svg {
+  color: #bb9955;
+}
+
+.settings-model-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  left: 0;
+  z-index: 30;
+  display: grid;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.3);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 90px), #17191f;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.38);
+  padding: 8px;
+}
+
+.settings-model-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #a79e90;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 3px 8px 5px;
+}
+
+.settings-model-popover-header small {
+  color: #bb9955;
+  font-size: 10px;
+}
+
+.settings-model-options {
+  display: grid;
+  max-height: 250px;
+  gap: 3px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.settings-model-option {
+  display: grid;
+  min-height: 36px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #d8d0c2;
+  cursor: pointer;
+  padding: 0 9px;
+  text-align: left;
+}
+
+.settings-model-option:hover,
+.settings-model-option.active {
+  background: rgba(187, 153, 85, 0.13);
+  color: #f5efe2;
+}
+
+.settings-model-option.active,
+.settings-model-option svg {
+  color: #bb9955;
+}
+
+.settings-model-option span {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .field input:focus {
@@ -295,6 +585,12 @@ function getNumberValue(event: Event): number {
   cursor: pointer;
   padding: 0 14px;
   font-weight: 750;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .ghost-button {
