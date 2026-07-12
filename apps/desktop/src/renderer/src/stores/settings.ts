@@ -2,7 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
 export interface ModelSettings {
-  apiKey: string
+  hasApiKey: boolean
   baseUrl: string
   model: string
   temperature: number
@@ -10,26 +10,48 @@ export interface ModelSettings {
 }
 
 const defaultSettings: ModelSettings = {
-  apiKey: '',
+  hasApiKey: false,
   baseUrl: 'https://api.deepseek.com/v1',
   model: 'deepseek-chat',
   temperature: 0.7,
   availableModels: []
 }
 
+interface SettingsResponse {
+  hasApiKey: boolean
+  baseUrl: string
+  model: string
+  temperature: number
+  availableModels: string[]
+}
+
+interface ModelsListResponse {
+  models: string[]
+}
+
+interface ApiErrorResponse {
+  message?: string
+  detail?: unknown
+}
+
+const businessApiBaseUrl = 'http://127.0.0.1:8000'
+
 export const useSettingsStore = defineStore('settings', () => {
   // 控制设置面板是否打开。
   const isSettingsOpen = ref(false)
 
-  // 当前模型配置。现在会从 Electron 本地文件读取，也会保存到本地文件。
+  // 当前模型配置来自 Python 业务 API，前端不长期保存明文 API Key。
   const settings = ref<ModelSettings>({
     ...defaultSettings
   })
 
-  // 标记配置是否正在从本地读取。
+  // 设置面板中的临时 API Key 输入值。
+  const apiKeyDraft = ref('')
+
+  // 标记配置是否正在从业务 API 读取。
   const isLoadingSettings = ref(false)
 
-  // 标记配置是否正在保存到本地。
+  // 标记配置是否正在保存到业务 API。
   const isSavingSettings = ref(false)
 
   // 标记是否正在通过供应商接口获取模型列表。
@@ -45,52 +67,70 @@ export const useSettingsStore = defineStore('settings', () => {
   // Settings 与 Composer 共用这份模型列表。
   const availableModels = computed(() => settings.value.availableModels)
 
-  // 判断用户是否已经填了 API Key。
+  // 判断后端是否已经保存了 API Key，或本次面板是否输入了待保存 Key。
   const hasApiKey = computed(() => {
-    return settings.value.apiKey.trim().length > 0
+    return settings.value.hasApiKey || apiKeyDraft.value.trim().length > 0
   })
 
   // 判断当前配置是否具备调用模型的基本条件。
   const isModelReady = computed(() => {
     return (
-      settings.value.apiKey.trim().length > 0 &&
+      settings.value.hasApiKey &&
       settings.value.baseUrl.trim().length > 0 &&
       settings.value.model.trim().length > 0
     )
   })
 
-  // 从 Electron 主进程读取本地 settings.json。
+  // 从 Python 业务 API 读取设置。
   async function loadSettings(): Promise<void> {
     isLoadingSettings.value = true
     settingsError.value = ''
 
     try {
-      settings.value = await window.api.settings.load()
+      const response = await fetch(`${businessApiBaseUrl}/api/v1/settings`)
+      const data = await parseJsonResponse<SettingsResponse>(response)
+
+      settings.value = normalizeSettingsResponse(data)
+      apiKeyDraft.value = ''
+      settingsError.value = ''
+      clearModelFetchFeedback()
     } catch (error) {
-      settingsError.value = error instanceof Error ? error.message : '读取设置失败'
+      settingsError.value = getReadableErrorMessage(error, '读取设置失败')
     } finally {
       isLoadingSettings.value = false
     }
   }
 
-  // 通过 Electron 主进程保存 settings.json。
-  // 注意：IPC 不能直接发送 Vue 响应式对象，所以这里先拷贝成普通对象。
+  // 通过 Python 业务 API 保存设置；只有用户输入新 Key 时才提交 apiKey。
   async function saveSettings(): Promise<void> {
     isSavingSettings.value = true
     settingsError.value = ''
 
     try {
-      const plainSettings: ModelSettings = {
-        apiKey: settings.value.apiKey,
+      const apiKey = apiKeyDraft.value.trim()
+      const payload = {
+        ...(apiKey ? { apiKey } : {}),
         baseUrl: settings.value.baseUrl,
         model: settings.value.model,
         temperature: settings.value.temperature,
         availableModels: [...settings.value.availableModels]
       }
 
-      settings.value = await window.api.settings.save(plainSettings)
+      const response = await fetch(`${businessApiBaseUrl}/api/v1/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      })
+      const data = await parseJsonResponse<SettingsResponse>(response)
+
+      settings.value = normalizeSettingsResponse(data)
+      apiKeyDraft.value = ''
+      settingsError.value = ''
+      clearModelFetchFeedback()
     } catch (error) {
-      settingsError.value = error instanceof Error ? error.message : '保存设置失败'
+      settingsError.value = getReadableErrorMessage(error, '保存设置失败')
     } finally {
       isSavingSettings.value = false
     }
@@ -98,7 +138,10 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 打开设置面板。
   function openSettings(): void {
+    settingsError.value = ''
+    clearModelFetchFeedback()
     isSettingsOpen.value = true
+    void loadSettings()
   }
 
   // 关闭设置面板。
@@ -106,13 +149,19 @@ export const useSettingsStore = defineStore('settings', () => {
     isSettingsOpen.value = false
   }
 
-  // 更新 API Key。
+  // 更新本次设置面板中的临时 API Key，不写入长期前端状态。
   function updateApiKey(apiKey: string): void {
-    if (settings.value.apiKey !== apiKey) {
+    if (apiKeyDraft.value !== apiKey) {
       settings.value.availableModels = []
     }
 
-    settings.value.apiKey = apiKey
+    apiKeyDraft.value = apiKey
+    settingsError.value = ''
+    modelFetchError.value = ''
+    modelFetchStatus.value = ''
+  }
+
+  function clearModelFetchFeedback(): void {
     modelFetchError.value = ''
     modelFetchStatus.value = ''
   }
@@ -124,6 +173,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
 
     settings.value.baseUrl = baseUrl
+    settingsError.value = ''
     modelFetchError.value = ''
     modelFetchStatus.value = ''
   }
@@ -131,14 +181,15 @@ export const useSettingsStore = defineStore('settings', () => {
   // 更新模型名称。
   function updateModel(model: string): void {
     settings.value.model = model
+    settingsError.value = ''
   }
 
-  // 用户主动点击按钮后，通过 OpenAI-compatible /models 接口获取模型列表。
+  // 用户主动点击按钮后，通过 Python 业务 API 获取模型列表。
   async function fetchModels(): Promise<void> {
-    const apiKey = settings.value.apiKey.trim()
+    const apiKey = apiKeyDraft.value.trim()
     const baseUrl = settings.value.baseUrl.trim()
 
-    if (!apiKey || !baseUrl || isFetchingModels.value) {
+    if ((!apiKey && !settings.value.hasApiKey) || !baseUrl || isFetchingModels.value) {
       modelFetchError.value = '请先填写 API Key 和 Base URL。'
       return
     }
@@ -148,7 +199,17 @@ export const useSettingsStore = defineStore('settings', () => {
     modelFetchStatus.value = ''
 
     try {
-      const models = await window.api.llm.listModels({ apiKey, baseUrl })
+      const response = await fetch(`${businessApiBaseUrl}/api/v1/models/list`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          ...(apiKey ? { apiKey } : {}),
+          baseUrl
+        })
+      })
+      const { models } = await parseJsonResponse<ModelsListResponse>(response)
 
       // 用户可能在请求期间修改供应商配置，旧响应不能覆盖新配置。
       if (!isCurrentModelRequest(apiKey, baseUrl)) {
@@ -157,10 +218,11 @@ export const useSettingsStore = defineStore('settings', () => {
 
       settings.value.availableModels = models
 
-      if (!settings.value.model.trim()) {
+      if (!settings.value.model.trim() || !models.includes(settings.value.model)) {
         settings.value.model = models[0] ?? ''
       }
 
+      settingsError.value = ''
       modelFetchStatus.value = `已获取 ${models.length} 个模型。`
     } catch (error) {
       if (isCurrentModelRequest(apiKey, baseUrl)) {
@@ -172,12 +234,13 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function isCurrentModelRequest(apiKey: string, baseUrl: string): boolean {
-    return settings.value.apiKey.trim() === apiKey && settings.value.baseUrl.trim() === baseUrl
+    return apiKeyDraft.value.trim() === apiKey && settings.value.baseUrl.trim() === baseUrl
   }
 
   // 更新温度参数，范围限制在 0 到 2。
   function updateTemperature(temperature: number): void {
     settings.value.temperature = Math.min(2, Math.max(0, temperature))
+    settingsError.value = ''
   }
 
   // 恢复默认模型配置。注意：这里只改内存，点击 Done 后才会保存到本地。
@@ -185,14 +248,54 @@ export const useSettingsStore = defineStore('settings', () => {
     settings.value = {
       ...defaultSettings
     }
+    apiKeyDraft.value = ''
     modelFetchError.value = ''
     modelFetchStatus.value = ''
   }
 
-  // 去掉 Electron IPC 的包装前缀，只把供应商返回的有效原因展示给用户。
+  function normalizeSettingsResponse(data: SettingsResponse): ModelSettings {
+    return {
+      hasApiKey: Boolean(data.hasApiKey),
+      baseUrl: data.baseUrl || defaultSettings.baseUrl,
+      model: data.model || defaultSettings.model,
+      temperature: clampTemperature(data.temperature),
+      availableModels: Array.isArray(data.availableModels)
+        ? data.availableModels.filter((model): model is string => typeof model === 'string')
+        : []
+    }
+  }
+
+  async function parseJsonResponse<T>(response: Response): Promise<T> {
+    let data: unknown = null
+
+    try {
+      data = await response.json()
+    } catch {
+      data = null
+    }
+
+    if (!response.ok) {
+      const apiError = data as ApiErrorResponse | null
+      throw new Error(
+        apiError?.message || apiError?.detail?.toString() || `请求失败：${response.status}`
+      )
+    }
+
+    return data as T
+  }
+
+  function clampTemperature(temperature: number): number {
+    return Math.min(2, Math.max(0, Number.isFinite(temperature) ? temperature : 0.7))
+  }
+
+  // 只把业务 API 返回的有效原因展示给用户。
   function getReadableErrorMessage(error: unknown, fallback: string): string {
     if (!(error instanceof Error)) {
       return fallback
+    }
+
+    if (isNetworkError(error)) {
+      return `${fallback}：无法连接到业务 API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`
     }
 
     const remoteErrorMarker = 'Error: '
@@ -203,9 +306,14 @@ export const useSettingsStore = defineStore('settings', () => {
       : error.message || fallback
   }
 
+  function isNetworkError(error: Error): boolean {
+    return error.name === 'TypeError' && /fetch|network|failed|load/i.test(error.message)
+  }
+
   return {
     isSettingsOpen,
     settings,
+    apiKeyDraft,
     isLoadingSettings,
     isSavingSettings,
     isFetchingModels,

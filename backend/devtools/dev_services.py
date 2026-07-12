@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import NamedTuple
+
+
+class ManagedProcess(NamedTuple):
+    name: str
+    process: subprocess.Popen[bytes]
+
+
+def start_process(name: str, command: Sequence[str], cwd: Path) -> ManagedProcess:
+    print(f"启动{name}: {' '.join(command)}", flush=True)
+    process: subprocess.Popen[bytes] = subprocess.Popen(command, cwd=cwd)
+    return ManagedProcess(name=name, process=process)
+
+
+def stop_processes(processes: Sequence[ManagedProcess]) -> None:
+    for managed in processes:
+        if managed.process.poll() is None:
+            print(f"停止{managed.name}...", flush=True)
+            managed.process.terminate()
+
+    deadline = time.monotonic() + 5
+    for managed in processes:
+        if managed.process.poll() is not None:
+            continue
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            managed.process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            print(f"强制停止{managed.name}。", flush=True)
+            managed.process.kill()
+
+
+def main() -> int:
+    backend_dir = Path(__file__).resolve().parents[1]
+    repo_dir = backend_dir.parent
+    ai_service_dir = repo_dir / "ai_service"
+
+    if not ai_service_dir.exists():
+        print("未找到 ai_service 目录，无法启动 AI 编排服务。", file=sys.stderr)
+        return 1
+
+    processes: list[ManagedProcess] = []
+    try:
+        processes.append(
+            start_process(
+                "AI 编排服务",
+                [
+                    "uv",
+                    "run",
+                    "uvicorn",
+                    "main:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8001",
+                ],
+                ai_service_dir,
+            )
+        )
+        processes.append(
+            start_process(
+                "业务 API",
+                [
+                    "uv",
+                    "run",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "8000",
+                ],
+                backend_dir,
+            )
+        )
+        print(
+            "服务启动中: business_api=http://127.0.0.1:8000, "
+            "ai_service=http://127.0.0.1:8001",
+            flush=True,
+        )
+
+        while True:
+            for managed in processes:
+                exit_code = managed.process.poll()
+                if exit_code is not None:
+                    print(f"{managed.name}已退出，退出码 {exit_code}。", flush=True)
+                    return exit_code
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("收到停止信号，正在关闭后端服务...", flush=True)
+        return 130
+    except FileNotFoundError:
+        print("未找到 uv 命令，请先安装 uv。", file=sys.stderr)
+        return 1
+    finally:
+        stop_processes(processes)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,6 +11,8 @@ const {
   isFetchingModels,
   isSettingsOpen,
   settings,
+  apiKeyDraft,
+  hasApiKey,
   isModelReady,
   isSavingSettings,
   modelFetchError,
@@ -20,6 +22,7 @@ const {
 
 const isModelMenuOpen = ref(false)
 const modelPickerRef = ref<HTMLElement | null>(null)
+const apiKeyInputRef = ref<HTMLInputElement | null>(null)
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -43,6 +46,7 @@ watch([isSettingsOpen, availableModels], ([isOpen, models]) => {
 
 // 保存设置并关闭面板。
 async function handleSaveSettings(): Promise<void> {
+  syncApiKeyInput()
   await settingsStore.saveSettings()
 
   if (!settingsError.value) {
@@ -52,7 +56,17 @@ async function handleSaveSettings(): Promise<void> {
 
 // 用户确认配置后，再主动请求供应商的模型列表。
 function handleFetchModels(): void {
+  syncApiKeyInput()
   settingsStore.fetchModels()
+}
+
+// 自动填充不一定触发 input 事件，提交前主动同步一次真实输入框值。
+function syncApiKeyInput(): void {
+  const apiKey = apiKeyInputRef.value?.value
+
+  if (typeof apiKey === 'string' && apiKey !== apiKeyDraft.value) {
+    settingsStore.updateApiKey(apiKey)
+  }
 }
 
 // 从 input 事件里取出字符串值。
@@ -111,9 +125,10 @@ function getNumberValue(event: Event): number {
         <label class="field">
           <span>API Key</span>
           <input
+            ref="apiKeyInputRef"
             type="password"
-            :value="settings.apiKey"
-            placeholder="sk-..."
+            :value="apiKeyDraft"
+            :placeholder="settings.hasApiKey ? '已保存，留空则继续使用后端密钥' : 'sk-...'"
             @input="settingsStore.updateApiKey(getInputValue($event))"
           />
         </label>
@@ -135,7 +150,7 @@ function getNumberValue(event: Event): number {
             <button
               class="fetch-models-button"
               type="button"
-              :disabled="!settings.apiKey.trim() || !settings.baseUrl.trim() || isFetchingModels"
+              :disabled="!hasApiKey || !settings.baseUrl.trim() || isFetchingModels"
               @click="handleFetchModels"
             >
               <RefreshCw :class="{ spinning: isFetchingModels }" :size="13" />
@@ -222,11 +237,7 @@ function getNumberValue(event: Event): number {
         <div class="status-card" :class="{ ready: isModelReady }">
           <span class="status-dot" />
           <p>
-            {{
-              isModelReady
-                ? 'Model configuration is ready.'
-                : 'API Key, Base URL and Model are required.'
-            }}
+            {{ isModelReady ? '模型配置已就绪。' : '需要先保存 API Key、Base URL 和模型名称。' }}
           </p>
         </div>
 

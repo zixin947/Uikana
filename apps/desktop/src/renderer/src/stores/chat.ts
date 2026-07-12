@@ -25,14 +25,34 @@ export interface Conversation {
   updatedAt: number
 }
 
-export interface ChatPersistenceData {
+type SseEventType = 'message' | 'delta' | 'done' | 'error' | 'abort'
+
+interface ChatStreamPayload {
+  event: SseEventType
+  data: unknown
+}
+
+interface ChatStreamErrorPayload {
+  message?: string
+}
+
+interface ConversationsOut {
   conversations: Conversation[]
-  messages: Record<string, ChatMessage[]>
-  activeConversationId: string
+  activeConversationId: string | null
+}
+
+interface MessagesOut {
+  messages: ChatMessage[]
+}
+
+interface ApiErrorPayload {
+  message?: string
+  detail?: unknown
 }
 
 const defaultConversationTitle = '新的会话'
 const autoTitleCandidates = new Set(['New Chat', '新的会话', 'Uikana Demo', 'Untitled Chat'])
+const businessApiBaseUrl = 'http://127.0.0.1:8000'
 
 // 为 Demo 数据创建一个轻量级唯一 ID。
 function createId(prefix: string): string {
@@ -46,6 +66,28 @@ function createWelcomeMessage(): ChatMessage {
     role: 'assistant',
     content: '你好，我是 Uikana。第一版我会先完成聊天、会话保存和文件上下文问答。',
     createdAt: Date.now()
+  }
+}
+
+function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachment[] | undefined {
+  if (!attachments?.length) {
+    return undefined
+  }
+
+  return attachments.map((attachment) => ({
+    name: attachment.name,
+    size: attachment.size,
+    content: attachment.content
+  }))
+}
+
+function cloneMessage(message: ChatMessage): ChatMessage {
+  return {
+    id: message.id,
+    role: message.role,
+    content: message.content,
+    createdAt: message.createdAt,
+    ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
   }
 }
 
@@ -80,14 +122,17 @@ export const useChatStore = defineStore('chat', () => {
   // 标记用户是否主动点击了停止生成，用于区分真实报错和主动中断。
   const isStopRequested = ref(false)
 
-  // 标记聊天记录是否正在从本地读取。
+  // 标记聊天记录是否正在从业务 API 读取。
   const isLoadingChatHistory = ref(false)
 
-  // 保存聊天持久化读写错误，方便后续在 UI 上提示。
+  // 保存聊天持久化读写错误，方便在 UI 上提示。
   const chatHistoryError = ref('')
 
-  // 串行化本地保存，避免连续写入时旧数据后完成并覆盖新数据。
-  let chatHistorySaveQueue: Promise<void> = Promise.resolve()
+  // 串行化远端写入，避免连续操作时旧请求后完成并覆盖新状态。
+  let chatHistoryMutationQueue: Promise<void> = Promise.resolve()
+
+  // 当前流式请求的控制器，用于用户主动停止或组件触发取消。
+  let activeChatStreamController: AbortController | null = null
 
   // 根据当前会话 ID 找到当前会话对象。
   const activeConversation = computed(() => {
@@ -131,17 +176,26 @@ export const useChatStore = defineStore('chat', () => {
       createdAt: now,
       updatedAt: now
     }
+    const welcomeMessage = createWelcomeMessage()
 
     conversations.value.unshift(conversation)
-    messages.value[conversation.id] = [createWelcomeMessage()]
+    messages.value[conversation.id] = [welcomeMessage]
     activeConversationId.value = conversation.id
-    persistChatHistory()
+
+    queueChatHistoryMutation(async () => {
+      await createConversationRemote(conversation)
+      await createMessageRemote(conversation.id, welcomeMessage)
+      await saveDesktopStateRemote(conversation.id)
+    }, '创建会话失败')
   }
 
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
     activeConversationId.value = conversationId
-    persistChatHistory()
+    queueChatHistoryMutation(async () => {
+      await saveDesktopStateRemote(conversationId)
+    }, '保存当前会话失败')
+    void loadMessagesForConversation(conversationId)
   }
 
   // 重命名会话标题；如果标题为空，则使用默认标题。
@@ -154,7 +208,13 @@ export const useChatStore = defineStore('chat', () => {
 
     conversation.title = title.trim() || 'Untitled Chat'
     conversation.updatedAt = Date.now()
-    persistChatHistory()
+
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversationId, {
+        title: conversation.title,
+        updatedAt: conversation.updatedAt
+      })
+    }, '重命名会话失败')
   }
 
   // 删除一个会话，并在必要时切换到下一个可用会话。
@@ -168,19 +228,27 @@ export const useChatStore = defineStore('chat', () => {
       activeConversationId.value = conversations.value[0]?.id ?? ''
     }
 
+    queueChatHistoryMutation(async () => {
+      await deleteConversationRemote(conversationId)
+      await saveDesktopStateRemote(activeConversationId.value || null)
+    }, '删除会话失败')
+
     if (conversations.value.length === 0) {
       createConversation()
       return
     }
 
-    persistChatHistory()
+    if (activeConversationId.value) {
+      void loadMessagesForConversation(activeConversationId.value)
+    }
   }
 
   // 向当前会话添加一条用户、助手或系统消息，并返回这条消息，方便后续继续更新。
   function addMessage(
     role: MessageRole,
     content: string,
-    attachments?: TextFileAttachment[]
+    attachments?: TextFileAttachment[],
+    options: { persist?: boolean } = {}
   ): ChatMessage {
     if (!activeConversationId.value) {
       createConversation()
@@ -192,55 +260,58 @@ export const useChatStore = defineStore('chat', () => {
       role,
       content,
       createdAt: Date.now(),
-      ...(attachments?.length
-        ? {
-            attachments: attachments.map((attachment) => ({ ...attachment }))
-          }
-        : {})
+      ...(attachments?.length ? { attachments: cloneAttachments(attachments) } : {})
     }
 
     messages.value[conversationId] = [...(messages.value[conversationId] ?? []), message]
+    touchConversation(conversationId)
 
-    const conversation = conversations.value.find((item) => item.id === conversationId)
-
-    if (conversation) {
-      conversation.updatedAt = Date.now()
+    if (options.persist !== false) {
+      queueChatHistoryMutation(async () => {
+        await createMessageRemote(conversationId, message)
+      }, '保存消息失败')
     }
-
-    persistChatHistory()
 
     return message
   }
 
-  // 追加更新某条消息内容；流式输出时每收到一段 delta 就调用一次。
+  // 追加更新某条消息内容；流式输出时每收到一段 delta 就只更新内存。
   function appendMessageContent(messageId: string, delta: string): void {
-    const conversationId = activeConversationId.value
-    const message = messages.value[conversationId]?.find((item) => item.id === messageId)
+    const { conversationId, message } = findMessage(messageId)
 
-    if (!message) {
+    if (!message || !conversationId) {
       return
     }
 
     message.content += delta
-
-    const conversation = conversations.value.find((item) => item.id === conversationId)
-
-    if (conversation) {
-      conversation.updatedAt = Date.now()
-    }
+    touchConversation(conversationId)
   }
 
   // 直接替换某条消息内容；常用于把空回复替换为错误提示。
-  function replaceMessageContent(messageId: string, content: string): void {
-    const conversationId = activeConversationId.value
-    const message = messages.value[conversationId]?.find((item) => item.id === messageId)
+  function replaceMessageContent(
+    messageId: string,
+    content: string,
+    options: { persist?: boolean } = {}
+  ): void {
+    const { conversationId, message } = findMessage(messageId)
 
-    if (!message) {
+    if (!message || !conversationId) {
       return
     }
 
     message.content = content
-    persistChatHistory()
+    touchConversation(conversationId)
+
+    if (options.persist === false) {
+      return
+    }
+
+    queueChatHistoryMutation(async () => {
+      await updateMessageRemote(conversationId, message.id, {
+        content: message.content,
+        attachments: cloneAttachments(message.attachments)
+      })
+    }, '更新消息失败')
   }
 
   // 删除当前会话里的一条消息；生成中不允许删除，避免流式写入目标丢失。
@@ -255,14 +326,11 @@ export const useChatStore = defineStore('chat', () => {
     messages.value[conversationId] = conversationMessages.filter(
       (message) => message.id !== messageId
     )
+    touchConversation(conversationId)
 
-    const conversation = conversations.value.find((item) => item.id === conversationId)
-
-    if (conversation) {
-      conversation.updatedAt = Date.now()
-    }
-
-    persistChatHistory()
+    queueChatHistoryMutation(async () => {
+      await deleteMessageRemote(conversationId, messageId)
+    }, '删除消息失败')
   }
 
   // 根据用户第一条消息生成一个简短会话标题。
@@ -294,75 +362,65 @@ export const useChatStore = defineStore('chat', () => {
 
     conversation.title = createConversationTitleFromMessage(content)
     conversation.updatedAt = Date.now()
-  }
 
-  // 把当前聊天状态整理成普通对象，避免把 Vue 响应式对象直接传给 IPC。
-  function createPersistenceData(): ChatPersistenceData {
-    const plainMessages = Object.fromEntries(
-      Object.entries(messages.value).map(([conversationId, conversationMessages]) => [
-        conversationId,
-        conversationMessages.map((message) => ({
-          id: message.id,
-          role: message.role,
-          content: message.content,
-          createdAt: message.createdAt,
-          ...(message.attachments?.length
-            ? {
-                attachments: message.attachments.map((attachment) => ({ ...attachment }))
-              }
-            : {})
-        }))
-      ])
-    )
-
-    return {
-      conversations: conversations.value.map((conversation) => ({
-        id: conversation.id,
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversation.id, {
         title: conversation.title,
-        createdAt: conversation.createdAt,
         updatedAt: conversation.updatedAt
-      })),
-      messages: plainMessages,
-      activeConversationId: activeConversationId.value
-    }
+      })
+    }, '保存会话标题失败')
   }
 
-  // 从 Electron 本地文件读取聊天记录。
+  // 从 Python 业务 API 读取会话列表与当前会话消息。
   async function loadChatHistory(): Promise<void> {
     isLoadingChatHistory.value = true
     chatHistoryError.value = ''
 
     try {
-      const chatData = await window.api.chat.load()
+      const data = await requestJson<ConversationsOut>(
+        '/api/v1/conversations',
+        undefined,
+        '读取聊天记录失败'
+      )
+      const loadedConversations = data.conversations.map(normalizeConversation)
+      const activeId = data.activeConversationId ?? loadedConversations[0]?.id ?? ''
 
-      conversations.value = chatData.conversations
-      messages.value = chatData.messages
-      activeConversationId.value = chatData.activeConversationId
+      conversations.value = loadedConversations
+      activeConversationId.value = loadedConversations.some((item) => item.id === activeId)
+        ? activeId
+        : (loadedConversations[0]?.id ?? '')
 
-      if (
-        !conversations.value.some((conversation) => conversation.id === activeConversationId.value)
-      ) {
-        activeConversationId.value = conversations.value[0]?.id ?? ''
+      const nextMessages: Record<string, ChatMessage[]> = {}
+      for (const conversation of loadedConversations) {
+        nextMessages[conversation.id] = messages.value[conversation.id] ?? []
+      }
+      messages.value = nextMessages
+
+      if (activeConversationId.value) {
+        await loadMessagesForConversation(activeConversationId.value, true)
       }
     } catch (error) {
-      chatHistoryError.value = error instanceof Error ? error.message : '读取聊天记录失败'
+      chatHistoryError.value = getReadableErrorMessage(error, '读取聊天记录失败')
     } finally {
       isLoadingChatHistory.value = false
     }
   }
 
-  // 保存聊天记录到 Electron 本地文件。
-  function persistChatHistory(): void {
-    const chatData = createPersistenceData()
+  async function loadMessagesForConversation(conversationId: string, force = false): Promise<void> {
+    if (!conversationId || (!force && messages.value[conversationId]?.length)) {
+      return
+    }
 
-    chatHistorySaveQueue = chatHistorySaveQueue
-      .catch(() => {})
-      .then(async () => {
-        await window.api.chat.save(chatData)
-      })
-      .catch((error) => {
-        chatHistoryError.value = error instanceof Error ? error.message : '保存聊天记录失败'
-      })
+    try {
+      const data = await requestJson<MessagesOut>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+        undefined,
+        '读取会话消息失败'
+      )
+      messages.value[conversationId] = data.messages.map(normalizeMessage)
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
+    }
   }
 
   // 粗略估算 token：CJK 字符近似 1 token，英文按 4 个字符约 1 token。
@@ -388,7 +446,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     isStopRequested.value = true
-    window.api.llm.abortChatStream().catch(() => {})
+    activeChatStreamController?.abort()
   }
 
   // 打开系统文件选择器，并把校验后的文本快照放入当前输入框。
@@ -462,43 +520,52 @@ export const useChatStore = defineStore('chat', () => {
       role: message.role,
       content: createRequestMessageContent(message)
     }))
-    const assistantMessage = addMessage('assistant', '')
+    const conversationId = activeConversationId.value
+    const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
+    const streamController = new AbortController()
+    activeChatStreamController = streamController
 
     try {
-      await window.api.llm.chatStream(
+      await streamAssistantReply(
         {
-          apiKey: settingsStore.settings.apiKey,
-          baseUrl: settingsStore.settings.baseUrl,
-          model: settingsStore.settings.model,
-          temperature: settingsStore.settings.temperature,
           messages: requestMessages
         },
-        {
-          onDelta: (delta) => {
-            appendMessageContent(assistantMessage.id, delta)
-          }
+        streamController.signal,
+        (delta) => {
+          appendMessageContent(assistantMessage.id, delta)
         }
       )
 
       if (!assistantMessage.content.trim()) {
         replaceMessageContent(
           assistantMessage.id,
-          isStopRequested.value ? '已停止生成。' : '模型没有返回内容。'
+          isStopRequested.value ? '已停止生成。' : '模型没有返回内容。',
+          { persist: false }
         )
       }
-
-      persistChatHistory()
     } catch (error) {
       if (!isStopRequested.value) {
         const message = error instanceof Error ? error.message : '模型调用失败'
-        replaceMessageContent(assistantMessage.id, `模型调用失败：${message}`)
+        replaceMessageContent(assistantMessage.id, `模型调用失败：${message}`, { persist: false })
       } else if (!assistantMessage.content.trim()) {
-        replaceMessageContent(assistantMessage.id, '已停止生成。')
+        replaceMessageContent(assistantMessage.id, '已停止生成。', { persist: false })
       }
     } finally {
+      if (
+        conversationId &&
+        messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
+      ) {
+        queueChatHistoryMutation(async () => {
+          await createMessageRemote(conversationId, assistantMessage)
+        }, '保存助手回复失败')
+      }
+
       isGenerating.value = false
       generationStartedAt.value = null
       isStopRequested.value = false
+      if (activeChatStreamController === streamController) {
+        activeChatStreamController = null
+      }
     }
   }
 
@@ -541,18 +608,15 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     messages.value[conversationId] = conversationMessages.slice(0, latestAssistantIndex)
+    touchConversation(conversationId)
 
-    const conversation = conversations.value.find((item) => item.id === conversationId)
-
-    if (conversation) {
-      conversation.updatedAt = Date.now()
-    }
-
-    persistChatHistory()
+    queueChatHistoryMutation(async () => {
+      await truncateMessagesRemote(conversationId, latestMessage.id, true)
+    }, '截断会话消息失败')
     await generateAssistantReply()
   }
 
-  // 编辑已发送的用户消息后重发：从该用户消息开始截断，再用新内容继续生成。
+  // 编辑已发送的用户消息后重发：保留该用户消息，截断它之后的上下文。
   async function resendEditedUserMessage(messageId: string, content: string): Promise<void> {
     const normalizedContent = content.trim()
 
@@ -570,67 +634,24 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    const targetAttachments = conversationMessages[targetMessageIndex]?.attachments
+    const targetMessage = conversationMessages[targetMessageIndex]
+    targetMessage.content = normalizedContent
+    messages.value[conversationId] = conversationMessages.slice(0, targetMessageIndex + 1)
+    touchConversation(conversationId)
 
-    messages.value[conversationId] = conversationMessages.slice(0, targetMessageIndex)
-
-    const conversation = conversations.value.find((item) => item.id === conversationId)
-
-    if (conversation) {
-      conversation.updatedAt = Date.now()
-    }
-
-    addMessage('user', normalizedContent, targetAttachments)
+    queueChatHistoryMutation(async () => {
+      await updateMessageRemote(conversationId, targetMessage.id, {
+        content: targetMessage.content,
+        attachments: cloneAttachments(targetMessage.attachments)
+      })
+      await truncateMessagesRemote(conversationId, targetMessage.id, false)
+    }, '保存编辑后的消息失败')
     await generateAssistantReply()
   }
 
-  // 发送当前输入框草稿，并使用非流式 API 生成助手回复；保留作调试备用。
+  // 调试备用入口也复用流式业务 API，避免回到旧的 llm IPC。
   async function sendDraftOnce(): Promise<void> {
-    const content = draft.value.trim()
-    const contextFile = selectedContextFile.value
-
-    if ((!content && !contextFile) || isGenerating.value) {
-      return
-    }
-
-    const settingsStore = useSettingsStore()
-
-    const messageContent = content || `请阅读并总结文件“${contextFile?.name}”。`
-
-    renameActiveConversationFromFirstMessage(messageContent)
-    addMessage('user', messageContent, contextFile ? [contextFile] : undefined)
-    draft.value = ''
-    selectedContextFile.value = null
-    contextFileError.value = ''
-
-    if (!settingsStore.isModelReady) {
-      addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
-      return
-    }
-
-    isGenerating.value = true
-    generationStartedAt.value = Date.now()
-
-    try {
-      const response = await window.api.llm.chat({
-        apiKey: settingsStore.settings.apiKey,
-        baseUrl: settingsStore.settings.baseUrl,
-        model: settingsStore.settings.model,
-        temperature: settingsStore.settings.temperature,
-        messages: activeMessages.value.map((message) => ({
-          role: message.role,
-          content: createRequestMessageContent(message)
-        }))
-      })
-
-      addMessage('assistant', response.content)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '模型调用失败'
-      addMessage('assistant', message)
-    } finally {
-      isGenerating.value = false
-      generationStartedAt.value = null
-    }
+    await sendDraft()
   }
 
   // 从输入框组件更新草稿内容。
@@ -638,7 +659,360 @@ export const useChatStore = defineStore('chat', () => {
     draft.value = value
   }
 
-  // 去掉 Electron IPC 包装前缀，让界面只显示有用的错误原因。
+  async function streamAssistantReply(
+    request: {
+      messages: { role: MessageRole; content: string }[]
+    },
+    signal: AbortSignal,
+    onDelta: (delta: string) => void
+  ): Promise<void> {
+    const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream'
+      },
+      body: JSON.stringify(request),
+      signal
+    })
+
+    if (!response.ok || !response.body) {
+      throw new Error(await readHttpError(response))
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+
+        if (done) {
+          break
+        }
+
+        buffer += decoder.decode(value, { stream: true })
+        buffer = consumeSseBuffer(buffer, onDelta)
+      }
+
+      buffer += decoder.decode()
+      consumeSseBuffer(buffer, onDelta, true)
+    } catch (error) {
+      if (signal.aborted) {
+        return
+      }
+
+      throw error
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
+  function consumeSseBuffer(
+    buffer: string,
+    onDelta: (delta: string) => void,
+    flush = false
+  ): string {
+    let nextBuffer = buffer
+
+    while (true) {
+      const boundaryIndex = nextBuffer.indexOf('\n\n')
+
+      if (boundaryIndex < 0) {
+        break
+      }
+
+      const rawEvent = nextBuffer.slice(0, boundaryIndex)
+      nextBuffer = nextBuffer.slice(boundaryIndex + 2)
+      handleSseEvent(rawEvent, onDelta)
+    }
+
+    if (flush && nextBuffer.trim()) {
+      handleSseEvent(nextBuffer, onDelta)
+      return ''
+    }
+
+    return nextBuffer
+  }
+
+  function handleSseEvent(rawEvent: string, onDelta: (delta: string) => void): void {
+    const payload = parseSseEvent(rawEvent)
+
+    if (!payload) {
+      return
+    }
+
+    if (payload.event === 'delta') {
+      const delta =
+        typeof payload.data === 'object' && payload.data && 'delta' in payload.data
+          ? String(payload.data.delta ?? '')
+          : ''
+
+      if (delta) {
+        onDelta(delta)
+      }
+      return
+    }
+
+    if (payload.event === 'error') {
+      const errorPayload = payload.data as ChatStreamErrorPayload
+      throw new Error(errorPayload.message || '模型调用失败')
+    }
+  }
+
+  function parseSseEvent(rawEvent: string): ChatStreamPayload | null {
+    const lines = rawEvent.split('\n')
+    const eventLine = lines.find((line) => line.startsWith('event:'))
+    const dataLines = lines.filter((line) => line.startsWith('data:'))
+    const event = eventLine?.slice('event:'.length).trim()
+
+    if (!event || !isSseEventType(event)) {
+      return null
+    }
+
+    const rawData = dataLines.map((line) => line.slice('data:'.length).trimStart()).join('\n')
+
+    try {
+      return {
+        event,
+        data: rawData ? JSON.parse(rawData) : {}
+      }
+    } catch {
+      throw new Error('模型服务返回了无效的流式数据。')
+    }
+  }
+
+  function isSseEventType(event: string): event is SseEventType {
+    return ['message', 'delta', 'done', 'error', 'abort'].includes(event)
+  }
+
+  function touchConversation(conversationId: string): void {
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (conversation) {
+      conversation.updatedAt = Date.now()
+    }
+  }
+
+  function findMessage(messageId: string): { conversationId: string; message: ChatMessage | null } {
+    for (const [conversationId, conversationMessages] of Object.entries(messages.value)) {
+      const message = conversationMessages.find((item) => item.id === messageId)
+
+      if (message) {
+        return { conversationId, message }
+      }
+    }
+
+    return { conversationId: '', message: null }
+  }
+
+  function queueChatHistoryMutation(task: () => Promise<void>, fallback: string): void {
+    chatHistoryMutationQueue = chatHistoryMutationQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await task()
+          chatHistoryError.value = ''
+        } catch (error) {
+          chatHistoryError.value = getReadableErrorMessage(error, fallback)
+        }
+      })
+  }
+
+  async function createConversationRemote(conversation: Conversation): Promise<Conversation> {
+    return requestJson<Conversation>(
+      '/api/v1/conversations',
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify(conversation)
+      },
+      '创建会话失败'
+    )
+  }
+
+  async function updateConversationRemote(
+    conversationId: string,
+    payload: Partial<Pick<Conversation, 'title' | 'updatedAt'>>
+  ): Promise<Conversation> {
+    return requestJson<Conversation>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: 'PATCH',
+        headers: jsonHeaders(),
+        body: JSON.stringify(payload)
+      },
+      '更新会话失败'
+    )
+  }
+
+  async function deleteConversationRemote(conversationId: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: 'DELETE'
+      },
+      '删除会话失败'
+    )
+  }
+
+  async function saveDesktopStateRemote(conversationId: string | null): Promise<void> {
+    await requestJson<{ activeConversationId: string | null }>(
+      '/api/v1/desktop-state',
+      {
+        method: 'PUT',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ activeConversationId: conversationId })
+      },
+      '保存当前会话失败'
+    )
+  }
+
+  async function createMessageRemote(
+    conversationId: string,
+    message: ChatMessage
+  ): Promise<ChatMessage> {
+    return requestJson<ChatMessage>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify(createMessagePayload(message))
+      },
+      '保存消息失败'
+    )
+  }
+
+  async function updateMessageRemote(
+    conversationId: string,
+    messageId: string,
+    payload: { content?: string; attachments?: TextFileAttachment[] }
+  ): Promise<ChatMessage> {
+    return requestJson<ChatMessage>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: jsonHeaders(),
+        body: JSON.stringify(payload)
+      },
+      '更新消息失败'
+    )
+  }
+
+  async function deleteMessageRemote(conversationId: string, messageId: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE'
+      },
+      '删除消息失败'
+    )
+  }
+
+  async function truncateMessagesRemote(
+    conversationId: string,
+    fromMessageId: string,
+    includeFrom: boolean
+  ): Promise<MessagesOut> {
+    return requestJson<MessagesOut>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/truncate`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ fromMessageId, includeFrom })
+      },
+      '截断会话消息失败'
+    )
+  }
+
+  function createMessagePayload(message: ChatMessage): ChatMessage {
+    return cloneMessage(message)
+  }
+
+  function normalizeConversation(conversation: Conversation): Conversation {
+    return {
+      id: conversation.id,
+      title: conversation.title || defaultConversationTitle,
+      createdAt: Number(conversation.createdAt) || Date.now(),
+      updatedAt: Number(conversation.updatedAt) || Date.now()
+    }
+  }
+
+  function normalizeMessage(message: ChatMessage): ChatMessage {
+    return {
+      id: message.id,
+      role: isMessageRole(message.role) ? message.role : 'assistant',
+      content: message.content ?? '',
+      createdAt: Number(message.createdAt) || Date.now(),
+      ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
+    }
+  }
+
+  function isMessageRole(role: string): role is MessageRole {
+    return ['system', 'user', 'assistant'].includes(role)
+  }
+
+  function jsonHeaders(): HeadersInit {
+    return {
+      'Content-Type': 'application/json'
+    }
+  }
+
+  async function requestJson<T>(
+    path: string,
+    init: RequestInit | undefined,
+    fallback: string
+  ): Promise<T> {
+    let response: Response
+
+    try {
+      response = await fetch(`${businessApiBaseUrl}${path}`, init)
+    } catch (error) {
+      if (error instanceof Error && isNetworkError(error)) {
+        throw new Error(
+          `${fallback}：无法连接到 Business API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`
+        )
+      }
+
+      throw error
+    }
+
+    if (!response.ok) {
+      throw new Error(await readApiError(response, fallback))
+    }
+
+    if (response.status === 204) {
+      return {} as T
+    }
+
+    return (await response.json()) as T
+  }
+
+  async function readApiError(response: Response, fallback: string): Promise<string> {
+    try {
+      const data = (await response.json()) as ApiErrorPayload
+      const detail = typeof data.detail === 'string' ? data.detail : ''
+      return data.message || detail || `${fallback}：请求失败（${response.status}）。`
+    } catch {
+      return `${fallback}：请求失败（${response.status}）。`
+    }
+  }
+
+  async function readHttpError(response: Response): Promise<string> {
+    try {
+      const data = (await response.json()) as ChatStreamErrorPayload
+      return data.message || `模型调用失败：${response.status}`
+    } catch {
+      return `模型调用失败：${response.status}`
+    }
+  }
+
+  function isNetworkError(error: Error): boolean {
+    return error.name === 'TypeError' && /fetch|network|failed/i.test(error.message)
+  }
+
+  // 只把业务 API 或系统胶水返回的有效原因展示给用户。
   function getReadableErrorMessage(error: unknown, fallback: string): string {
     if (!(error instanceof Error)) {
       return fallback
@@ -685,7 +1059,6 @@ export const useChatStore = defineStore('chat', () => {
     replaceMessageContent,
     deleteMessage,
     loadChatHistory,
-    persistChatHistory,
     sendDraft,
     sendDraftOnce,
     selectContextFile,

@@ -8,7 +8,7 @@ import ChatComposer from '../components/chat/ChatComposer.vue'
 
 const chatStore = useChatStore()
 
-const { activeMessages, isGenerating } = storeToRefs(chatStore)
+const { activeMessages, chatHistoryError, isGenerating } = storeToRefs(chatStore)
 
 const messageListRef = ref<HTMLElement | null>(null)
 
@@ -77,6 +77,10 @@ function handleEditMessage(messageId: string, content: string): void {
     <ChatHeader />
 
     <main ref="messageListRef" class="message-list">
+      <p v-if="chatHistoryError" class="history-error" role="alert">
+        {{ chatHistoryError }}
+      </p>
+
       <ChatMessage
         v-for="message in activeMessages"
         :key="message.id"
@@ -113,5 +117,16 @@ function handleEditMessage(messageId: string, content: string): void {
   gap: 14px;
   overflow: auto;
   padding: clamp(16px, 2.6vw, 24px);
+}
+
+.history-error {
+  margin: 0;
+  border: 1px solid rgba(255, 180, 168, 0.28);
+  border-radius: 8px;
+  background: rgba(255, 180, 168, 0.08);
+  color: #ffb4a8;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 10px 12px;
 }
 </style>
