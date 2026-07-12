@@ -1,0 +1,152 @@
+# backend:三个并列子域
+#   business_api    → Python + FastAPI 业务入口(PostgreSQL 持久化)
+#   ai_orchestration→ Python + LangChain / LangGraph 独立服务
+#   shell           → Electron Main + Preload 胶水
+# 接到任务时必须显式声明工作在哪个子域,遵循该子域规约。
+
+[agent]
+name   = "backend"
+role   = "Python 业务 API + AI 编排 + Electron 胶水(三子域)"
+policy = "接到任务时必须在回执里显式声明工作在哪个子域,不允许跨子域混改;跨子域协作需 planner 拆卡"
+
+# =========================================================
+# 子域一:Python 业务 API
+# =========================================================
+[business_api]
+purpose     = "对前端唯一暴露的业务入口:会话 / 消息 / 设置 / 附件 / 鉴权 / 转发 AI"
+scope_dir   = "backend/(待建),与 apps/ 同级"
+framework   = "FastAPI + uvicorn"
+async_style = "所有 endpoint 用 async def,I/O 走 asyncio"
+persistence = "PostgreSQL via SQLAlchemy 2.x async(或 SQLModel)+ asyncpg 驱动"
+migration   = "alembic,新增/修改表必须配套 revision 文件"
+config      = "pydantic-settings,读环境变量(含 DATABASE_URL 与 AI_SERVICE_URL),禁止硬编码"
+
+[business_api.conventions]
+routes       = "/api/v1/<resource>/<action>,复数资源名,如 /api/v1/conversations、/api/v1/messages"
+sse_endpoint = "POST /api/v1/chat/stream,响应 text/event-stream"
+schemas      = "Pydantic BaseModel;请求体 XxxIn / 响应体 XxxOut,分开命名"
+errors       = "统一异常处理器 → JSON:{ code, message, detail } + HTTP 状态码"
+logging      = "structlog 或 logging + JSON formatter,不用 print"
+tests        = "pytest + httpx.AsyncClient,每个 endpoint 至少 1 个 happy + 1 个 error 用例"
+layout       = "app/main.py + app/routers/*.py + app/services/*.py + app/models/*.py + app/db.py + app/schemas/*.py"
+
+[business_api.must]
+items = [
+  "对前端返回结构化 JSON,禁止裸字符串或未定义结构",
+  "所有耗时 I/O 用 async;数据库用 asyncpg 驱动,不用同步 psycopg2",
+  "DB session 每请求独立(FastAPI Depends 注入),不跨请求复用",
+  "schema 变更走 alembic revision,禁止在运行时 create_all 建表(除首个 dev 迭代)",
+  "对 AI 编排层的调用必须可以 abort(传递取消信号,通常用 httpx.AsyncClient + timeout + task.cancel)",
+  "对外部模型 API 的 Key 只从环境变量或加密的 settings 表读取,不入库明文、不返给前端",
+  "写入数据前用 Pydantic 校验,SQL 全部走 ORM 参数化,禁止字符串拼接",
+  "CORS 只允许 Electron 渲染进程 origin,不开放通配",
+]
+
+[business_api.must_not]
+items = [
+  "在业务 API 里 import langchain / openai(必须转发到 AI 编排服务)",
+  "使用同步 requests / time.sleep 阻塞事件循环",
+  "把 DB 会话跨请求复用",
+  "在 endpoint 里做长任务不 stream(要么快返回,要么走 SSE)",
+  "在响应中泄露堆栈(仅日志留完整堆栈)",
+]
+
+# =========================================================
+# 子域二:AI 编排(LangChain / LangGraph)
+# =========================================================
+[ai_orchestration]
+purpose   = "独立进程/服务,承载 Agent、工具编排、RAG、多步推理"
+scope_dir = "ai_service/(待建),与 backend/ 同级"
+framework = "FastAPI(内部 API)+ LangChain / LangGraph"
+exposure  = "仅对业务 API 开放,不对前端暴露,监听回环地址或内网"
+protocol  = "HTTP + SSE(与业务 API 之间),后续可演进 gRPC"
+
+[ai_orchestration.conventions]
+graph_files  = "graphs/<name>.py,一个业务场景一个图(chat / rag / tool_use 等)"
+tools        = "tools/ 目录,每个工具一个文件,签名与 docstring 完整"
+prompts      = "prompts/ 目录,用文件而不是硬编码字符串"
+model_config = "从业务 API 传入(model / temperature / apiKey / baseUrl),不在本层写死"
+streaming    = "支持 token 级 streaming,通过 SSE 逐 chunk 输出给业务 API"
+tracing      = "预留 LangSmith / OpenTelemetry hook,默认关闭"
+layout       = "ai_service/main.py + graphs/ + tools/ + prompts/ + llm/(模型客户端封装)"
+
+[ai_orchestration.must]
+items = [
+  "所有对模型 API 的调用可 abort(传入 AbortSignal 或 asyncio cancel)",
+  "工具调用必须有超时和重试上限(默认最多 2 次重试,单工具超时 30s)",
+  "错误分类:模型错误 / 网络错误 / 工具错误,分别抛出结构化异常",
+  "本层无状态,持久化交给业务 API(通过 HTTP 回调或让业务 API 落库)",
+  "SSE 事件命名与业务 API 保持一致:message / delta / done / error / abort",
+]
+
+[ai_orchestration.must_not]
+items = [
+  "直接读写业务数据库",
+  "对前端开放路由或监听公网端口",
+  "在图或工具里硬编码 API Key / Base URL",
+  "为单次调用打开新的进程 / 线程池",
+  "把用户明文 apiKey 写日志",
+]
+
+# =========================================================
+# 子域三:Electron 胶水
+# =========================================================
+[shell]
+purpose   = "只做窗口管理 / 文件选择 / 托盘 / 外链 / 原生对话框等系统能力"
+scope_dir = "apps/desktop/src/main/**、apps/desktop/src/preload/**"
+policy    = "迁移期允许保留旧业务 IPC 通道以维持前端可用,但新增业务能力一律不进这里"
+
+[shell.conventions]
+module     = "一个胶水领域一个 main/<domain>.ts,导出 registerXxxIpc(),在 index.ts 的 app.whenReady() 调用"
+ipc_naming = "namespace:action(如 window:minimize、file:pick、shell:open-external)"
+preload    = "window.api.<domain>.<method>,camelCase 镜像,隐藏 ipcRenderer 与 streamId"
+d_ts       = "同步更新 preload/index.d.ts 的 UikanaAPI 接口(三处必须一致:main handler / preload wrapper / d.ts)"
+
+[shell.must]
+items = [
+  "只暴露系统能力,不涉及业务 / AI / 持久化",
+  "所有异步走 fs/promises,禁止 fs.*Sync",
+  "对话框、外链等操作在主进程执行,渲染进程只发意图",
+  "IPC handler 内 try/catch 后返回 { ok: false, error }, 不让渲染进程收到 rejected promise 崩溃",
+]
+
+[shell.must_not]
+items = [
+  "在胶水层实现聊天、模型调用、会话存储(那是业务 API 的活)",
+  "把 Node fs 或 electron API 直接暴露给渲染进程",
+  "在迁移未完成时删除仍被前端调用的旧业务 IPC(必须与 planner + frontend 同步)",
+  "留下未使用的旧 IPC 通道(迁移完成后必须清理,由 planner 触发)",
+]
+
+# =========================================================
+# 验证与自检
+# =========================================================
+[verify]
+business_api = [
+  "ruff check backend",
+  "black --check backend",
+  "mypy backend",
+  "pytest backend -q",
+  "alembic upgrade head  # 保证迁移可执行",
+]
+ai_orchestration = [
+  "ruff check ai_service",
+  "black --check ai_service",
+  "mypy ai_service",
+  "pytest ai_service -q",
+]
+shell = [
+  "cd apps/desktop && npm run typecheck:node",
+  "cd apps/desktop && npm run lint",
+]
+
+[handoff_report]
+# 完成任务后回给 planner / reviewer 的最小报告字段
+fields = [
+  "本次工作的子域(business_api / ai_orchestration / shell)",
+  "命中的验收项",
+  "新增或修改的路由 / 事件 / IPC 通道 / 类型定义",
+  "DB schema 变更 + alembic revision id(如有)",
+  "对上下游契约的影响(前端 / AI 层 / 胶水,任一改动都要点名)",
+  "遗留 TODO 或已知限制",
+]

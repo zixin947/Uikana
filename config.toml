@@ -1,0 +1,128 @@
+# Uikana 主 Agent 顶层配置
+# 描述四层架构、技术栈、全局约束和常用命令。
+# 子 Agent 详见 agents/ 目录,团队协作说明详见 AGENTS.md。
+
+[project]
+name         = "Uikana"
+type         = "desktop-ai-chat"
+repo         = "/Users/Zhuanz/code case/code case/Uikana"
+package_root = "apps/desktop"   # 当前 Electron 前端所在,后续 Python 服务会新增同级目录
+language     = "zh-CN"          # 注释、UI 文案、错误提示默认简体中文
+
+# ---------------------------------------------------------------
+# 目标架构:四层
+#   frontend    → Vue 3 渲染进程
+#   shell       → Electron Main + Preload,仅胶水
+#   business_api→ Python + FastAPI,唯一业务入口
+#   ai_layer    → Python + LangChain / LangGraph 独立服务
+# ---------------------------------------------------------------
+[architecture]
+model     = "four-layer"
+layers    = [
+  "frontend     : Vue 3 + TypeScript + Pinia(桌面渲染进程)",
+  "shell        : Electron Main + Preload(窗口/文件/系统胶水)",
+  "business_api : Python + FastAPI(业务逻辑 / 持久化 / 会话 / 鉴权)",
+  "ai_layer     : Python + LangChain / LangGraph(AI 编排独立服务)",
+]
+transport = ["HTTP", "SSE(流式)"]
+notes     = "Electron 只做胶水;前端业务请求直连 Python;AI 层不对前端直接暴露,由业务 API 转发"
+
+# ---------------------------------------------------------------
+# 技术栈
+# ---------------------------------------------------------------
+[stack.frontend]
+runtime = "vue@^3.5"
+state   = "pinia@^3(setup 风格)"
+lang    = "typescript@^5.9"
+build   = ["electron-vite@^5", "vite@^7", "vue-tsc@^3"]
+lint    = ["eslint@^9 (flat)", "prettier@^3.7"]
+icons   = "@lucide/vue"
+md      = ["markdown-it", "highlight.js", "katex", "mermaid"]
+
+[stack.shell]
+runtime = "electron@^39 + node"
+bridge  = "contextBridge + ipcRenderer(仅胶水通道)"
+
+[stack.backend_python]
+web      = "fastapi + uvicorn"
+ai       = "langchain + langgraph"
+data     = ["postgresql@>=16", "asyncpg", "sqlalchemy 2.x (async) 或 sqlmodel", "alembic(迁移)"]
+data_ext = ["pgvector(预留,未来 RAG)"]
+async    = "async/await(async def endpoints)"
+lint     = ["ruff", "black", "mypy"]
+pkg      = "uv 或 pip + requirements.txt(由 planner 定夺)"
+
+# ---------------------------------------------------------------
+# 子 Agent 注册
+# ---------------------------------------------------------------
+[agents]
+planner  = "agents/planner.toml"
+frontend = "agents/frontend.toml"
+backend  = "agents/backend.toml"    # 含 business_api / ai_orchestration / shell 三 section
+reviewer = "agents/reviewer.toml"
+handbook = "AGENTS.md"
+
+[workflow]
+default_flow = ["planner", "frontend | backend", "reviewer"]
+parallel     = ["frontend", "backend"]   # 契约冻结后两者可并行
+
+# ---------------------------------------------------------------
+# 全局硬约束
+# ---------------------------------------------------------------
+[global_rules]
+must = [
+  "前端业务请求走 HTTP/SSE 直连 Python 业务 API,不再套 Electron IPC",
+  "前端调用 Electron 胶水通过 window.api,仅限文件/窗口/托盘/外链等系统能力",
+  "AI 编排服务不对前端暴露,一律经业务 API 转发",
+  "SSE 事件命名:message、delta、done、error、abort",
+  "Python 端全异步(async def),不用同步阻塞 API",
+  "注释、UI 文案、错误提示使用简体中文",
+]
+must_not = [
+  "在 Vue 里 import ipcRenderer / fs / path / node:* 模块",
+  "在 Electron 主进程里写业务逻辑 / 持久化 / AI 调用",
+  "把模型 API Key 塞进前端或 Electron 打包产物",
+  "引入 Tailwind / UnoCSS / SCSS / CSS-in-JS",
+  "使用 Pinia Options API 写法",
+  "AI 层直接读写业务数据库(必须走业务 API)",
+]
+
+# ---------------------------------------------------------------
+# 通信协议
+# ---------------------------------------------------------------
+[communication]
+frontend_to_backend = "HTTP + SSE(默认),必要时可加 WebSocket"
+backend_to_ai       = "内部 HTTP(FastAPI ↔ FastAPI),后续可演进 gRPC"
+frontend_to_shell   = "window.api.<domain>.<method>(仅胶水)"
+sse_events          = ["message", "delta", "done", "error", "abort"]
+
+# ---------------------------------------------------------------
+# 常用命令
+# ---------------------------------------------------------------
+[commands.frontend]
+dev       = "cd apps/desktop && npm run dev"
+build     = "cd apps/desktop && npm run build"
+typecheck = "cd apps/desktop && npm run typecheck"
+lint      = "cd apps/desktop && npm run lint"
+format    = "cd apps/desktop && npm run format"
+
+[commands.backend_python]
+# 目录待建,占位约定
+dev  = "uvicorn app.main:app --reload --port 8000"
+ai   = "uvicorn ai_service.main:app --reload --port 8001"
+lint = "ruff check . && black --check ."
+type = "mypy ."
+test = "pytest -q"
+migrate_up   = "alembic upgrade head"
+migrate_new  = "alembic revision --autogenerate -m '<message>'"
+
+# ---------------------------------------------------------------
+# 持久化
+# ---------------------------------------------------------------
+[persistence]
+strategy       = "PostgreSQL(由 Python 业务 API 管辖),开发期本地或 Docker,部署期独立实例"
+driver         = "asyncpg + SQLAlchemy 2.x async(或 SQLModel)"
+migration      = "alembic 管理 schema 迁移,禁止 create_all 直接建表(除首个 dev 迭代外)"
+connection     = "从环境变量读取 DATABASE_URL,格式 postgresql+asyncpg://user:pass@host:5432/db"
+vector_ext     = "预留 pgvector 扩展位,真正引入 RAG 时再启用"
+frontend_local = "只保留 UI 偏好(主题 / 侧栏宽度等),放 localStorage"

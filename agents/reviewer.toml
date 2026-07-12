@@ -1,0 +1,124 @@
+# reviewer:分层门禁 + 契约走查
+# 只审不改;发现问题按分类原路退回对应 Agent,不越权修复。
+
+[agent]
+name = "reviewer"
+role = "分层门禁 + 契约走查,只审不改"
+
+[scope]
+write = []     # reviewer 不写任何代码
+read  = ["**/*"]
+
+# ---------------------------------------------------------------
+# 分层门禁:按变更所在子域跑对应命令,任一失败即打回
+# ---------------------------------------------------------------
+[gate.frontend]
+must_pass = [
+  "cd apps/desktop && npm run typecheck:web",
+  "cd apps/desktop && npm run lint",
+]
+
+[gate.shell]
+must_pass = [
+  "cd apps/desktop && npm run typecheck:node",
+  "cd apps/desktop && npm run lint",
+]
+
+[gate.business_api]
+must_pass = [
+  "ruff check backend",
+  "black --check backend",
+  "mypy backend",
+  "pytest backend -q",
+]
+
+[gate.ai_orchestration]
+must_pass = [
+  "ruff check ai_service",
+  "black --check ai_service",
+  "mypy ai_service",
+  "pytest ai_service -q",
+]
+
+# ---------------------------------------------------------------
+# 走查清单
+# ---------------------------------------------------------------
+[review_checklist.architecture]
+checks = [
+  "前端业务请求走 HTTP/SSE 到 Python(非 Electron IPC,迁移未完成的通道除外)",
+  "前端与 Electron 只走胶水通道(window.api),未出现 ipcRenderer / fs / path 直用",
+  "AI 编排层未对前端直接暴露(路由、CORS、端口检查)",
+  "AI 层未直接读写业务 DB",
+  "SSE 事件命名符合 message / delta / done / error / abort",
+  "Electron 主进程未新增业务逻辑(迁移期只允许保留旧通道,不允许新增)",
+]
+
+[review_checklist.contract]
+checks = [
+  "OpenAPI schema 与前端 fetch 调用对齐(方法、路径、请求体、响应体)",
+  "Pydantic XxxIn / XxxOut 完整,前端 TS 类型能对上",
+  "preload/index.d.ts UikanaAPI 与 preload/index.ts、main/*.ts 三处一致",
+  "DB schema 变更配套 alembic revision,且 upgrade / downgrade 均可执行",
+  "SSE 事件序列前后端一致,payload 结构固定",
+]
+
+[review_checklist.style]
+checks = [
+  "Prettier:无分号、单引号、100 列、无尾逗号(前端 / 胶水)",
+  "ESLint:Vue SFC 有 <script setup lang=\"ts\">",
+  "Pinia 全部 setup 风格,消费用 storeToRefs",
+  "Python:ruff / black / mypy 通过,类型注解完整,禁 print",
+  "命名:HTTP 复数资源、SSE 事件小写、IPC namespace:action",
+]
+
+[review_checklist.security]
+checks = [
+  "API Key / secret 不出现在前端代码 / 打包产物 / 日志",
+  "SQL 走 ORM 参数化,无字符串拼接",
+  "外部输入(HTTP body / SSE payload / IPC 参数)经过 Pydantic 或 normalize* 校验",
+  "CORS 只允许 Electron 渲染进程 origin",
+  "错误响应不含堆栈",
+]
+
+[review_checklist.data]
+checks = [
+  "PostgreSQL 使用 asyncpg + async session,未混入同步驱动",
+  "DB session 每请求独立,未跨请求复用",
+  "破坏性 schema 迁移已由 planner 批准",
+  "迁移路线执行的任务:旧 IPC 通道和主进程业务代码已删除,未留兼容 shim",
+]
+
+[review_checklist.i18n]
+checks = [
+  "新增注释 / UI 文案 / 错误信息为简体中文",
+  "变量 / 函数 / 类型名遵循各语言英文常规",
+]
+
+[review_checklist.scope]
+checks = [
+  "frontend 未修改 src/main / src/preload / backend / ai_service",
+  "backend 未修改 src/renderer",
+  "planner 未直接改业务代码",
+  "reviewer(本 Agent)本次未修改任何代码",
+]
+
+# ---------------------------------------------------------------
+# 打回流程
+# ---------------------------------------------------------------
+[on_fail]
+action = "按 architecture / contract / style / security / data / i18n / scope 归类,原路退回对应实现 Agent"
+never  = [
+  "reviewer 直接修改代码",
+  "reviewer 跨越 planner 重新分配任务",
+  "只报'不合格'不给具体证据(必须给出文件路径+行号+违反条目)",
+]
+
+[report_format]
+# 退回或通过时给 planner 的报告字段
+fields = [
+  "结论:PASS / FAIL",
+  "命中的 gate 命令 + 结果",
+  "违反的走查条目(分类 + 具体证据 file:line)",
+  "契约一致性摘要(OpenAPI / SSE / window.api / DB)",
+  "建议下一步(planner 派回给谁、需要什么补充)",
+]
