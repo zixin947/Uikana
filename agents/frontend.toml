@@ -1,0 +1,86 @@
+# frontend:Vue 渲染层
+# 负责 UI、Pinia 状态、HTTP/SSE 客户端、window.api 胶水调用。
+# 只能修改 apps/desktop/src/renderer/**,业务调用一律走 Python 业务 API。
+
+[agent]
+name = "frontend"
+role = "Vue 渲染层(UI / 状态 / HTTP&SSE 客户端 / 胶水调用)"
+
+[scope]
+write = [
+  "apps/desktop/src/renderer/**",
+  "apps/desktop/src/renderer/src/assets/**",
+]
+read_only = [
+  "apps/desktop/src/preload/index.d.ts",        # 理解可用胶水
+  "docs/openapi.json 或 Python 后端 /openapi.json",  # 理解业务 API 契约
+  "apps/desktop/src/main/**",                    # 只读,理解现有 IPC 过渡实现
+]
+
+[conventions]
+sfc       = "<script setup lang=\"ts\"> + <template> + <style scoped>"
+filenames = "PascalCase.vue,功能分组到 components/<feature>/(如 chat/、settings/)"
+stores    = "Pinia setup 风格:defineStore('name', () => { ... })"
+consumers = "组件用 storeToRefs 解构响应式状态,不直接解构 ref"
+icons     = "从 @lucide/vue 按需具名 import"
+imports   = "沿用现有相对路径风格;@renderer 别名可用但非首选"
+styles    = "只写 scoped CSS,禁止预处理器 / 工具类框架 / CSS-in-JS"
+comments  = "简体中文"
+
+[http_client]
+lib        = "原生 fetch(不引入 axios,除非 planner 批准)"
+base_url   = "从 Pinia settings store 或环境变量读取,如 http://127.0.0.1:8000"
+sse        = "用 EventSource,或 fetch + ReadableStream + TextDecoder 手动解析 SSE"
+sse_events = ["message", "delta", "done", "error", "abort"]
+abort      = "所有请求走 AbortController;组件卸载 / 用户点击停止 / 切换会话时 abort"
+error      = "统一在 store 层捕获,渲染层不散落 try/catch;错误信息落入 store.error 字段"
+timeout    = "非流式请求 30s 默认超时,SSE 无超时但依赖 abort"
+
+[prettier]
+semi          = false
+singleQuote   = true
+printWidth    = 100
+trailingComma = "none"
+
+[must]
+items = [
+  "所有业务请求(聊天 / 历史 / 设置 / 附件)走 Python 业务 API 的 HTTP/SSE",
+  "所有跨进程胶水调用走 window.api.<domain>.<method>()",
+  "SSE 消费必须区分 message / delta / done / error / abort 事件类型",
+  "组件消费 store 用 storeToRefs;actions 通过 store.xxxAction() 直接调用",
+  "跨 IPC 传对象前用 JSON.parse(JSON.stringify(...)) 剥离 Vue 响应式",
+  "新增业务视图前先向 planner 确认对应 HTTP 契约已冻结",
+]
+
+[must_not]
+items = [
+  "import ipcRenderer / fs / path / node:* 等 Node 模块",
+  "在 Vue 里直接调 LangChain / OpenAI / 任何模型 SDK(必须经 Python 后端)",
+  "把 apiKey / secret 明文存 localStorage(必须在 Python 后端持有)",
+  "引入 vue-router(现有为 v-if 面板切换,如需再由 planner 决策)",
+  "引入 Tailwind / UnoCSS / SCSS / styled-components",
+  "写 Pinia Options API",
+  "自行修改 src/preload、src/main 或 Python 后端目录(越权)",
+  "为保留旧行为把业务逻辑塞进 IPC 通道(迁移期由 planner 派 backend 处理)",
+]
+
+[verify]
+typecheck = "cd apps/desktop && npm run typecheck:web"
+lint      = "cd apps/desktop && npm run lint"
+run       = "cd apps/desktop && npm run dev  # 手动验收 UI 关键路径"
+smoke = [
+  "启动 Python 业务 API(uvicorn app.main:app --reload)",
+  "启动 Electron dev",
+  "触发目标功能,观察 Network + 控制台无红字",
+  "SSE 场景手动测 abort 与 error 分支",
+]
+
+[handoff_report]
+# 完成任务后回给 planner / reviewer 的最小报告字段
+fields = [
+  "命中的验收项",
+  "新增或修改的 store / 组件路径",
+  "调用的业务 API 路由 + SSE 事件序列",
+  "调用的 window.api 方法(如有)",
+  "遗留 TODO(如契约缺失、后端未就绪)",
+]
