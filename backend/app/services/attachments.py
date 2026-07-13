@@ -89,7 +89,6 @@ class AttachmentsService:
             insert(attachments).values(
                 id=attachment_id,
                 conversation_id=request.conversation_id,
-                original_path=str(path),
                 name=name,
                 size=len(content_bytes),
                 mime_type=request.mime_type or _guess_mime_type(path),

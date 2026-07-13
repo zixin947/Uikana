@@ -23,7 +23,6 @@ attachments = Table(
         ForeignKey("conversations.id", ondelete="SET NULL"),
         nullable=True,
     ),
-    Column("original_path", Text, nullable=False),
     Column("name", Text, nullable=False),
     Column("size", BigInteger, nullable=False),
     Column("mime_type", Text, nullable=False),
