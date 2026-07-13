@@ -1,3 +1,4 @@
+from app.models.attachments import attachments
 from app.models.chat_history import (
     conversations,
     desktop_state,
@@ -8,6 +9,7 @@ from app.models.chat_history import (
 )
 
 __all__ = [
+    "attachments",
     "conversations",
     "desktop_state",
     "mapper_registry",

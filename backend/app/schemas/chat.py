@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -11,6 +12,7 @@ class ChatMessageIn(BaseModel):
 
 
 class ChatStreamIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     messages: list[ChatMessageIn] = Field(min_length=1)
+    attachment_ids: list[UUID] = Field(default_factory=list, alias="attachmentIds")

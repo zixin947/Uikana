@@ -5,9 +5,22 @@ import { useSettingsStore } from './settings'
 export type MessageRole = 'system' | 'user' | 'assistant'
 
 export interface TextFileAttachment {
+  id?: string
   name: string
   size: number
-  content: string
+}
+
+interface SelectedTextFile {
+  path: string
+  name: string
+  size: number
+}
+
+interface AttachmentOut {
+  id: string
+  name: string
+  size: number
+  createdAt: number
 }
 
 export interface ChatMessage {
@@ -45,6 +58,14 @@ interface MessagesOut {
   messages: ChatMessage[]
 }
 
+interface MessagePayload {
+  id: string
+  role: MessageRole
+  content: string
+  createdAt: number
+  attachments?: TextFileAttachment[]
+}
+
 interface ApiErrorPayload {
   message?: string
   detail?: unknown
@@ -75,9 +96,9 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
   }
 
   return attachments.map((attachment) => ({
+    ...(attachment.id ? { id: attachment.id } : {}),
     name: attachment.name,
-    size: attachment.size,
-    content: attachment.content
+    size: attachment.size
   }))
 }
 
@@ -449,7 +470,7 @@ export const useChatStore = defineStore('chat', () => {
     activeChatStreamController?.abort()
   }
 
-  // 打开系统文件选择器，并把校验后的文本快照放入当前输入框。
+  // 打开系统文件选择器，并把文件元数据上传到业务 API 获取附件引用。
   async function selectContextFile(): Promise<void> {
     if (isSelectingContextFile.value || isGenerating.value) {
       return
@@ -462,10 +483,10 @@ export const useChatStore = defineStore('chat', () => {
       const file = await window.api.fileContext.selectTextFile()
 
       if (file) {
-        selectedContextFile.value = file
+        selectedContextFile.value = await uploadAttachment(file)
       }
     } catch (error) {
-      contextFileError.value = getReadableErrorMessage(error, '读取文件失败')
+      contextFileError.value = getReadableErrorMessage(error, '上传上下文文件失败')
     } finally {
       isSelectingContextFile.value = false
     }
@@ -477,26 +498,9 @@ export const useChatStore = defineStore('chat', () => {
     contextFileError.value = ''
   }
 
-  // 给模型请求追加文件快照；界面中的用户消息正文仍保持原样。
+  // 模型上下文文件正文由业务 API 根据 attachmentIds 读取，前端不再拼接正文。
   function createRequestMessageContent(message: ChatMessage): string {
-    if (message.role !== 'user' || !message.attachments?.length) {
-      return message.content
-    }
-
-    const fileContexts = message.attachments.map((attachment) => {
-      return [
-        `--- BEGIN LOCAL FILE: ${attachment.name} ---`,
-        attachment.content,
-        `--- END LOCAL FILE: ${attachment.name} ---`
-      ].join('\n')
-    })
-
-    return [
-      message.content,
-      '',
-      '以下内容来自用户主动添加的本地文件快照，请基于它回答问题：',
-      ...fileContexts
-    ].join('\n')
+    return message.content
   }
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
@@ -520,6 +524,7 @@ export const useChatStore = defineStore('chat', () => {
       role: message.role,
       content: createRequestMessageContent(message)
     }))
+    const attachmentIds = collectAttachmentIds(activeMessages.value)
     const conversationId = activeConversationId.value
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
@@ -528,7 +533,8 @@ export const useChatStore = defineStore('chat', () => {
     try {
       await streamAssistantReply(
         {
-          messages: requestMessages
+          messages: requestMessages,
+          ...(attachmentIds.length ? { attachmentIds } : {})
         },
         streamController.signal,
         (delta) => {
@@ -662,6 +668,7 @@ export const useChatStore = defineStore('chat', () => {
   async function streamAssistantReply(
     request: {
       messages: { role: MessageRole; content: string }[]
+      attachmentIds?: string[]
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void
@@ -807,6 +814,18 @@ export const useChatStore = defineStore('chat', () => {
     return { conversationId: '', message: null }
   }
 
+  function collectAttachmentIds(sourceMessages: ChatMessage[]): string[] {
+    return [
+      ...new Set(
+        sourceMessages.flatMap((message) =>
+          (message.attachments ?? [])
+            .map((attachment) => attachment.id)
+            .filter((id): id is string => Boolean(id))
+        )
+      )
+    ]
+  }
+
   function queueChatHistoryMutation(task: () => Promise<void>, fallback: string): void {
     chatHistoryMutationQueue = chatHistoryMutationQueue
       .catch(() => {})
@@ -926,7 +945,29 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  function createMessagePayload(message: ChatMessage): ChatMessage {
+  async function uploadAttachment(file: SelectedTextFile): Promise<TextFileAttachment> {
+    const attachment = await requestJson<AttachmentOut>(
+      '/api/v1/attachments',
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({
+          path: file.path,
+          name: file.name,
+          size: file.size
+        })
+      },
+      '上传上下文文件失败'
+    )
+
+    return {
+      id: attachment.id,
+      name: attachment.name,
+      size: attachment.size
+    }
+  }
+
+  function createMessagePayload(message: ChatMessage): MessagePayload {
     return cloneMessage(message)
   }
 

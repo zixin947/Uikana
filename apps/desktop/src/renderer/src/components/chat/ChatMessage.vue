@@ -79,12 +79,20 @@ function handleRetry(): void {
 function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
 }
+
+function getRoleLabel(role: ChatMessage['role']): string {
+  if (role === 'assistant') {
+    return 'Uikana'
+  }
+
+  return role.toUpperCase()
+}
 </script>
 
 <template>
   <article class="message" :class="[message.role, { empty: !message.content.trim() }]">
     <div class="message-role">
-      {{ message.role }}
+      {{ getRoleLabel(message.role) }}
     </div>
 
     <form v-if="isEditing" class="edit-form" @submit.prevent="submitEdit">
@@ -256,7 +264,6 @@ function formatFileSize(size: number): string {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0;
-  text-transform: uppercase;
 }
 
 .message-placeholder {
