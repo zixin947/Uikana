@@ -1,7 +1,6 @@
 import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
-import { registerLlmIpc } from './llm'
 import { registerFileContextIpc } from './fileContext'
 import icon from '../../resources/icon.png?asset'
 
@@ -67,8 +66,6 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
-  // 注册大模型调用 IPC。
-  registerLlmIpc()
   // 注册本地文本文件选择与读取 IPC。
   registerFileContextIpc()
 

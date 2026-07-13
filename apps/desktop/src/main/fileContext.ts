@@ -1,12 +1,12 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import type { OpenDialogOptions } from 'electron'
-import { readFile, stat } from 'fs/promises'
+import { stat } from 'fs/promises'
 import { basename, extname } from 'path'
 
 export interface SelectedTextFile {
+  path: string
   name: string
   size: number
-  content: string
 }
 
 const maxFileSizeBytes = 100 * 1024
@@ -60,7 +60,7 @@ const dialogOptions: OpenDialogOptions = {
   ]
 }
 
-// 打开系统文件选择器，并只把经过校验的文本快照返回给渲染进程。
+// 打开系统文件选择器，并只把经过校验的文件元数据返回给渲染进程。
 async function selectTextFile(
   parentWindow: BrowserWindow | null
 ): Promise<SelectedTextFile | null> {
@@ -93,21 +93,14 @@ async function selectTextFile(
     throw new Error('文件不能超过 100 KB，以免占用过多模型上下文。')
   }
 
-  const fileBuffer = await readFile(filePath)
-  const content = fileBuffer.toString('utf-8')
-
-  if (fileBuffer.includes(0) || content.includes('\uFFFD')) {
-    throw new Error('文件不是有效的 UTF-8 文本，暂时无法作为上下文。')
-  }
-
   return {
+    path: filePath,
     name: basename(filePath).replace(/[\r\n]/g, ' '),
-    size: fileStat.size,
-    content
+    size: fileStat.size
   }
 }
 
-// 注册文件上下文 IPC；渲染进程无法传入任意路径，只能通过系统选择器读取。
+// 注册文件上下文 IPC；渲染进程只能通过系统选择器拿到文件元数据。
 export function registerFileContextIpc(): void {
   ipcMain.handle('file-context:select', async (event) => {
     return selectTextFile(BrowserWindow.fromWebContents(event.sender))

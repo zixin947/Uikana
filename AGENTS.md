@@ -123,7 +123,7 @@ flowchart LR
 | `llm:chat-stream` + `:delta` / `:done` / `:error` / `:abort` | Electron Main 直接调 OpenAI 兼容 API | 业务 API `POST /api/v1/chat/stream`(SSE)→ 内部转发 AI 编排 | 前端换 fetch+ReadableStream 消费 SSE;删主进程 llm.ts 业务逻辑,仅保留胶水 |
 | `chat:load` / `chat:save` | 读写 `<userData>/chat-data.json` | 业务 API `GET/POST /api/v1/conversations` + `/messages` | 数据迁移脚本一次性搬运到 Postgres;删 `chatPersistence.ts` |
 | `settings:load` / `settings:save` | 读写 `<userData>/settings.json` | 业务 API `GET/PUT /api/v1/settings`(服务端存);前端仅缓存非敏感 UI 偏好在 localStorage | apiKey 等敏感项一律迁到 Postgres;前端不再持有 |
-| `file-context:select` | 原生文件选择器 + 读文本 | 保留在 shell,但仅返回文件元数据,内容上传由前端走 HTTP 到业务 API | 主进程仅返回 `{ path, name, size }`;正文由前端读取(或胶水读后 PUT 到后端) |
+| `file-context:select` | 原生文件选择器 + 读文本 | 保留在 shell,但仅返回文件元数据,内容上传由前端走 HTTP 到业务 API | 已迁移(2026-07-13):主进程仅返回 `{ path, name, size }`;正文由前端上传到业务 API,聊天通过 `attachmentIds` 引用 |
 
 ### 迁移原则
 
