@@ -1,14 +1,16 @@
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db import get_db_session
 from app.dependencies import get_ai_service_client, get_settings_service
 from app.main import app
-from app.models import metadata
+from app.models import attachments, metadata
 from app.services.ai_client import AiServiceClient
 from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
@@ -99,6 +101,7 @@ def api_client(
 @pytest.mark.anyio
 async def test_attachments_create_get_and_delete(
     api_client: AsyncClient,
+    sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
     file_path = tmp_path / "note.txt"
@@ -122,11 +125,23 @@ async def test_attachments_create_get_and_delete(
     assert create_response.json()["name"] == "note.txt"
     assert create_response.json()["size"] == file_path.stat().st_size
     assert isinstance(create_response.json()["createdAt"], int)
+    assert "path" not in create_response.json()
+    assert "originalPath" not in create_response.json()
     assert get_response.status_code == 200
     assert get_response.json()["content"] == "完整附件内容"
     assert get_response.json()["mimeType"] == "text/plain"
+    assert "path" not in get_response.json()
+    assert "originalPath" not in get_response.json()
     assert delete_response.json() == {"ok": True}
     assert get_deleted_response.status_code == 404
+
+    async with sessionmaker() as session:
+        row = (
+            await session.execute(
+                select(attachments).where(attachments.c.id == UUID(attachment_id))
+            )
+        ).one()
+    assert "original_path" not in row._mapping
 
 
 @pytest.mark.anyio
