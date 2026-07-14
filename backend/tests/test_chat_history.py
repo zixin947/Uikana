@@ -139,8 +139,11 @@ async def test_conversation_message_crud_truncate_and_desktop_state(
             ],
         }
     ]
+    assert truncate_response.json()["contextDividers"] == []
     assert list_response.json()["activeConversationId"] == "conv_1"
+    assert list_response.json()["conversations"][0]["contextLength"] == "infinite"
     assert messages_response.json()["messages"][0]["content"] == "请重新读附件"
+    assert messages_response.json()["contextDividers"] == []
     assert delete_message_response.json() == {"ok": True}
     assert delete_conversation_response.json() == {"ok": True}
 

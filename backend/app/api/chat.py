@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db_session
 from app.dependencies import get_ai_service_client, get_settings_service
 from app.errors import ApiError
-from app.schemas.chat import ChatStreamIn
+from app.schemas.chat import ChatMessageIn, ChatStreamIn
+from app.schemas.conversations import ContextLength
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
+from app.services.chat_history import ChatHistoryService
 from app.services.keychain import KeychainError
 from app.services.settings import SettingsService
 from app.sse import encode_sse
@@ -40,7 +42,18 @@ async def stream_chat(
                 )
                 return
 
-            messages = [message.model_dump() for message in request.messages]
+            chat_messages = request.messages
+            if request.conversation_id:
+                context_length, latest_divider_message_id = await ChatHistoryService(
+                    session
+                ).get_context_controls(request.conversation_id)
+                chat_messages = trim_messages_for_context(
+                    chat_messages,
+                    context_length,
+                    latest_divider_message_id,
+                )
+
+            messages = [message.model_dump(exclude={"id"}) for message in chat_messages]
             if request.attachment_ids:
                 attachment_context = await build_attachment_context(
                     AttachmentsService(session),
@@ -85,6 +98,51 @@ async def stream_chat(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def trim_messages_for_context(
+    chat_messages: list[ChatMessageIn],
+    context_length: ContextLength,
+    latest_divider_message_id: str | None,
+) -> list[ChatMessageIn]:
+    messages = trim_messages_after_divider(chat_messages, latest_divider_message_id)
+    return trim_messages_by_user_turns(messages, context_length)
+
+
+def trim_messages_after_divider(
+    chat_messages: list[ChatMessageIn],
+    latest_divider_message_id: str | None,
+) -> list[ChatMessageIn]:
+    if latest_divider_message_id is None:
+        return chat_messages
+
+    for index in range(len(chat_messages) - 1, -1, -1):
+        if chat_messages[index].id == latest_divider_message_id:
+            return chat_messages[index + 1 :] or chat_messages[-1:]
+    return chat_messages
+
+
+def trim_messages_by_user_turns(
+    chat_messages: list[ChatMessageIn],
+    context_length: ContextLength,
+) -> list[ChatMessageIn]:
+    if context_length == "infinite":
+        return chat_messages
+
+    user_indexes = [
+        index for index, message in enumerate(chat_messages) if message.role == "user"
+    ]
+    if not user_indexes:
+        return chat_messages
+
+    keep_user_turns = int(context_length)
+    if keep_user_turns == 0:
+        start_index = user_indexes[-1]
+    else:
+        start_index = (
+            user_indexes[-keep_user_turns] if len(user_indexes) > keep_user_turns else 0
+        )
+    return chat_messages[start_index:]
 
 
 async def build_attachment_context(

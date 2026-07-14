@@ -3,6 +3,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db_session
 from app.schemas.conversations import (
+    ContextDividerCreateIn,
+    ContextDividerOut,
     ConversationCreateIn,
     ConversationOut,
     ConversationsOut,
@@ -123,6 +125,31 @@ async def truncate_messages(
         request.from_message_id,
         request.include_from,
     )
+
+
+@router.post(
+    "/api/v1/conversations/{conversation_id}/context-dividers",
+    response_model=ContextDividerOut,
+)
+async def create_context_divider(
+    conversation_id: str,
+    request: ContextDividerCreateIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ContextDividerOut:
+    return await service.create_context_divider(conversation_id, request)
+
+
+@router.delete(
+    "/api/v1/conversations/{conversation_id}/context-dividers/{message_id}",
+    response_model=DeleteOut,
+)
+async def delete_context_divider(
+    conversation_id: str,
+    message_id: str,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> DeleteOut:
+    await service.delete_context_divider(conversation_id, message_id)
+    return DeleteOut()
 
 
 @router.put("/api/v1/desktop-state", response_model=DesktopStateOut)

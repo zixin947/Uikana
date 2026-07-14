@@ -5,10 +5,14 @@ import { useChatStore } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
+import ContextDivider from '../components/chat/ContextDivider.vue'
+import MessageNavigator from '../components/chat/MessageNavigator.vue'
 
 const chatStore = useChatStore()
 
 const { activeMessages, chatHistoryError, isGenerating } = storeToRefs(chatStore)
+
+const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 
 const messageListRef = ref<HTMLElement | null>(null)
 
@@ -70,29 +74,45 @@ function handleRetryMessage(messageId: string): void {
 function handleEditMessage(messageId: string, content: string): void {
   chatStore.resendEditedUserMessage(messageId, content)
 }
+
+// 取消指定消息后的上下文分隔线，不删除历史消息。
+function handleRemoveContextDivider(messageId: string): void {
+  chatStore.removeContextDivider(messageId)
+}
 </script>
 
 <template>
   <section class="chat-view">
     <ChatHeader />
 
-    <main ref="messageListRef" class="message-list">
-      <p v-if="chatHistoryError" class="history-error" role="alert">
-        {{ chatHistoryError }}
-      </p>
+    <div class="message-area">
+      <main ref="messageListRef" class="message-list">
+        <p v-if="chatHistoryError" class="history-error" role="alert">
+          {{ chatHistoryError }}
+        </p>
 
-      <ChatMessage
-        v-for="message in activeMessages"
-        :key="message.id"
-        :message="message"
-        :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
-        :can-edit="!isGenerating && message.role === 'user'"
-        :can-delete="!isGenerating"
-        @delete="handleDeleteMessage"
-        @edit="handleEditMessage"
-        @retry="handleRetryMessage"
-      />
-    </main>
+        <template v-for="message in activeMessages" :key="message.id">
+          <ChatMessage
+            :data-message-id="message.id"
+            :message="message"
+            :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
+            :can-edit="!isGenerating && message.role === 'user'"
+            :can-delete="!isGenerating"
+            @delete="handleDeleteMessage"
+            @edit="handleEditMessage"
+            @retry="handleRetryMessage"
+          />
+
+          <ContextDivider
+            v-if="contextDividerSet.has(message.id)"
+            :message-id="message.id"
+            @remove="handleRemoveContextDivider"
+          />
+        </template>
+      </main>
+
+      <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
+    </div>
 
     <ChatComposer />
   </section>
@@ -109,8 +129,16 @@ function handleEditMessage(messageId: string, content: string): void {
   background: #15171d;
 }
 
+.message-area {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .message-list {
   display: flex;
+  height: 100%;
   min-width: 0;
   min-height: 0;
   flex-direction: column;

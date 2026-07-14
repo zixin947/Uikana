@@ -13,10 +13,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import ApiError
-from app.models import conversations, desktop_state, message_attachments, messages
+from app.models import (
+    conversation_context_dividers,
+    conversations,
+    desktop_state,
+    message_attachments,
+    messages,
+)
 from app.schemas.conversations import (
     AttachmentIn,
     AttachmentOut,
+    ContextDividerCreateIn,
+    ContextDividerOut,
+    ContextLength,
     ConversationCreateIn,
     ConversationOut,
     ConversationsOut,
@@ -26,6 +35,8 @@ from app.schemas.conversations import (
     MessageOut,
     MessagesOut,
     MessageUpdateIn,
+    context_length_from_db,
+    context_length_to_db,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +119,7 @@ class ChatHistoryService:
                 insert(conversations).values(
                     id=conversation_id,
                     title=normalize_title(request.title),
+                    context_length=context_length_to_db(request.context_length),
                     created_at=created_at,
                     updated_at=updated_at,
                 )
@@ -127,6 +139,8 @@ class ChatHistoryService:
 
         if request.title is not None:
             values["title"] = normalize_title(request.title)
+        if request.context_length is not None:
+            values["context_length"] = context_length_to_db(request.context_length)
 
         await self._session.execute(
             update(conversations)
@@ -140,6 +154,11 @@ class ChatHistoryService:
         message_ids = await self._message_ids_for_conversation(conversation_id)
 
         if message_ids:
+            await self._session.execute(
+                delete(conversation_context_dividers).where(
+                    conversation_context_dividers.c.message_id.in_(message_ids)
+                )
+            )
             await self._session.execute(
                 delete(message_attachments).where(
                     message_attachments.c.message_id.in_(message_ids)
@@ -162,7 +181,10 @@ class ChatHistoryService:
     async def list_messages(self, conversation_id: str) -> MessagesOut:
         await self._require_conversation(conversation_id)
         return MessagesOut(
-            messages=await self._messages_for_conversation(conversation_id)
+            messages=await self._messages_for_conversation(conversation_id),
+            contextDividers=await self._context_dividers_for_conversation(
+                conversation_id
+            ),
         )
 
     async def create_message(
@@ -217,6 +239,11 @@ class ChatHistoryService:
     async def delete_message(self, conversation_id: str, message_id: str) -> None:
         await self._require_message(conversation_id, message_id)
         await self._session.execute(
+            delete(conversation_context_dividers).where(
+                conversation_context_dividers.c.message_id == message_id
+            )
+        )
+        await self._session.execute(
             delete(message_attachments).where(
                 message_attachments.c.message_id == message_id
             )
@@ -254,6 +281,11 @@ class ChatHistoryService:
 
         if message_ids:
             await self._session.execute(
+                delete(conversation_context_dividers).where(
+                    conversation_context_dividers.c.message_id.in_(message_ids)
+                )
+            )
+            await self._session.execute(
                 delete(message_attachments).where(
                     message_attachments.c.message_id.in_(message_ids)
                 )
@@ -264,6 +296,70 @@ class ChatHistoryService:
             await self._touch_conversation(conversation_id)
 
         return await self.list_messages(conversation_id)
+
+    async def create_context_divider(
+        self,
+        conversation_id: str,
+        request: ContextDividerCreateIn,
+    ) -> ContextDividerOut:
+        await self._require_message(conversation_id, request.message_id)
+        existing = await self._context_divider_for_message(
+            conversation_id,
+            request.message_id,
+        )
+        if existing is not None:
+            return existing
+
+        divider_id = uuid4()
+        created_at = now_utc()
+        try:
+            await self._session.execute(
+                insert(conversation_context_dividers).values(
+                    id=divider_id,
+                    conversation_id=conversation_id,
+                    message_id=request.message_id,
+                    created_at=created_at,
+                )
+            )
+        except IntegrityError:
+            existing = await self._context_divider_for_message(
+                conversation_id,
+                request.message_id,
+            )
+            if existing is not None:
+                return existing
+            raise
+
+        await self._touch_conversation(conversation_id)
+        return ContextDividerOut(
+            messageId=request.message_id,
+            createdAt=millis_from_datetime(created_at),
+        )
+
+    async def delete_context_divider(
+        self,
+        conversation_id: str,
+        message_id: str,
+    ) -> None:
+        await self._require_conversation(conversation_id)
+        existing = await self._context_divider_for_message(conversation_id, message_id)
+        if existing is None:
+            return
+
+        await self._session.execute(
+            delete(conversation_context_dividers)
+            .where(conversation_context_dividers.c.conversation_id == conversation_id)
+            .where(conversation_context_dividers.c.message_id == message_id)
+        )
+        await self._touch_conversation(conversation_id)
+
+    async def get_context_controls(
+        self,
+        conversation_id: str,
+    ) -> tuple[ContextLength, str | None]:
+        conversation = await self._require_conversation(conversation_id)
+        divider_id = await self._latest_context_divider_message_id(conversation_id)
+        return conversation.context_length, divider_id
 
     async def save_desktop_state(
         self, active_conversation_id: str | None
@@ -356,6 +452,59 @@ class ChatHistoryService:
         )
         return [cast(str, row[0]) for row in result.all()]
 
+    async def _context_divider_for_message(
+        self,
+        conversation_id: str,
+        message_id: str,
+    ) -> ContextDividerOut | None:
+        result = await self._session.execute(
+            select(conversation_context_dividers)
+            .where(conversation_context_dividers.c.conversation_id == conversation_id)
+            .where(conversation_context_dividers.c.message_id == message_id)
+        )
+        row = result.mappings().first()
+        if row is None:
+            return None
+        return ContextDividerOut(
+            messageId=cast(str, row["message_id"]),
+            createdAt=millis_from_datetime(row["created_at"]),
+        )
+
+    async def _context_dividers_for_conversation(
+        self,
+        conversation_id: str,
+    ) -> list[str]:
+        result = await self._session.execute(
+            select(conversation_context_dividers.c.message_id)
+            .select_from(
+                conversation_context_dividers.join(
+                    messages,
+                    messages.c.id == conversation_context_dividers.c.message_id,
+                )
+            )
+            .where(conversation_context_dividers.c.conversation_id == conversation_id)
+            .order_by(messages.c.sort_order.asc())
+        )
+        return [cast(str, row[0]) for row in result.all()]
+
+    async def _latest_context_divider_message_id(
+        self,
+        conversation_id: str,
+    ) -> str | None:
+        result = await self._session.execute(
+            select(conversation_context_dividers.c.message_id)
+            .select_from(
+                conversation_context_dividers.join(
+                    messages,
+                    messages.c.id == conversation_context_dividers.c.message_id,
+                )
+            )
+            .where(conversation_context_dividers.c.conversation_id == conversation_id)
+            .order_by(messages.c.sort_order.desc())
+            .limit(1)
+        )
+        return cast(str | None, result.scalar_one_or_none())
+
     async def _next_message_sort_order(self, conversation_id: str) -> int:
         result = await self._session.execute(
             select(func.coalesce(func.max(messages.c.sort_order), -1)).where(
@@ -432,6 +581,9 @@ class ChatHistoryService:
         return ConversationOut(
             id=cast(str, row["id"]),
             title=cast(str, row["title"]),
+            contextLength=context_length_from_db(
+                cast(str | None, row["context_length"])
+            ),
             createdAt=millis_from_datetime(row["created_at"]),
             updatedAt=millis_from_datetime(row["updated_at"]),
         )
@@ -540,6 +692,7 @@ def normalize_legacy_chat_data(data: Any) -> dict[str, Any]:
                 {
                     "id": conversation_id,
                     "title": normalize_title(cast(str | None, item.get("title"))),
+                    "context_length": "infinite",
                     "created_at": created_at,
                     "updated_at": updated_at,
                 }
