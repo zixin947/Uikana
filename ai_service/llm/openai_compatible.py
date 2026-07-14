@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Protocol
 
 import httpx
+import openai
 from langchain_core.messages import BaseMessage, BaseMessageChunk
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
@@ -95,13 +96,25 @@ class OpenAICompatibleGateway:
             temperature=temperature,
             streaming=True,
             timeout=30,
-            max_retries=2,
+            max_retries=5,
         )
         try:
             async for chunk in chat_model.astream(messages):
                 content = chunk.content
                 if isinstance(content, str) and content:
                     yield content
+        except openai.UnprocessableEntityError as error:
+            raise ModelError(
+                "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"
+            ) from error
+        except openai.RateLimitError as error:
+            raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
+        except openai.APIStatusError as error:
+            raise ModelError(f"模型服务请求失败（{error.status_code}）。") from error
+        except openai.APITimeoutError as error:
+            raise NetworkError("模型流式请求超时。") from error
+        except openai.APIConnectionError as error:
+            raise NetworkError("模型流式请求网络异常。") from error
         except httpx.TimeoutException as error:
             raise NetworkError("模型流式请求超时。") from error
         except httpx.RequestError as error:

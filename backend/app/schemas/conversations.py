@@ -30,11 +30,33 @@ def context_length_from_db(value: str | None) -> ContextLength:
     return "infinite"
 
 
+class FolderCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+class FolderUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+class FolderOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    name: str
+    created_at: int = Field(alias="createdAt")
+    updated_at: int = Field(alias="updatedAt")
+
+
 class ConversationCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: str | None = None
     title: str
+    folder_id: str | None = Field(default=None, alias="folderId")
     context_length: ContextLength = Field(default="infinite", alias="contextLength")
     created_at: int | None = Field(default=None, alias="createdAt")
     updated_at: int | None = Field(default=None, alias="updatedAt")
@@ -44,6 +66,7 @@ class ConversationUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     title: str | None = None
+    folder_id: str | None = Field(default=None, alias="folderId")
     context_length: ContextLength | None = Field(default=None, alias="contextLength")
     updated_at: int | None = Field(default=None, alias="updatedAt")
 
@@ -53,6 +76,7 @@ class ConversationOut(BaseModel):
 
     id: str
     title: str
+    folder_id: str | None = Field(alias="folderId")
     context_length: ContextLength = Field(alias="contextLength")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
@@ -62,7 +86,15 @@ class ConversationsOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     conversations: list[ConversationOut]
+    folders: list[FolderOut]
     active_conversation_id: str | None = Field(alias="activeConversationId")
+
+
+class ConversationBranchCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    message_id: str = Field(alias="messageId")
+    title: str | None = None
 
 
 class AttachmentIn(BaseModel):
@@ -113,6 +145,18 @@ class MessagesOut(BaseModel):
 
     messages: list[MessageOut]
     context_dividers: list[str] = Field(default_factory=list, alias="contextDividers")
+
+
+class ConversationBranchOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    conversation: ConversationOut
+    messages: list[MessageOut]
+    context_dividers: list[str] = Field(alias="contextDividers")
+    folder: FolderOut
+    source_conversation: ConversationOut = Field(alias="sourceConversation")
+    source_conversation_id: str = Field(alias="sourceConversationId")
+    source_message_id: str = Field(alias="sourceMessageId")
 
 
 class ContextDividerCreateIn(BaseModel):

@@ -38,6 +38,14 @@ export interface Conversation {
   createdAt: number
   updatedAt: number
   contextLength: ContextLength
+  folderId: string | null
+}
+
+export interface ConversationFolder {
+  id: string
+  name: string
+  createdAt: number
+  updatedAt: number
 }
 
 type SseEventType = 'message' | 'delta' | 'done' | 'error' | 'abort'
@@ -53,12 +61,23 @@ interface ChatStreamErrorPayload {
 
 interface ConversationsOut {
   conversations: Conversation[]
+  folders?: ConversationFolder[]
   activeConversationId: string | null
 }
 
 interface MessagesOut {
   messages: ChatMessage[]
   contextDividers?: string[]
+}
+
+interface BranchConversationOut {
+  conversation: Conversation
+  messages: ChatMessage[]
+  contextDividers?: string[]
+  sourceConversationId: string
+  sourceMessageId: string
+  folder?: ConversationFolder | null
+  sourceConversation?: Conversation
 }
 
 interface MessagePayload {
@@ -118,6 +137,9 @@ function cloneMessage(message: ChatMessage): ChatMessage {
 }
 
 export const useChatStore = defineStore('chat', () => {
+  // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
+  const folders = ref<ConversationFolder[]>([])
+
   // 左侧会话栏展示的所有聊天会话。
   const conversations = ref<Conversation[]>([])
 
@@ -153,6 +175,9 @@ export const useChatStore = defineStore('chat', () => {
 
   // 标记聊天记录是否正在从业务 API 读取。
   const isLoadingChatHistory = ref(false)
+
+  // 标记当前是否正在从某条消息创建分支会话，避免重复点击。
+  const isBranchingConversation = ref(false)
 
   // 保存聊天持久化读写错误，方便在 UI 上提示。
   const chatHistoryError = ref('')
@@ -211,14 +236,18 @@ export const useChatStore = defineStore('chat', () => {
   })
 
   // 创建一个新会话，并立即切换到这个新会话。
-  function createConversation(title = defaultConversationTitle): void {
+  function createConversation(
+    folderId: string | null = null,
+    title = defaultConversationTitle
+  ): void {
     const now = Date.now()
     const conversation: Conversation = {
       id: createId('conv'),
       title,
       createdAt: now,
       updatedAt: now,
-      contextLength: defaultContextLength
+      contextLength: defaultContextLength,
+      folderId
     }
     const welcomeMessage = createWelcomeMessage()
 
@@ -432,8 +461,10 @@ export const useChatStore = defineStore('chat', () => {
         '读取聊天记录失败'
       )
       const loadedConversations = data.conversations.map(normalizeConversation)
+      const loadedFolders = (data.folders ?? []).map(normalizeFolder)
       const activeId = data.activeConversationId ?? loadedConversations[0]?.id ?? ''
 
+      folders.value = loadedFolders
       conversations.value = loadedConversations
       activeConversationId.value = loadedConversations.some((item) => item.id === activeId)
         ? activeId
@@ -473,6 +504,125 @@ export const useChatStore = defineStore('chat', () => {
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
+    }
+  }
+
+  async function branchConversationFromMessage(messageId: string): Promise<void> {
+    if (isBranchingConversation.value || isGenerating.value) {
+      return
+    }
+
+    const sourceConversationId = activeConversationId.value
+    const sourceMessages = messages.value[sourceConversationId] ?? []
+
+    if (!sourceConversationId || !sourceMessages.some((message) => message.id === messageId)) {
+      return
+    }
+
+    isBranchingConversation.value = true
+    chatHistoryError.value = ''
+
+    try {
+      const data = await branchConversationRemote(sourceConversationId, messageId)
+      const conversation = normalizeConversation(data.conversation)
+
+      if (data.folder) {
+        upsertFolder(normalizeFolder(data.folder))
+      }
+
+      if (data.sourceConversation) {
+        upsertConversation(normalizeConversation(data.sourceConversation))
+      }
+
+      conversations.value = [
+        conversation,
+        ...conversations.value.filter((item) => item.id !== conversation.id)
+      ]
+      messages.value[conversation.id] = data.messages.map(normalizeMessage)
+      contextDividers.value[conversation.id] = [...new Set(data.contextDividers ?? [])]
+      activeConversationId.value = conversation.id
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '创建分支会话失败')
+    } finally {
+      isBranchingConversation.value = false
+    }
+  }
+
+  async function createFolder(name: string): Promise<void> {
+    const normalizedName = name.trim()
+
+    if (!normalizedName) {
+      chatHistoryError.value = '文件夹名称不能为空'
+      return
+    }
+
+    try {
+      const folder = await createFolderRemote(normalizedName)
+      upsertFolder(normalizeFolder(folder))
+      chatHistoryError.value = ''
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '创建文件夹失败')
+    }
+  }
+
+  async function renameFolder(folderId: string, name: string): Promise<void> {
+    const normalizedName = name.trim()
+
+    if (!normalizedName) {
+      chatHistoryError.value = '文件夹名称不能为空'
+      return
+    }
+
+    const existingFolder = folders.value.find((folder) => folder.id === folderId)
+
+    if (!existingFolder || existingFolder.name === normalizedName) {
+      return
+    }
+
+    try {
+      const folder = await renameFolderRemote(folderId, normalizedName)
+      upsertFolder(normalizeFolder(folder))
+      chatHistoryError.value = ''
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '重命名文件夹失败')
+    }
+  }
+
+  async function deleteFolder(folderId: string): Promise<void> {
+    const existingFolder = folders.value.find((folder) => folder.id === folderId)
+
+    if (!existingFolder) {
+      return
+    }
+
+    try {
+      await deleteFolderRemote(folderId)
+      folders.value = folders.value.filter((folder) => folder.id !== folderId)
+      conversations.value = conversations.value.map((conversation) =>
+        conversation.folderId === folderId ? { ...conversation, folderId: null } : conversation
+      )
+      chatHistoryError.value = ''
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '解散文件夹失败')
+    }
+  }
+
+  async function moveConversation(conversationId: string, folderId: string | null): Promise<void> {
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+
+    if (!conversation || conversation.folderId === folderId) {
+      return
+    }
+
+    try {
+      const updatedConversation = await updateConversationRemote(conversationId, {
+        folderId,
+        updatedAt: Date.now()
+      })
+      upsertConversation(normalizeConversation(updatedConversation))
+      chatHistoryError.value = ''
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '移动会话失败')
     }
   }
 
@@ -963,7 +1113,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function updateConversationRemote(
     conversationId: string,
-    payload: Partial<Pick<Conversation, 'title' | 'updatedAt' | 'contextLength'>>
+    payload: Partial<Pick<Conversation, 'title' | 'updatedAt' | 'contextLength' | 'folderId'>>
   ): Promise<Conversation> {
     return requestJson<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
@@ -983,6 +1133,40 @@ export const useChatStore = defineStore('chat', () => {
         method: 'DELETE'
       },
       '删除会话失败'
+    )
+  }
+
+  async function createFolderRemote(name: string): Promise<ConversationFolder> {
+    return requestJson<ConversationFolder>(
+      '/api/v1/conversation-folders',
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ name })
+      },
+      '创建文件夹失败'
+    )
+  }
+
+  async function renameFolderRemote(folderId: string, name: string): Promise<ConversationFolder> {
+    return requestJson<ConversationFolder>(
+      `/api/v1/conversation-folders/${encodeURIComponent(folderId)}`,
+      {
+        method: 'PATCH',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ name })
+      },
+      '重命名文件夹失败'
+    )
+  }
+
+  async function deleteFolderRemote(folderId: string): Promise<void> {
+    await requestJson<{ ok: boolean }>(
+      `/api/v1/conversation-folders/${encodeURIComponent(folderId)}`,
+      {
+        method: 'DELETE'
+      },
+      '解散文件夹失败'
     )
   }
 
@@ -1055,6 +1239,21 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  async function branchConversationRemote(
+    conversationId: string,
+    messageId: string
+  ): Promise<BranchConversationOut> {
+    return requestJson<BranchConversationOut>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/branches`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ messageId })
+      },
+      '创建分支会话失败'
+    )
+  }
+
   async function createContextDividerRemote(
     conversationId: string,
     messageId: string
@@ -1115,8 +1314,29 @@ export const useChatStore = defineStore('chat', () => {
       title: conversation.title || defaultConversationTitle,
       createdAt: Number(conversation.createdAt) || Date.now(),
       updatedAt: Number(conversation.updatedAt) || Date.now(),
-      contextLength: normalizeContextLength(conversation.contextLength)
+      contextLength: normalizeContextLength(conversation.contextLength),
+      folderId: typeof conversation.folderId === 'string' ? conversation.folderId : null
     }
+  }
+
+  function normalizeFolder(folder: ConversationFolder): ConversationFolder {
+    return {
+      id: folder.id,
+      name: folder.name || '未命名文件夹',
+      createdAt: Number(folder.createdAt) || Date.now(),
+      updatedAt: Number(folder.updatedAt) || Date.now()
+    }
+  }
+
+  function upsertFolder(folder: ConversationFolder): void {
+    folders.value = [folder, ...folders.value.filter((item) => item.id !== folder.id)]
+  }
+
+  function upsertConversation(conversation: Conversation): void {
+    conversations.value = [
+      conversation,
+      ...conversations.value.filter((item) => item.id !== conversation.id)
+    ]
   }
 
   function normalizeContextLength(value: unknown): ContextLength {
@@ -1222,6 +1442,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
+    folders,
     conversations,
     messages,
     activeConversationId,
@@ -1233,6 +1454,7 @@ export const useChatStore = defineStore('chat', () => {
     generationStartedAt,
     generatedTokenCount,
     isLoadingChatHistory,
+    isBranchingConversation,
     chatHistoryError,
     activeConversation,
     activeMessages,
@@ -1249,6 +1471,11 @@ export const useChatStore = defineStore('chat', () => {
     replaceMessageContent,
     deleteMessage,
     loadChatHistory,
+    branchConversationFromMessage,
+    createFolder,
+    renameFolder,
+    deleteFolder,
+    moveConversation,
     updateContextLength,
     clearContextAfterLatestMessage,
     removeContextDivider,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, FileText, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
+import { Check, FileText, GitBranch, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
 import { ref } from 'vue'
 import type { ChatMessage } from '../../stores/chat'
 import CopyButton from './CopyButton.vue'
@@ -10,12 +10,14 @@ const props = defineProps<{
   canRetry: boolean
   canEdit: boolean
   canDelete: boolean
+  canBranch: boolean
 }>()
 
 const emit = defineEmits<{
   delete: [messageId: string]
   edit: [messageId: string, content: string]
   retry: [messageId: string]
+  branch: [messageId: string]
 }>()
 
 const isDeleteDialogOpen = ref(false)
@@ -75,6 +77,15 @@ function handleRetry(): void {
   emit('retry', props.message.id)
 }
 
+// 通知上层从这条消息复制上下文创建新会话。
+function handleBranch(): void {
+  if (!props.canBranch) {
+    return
+  }
+
+  emit('branch', props.message.id)
+}
+
 // 在消息附件中使用紧凑格式展示文件大小。
 function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
@@ -128,6 +139,17 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
       <CopyButton :content="message.content" />
+
+      <button
+        v-if="canBranch"
+        class="message-action"
+        type="button"
+        aria-label="从这里分支"
+        title="从这里分支"
+        @click="handleBranch"
+      >
+        <GitBranch :size="14" />
+      </button>
 
       <button
         v-if="canEdit"

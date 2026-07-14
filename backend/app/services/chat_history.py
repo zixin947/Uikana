@@ -9,7 +9,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from sqlalchemy import delete, func, insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import ApiError
@@ -20,17 +20,23 @@ from app.models import (
     message_attachments,
     messages,
 )
+from app.models.chat_history import conversation_folders
 from app.schemas.conversations import (
     AttachmentIn,
     AttachmentOut,
     ContextDividerCreateIn,
     ContextDividerOut,
     ContextLength,
+    ConversationBranchCreateIn,
+    ConversationBranchOut,
     ConversationCreateIn,
     ConversationOut,
     ConversationsOut,
     ConversationUpdateIn,
     DesktopStateOut,
+    FolderCreateIn,
+    FolderOut,
+    FolderUpdateIn,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
@@ -78,8 +84,23 @@ def normalize_title(value: str | None) -> str:
     return title or "新的会话"
 
 
+def normalize_folder_name(value: str) -> str:
+    name = value.strip()
+    if not name:
+        raise ApiError(400, "invalid_folder_name", "文件夹名称不能为空。")
+    return name
+
+
 def is_record(value: Any) -> bool:
     return isinstance(value, dict)
+
+
+def source_conversation_for_branch_query(conversation_id: str) -> Any:
+    return (
+        select(conversations)
+        .where(conversations.c.id == conversation_id)
+        .with_for_update()
+    )
 
 
 class ChatHistoryService:
@@ -100,12 +121,76 @@ class ChatHistoryService:
 
         return ConversationsOut(
             conversations=[self._conversation_out(row) for row in rows],
+            folders=await self._folders_sorted_by_activity(),
             activeConversationId=active_conversation_id,
         )
+
+    async def create_folder(self, request: FolderCreateIn) -> FolderOut:
+        folder_id = normalize_id(None, "folder")
+        now = now_utc()
+        try:
+            await self._session.execute(
+                insert(conversation_folders).values(
+                    id=folder_id,
+                    name=normalize_folder_name(request.name),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "folder_write_failed",
+                "保存文件夹失败。",
+            ) from error
+        return await self._require_folder(folder_id)
+
+    async def update_folder(
+        self,
+        folder_id: str,
+        request: FolderUpdateIn,
+    ) -> FolderOut:
+        await self._require_folder(folder_id)
+        try:
+            await self._session.execute(
+                update(conversation_folders)
+                .where(conversation_folders.c.id == folder_id)
+                .values(name=normalize_folder_name(request.name), updated_at=now_utc())
+            )
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "folder_write_failed",
+                "保存文件夹失败。",
+            ) from error
+        return await self._require_folder(folder_id)
+
+    async def delete_folder(self, folder_id: str) -> None:
+        await self._require_folder(folder_id)
+        try:
+            await self._session.execute(
+                update(conversations)
+                .where(conversations.c.folder_id == folder_id)
+                .values(folder_id=None)
+            )
+            await self._session.execute(
+                delete(conversation_folders).where(
+                    conversation_folders.c.id == folder_id
+                )
+            )
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "folder_write_failed",
+                "删除文件夹失败。",
+            ) from error
 
     async def create_conversation(
         self, request: ConversationCreateIn
     ) -> ConversationOut:
+        if request.folder_id is not None:
+            await self._require_folder(request.folder_id)
+
         conversation_id = normalize_id(request.id, "conv")
         created_at = datetime_from_millis(request.created_at)
         updated_at = (
@@ -119,6 +204,7 @@ class ChatHistoryService:
                 insert(conversations).values(
                     id=conversation_id,
                     title=normalize_title(request.title),
+                    folder_id=request.folder_id,
                     context_length=context_length_to_db(request.context_length),
                     created_at=created_at,
                     updated_at=updated_at,
@@ -126,27 +212,220 @@ class ChatHistoryService:
             )
         except IntegrityError as error:
             raise ApiError(409, "conversation_exists", "会话已存在。") from error
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "conversation_write_failed",
+                "保存会话失败。",
+            ) from error
+
+        if request.folder_id is not None:
+            await self._touch_folder(request.folder_id)
 
         return await self._require_conversation(conversation_id)
+
+    async def branch_conversation(
+        self,
+        conversation_id: str,
+        request: ConversationBranchCreateIn,
+    ) -> ConversationBranchOut:
+        source_result = await self._session.execute(
+            source_conversation_for_branch_query(conversation_id)
+        )
+        source = source_result.mappings().first()
+        if source is None:
+            raise ApiError(404, "conversation_not_found", "会话不存在。")
+
+        target_result = await self._session.execute(
+            select(messages)
+            .where(messages.c.id == request.message_id)
+            .where(messages.c.conversation_id == conversation_id)
+        )
+        target = target_result.mappings().first()
+        if target is None:
+            raise ApiError(404, "message_not_found", "消息不存在。")
+
+        target_sort_order = cast(int, target["sort_order"])
+        source_messages_result = await self._session.execute(
+            select(messages)
+            .where(messages.c.conversation_id == conversation_id)
+            .where(messages.c.sort_order <= target_sort_order)
+            .order_by(messages.c.sort_order.asc())
+        )
+        source_message_rows = source_messages_result.mappings().all()
+        source_message_ids = [cast(str, row["id"]) for row in source_message_rows]
+        attachment_rows = await self._attachment_rows_for_messages(source_message_ids)
+        divider_rows = await self._context_divider_rows_for_messages(
+            conversation_id,
+            source_message_ids,
+        )
+
+        created_at = now_utc()
+        branch_conversation_id = normalize_id(None, "conv")
+        branch_title = (
+            normalize_title(request.title)
+            if request.title is not None
+            else f"{cast(str, source['title'])} 的分支"
+        )
+        message_id_map = {
+            cast(str, row["id"]): normalize_id(None, "msg")
+            for row in source_message_rows
+        }
+        source_folder_id = cast(str | None, source["folder_id"])
+        branch_folder_id = source_folder_id or normalize_id(None, "folder")
+
+        try:
+            if source_folder_id is None:
+                await self._session.execute(
+                    insert(conversation_folders).values(
+                        id=branch_folder_id,
+                        name=cast(str, source["title"]),
+                        created_at=created_at,
+                        updated_at=created_at,
+                    )
+                )
+                await self._session.execute(
+                    update(conversations)
+                    .where(conversations.c.id == conversation_id)
+                    .values(folder_id=branch_folder_id)
+                )
+            else:
+                await self._session.execute(
+                    update(conversation_folders)
+                    .where(conversation_folders.c.id == branch_folder_id)
+                    .values(updated_at=created_at)
+                )
+
+            await self._session.execute(
+                insert(conversations).values(
+                    id=branch_conversation_id,
+                    title=branch_title,
+                    folder_id=branch_folder_id,
+                    context_length=cast(str, source["context_length"]),
+                    created_at=created_at,
+                    updated_at=created_at,
+                    branched_from_conversation_id=conversation_id,
+                    branched_from_message_id=request.message_id,
+                )
+            )
+            await self._session.execute(
+                insert(messages),
+                [
+                    {
+                        "id": message_id_map[cast(str, row["id"])],
+                        "conversation_id": branch_conversation_id,
+                        "role": row["role"],
+                        "content": row["content"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                        "sort_order": index,
+                    }
+                    for index, row in enumerate(source_message_rows)
+                ],
+            )
+            if attachment_rows:
+                await self._session.execute(
+                    insert(message_attachments),
+                    [
+                        {
+                            "id": uuid4(),
+                            "message_id": message_id_map[cast(str, row["message_id"])],
+                            "name": row["name"],
+                            "size": row["size"],
+                            "content": row["content"],
+                            "sort_order": row["sort_order"],
+                            "created_at": row["created_at"],
+                        }
+                        for row in attachment_rows
+                    ],
+                )
+            if divider_rows:
+                await self._session.execute(
+                    insert(conversation_context_dividers),
+                    [
+                        {
+                            "id": uuid4(),
+                            "conversation_id": branch_conversation_id,
+                            "message_id": message_id_map[cast(str, row["message_id"])],
+                            "created_at": row["created_at"],
+                        }
+                        for row in divider_rows
+                    ],
+                )
+
+            await self._ensure_desktop_state()
+            await self._session.execute(
+                update(desktop_state)
+                .where(desktop_state.c.id == 1)
+                .values(
+                    active_conversation_id=branch_conversation_id,
+                    updated_at=created_at,
+                )
+            )
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "conversation_branch_failed",
+                "创建分支会话失败。",
+            ) from error
+
+        return ConversationBranchOut(
+            conversation=await self._require_conversation(branch_conversation_id),
+            messages=await self._messages_for_conversation(branch_conversation_id),
+            contextDividers=await self._context_dividers_for_conversation(
+                branch_conversation_id
+            ),
+            folder=await self._require_folder(branch_folder_id),
+            sourceConversation=await self._require_conversation(conversation_id),
+            sourceConversationId=conversation_id,
+            sourceMessageId=request.message_id,
+        )
 
     async def update_conversation(
         self, conversation_id: str, request: ConversationUpdateIn
     ) -> ConversationOut:
-        await self._require_conversation(conversation_id)
-        values: dict[str, Any] = {
-            "updated_at": datetime_from_millis(request.updated_at)
-        }
+        current = await self._require_conversation(conversation_id)
+        values: dict[str, Any] = {}
+        should_touch_conversation = False
 
         if request.title is not None:
             values["title"] = normalize_title(request.title)
+            should_touch_conversation = True
         if request.context_length is not None:
             values["context_length"] = context_length_to_db(request.context_length)
+            should_touch_conversation = True
+        if request.updated_at is not None:
+            should_touch_conversation = True
 
-        await self._session.execute(
-            update(conversations)
-            .where(conversations.c.id == conversation_id)
-            .values(**values)
-        )
+        if should_touch_conversation:
+            values["updated_at"] = datetime_from_millis(request.updated_at)
+
+        folder_id_was_set = "folder_id" in request.model_fields_set
+        if folder_id_was_set:
+            if request.folder_id is not None:
+                await self._require_folder(request.folder_id)
+            values["folder_id"] = request.folder_id
+
+        if not values:
+            return current
+
+        try:
+            await self._session.execute(
+                update(conversations)
+                .where(conversations.c.id == conversation_id)
+                .values(**values)
+            )
+        except SQLAlchemyError as error:
+            raise ApiError(
+                500,
+                "conversation_write_failed",
+                "保存会话失败。",
+            ) from error
+
+        if folder_id_was_set and current.folder_id != request.folder_id:
+            await self._touch_folder_if_present(current.folder_id)
+            await self._touch_folder_if_present(request.folder_id)
+
         return await self._require_conversation(conversation_id)
 
     async def delete_conversation(self, conversation_id: str) -> None:
@@ -406,6 +685,46 @@ class ChatHistoryService:
         )
         return cast(str | None, result.scalar_one_or_none())
 
+    async def _require_folder(self, folder_id: str) -> FolderOut:
+        result = await self._session.execute(
+            select(conversation_folders).where(conversation_folders.c.id == folder_id)
+        )
+        row = result.mappings().first()
+        if row is None:
+            raise ApiError(404, "folder_not_found", "文件夹不存在。")
+        return self._folder_out(row)
+
+    async def _folders_sorted_by_activity(self) -> list[FolderOut]:
+        folder_result = await self._session.execute(select(conversation_folders))
+        folder_rows = folder_result.mappings().all()
+        if not folder_rows:
+            return []
+
+        child_activity_result = await self._session.execute(
+            select(
+                conversations.c.folder_id,
+                func.max(conversations.c.updated_at).label("child_updated_at"),
+            )
+            .where(conversations.c.folder_id.is_not(None))
+            .group_by(conversations.c.folder_id)
+        )
+        child_activity_by_folder_id = {
+            cast(str, row["folder_id"]): row["child_updated_at"]
+            for row in child_activity_result.mappings().all()
+        }
+
+        def sort_key(row: Any) -> tuple[float, str]:
+            folder_updated_at = cast(datetime, row["updated_at"])
+            child_updated_at = child_activity_by_folder_id.get(cast(str, row["id"]))
+            effective_updated_at = (
+                max(folder_updated_at, child_updated_at)
+                if isinstance(child_updated_at, datetime)
+                else folder_updated_at
+            )
+            return -effective_updated_at.timestamp(), cast(str, row["id"])
+
+        return [self._folder_out(row) for row in sorted(folder_rows, key=sort_key)]
+
     async def _require_conversation(self, conversation_id: str) -> ConversationOut:
         result = await self._session.execute(
             select(conversations).where(conversations.c.id == conversation_id)
@@ -570,6 +889,45 @@ class ChatHistoryService:
             )
         return by_message_id
 
+    async def _attachment_rows_for_messages(
+        self,
+        message_ids: list[str],
+    ) -> list[Any]:
+        if not message_ids:
+            return []
+
+        result = await self._session.execute(
+            select(message_attachments)
+            .where(message_attachments.c.message_id.in_(message_ids))
+            .order_by(
+                message_attachments.c.message_id.asc(),
+                message_attachments.c.sort_order.asc(),
+            )
+        )
+        return list(result.mappings().all())
+
+    async def _context_divider_rows_for_messages(
+        self,
+        conversation_id: str,
+        message_ids: list[str],
+    ) -> list[Any]:
+        if not message_ids:
+            return []
+
+        result = await self._session.execute(
+            select(conversation_context_dividers)
+            .select_from(
+                conversation_context_dividers.join(
+                    messages,
+                    messages.c.id == conversation_context_dividers.c.message_id,
+                )
+            )
+            .where(conversation_context_dividers.c.conversation_id == conversation_id)
+            .where(conversation_context_dividers.c.message_id.in_(message_ids))
+            .order_by(messages.c.sort_order.asc())
+        )
+        return list(result.mappings().all())
+
     async def _touch_conversation(self, conversation_id: str) -> None:
         await self._session.execute(
             update(conversations)
@@ -577,10 +935,31 @@ class ChatHistoryService:
             .values(updated_at=now_utc())
         )
 
+    async def _touch_folder_if_present(self, folder_id: str | None) -> None:
+        if folder_id is None:
+            return
+        await self._touch_folder(folder_id)
+
+    async def _touch_folder(self, folder_id: str) -> None:
+        await self._session.execute(
+            update(conversation_folders)
+            .where(conversation_folders.c.id == folder_id)
+            .values(updated_at=now_utc())
+        )
+
+    def _folder_out(self, row: Any) -> FolderOut:
+        return FolderOut(
+            id=cast(str, row["id"]),
+            name=cast(str, row["name"]),
+            createdAt=millis_from_datetime(row["created_at"]),
+            updatedAt=millis_from_datetime(row["updated_at"]),
+        )
+
     def _conversation_out(self, row: Any) -> ConversationOut:
         return ConversationOut(
             id=cast(str, row["id"]),
             title=cast(str, row["title"]),
+            folderId=cast(str | None, row["folder_id"]),
             contextLength=context_length_from_db(
                 cast(str | None, row["context_length"])
             ),
