@@ -19,6 +19,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
+import type { ContextLength } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
 
 type ApprovalMode = 'ask' | 'auto' | 'yolo'
@@ -28,6 +29,8 @@ const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
 
 const {
+  activeContextLength,
+  canClearContext,
   contextFileError,
   draft,
   generatedTokenCount,
@@ -41,14 +44,17 @@ const { availableModels, settings } = storeToRefs(settingsStore)
 // Demo 阶段的 Composer 控制状态，后续接 Agent 时可以迁移到 Pinia。
 const approvalMode = ref<ApprovalMode>('ask')
 const isCollaborationMenuOpen = ref(false)
+const isContextMenuOpen = ref(false)
 const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
 const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
+const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
 const collaborationButtonRef = ref<HTMLElement | null>(null)
 const collaborationPopoverRef = ref<HTMLElement | null>(null)
+const contextMenuRef = ref<HTMLElement | null>(null)
 const modelMenuRef = ref<HTMLElement | null>(null)
 const effortMenuRef = ref<HTMLElement | null>(null)
 const isInputComposing = ref(false)
@@ -60,6 +66,7 @@ const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
 const canSend = computed(() => Boolean(draft.value.trim() || selectedContextFile.value))
+const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const generationElapsedSeconds = computed(() => {
   if (!generationStartedAt.value) {
     return 0
@@ -162,9 +169,36 @@ function toggleCollaborationMenu(): void {
   isCollaborationMenuOpen.value = !isCollaborationMenuOpen.value
 
   if (isCollaborationMenuOpen.value) {
+    isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
   }
+}
+
+// 打开或关闭上下文设置浮层。
+function toggleContextMenu(): void {
+  isContextMenuOpen.value = !isContextMenuOpen.value
+
+  if (isContextMenuOpen.value) {
+    isCollaborationMenuOpen.value = false
+    isModelMenuOpen.value = false
+    isEffortMenuOpen.value = false
+  }
+}
+
+// 更新当前会话的上下文长度。
+function setContextLength(length: ContextLength): void {
+  chatStore.updateContextLength(length)
+}
+
+// 在当前最后一条消息后切换上下文分隔线。
+function handleClearContext(): void {
+  chatStore.clearContextAfterLatestMessage()
+  isContextMenuOpen.value = false
+}
+
+function formatContextLength(length: ContextLength): string {
+  return length === 'infinite' ? '全部' : `${length} 条`
 }
 
 // 打开或关闭模型选择浮层。
@@ -173,6 +207,7 @@ function toggleModelMenu(): void {
 
   if (isModelMenuOpen.value) {
     isCollaborationMenuOpen.value = false
+    isContextMenuOpen.value = false
     isEffortMenuOpen.value = false
   }
 }
@@ -190,6 +225,7 @@ function toggleEffortMenu(): void {
 
   if (isEffortMenuOpen.value) {
     isCollaborationMenuOpen.value = false
+    isContextMenuOpen.value = false
     isModelMenuOpen.value = false
   }
 }
@@ -211,11 +247,16 @@ function handleDocumentPointerDown(event: PointerEvent): void {
   const isInsideCollaborationMenu =
     collaborationButtonRef.value?.contains(target) ||
     collaborationPopoverRef.value?.contains(target)
+  const isInsideContextMenu = contextMenuRef.value?.contains(target)
   const isInsideEffortMenu = effortMenuRef.value?.contains(target)
   const isInsideModelMenu = modelMenuRef.value?.contains(target)
 
   if (!isInsideCollaborationMenu) {
     isCollaborationMenuOpen.value = false
+  }
+
+  if (!isInsideContextMenu) {
+    isContextMenuOpen.value = false
   }
 
   if (!isInsideEffortMenu) {
@@ -234,6 +275,7 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
   }
 
   isCollaborationMenuOpen.value = false
+  isContextMenuOpen.value = false
   isModelMenuOpen.value = false
   isEffortMenuOpen.value = false
 }
@@ -381,6 +423,51 @@ function stopGenerationTimer(): void {
           >
             <SlidersHorizontal :size="17" />
           </button>
+
+          <div ref="contextMenuRef" class="tool-popover-anchor context-popover-anchor">
+            <button
+              class="tool-select compact"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="isContextMenuOpen"
+              :class="{ active: isContextMenuOpen }"
+              @click="toggleContextMenu"
+            >
+              <List class="tool-icon" :size="14" />
+              {{ contextLengthLabel }}
+              <ChevronsUpDown class="chevron" :size="12" />
+            </button>
+
+            <div
+              v-if="isContextMenuOpen"
+              class="context-popover"
+              role="dialog"
+              aria-label="上下文设置"
+            >
+              <div class="context-title">上下文长度</div>
+
+              <button
+                v-for="length in contextLengthOptions"
+                :key="length"
+                class="context-item"
+                type="button"
+                :class="{ active: length === activeContextLength }"
+                @click="setContextLength(length)"
+              >
+                <span>{{ formatContextLength(length) }}</span>
+                <Check v-if="length === activeContextLength" :size="14" />
+              </button>
+
+              <button
+                class="context-clear-button"
+                type="button"
+                :disabled="!canClearContext"
+                @click="handleClearContext"
+              >
+                清除上下文
+              </button>
+            </div>
+          </div>
 
           <button
             class="tool-button"
@@ -949,6 +1036,7 @@ function stopGenerationTimer(): void {
   min-width: 0;
 }
 
+.context-popover,
 .effort-popover,
 .model-popover {
   position: absolute;
@@ -964,6 +1052,68 @@ function stopGenerationTimer(): void {
   background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 10px;
+}
+
+.context-popover {
+  width: 190px;
+}
+
+.context-title {
+  color: #a79e90;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 2px 8px 6px;
+}
+
+.context-item {
+  display: grid;
+  min-height: 34px;
+  grid-template-columns: minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #d8d0c2;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 750;
+  padding: 0 8px;
+  text-align: left;
+}
+
+.context-item:hover,
+.context-item.active {
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.context-item.active,
+.context-item svg {
+  color: #bb9955;
+}
+
+.context-clear-button {
+  min-height: 34px;
+  margin-top: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 9px;
+  background: rgba(187, 153, 85, 0.1);
+  color: #f0d9a6;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 800;
+  padding: 0 10px;
+}
+
+.context-clear-button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.48);
+  background: rgba(187, 153, 85, 0.16);
+}
+
+.context-clear-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
 }
 
 .model-popover {

@@ -71,6 +71,15 @@ checks = [
   "命名:HTTP 复数资源、SSE 事件小写、IPC namespace:action",
 ]
 
+[review_checklist.orchestration]
+# 多 Agent 协作调用规范(见 AGENTS.md 第零节)
+checks = [
+  "所有 codex_app.* 调用通过 multi_tool_use.parallel 包装器发起,recipient_name 带完整 'codex_app.<fn>' 路径;禁止扁平 function_call",
+  "派 Backender 的 message 首行显式声明子域(business_api / ai_orchestration / shell),不横跨多子域",
+  "派活使用 AGENTS.md 第零节台账里的 4 个 threadId,禁止新建同名线程",
+  "派 Reviewer 前实现 Agent 已在自己线程里跑完对应 gate 命令",
+]
+
 [review_checklist.security]
 checks = [
   "API Key / secret 不出现在前端代码 / 打包产物 / 日志",

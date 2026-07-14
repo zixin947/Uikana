@@ -24,8 +24,13 @@ conversations = Table(
     metadata,
     Column("id", Text, primary_key=True),
     Column("title", Text, nullable=False),
+    Column("context_length", Text, nullable=False, server_default="infinite"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "context_length in ('0', '5', '10', '15', '20', 'infinite')",
+        name="conversations_context_length_check",
+    ),
 )
 
 messages = Table(
@@ -73,6 +78,35 @@ message_attachments = Table(
         name="uq_message_attachments_sort_order",
     ),
     Index("ix_message_attachments_message_sort_order", "message_id", "sort_order"),
+)
+
+conversation_context_dividers = Table(
+    "conversation_context_dividers",
+    metadata,
+    Column("id", Uuid(as_uuid=True), primary_key=True),
+    Column(
+        "conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column(
+        "message_id",
+        Text,
+        ForeignKey("messages.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint(
+        "conversation_id",
+        "message_id",
+        name="uq_conversation_context_dividers_message",
+    ),
+    Index(
+        "ix_conversation_context_dividers_conversation",
+        "conversation_id",
+        "created_at",
+    ),
 )
 
 desktop_state = Table(

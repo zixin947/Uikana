@@ -9,11 +9,33 @@ class DeleteOut(BaseModel):
     ok: Literal[True] = True
 
 
+ContextLength = Literal[0, 5, 10, 15, 20, "infinite"]
+
+
+def context_length_to_db(value: ContextLength) -> str:
+    return str(value)
+
+
+def context_length_from_db(value: str | None) -> ContextLength:
+    if value == "0":
+        return 0
+    if value == "5":
+        return 5
+    if value == "10":
+        return 10
+    if value == "15":
+        return 15
+    if value == "20":
+        return 20
+    return "infinite"
+
+
 class ConversationCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: str | None = None
     title: str
+    context_length: ContextLength = Field(default="infinite", alias="contextLength")
     created_at: int | None = Field(default=None, alias="createdAt")
     updated_at: int | None = Field(default=None, alias="updatedAt")
 
@@ -22,6 +44,7 @@ class ConversationUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     title: str | None = None
+    context_length: ContextLength | None = Field(default=None, alias="contextLength")
     updated_at: int | None = Field(default=None, alias="updatedAt")
 
 
@@ -30,6 +53,7 @@ class ConversationOut(BaseModel):
 
     id: str
     title: str
+    context_length: ContextLength = Field(alias="contextLength")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
 
@@ -85,9 +109,23 @@ class MessageOut(BaseModel):
 
 
 class MessagesOut(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     messages: list[MessageOut]
+    context_dividers: list[str] = Field(default_factory=list, alias="contextDividers")
+
+
+class ContextDividerCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    message_id: str = Field(alias="messageId")
+
+
+class ContextDividerOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    message_id: str = Field(alias="messageId")
+    created_at: int = Field(alias="createdAt")
 
 
 class MessagesTruncateIn(BaseModel):

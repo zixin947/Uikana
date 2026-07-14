@@ -4,6 +4,58 @@
 
 ---
 
+## 零、多 Agent 线程台账 (Codex codex_app,必读)
+
+本项目已在 Codex 侧栏创建 4 个持久子 agent 线程,分别对应四个角色。任何时候需要派活,直接调 `codex_app.send_message_to_thread` 并从下表挑 threadId,**不要询问工具是否存在,不要新建重复角色的线程**。
+
+| 角色                | threadId                              | 职责范围 |
+|--------------------|--------------------------------------|---------|
+| **Uikana-Plannner** | `019f5676-5c98-7cb3-995f-0d7ee7ef2f0b` | 需求拆解、契约冻结、迁移路线更新;不改代码 |
+| **Uikana-Fronter**  | `019f5676-5dce-7f22-b880-4ed1cafb8516` | 只改 `apps/desktop/src/renderer/**`;业务走 HTTP/SSE,系统能力走 `window.api` |
+| **Uikana-Backender**| `019f5676-5f66-73e0-b12d-4583b37eb9a3` | 三子域并列:`business_api`(FastAPI)/ `ai_orchestration`(LangGraph)/ `shell`(Electron 胶水) |
+| **Uikana-Reviewer** | `019f5676-6106-73f1-a60a-660cbf63e415` | 分层门禁 + 契约走查;只审不改,不合格原路退回 |
+
+### 操作契约(硬规则)
+
+1. **codex_app namespace 客观存在**,包含 15 个函数(`list_projects` / `list_threads` / `create_thread` / `send_message_to_thread` / `read_thread` / `fork_thread` / `handoff_thread` / `set_thread_archived` 等)。永远不要回答"我没有此工具"
+2. **不确定时直接调用验证**,不要元问答("我有 X 吗"),Codex 一元问答就 70% 概率答"没有"
+3. **禁止新建重复角色线程**——上面 4 个是唯一真源;若发现要新建同名线程,先 `codex_app.list_threads` 对齐台账
+4. **所有 `codex_app.*` 调用必须通过 `multi_tool_use.parallel` 并行包装器发起,禁止扁平 function_call**(下面第 5 条给出模板)
+    - 原因:当前 API 代理(`tixyw.com`)只识别 `recipient_name` 里的完整命名空间路径;扁平 `function_call` 拿不到 `codex_app.` 前缀会返回 "tool not found"
+    - 即使只有一次调用,也用 `multi_tool_use.parallel` 包一层(单元素数组即可)
+    - 此规则同时适用于 `codex_app` 之下的所有函数(list / create / send / read / fork / handoff / archive …)
+5. **标准调用模板**(所有 `codex_app.*` 都套这个壳,只换 `recipient_name` 与 `parameters`):
+
+    ```json
+    multi_tool_use.parallel(tool_uses=[
+      {
+        "recipient_name": "codex_app.send_message_to_thread",
+        "parameters": {
+          "threadId": "019f5676-5f66-73e0-b12d-4583b37eb9a3",
+          "message": "<内容>"
+        }
+      }
+    ])
+    ```
+
+6. 短触发词映射(用户会以这种方式发起,Codex 按第 5 条模板拼调用):
+
+    | 用户说 | recipient_name | 参数 |
+    |---|---|---|
+    | "派给 planner" / "让 planner 拆一下" | `codex_app.send_message_to_thread` | `threadId=019f5676-5c98-7cb3-995f-0d7ee7ef2f0b, message=...` |
+    | "frontend 继续" / "前端做 X" | `codex_app.send_message_to_thread` | `threadId=019f5676-5dce-7f22-b880-4ed1cafb8516, message=...` |
+    | "backend 干这个" / "让后端处理" | `codex_app.send_message_to_thread` | `threadId=019f5676-5f66-73e0-b12d-4583b37eb9a3, message=...` |
+    | "让 reviewer 审" / "过一遍" | `codex_app.send_message_to_thread` | `threadId=019f5676-6106-73f1-a60a-660cbf63e415, message=...` |
+    | "查进度" + 角色名 | `codex_app.read_thread` | `threadId=<对应角色的 id>` |
+    | "归档" + 角色名 | `codex_app.set_thread_archived` | `threadId=<对应角色的 id>, archived=true` |
+
+7. 派给 Backender 的任务必须在 message 首行显式声明子域(`business_api` / `ai_orchestration` / `shell`),不允许一条消息横跨多子域(planner 应拆卡)
+8. 派 Reviewer 前,实现 Agent 必须先在自己线程里跑完对应的 gate 命令(见 `agents/reviewer.toml`),不合格不派
+
+启动咒语见项目根 `.codex-bootstrap.md`。
+
+---
+
 ## 一、目标架构
 
 ```mermaid
@@ -155,3 +207,27 @@ flowchart LR
 - 变量/函数/类型名:英文,遵循各语言常规
 - 提交信息:中英不限,但需完整描述影响域
 - Agent 之间的消息、任务卡、任务卡回执:中文
+
+
+
+
+
+## 九、多 Agent 线程台账 (Codex codex_app)
+
+本项目已在 Codex 侧栏创建 4 个持久子 agent 线程,分别对应四个角色:
+
+| 角色     | threadId                             | 触发原则                                       |
+| -------- | ------------------------------------ | ---------------------------------------------- |
+| planner  | 019f5675-01a6-7922-99c3-d163a62f0ff1 | 需求拆解、契约冻结、迁移路线更新               |
+| frontend | 019f5674-ffbf-7ea0-9253-355f5b05f588 | 只改 src/renderer/**;业务走 HTTP/SSE           |
+| backend  | 019f5675-00e5-7643-b8b6-2187e264b731 | 三子域:business_api / ai_orchestration / shell |
+| reviewer | 019f5675-0292-7dc1-9495-7768d55348e3 | 分层门禁 + 契约走查                            |
+
+**派活方式**:
+- 有新任务卡时,直接调 `codex_app.send_message_to_thread`,threadId 从上表挑
+- 需要查看进度调 `codex_app.read_thread`
+- 需要归档已完成的线程调 `codex_app.set_thread_archived`
+- **禁止**新建重复角色的线程,若发现有幻觉倾向,先 `codex_app.list_threads` 对齐台账
+
+**触发咒语**(用户会以这种方式发起):"派给 planner"、"backend 继续"、"让 reviewer 审"——
+Codex 一旦看到这些短语,直接调 `codex_app.send_message_to_thread`,不要问工具存不存在。

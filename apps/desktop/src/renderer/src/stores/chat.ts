@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
+export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
 
 export interface TextFileAttachment {
   id?: string
@@ -36,6 +37,7 @@ export interface Conversation {
   title: string
   createdAt: number
   updatedAt: number
+  contextLength: ContextLength
 }
 
 type SseEventType = 'message' | 'delta' | 'done' | 'error' | 'abort'
@@ -56,6 +58,7 @@ interface ConversationsOut {
 
 interface MessagesOut {
   messages: ChatMessage[]
+  contextDividers?: string[]
 }
 
 interface MessagePayload {
@@ -72,6 +75,8 @@ interface ApiErrorPayload {
 }
 
 const defaultConversationTitle = '新的会话'
+const defaultContextLength: ContextLength = 'infinite'
+const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
 const autoTitleCandidates = new Set(['New Chat', '新的会话', 'Uikana Demo', 'Untitled Chat'])
 const businessApiBaseUrl = 'http://127.0.0.1:8000'
 
@@ -118,6 +123,9 @@ export const useChatStore = defineStore('chat', () => {
 
   // 按会话 ID 分组保存的消息记录。
   const messages = ref<Record<string, ChatMessage[]>>({})
+
+  // 按会话 ID 保存上下文清除分隔线所在的消息 ID。
+  const contextDividers = ref<Record<string, string[]>>({})
 
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
@@ -171,6 +179,20 @@ export const useChatStore = defineStore('chat', () => {
     return messages.value[activeConversationId.value] ?? []
   })
 
+  const activeContextLength = computed<ContextLength>(() => {
+    return activeConversation.value?.contextLength ?? defaultContextLength
+  })
+
+  const activeContextDividers = computed(() => {
+    return activeConversationId.value
+      ? (contextDividers.value[activeConversationId.value] ?? [])
+      : []
+  })
+
+  const contextDividerSet = computed(() => new Set(activeContextDividers.value))
+
+  const canClearContext = computed(() => activeMessages.value.length > 0 && !isGenerating.value)
+
   // 粗略估算当前正在生成内容的 token 数，Demo 阶段用于状态条展示。
   const generatedTokenCount = computed(() => {
     if (!isGenerating.value) {
@@ -195,12 +217,14 @@ export const useChatStore = defineStore('chat', () => {
       id: createId('conv'),
       title,
       createdAt: now,
-      updatedAt: now
+      updatedAt: now,
+      contextLength: defaultContextLength
     }
     const welcomeMessage = createWelcomeMessage()
 
     conversations.value.unshift(conversation)
     messages.value[conversation.id] = [welcomeMessage]
+    contextDividers.value[conversation.id] = []
     activeConversationId.value = conversation.id
 
     queueChatHistoryMutation(async () => {
@@ -244,6 +268,7 @@ export const useChatStore = defineStore('chat', () => {
       (conversation) => conversation.id !== conversationId
     )
     delete messages.value[conversationId]
+    delete contextDividers.value[conversationId]
 
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
@@ -347,6 +372,9 @@ export const useChatStore = defineStore('chat', () => {
     messages.value[conversationId] = conversationMessages.filter(
       (message) => message.id !== messageId
     )
+    contextDividers.value[conversationId] = (contextDividers.value[conversationId] ?? []).filter(
+      (id) => id !== messageId
+    )
     touchConversation(conversationId)
 
     queueChatHistoryMutation(async () => {
@@ -412,10 +440,13 @@ export const useChatStore = defineStore('chat', () => {
         : (loadedConversations[0]?.id ?? '')
 
       const nextMessages: Record<string, ChatMessage[]> = {}
+      const nextContextDividers: Record<string, string[]> = {}
       for (const conversation of loadedConversations) {
         nextMessages[conversation.id] = messages.value[conversation.id] ?? []
+        nextContextDividers[conversation.id] = contextDividers.value[conversation.id] ?? []
       }
       messages.value = nextMessages
+      contextDividers.value = nextContextDividers
 
       if (activeConversationId.value) {
         await loadMessagesForConversation(activeConversationId.value, true)
@@ -439,9 +470,66 @@ export const useChatStore = defineStore('chat', () => {
         '读取会话消息失败'
       )
       messages.value[conversationId] = data.messages.map(normalizeMessage)
+      contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
     }
+  }
+
+  function updateContextLength(contextLength: ContextLength): void {
+    const conversation = activeConversation.value
+
+    if (!conversation || conversation.contextLength === contextLength) {
+      return
+    }
+
+    conversation.contextLength = contextLength
+    conversation.updatedAt = Date.now()
+
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversation.id, {
+        contextLength,
+        updatedAt: conversation.updatedAt
+      })
+    }, '保存上下文长度失败')
+  }
+
+  function toggleContextDivider(messageId: string): void {
+    if (!activeConversationId.value || !messageId) {
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const currentDividers = contextDividers.value[conversationId] ?? []
+    const isRemoving = currentDividers.includes(messageId)
+    const nextDividers = isRemoving
+      ? currentDividers.filter((id) => id !== messageId)
+      : [...currentDividers, messageId]
+
+    setContextDividers(conversationId, messageId, nextDividers, isRemoving ? 'delete' : 'create')
+  }
+
+  function clearContextAfterLatestMessage(): void {
+    const latestMessageId = activeMessages.value[activeMessages.value.length - 1]?.id
+
+    if (!latestMessageId) {
+      return
+    }
+
+    toggleContextDivider(latestMessageId)
+  }
+
+  function removeContextDivider(messageId: string): void {
+    if (!activeConversationId.value) {
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const nextDividers = (contextDividers.value[conversationId] ?? []).filter(
+      (id) => id !== messageId
+    )
+
+    setContextDividers(conversationId, messageId, nextDividers, 'delete')
   }
 
   // 粗略估算 token：CJK 字符近似 1 token，英文按 4 个字符约 1 token。
@@ -521,6 +609,7 @@ export const useChatStore = defineStore('chat', () => {
     isStopRequested.value = false
 
     const requestMessages = activeMessages.value.map((message) => ({
+      id: message.id,
       role: message.role,
       content: createRequestMessageContent(message)
     }))
@@ -533,6 +622,7 @@ export const useChatStore = defineStore('chat', () => {
     try {
       await streamAssistantReply(
         {
+          conversationId,
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {})
         },
@@ -667,7 +757,8 @@ export const useChatStore = defineStore('chat', () => {
 
   async function streamAssistantReply(
     request: {
-      messages: { role: MessageRole; content: string }[]
+      conversationId: string
+      messages: { id: string; role: MessageRole; content: string }[]
       attachmentIds?: string[]
     },
     signal: AbortSignal,
@@ -826,6 +917,25 @@ export const useChatStore = defineStore('chat', () => {
     ]
   }
 
+  function setContextDividers(
+    conversationId: string,
+    messageId: string,
+    dividers: string[],
+    operation: 'create' | 'delete'
+  ): void {
+    const nextDividers = [...new Set(dividers)]
+    contextDividers.value[conversationId] = nextDividers
+
+    queueChatHistoryMutation(async () => {
+      if (operation === 'create') {
+        await createContextDividerRemote(conversationId, messageId)
+        return
+      }
+
+      await deleteContextDividerRemote(conversationId, messageId)
+    }, '保存上下文分隔线失败')
+  }
+
   function queueChatHistoryMutation(task: () => Promise<void>, fallback: string): void {
     chatHistoryMutationQueue = chatHistoryMutationQueue
       .catch(() => {})
@@ -853,7 +963,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function updateConversationRemote(
     conversationId: string,
-    payload: Partial<Pick<Conversation, 'title' | 'updatedAt'>>
+    payload: Partial<Pick<Conversation, 'title' | 'updatedAt' | 'contextLength'>>
   ): Promise<Conversation> {
     return requestJson<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
@@ -945,6 +1055,34 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  async function createContextDividerRemote(
+    conversationId: string,
+    messageId: string
+  ): Promise<{ messageId: string; createdAt: number }> {
+    return requestJson<{ messageId: string; createdAt: number }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/context-dividers`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ messageId })
+      },
+      '保存上下文分隔线失败'
+    )
+  }
+
+  async function deleteContextDividerRemote(
+    conversationId: string,
+    messageId: string
+  ): Promise<void> {
+    await requestJson<{ ok: boolean }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/context-dividers/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE'
+      },
+      '删除上下文分隔线失败'
+    )
+  }
+
   async function uploadAttachment(file: SelectedTextFile): Promise<TextFileAttachment> {
     const attachment = await requestJson<AttachmentOut>(
       '/api/v1/attachments',
@@ -976,8 +1114,15 @@ export const useChatStore = defineStore('chat', () => {
       id: conversation.id,
       title: conversation.title || defaultConversationTitle,
       createdAt: Number(conversation.createdAt) || Date.now(),
-      updatedAt: Number(conversation.updatedAt) || Date.now()
+      updatedAt: Number(conversation.updatedAt) || Date.now(),
+      contextLength: normalizeContextLength(conversation.contextLength)
     }
+  }
+
+  function normalizeContextLength(value: unknown): ContextLength {
+    return contextLengthOptions.includes(value as ContextLength)
+      ? (value as ContextLength)
+      : defaultContextLength
   }
 
   function normalizeMessage(message: ChatMessage): ChatMessage {
@@ -1091,6 +1236,10 @@ export const useChatStore = defineStore('chat', () => {
     chatHistoryError,
     activeConversation,
     activeMessages,
+    activeContextLength,
+    activeContextDividers,
+    contextDividerSet,
+    canClearContext,
     createConversation,
     selectConversation,
     renameConversation,
@@ -1100,6 +1249,9 @@ export const useChatStore = defineStore('chat', () => {
     replaceMessageContent,
     deleteMessage,
     loadChatHistory,
+    updateContextLength,
+    clearContextAfterLatestMessage,
+    removeContextDivider,
     sendDraft,
     sendDraftOnce,
     selectContextFile,
