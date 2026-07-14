@@ -19,6 +19,16 @@ mapper_registry = registry()
 metadata: MetaData = mapper_registry.metadata
 
 
+conversation_folders = Table(
+    "conversation_folders",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Index("ix_conversation_folders_updated_at", "updated_at"),
+)
+
 conversations = Table(
     "conversations",
     metadata,
@@ -27,10 +37,34 @@ conversations = Table(
     Column("context_length", Text, nullable=False, server_default="infinite"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column(
+        "branched_from_conversation_id",
+        Text,
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column(
+        "branched_from_message_id",
+        Text,
+        ForeignKey("messages.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column(
+        "folder_id",
+        Text,
+        ForeignKey("conversation_folders.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
     CheckConstraint(
         "context_length in ('0', '5', '10', '15', '20', 'infinite')",
         name="conversations_context_length_check",
     ),
+    Index(
+        "ix_conversations_branched_from_conversation_id",
+        "branched_from_conversation_id",
+    ),
+    Index("ix_conversations_branched_from_message_id", "branched_from_message_id"),
+    Index("ix_conversations_folder_id", "folder_id"),
 )
 
 messages = Table(

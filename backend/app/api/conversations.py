@@ -5,6 +5,8 @@ from app.db import get_db_session
 from app.schemas.conversations import (
     ContextDividerCreateIn,
     ContextDividerOut,
+    ConversationBranchCreateIn,
+    ConversationBranchOut,
     ConversationCreateIn,
     ConversationOut,
     ConversationsOut,
@@ -12,6 +14,9 @@ from app.schemas.conversations import (
     DeleteOut,
     DesktopStateIn,
     DesktopStateOut,
+    FolderCreateIn,
+    FolderOut,
+    FolderUpdateIn,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
@@ -36,12 +41,50 @@ async def list_conversations(
     return await service.list_conversations()
 
 
+@router.post("/api/v1/conversation-folders", response_model=FolderOut)
+async def create_folder(
+    request: FolderCreateIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> FolderOut:
+    return await service.create_folder(request)
+
+
+@router.patch("/api/v1/conversation-folders/{folder_id}", response_model=FolderOut)
+async def update_folder(
+    folder_id: str,
+    request: FolderUpdateIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> FolderOut:
+    return await service.update_folder(folder_id, request)
+
+
+@router.delete("/api/v1/conversation-folders/{folder_id}", response_model=DeleteOut)
+async def delete_folder(
+    folder_id: str,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> DeleteOut:
+    await service.delete_folder(folder_id)
+    return DeleteOut()
+
+
 @router.post("/api/v1/conversations", response_model=ConversationOut)
 async def create_conversation(
     request: ConversationCreateIn,
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> ConversationOut:
     return await service.create_conversation(request)
+
+
+@router.post(
+    "/api/v1/conversations/{conversation_id}/branches",
+    response_model=ConversationBranchOut,
+)
+async def branch_conversation(
+    conversation_id: str,
+    request: ConversationBranchCreateIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ConversationBranchOut:
+    return await service.branch_conversation(conversation_id, request)
 
 
 @router.patch("/api/v1/conversations/{conversation_id}", response_model=ConversationOut)

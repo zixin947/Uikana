@@ -10,7 +10,8 @@ import MessageNavigator from '../components/chat/MessageNavigator.vue'
 
 const chatStore = useChatStore()
 
-const { activeMessages, chatHistoryError, isGenerating } = storeToRefs(chatStore)
+const { activeMessages, chatHistoryError, isBranchingConversation, isGenerating } =
+  storeToRefs(chatStore)
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 
@@ -70,6 +71,11 @@ function handleRetryMessage(messageId: string): void {
   chatStore.retryLastAssistantMessage()
 }
 
+// 从指定消息创建新会话，复制范围由业务 API 决定。
+function handleBranchMessage(messageId: string): void {
+  void chatStore.branchConversationFromMessage(messageId)
+}
+
 // 编辑已发送的用户消息后重发，并截断这条消息之后的上下文。
 function handleEditMessage(messageId: string, content: string): void {
   chatStore.resendEditedUserMessage(messageId, content)
@@ -98,6 +104,8 @@ function handleRemoveContextDivider(messageId: string): void {
             :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
             :can-edit="!isGenerating && message.role === 'user'"
             :can-delete="!isGenerating"
+            :can-branch="!isGenerating && !isBranchingConversation"
+            @branch="handleBranchMessage"
             @delete="handleDeleteMessage"
             @edit="handleEditMessage"
             @retry="handleRetryMessage"
