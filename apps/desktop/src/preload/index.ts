@@ -6,6 +6,10 @@ const api = {
   fileContext: {
     // 通过系统文件选择器选择单个文本文件，只返回路径、名称和大小。
     selectTextFile: () => ipcRenderer.invoke('file-context:select')
+  },
+  workspace: {
+    // 通过系统目录选择器返回工作区路径和显示名称。
+    selectDirectory: () => ipcRenderer.invoke('workspace:select-directory')
   }
 }
 

@@ -47,6 +47,9 @@ class FolderOut(BaseModel):
 
     id: str
     name: str
+    kind: Literal["manual", "workspace"] = "manual"
+    workspace_id: str | None = Field(default=None, alias="workspaceId")
+    workspace_path: str | None = Field(default=None, alias="workspacePath")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
 
@@ -77,6 +80,8 @@ class ConversationOut(BaseModel):
     id: str
     title: str
     folder_id: str | None = Field(alias="folderId")
+    workspace_id: str | None = Field(default=None, alias="workspaceId")
+    workspace_path: str | None = Field(default=None, alias="workspacePath")
     context_length: ContextLength = Field(alias="contextLength")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")

@@ -4,6 +4,16 @@ import { useSettingsStore } from './settings'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
+export type ToolApprovalMode = 'ask' | 'auto' | 'yolo'
+export type WorkspaceAccessStatus = 'unknown' | 'ok' | 'missing' | 'denied' | 'partial'
+export type FileToolName = 'read_file' | 'write_file' | 'edit_file'
+export type ApprovalStatus = 'pending' | 'resolved' | 'expired' | 'interrupted'
+export type ApprovalDecision = 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'deny'
+type ApprovalApiDecision = 'approved' | 'denied'
+type ApprovalDecisionScope = 'once' | 'conversation' | 'workspace' | null
+export type AgentRunStatus =
+  'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+export type CommandJobStatus = 'running' | 'succeeded' | 'failed' | 'killed' | 'interrupted'
 
 export interface TextFileAttachment {
   id?: string
@@ -39,13 +49,23 @@ export interface Conversation {
   updatedAt: number
   contextLength: ContextLength
   folderId: string | null
+  workspaceId?: string | null
+  workspacePath?: string | null
+  workspacePlatform?: string | null
+  toolApprovalMode?: ToolApprovalMode
 }
+
+export type ConversationFolderKind = 'manual' | 'workspace'
 
 export interface ConversationFolder {
   id: string
   name: string
   createdAt: number
   updatedAt: number
+  kind: ConversationFolderKind
+  workspaceId?: string | null
+  workspacePath?: string | null
+  missing?: boolean
 }
 
 type SseEventType = 'message' | 'delta' | 'done' | 'error' | 'abort'
@@ -57,6 +77,13 @@ interface ChatStreamPayload {
 
 interface ChatStreamErrorPayload {
   message?: string
+  code?: string
+  detail?: unknown
+}
+
+interface ChatStreamDonePayload {
+  status?: string
+  runId?: string
 }
 
 interface ConversationsOut {
@@ -90,7 +117,109 @@ interface MessagePayload {
 
 interface ApiErrorPayload {
   message?: string
+  code?: string
   detail?: unknown
+}
+
+interface WorkspaceSelection {
+  path: string
+  name?: string
+}
+
+export interface WorkspaceOut {
+  workspaceId?: string | null
+  workspaceName?: string | null
+  workspacePath: string | null
+  workspacePlatform?: string | null
+  folderId?: string | null
+  missing?: boolean
+  accessStatus?: WorkspaceAccessStatus
+  runtimeOwner?: string | null
+  accessCheckedAt?: number | null
+  accessErrorCode?: string | null
+}
+
+interface WorkspaceAccessOut {
+  conversationId: string
+  workspaceId: string | null
+  workspacePath: string | null
+  accessStatus: WorkspaceAccessStatus
+  runtimeOwner: string | null
+  checkedAt: number
+  errorCode: string | null
+  message: string | null
+}
+
+interface ToolSettingsOut {
+  toolApprovalMode: ToolApprovalMode
+}
+
+export interface AgentApproval {
+  id: string
+  runId: string
+  tool: string
+  subject: string
+  args?: Record<string, unknown>
+  status: ApprovalStatus
+  createdAt?: number
+  resolvedAt?: number | null
+}
+
+export interface AgentRun {
+  id: string
+  conversationId: string
+  status: AgentRunStatus
+  error?: string
+  createdAt?: number
+  updatedAt?: number
+}
+
+export interface FileToolActivity {
+  id: string
+  conversationId: string
+  runId: string
+  toolName: FileToolName
+  relativePath: string
+  status: 'running' | 'completed' | 'failed'
+  errorCode?: string
+  error?: string
+  updatedAt: number
+}
+
+export interface CommandJob {
+  id: string
+  conversationId: string
+  runId?: string
+  command: string
+  cwd?: string
+  status: CommandJobStatus
+  output: string
+  outputCursor: number
+  outputTruncated?: boolean
+  exitCode?: number | null
+  updatedAt?: number
+}
+
+interface CommandJobOutputOut {
+  output?: string
+  cursor?: number
+  outputCursor?: number
+  truncated?: boolean
+}
+
+interface ApprovalDecisionPayload {
+  decision: ApprovalApiDecision
+  decisionScope: ApprovalDecisionScope
+}
+
+class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code = ''
+  ) {
+    super(message)
+  }
 }
 
 const defaultConversationTitle = '新的会话'
@@ -149,6 +278,14 @@ export const useChatStore = defineStore('chat', () => {
   // 按会话 ID 保存上下文清除分隔线所在的消息 ID。
   const contextDividers = ref<Record<string, string[]>>({})
 
+  const workspaces = ref<Record<string, WorkspaceOut>>({})
+  const toolSettings = ref<Record<string, ToolSettingsOut>>({})
+  const agentRuns = ref<Record<string, AgentRun>>({})
+  const approvals = ref<Record<string, AgentApproval>>({})
+  const fileToolActivities = ref<Record<string, FileToolActivity>>({})
+  const commandJobs = ref<Record<string, CommandJob>>({})
+  const commandJobOrder = ref<Record<string, string[]>>({})
+
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
 
@@ -179,8 +316,17 @@ export const useChatStore = defineStore('chat', () => {
   // 标记当前是否正在从某条消息创建分支会话，避免重复点击。
   const isBranchingConversation = ref(false)
 
+  const pendingDeleteConversationWithJobs = ref<Conversation | null>(null)
+
   // 保存聊天持久化读写错误，方便在 UI 上提示。
   const chatHistoryError = ref('')
+
+  const workspaceError = ref('')
+  const toolSettingsError = ref('')
+  const runtimeError = ref('')
+  const isSelectingWorkspace = ref(false)
+  const isCheckingWorkspaceAccess = ref(false)
+  const isSavingToolSettings = ref(false)
 
   // 串行化远端写入，避免连续操作时旧请求后完成并覆盖新状态。
   let chatHistoryMutationQueue: Promise<void> = Promise.resolve()
@@ -217,6 +363,64 @@ export const useChatStore = defineStore('chat', () => {
   const contextDividerSet = computed(() => new Set(activeContextDividers.value))
 
   const canClearContext = computed(() => activeMessages.value.length > 0 && !isGenerating.value)
+
+  const activeWorkspace = computed(() => {
+    return activeConversationId.value
+      ? (workspaces.value[activeConversationId.value] ?? {
+          workspaceId: activeConversation.value?.workspaceId ?? null,
+          workspacePath: activeConversation.value?.workspacePath ?? null,
+          workspacePlatform: activeConversation.value?.workspacePlatform ?? null,
+          folderId: activeConversation.value?.folderId ?? null,
+          missing: false,
+          accessStatus: 'unknown' as const,
+          runtimeOwner: null,
+          accessCheckedAt: null,
+          accessErrorCode: null
+        })
+      : {
+          workspaceId: null,
+          workspacePath: null,
+          workspacePlatform: null,
+          folderId: null,
+          missing: false,
+          accessStatus: 'unknown' as const,
+          runtimeOwner: null,
+          accessCheckedAt: null,
+          accessErrorCode: null
+        }
+  })
+
+  const activeToolApprovalMode = computed<ToolApprovalMode>(() => {
+    if (!activeConversationId.value) {
+      return 'ask'
+    }
+
+    return (
+      toolSettings.value[activeConversationId.value]?.toolApprovalMode ??
+      activeConversation.value?.toolApprovalMode ??
+      'ask'
+    )
+  })
+
+  const activeCommandJobs = computed(() => {
+    const conversationId = activeConversationId.value
+    const ids = conversationId ? (commandJobOrder.value[conversationId] ?? []) : []
+
+    return ids.map((id) => commandJobs.value[id]).filter((job): job is CommandJob => Boolean(job))
+  })
+
+  const activeApprovals = computed(() => {
+    return Object.values(approvals.value).filter(
+      (approval) => agentRuns.value[approval.runId]?.conversationId === activeConversationId.value
+    )
+  })
+
+  const activeFileToolActivities = computed(() => {
+    return Object.values(fileToolActivities.value)
+      .filter((activity) => activity.conversationId === activeConversationId.value)
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, 6)
+  })
 
   // 粗略估算当前正在生成内容的 token 数，Demo 阶段用于状态条展示。
   const generatedTokenCount = computed(() => {
@@ -257,7 +461,8 @@ export const useChatStore = defineStore('chat', () => {
     activeConversationId.value = conversation.id
 
     queueChatHistoryMutation(async () => {
-      await createConversationRemote(conversation)
+      const savedConversation = await createConversationRemote(conversation)
+      upsertConversation(normalizeConversation(savedConversation))
       await createMessageRemote(conversation.id, welcomeMessage)
       await saveDesktopStateRemote(conversation.id)
     }, '创建会话失败')
@@ -270,6 +475,7 @@ export const useChatStore = defineStore('chat', () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
     void loadMessagesForConversation(conversationId)
+    void loadRuntimeStateForConversation(conversationId)
   }
 
   // 重命名会话标题；如果标题为空，则使用默认标题。
@@ -292,29 +498,78 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 删除一个会话，并在必要时切换到下一个可用会话。
-  function deleteConversation(conversationId: string): void {
+  async function deleteConversation(
+    conversationId: string,
+    options: { confirmTerminateJobs?: boolean } = {}
+  ): Promise<void> {
+    const targetConversation = conversations.value.find(
+      (conversation) => conversation.id === conversationId
+    )
+
+    if (!targetConversation) {
+      return
+    }
+
+    try {
+      await deleteConversationRemote(conversationId, Boolean(options.confirmTerminateJobs))
+      removeConversationLocal(conversationId)
+      pendingDeleteConversationWithJobs.value = null
+      await saveDesktopStateRemote(activeConversationId.value || null)
+
+      if (conversations.value.length === 0) {
+        createConversation()
+        return
+      }
+
+      if (activeConversationId.value) {
+        void loadMessagesForConversation(activeConversationId.value)
+      }
+    } catch (error) {
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 409 &&
+        error.code === 'conversation_has_running_jobs'
+      ) {
+        pendingDeleteConversationWithJobs.value = targetConversation
+        chatHistoryError.value = '此会话仍有运行中的后台任务，请确认是否终止任务并删除会话。'
+        return
+      }
+
+      chatHistoryError.value = getReadableErrorMessage(error, '删除会话失败')
+    }
+  }
+
+  async function confirmDeleteConversationWithJobs(): Promise<void> {
+    const conversation = pendingDeleteConversationWithJobs.value
+
+    if (!conversation) {
+      return
+    }
+
+    await deleteConversation(conversation.id, { confirmTerminateJobs: true })
+  }
+
+  function cancelDeleteConversationWithJobs(): void {
+    pendingDeleteConversationWithJobs.value = null
+  }
+
+  function removeConversationLocal(conversationId: string): void {
     conversations.value = conversations.value.filter(
       (conversation) => conversation.id !== conversationId
     )
     delete messages.value[conversationId]
     delete contextDividers.value[conversationId]
+    delete workspaces.value[conversationId]
+    delete toolSettings.value[conversationId]
+    delete commandJobOrder.value[conversationId]
+    fileToolActivities.value = Object.fromEntries(
+      Object.entries(fileToolActivities.value).filter(
+        ([, activity]) => activity.conversationId !== conversationId
+      )
+    )
 
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
-    }
-
-    queueChatHistoryMutation(async () => {
-      await deleteConversationRemote(conversationId)
-      await saveDesktopStateRemote(activeConversationId.value || null)
-    }, '删除会话失败')
-
-    if (conversations.value.length === 0) {
-      createConversation()
-      return
-    }
-
-    if (activeConversationId.value) {
-      void loadMessagesForConversation(activeConversationId.value)
     }
   }
 
@@ -391,7 +646,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 删除当前会话里的一条消息；生成中不允许删除，避免流式写入目标丢失。
   function deleteMessage(messageId: string): void {
-    if (isGenerating.value) {
+    if (isGenerating.value || isSavingToolSettings.value) {
       return
     }
 
@@ -481,6 +736,7 @@ export const useChatStore = defineStore('chat', () => {
 
       if (activeConversationId.value) {
         await loadMessagesForConversation(activeConversationId.value, true)
+        await loadRuntimeStateForConversation(activeConversationId.value)
       }
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取聊天记录失败')
@@ -504,6 +760,261 @@ export const useChatStore = defineStore('chat', () => {
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
+    }
+  }
+
+  async function loadRuntimeStateForConversation(conversationId: string): Promise<void> {
+    if (!conversationId) {
+      return
+    }
+
+    await Promise.all([
+      loadWorkspace(conversationId),
+      loadToolSettings(conversationId),
+      loadCommandJobs(conversationId)
+    ])
+  }
+
+  async function loadWorkspace(conversationId: string): Promise<void> {
+    try {
+      const workspace = await requestJson<WorkspaceOut>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace`,
+        undefined,
+        '读取工作区失败'
+      )
+      workspaces.value[conversationId] = normalizeWorkspace(workspace)
+      mergeWorkspaceFolderFromWorkspace(conversationId, workspace)
+      workspaceError.value = ''
+    } catch (error) {
+      workspaceError.value = getReadableErrorMessage(error, '读取工作区失败')
+    }
+  }
+
+  async function selectWorkspace(): Promise<void> {
+    const conversationId = activeConversationId.value
+
+    if (!conversationId || isSelectingWorkspace.value) {
+      return
+    }
+
+    isSelectingWorkspace.value = true
+    workspaceError.value = ''
+
+    try {
+      const api = window.api as typeof window.api & {
+        workspace?: { selectDirectory: () => Promise<WorkspaceSelection | null> }
+      }
+
+      if (!api.workspace?.selectDirectory) {
+        throw new Error('工作区选择器尚未接入，请等待 Electron shell 同步 window.api。')
+      }
+
+      const selection = await api.workspace?.selectDirectory()
+
+      if (!selection?.path) {
+        return
+      }
+
+      const workspace = await putWorkspaceRemote(conversationId, selection.path)
+      const nextWorkspace = {
+        ...workspace,
+        workspacePath: workspace.workspacePath ?? selection.path
+      }
+      workspaces.value[conversationId] = normalizeWorkspace(nextWorkspace)
+      mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
+      await checkWorkspaceAccess(conversationId)
+    } catch (error) {
+      workspaceError.value = getReadableErrorMessage(error, '设置工作区失败')
+    } finally {
+      isSelectingWorkspace.value = false
+    }
+  }
+
+  async function checkWorkspaceAccess(conversationId = activeConversationId.value): Promise<void> {
+    if (!conversationId || isCheckingWorkspaceAccess.value) {
+      return
+    }
+
+    const currentWorkspace = workspaces.value[conversationId]
+
+    if (!currentWorkspace?.workspacePath) {
+      workspaceError.value = '请先为当前会话选择工作区，再检测 Agent 文件访问权限。'
+      return
+    }
+
+    isCheckingWorkspaceAccess.value = true
+    workspaceError.value = ''
+
+    try {
+      const access = await requestJson<WorkspaceAccessOut>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace/check-access`,
+        { method: 'POST' },
+        '检测工作区访问权限失败'
+      )
+      const nextWorkspace = normalizeWorkspace({
+        ...currentWorkspace,
+        workspaceId: access.workspaceId ?? currentWorkspace.workspaceId,
+        workspacePath: access.workspacePath ?? currentWorkspace.workspacePath,
+        accessStatus: access.accessStatus,
+        runtimeOwner: access.runtimeOwner,
+        accessCheckedAt: access.checkedAt,
+        accessErrorCode: access.errorCode,
+        missing: access.accessStatus === 'missing'
+      })
+      workspaces.value[conversationId] = nextWorkspace
+      mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
+
+      if (access.accessStatus !== 'ok' && access.accessStatus !== 'unknown') {
+        workspaceError.value =
+          translateApiErrorCode(access.errorCode ?? undefined) || access.message || ''
+      }
+    } catch (error) {
+      workspaceError.value = getReadableErrorMessage(error, '检测工作区访问权限失败')
+    } finally {
+      isCheckingWorkspaceAccess.value = false
+    }
+  }
+
+  async function loadToolSettings(conversationId: string): Promise<void> {
+    try {
+      const settings = await requestJson<ToolSettingsOut>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/tool-settings`,
+        undefined,
+        '读取工具设置失败'
+      )
+      toolSettings.value[conversationId] = normalizeToolSettings(settings)
+      toolSettingsError.value = ''
+    } catch (error) {
+      toolSettingsError.value = getReadableErrorMessage(error, '读取工具设置失败')
+    }
+  }
+
+  async function updateToolApprovalMode(mode: ToolApprovalMode): Promise<void> {
+    const conversationId = activeConversationId.value
+
+    if (!conversationId || isSavingToolSettings.value) {
+      return
+    }
+
+    isSavingToolSettings.value = true
+    toolSettingsError.value = ''
+
+    try {
+      const settings = normalizeToolSettings(await putToolSettingsRemote(conversationId, mode))
+      toolSettings.value[conversationId] = settings
+      conversations.value = conversations.value.map((conversation) =>
+        conversation.id === conversationId
+          ? { ...conversation, toolApprovalMode: settings.toolApprovalMode }
+          : conversation
+      )
+    } catch (error) {
+      toolSettingsError.value = getReadableErrorMessage(error, '保存工具设置失败')
+    } finally {
+      isSavingToolSettings.value = false
+    }
+  }
+
+  async function loadCommandJobs(conversationId: string): Promise<void> {
+    try {
+      const jobs = await requestJson<CommandJob[]>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/command-jobs`,
+        undefined,
+        '读取后台任务失败'
+      )
+      commandJobOrder.value[conversationId] = []
+      for (const job of jobs.map(normalizeCommandJob)) {
+        upsertCommandJob(job)
+      }
+      runtimeError.value = ''
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '读取后台任务失败')
+    }
+  }
+
+  async function refreshCommandJob(jobId: string): Promise<void> {
+    try {
+      upsertCommandJob(
+        normalizeCommandJob(
+          await requestJson<CommandJob>(
+            `/api/v1/command-jobs/${encodeURIComponent(jobId)}`,
+            undefined,
+            '刷新后台任务失败'
+          )
+        )
+      )
+      await fetchCommandJobOutput(jobId)
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '刷新后台任务失败')
+    }
+  }
+
+  async function fetchCommandJobOutput(jobId: string): Promise<void> {
+    const job = commandJobs.value[jobId]
+    const cursor = job?.outputCursor ?? 0
+
+    try {
+      const data = await requestJson<CommandJobOutputOut>(
+        `/api/v1/command-jobs/${encodeURIComponent(jobId)}/output?cursor=${encodeURIComponent(String(cursor))}`,
+        undefined,
+        '读取任务输出失败'
+      )
+
+      if (!job) {
+        return
+      }
+
+      mergeCommandJobOutput(jobId, {
+        output: data.output,
+        cursor: data.cursor ?? data.outputCursor,
+        truncated: data.truncated
+      })
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '读取任务输出失败')
+    }
+  }
+
+  async function killCommandJob(jobId: string): Promise<void> {
+    try {
+      upsertCommandJob(
+        normalizeCommandJob(
+          await requestJson<CommandJob>(
+            `/api/v1/command-jobs/${encodeURIComponent(jobId)}/kill`,
+            { method: 'POST' },
+            '终止后台任务失败'
+          )
+        )
+      )
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '终止后台任务失败')
+    }
+  }
+
+  async function resolveApproval(
+    approval: AgentApproval,
+    decision: ApprovalDecision
+  ): Promise<void> {
+    if (approval.status !== 'pending') {
+      return
+    }
+
+    try {
+      const approvalPayload = createApprovalDecisionPayload(decision)
+      const resolved = await requestJson<AgentApproval>(
+        `/api/v1/agent-runs/${encodeURIComponent(approval.runId)}/approvals/${encodeURIComponent(approval.id)}`,
+        {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(approvalPayload)
+        },
+        '提交审批失败'
+      )
+      approvals.value[approval.id] = normalizeApproval(resolved, approval.runId)
+
+      if (approvalPayload.decision === 'approved') {
+        await resumeAgentRun(approval.runId)
+      }
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '提交审批失败')
     }
   }
 
@@ -743,7 +1254,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
   async function generateAssistantReply(): Promise<void> {
-    if (isGenerating.value) {
+    if (isGenerating.value || isSavingToolSettings.value) {
       return
     }
 
@@ -770,7 +1281,7 @@ export const useChatStore = defineStore('chat', () => {
     activeChatStreamController = streamController
 
     try {
-      await streamAssistantReply(
+      const donePayload = await streamAssistantReply(
         {
           conversationId,
           messages: requestMessages,
@@ -779,13 +1290,27 @@ export const useChatStore = defineStore('chat', () => {
         streamController.signal,
         (delta) => {
           appendMessageContent(assistantMessage.id, delta)
-        }
+        },
+        (data) => handleToolStreamMessage(data, conversationId)
       )
+
+      if (donePayload.status === 'waiting_approval' && donePayload.runId) {
+        upsertAgentRun({
+          id: donePayload.runId,
+          conversationId,
+          status: 'waiting_approval',
+          updatedAt: Date.now()
+        })
+      }
 
       if (!assistantMessage.content.trim()) {
         replaceMessageContent(
           assistantMessage.id,
-          isStopRequested.value ? '已停止生成。' : '模型没有返回内容。',
+          donePayload.status === 'waiting_approval'
+            ? '等待审批后继续执行。'
+            : isStopRequested.value
+              ? '已停止生成。'
+              : '模型没有返回内容。',
           { persist: false }
         )
       }
@@ -820,7 +1345,7 @@ export const useChatStore = defineStore('chat', () => {
     const content = draft.value.trim()
     const contextFile = selectedContextFile.value
 
-    if ((!content && !contextFile) || isGenerating.value) {
+    if ((!content && !contextFile) || isGenerating.value || isSavingToolSettings.value) {
       return
     }
 
@@ -912,8 +1437,9 @@ export const useChatStore = defineStore('chat', () => {
       attachmentIds?: string[]
     },
     signal: AbortSignal,
-    onDelta: (delta: string) => void
-  ): Promise<void> {
+    onDelta: (delta: string) => void,
+    onMessage: (data: unknown) => void
+  ): Promise<ChatStreamDonePayload> {
     const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
       method: 'POST',
       headers: {
@@ -931,6 +1457,7 @@ export const useChatStore = defineStore('chat', () => {
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
+    let donePayload: ChatStreamDonePayload = {}
 
     try {
       while (true) {
@@ -941,28 +1468,35 @@ export const useChatStore = defineStore('chat', () => {
         }
 
         buffer += decoder.decode(value, { stream: true })
-        buffer = consumeSseBuffer(buffer, onDelta)
+        const result = consumeSseBuffer(buffer, onDelta, onMessage)
+        buffer = result.buffer
+        donePayload = result.donePayload ?? donePayload
       }
 
       buffer += decoder.decode()
-      consumeSseBuffer(buffer, onDelta, true)
+      const result = consumeSseBuffer(buffer, onDelta, onMessage, true)
+      donePayload = result.donePayload ?? donePayload
     } catch (error) {
       if (signal.aborted) {
-        return
+        return {}
       }
 
       throw error
     } finally {
       reader.releaseLock()
     }
+
+    return donePayload
   }
 
   function consumeSseBuffer(
     buffer: string,
     onDelta: (delta: string) => void,
+    onMessage: (data: unknown) => void,
     flush = false
-  ): string {
+  ): { buffer: string; donePayload?: ChatStreamDonePayload } {
     let nextBuffer = buffer
+    let donePayload: ChatStreamDonePayload | undefined
 
     while (true) {
       const boundaryIndex = nextBuffer.indexOf('\n\n')
@@ -973,22 +1507,35 @@ export const useChatStore = defineStore('chat', () => {
 
       const rawEvent = nextBuffer.slice(0, boundaryIndex)
       nextBuffer = nextBuffer.slice(boundaryIndex + 2)
-      handleSseEvent(rawEvent, onDelta)
+      donePayload = handleSseEvent(rawEvent, onDelta, onMessage) ?? donePayload
     }
 
     if (flush && nextBuffer.trim()) {
-      handleSseEvent(nextBuffer, onDelta)
-      return ''
+      donePayload = handleSseEvent(nextBuffer, onDelta, onMessage) ?? donePayload
+      return { buffer: '', donePayload }
     }
 
-    return nextBuffer
+    return { buffer: nextBuffer, donePayload }
   }
 
-  function handleSseEvent(rawEvent: string, onDelta: (delta: string) => void): void {
+  function handleSseEvent(
+    rawEvent: string,
+    onDelta: (delta: string) => void,
+    onMessage: (data: unknown) => void
+  ): ChatStreamDonePayload | undefined {
     const payload = parseSseEvent(rawEvent)
 
     if (!payload) {
       return
+    }
+
+    if (payload.event === 'message') {
+      onMessage(payload.data)
+      return
+    }
+
+    if (payload.event === 'done') {
+      return payload.data as ChatStreamDonePayload
     }
 
     if (payload.event === 'delta') {
@@ -1005,8 +1552,17 @@ export const useChatStore = defineStore('chat', () => {
 
     if (payload.event === 'error') {
       const errorPayload = payload.data as ChatStreamErrorPayload
-      throw new Error(errorPayload.message || '模型调用失败')
+      const detail = isPlainRecord(errorPayload.detail) ? errorPayload.detail : {}
+      const code = errorPayload.code || String(detail.code ?? '')
+      throw new Error(
+        translateApiErrorCode(code) ||
+          errorPayload.message ||
+          String(detail.message ?? '') ||
+          '模型调用失败'
+      )
     }
+
+    return undefined
   }
 
   function parseSseEvent(rawEvent: string): ChatStreamPayload | null {
@@ -1033,6 +1589,312 @@ export const useChatStore = defineStore('chat', () => {
 
   function isSseEventType(event: string): event is SseEventType {
     return ['message', 'delta', 'done', 'error', 'abort'].includes(event)
+  }
+
+  async function resumeAgentRun(runId: string): Promise<void> {
+    const conversationId = agentRuns.value[runId]?.conversationId ?? activeConversationId.value
+
+    if (!conversationId) {
+      return
+    }
+
+    isGenerating.value = true
+    generationStartedAt.value = Date.now()
+    const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
+    const streamController = new AbortController()
+    activeChatStreamController = streamController
+
+    try {
+      const response = await fetch(
+        `${businessApiBaseUrl}/api/v1/agent-runs/${encodeURIComponent(runId)}/resume/stream`,
+        {
+          method: 'POST',
+          headers: { Accept: 'text/event-stream' },
+          signal: streamController.signal
+        }
+      )
+
+      if (!response.ok || !response.body) {
+        throw new Error(await readHttpError(response))
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+
+          if (done) {
+            break
+          }
+
+          buffer += decoder.decode(value, { stream: true })
+          const result = consumeSseBuffer(
+            buffer,
+            (delta) => appendMessageContent(assistantMessage.id, delta),
+            (data) => handleToolStreamMessage(data, conversationId)
+          )
+          buffer = result.buffer
+        }
+
+        buffer += decoder.decode()
+        consumeSseBuffer(
+          buffer,
+          (delta) => appendMessageContent(assistantMessage.id, delta),
+          (data) => handleToolStreamMessage(data, conversationId),
+          true
+        )
+      } finally {
+        reader.releaseLock()
+      }
+    } catch (error) {
+      if (!streamController.signal.aborted) {
+        runtimeError.value = getReadableErrorMessage(error, '恢复执行失败')
+      }
+    } finally {
+      if (
+        conversationId &&
+        messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
+      ) {
+        queueChatHistoryMutation(async () => {
+          await createMessageRemote(conversationId, assistantMessage)
+        }, '保存助手回复失败')
+      }
+
+      isGenerating.value = false
+      generationStartedAt.value = null
+      if (activeChatStreamController === streamController) {
+        activeChatStreamController = null
+      }
+    }
+  }
+
+  function handleToolStreamMessage(data: unknown, conversationId: string): void {
+    if (!data || typeof data !== 'object' || !('kind' in data)) {
+      return
+    }
+
+    const payload = data as Record<string, unknown>
+    const kind = String(payload.kind ?? '')
+    const runId = typeof payload.runId === 'string' ? payload.runId : ''
+
+    if (kind === 'workspace_access_status') {
+      applyWorkspaceAccessEvent(payload, conversationId)
+      return
+    }
+
+    if (kind === 'assistant_start' && runId) {
+      upsertAgentRun({
+        id: runId,
+        conversationId,
+        status: 'running',
+        updatedAt: Date.now()
+      })
+      return
+    }
+
+    if (
+      (kind === 'tool_call_started' ||
+        kind === 'tool_call_progress' ||
+        kind === 'tool_call_done') &&
+      runId
+    ) {
+      const toolName = String(payload.toolName ?? '')
+
+      if (isFileToolName(toolName)) {
+        upsertFileToolActivity(payload, conversationId, runId, toolName, kind)
+      }
+
+      upsertAgentRun({
+        id: runId,
+        conversationId,
+        status: 'running',
+        updatedAt: Date.now()
+      })
+      return
+    }
+
+    if (kind === 'approval_requested') {
+      const approval = normalizeApproval(payload, runId)
+      approvals.value[approval.id] = approval
+      upsertAgentRun({
+        id: approval.runId,
+        conversationId,
+        status: 'waiting_approval'
+      })
+      return
+    }
+
+    if (kind === 'approval_resolved') {
+      const approval = normalizeApproval(payload, runId)
+      approvals.value[approval.id] = approval
+      return
+    }
+
+    if (kind === 'command_job_started' || kind === 'command_job_status') {
+      upsertCommandJob(normalizeCommandJob({ ...payload, conversationId }))
+      return
+    }
+
+    if (kind === 'command_job_output') {
+      const jobId = String(payload.jobId ?? payload.id ?? '')
+
+      if (jobId) {
+        appendCommandJobOutput(jobId, conversationId, payload)
+      }
+      return
+    }
+
+    if (kind === 'run_status') {
+      upsertAgentRun(normalizeAgentRun({ ...payload, conversationId }))
+    }
+  }
+
+  function applyWorkspaceAccessEvent(
+    payload: Record<string, unknown>,
+    conversationId: string
+  ): void {
+    const currentWorkspace = workspaces.value[conversationId]
+    const accessStatus = normalizeWorkspaceAccessStatus(payload.accessStatus)
+
+    if (!currentWorkspace && !payload.workspacePath) {
+      return
+    }
+
+    const nextWorkspace = normalizeWorkspace({
+      ...currentWorkspace,
+      workspaceId:
+        typeof payload.workspaceId === 'string'
+          ? payload.workspaceId
+          : (currentWorkspace?.workspaceId ?? null),
+      workspacePath:
+        typeof payload.workspacePath === 'string'
+          ? payload.workspacePath
+          : (currentWorkspace?.workspacePath ?? null),
+      accessStatus,
+      runtimeOwner:
+        typeof payload.runtimeOwner === 'string'
+          ? payload.runtimeOwner
+          : (currentWorkspace?.runtimeOwner ?? null),
+      accessCheckedAt:
+        numberOrUndefined(payload.checkedAt ?? payload.accessCheckedAt) ?? Date.now(),
+      accessErrorCode:
+        typeof (payload.errorCode ?? payload.accessErrorCode) === 'string'
+          ? String(payload.errorCode ?? payload.accessErrorCode)
+          : null,
+      missing: accessStatus === 'missing'
+    })
+    workspaces.value[conversationId] = nextWorkspace
+    mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
+
+    const message = typeof payload.message === 'string' ? payload.message : ''
+    const translated = translateApiErrorCode(nextWorkspace.accessErrorCode ?? undefined)
+    workspaceError.value =
+      accessStatus === 'ok' || accessStatus === 'unknown' ? '' : translated || message
+  }
+
+  function upsertFileToolActivity(
+    payload: Record<string, unknown>,
+    conversationId: string,
+    runId: string,
+    toolName: FileToolName,
+    kind: string
+  ): void {
+    const args = isPlainRecord(payload.args) ? payload.args : {}
+    const result = isPlainRecord(payload.result) ? payload.result : {}
+    const id = String(payload.toolCallId ?? `${runId}:${toolName}:${getToolRelativePath(args)}`)
+    const errorCode = String(result.code ?? payload.errorCode ?? '')
+    const rawError = String(payload.error ?? result.message ?? '')
+    const failed = kind === 'tool_call_done' && (result.ok === false || Boolean(rawError))
+    const existing = fileToolActivities.value[id]
+    const relativePath = Object.keys(args).length
+      ? getToolRelativePath(args)
+      : (existing?.relativePath ?? '未提供相对路径')
+    const readableError = failed
+      ? translateApiErrorCode(errorCode) || rawError || '文件工具执行失败，请检查工作区访问状态。'
+      : ''
+
+    fileToolActivities.value[id] = {
+      id,
+      conversationId,
+      runId,
+      toolName,
+      relativePath,
+      status: kind === 'tool_call_done' ? (failed ? 'failed' : 'completed') : 'running',
+      ...(errorCode ? { errorCode } : {}),
+      ...(readableError ? { error: readableError } : {}),
+      updatedAt: Date.now()
+    }
+
+    if (failed) {
+      runtimeError.value = readableError
+    }
+  }
+
+  function appendCommandJobOutput(
+    jobId: string,
+    conversationId: string,
+    payload: Record<string, unknown>
+  ): void {
+    if (commandJobs.value[jobId]) {
+      mergeCommandJobOutput(jobId, {
+        output: String(payload.output ?? payload.delta ?? ''),
+        cursor: payload.cursor ?? payload.outputCursor,
+        truncated: payload.truncated
+      })
+      return
+    }
+
+    upsertCommandJob(
+      normalizeCommandJob({
+        id: jobId,
+        conversationId,
+        command: payload.command,
+        status: 'running',
+        output: String(payload.output ?? payload.delta ?? ''),
+        outputCursor:
+          numberOrUndefined(payload.cursor ?? payload.outputCursor) ??
+          String(payload.output ?? payload.delta ?? '').length,
+        outputTruncated: payload.truncated === true
+      })
+    )
+  }
+
+  function mergeCommandJobOutput(
+    jobId: string,
+    payload: { output?: unknown; cursor?: unknown; truncated?: unknown }
+  ): void {
+    const job = commandJobs.value[jobId]
+
+    if (!job) {
+      return
+    }
+
+    const output = String(payload.output ?? '')
+    const cursor = numberOrUndefined(payload.cursor)
+    const isTruncated = payload.truncated === true
+
+    if (isTruncated) {
+      commandJobs.value[jobId] = {
+        ...job,
+        output,
+        outputCursor: Math.max(job.outputCursor, cursor ?? job.outputCursor),
+        outputTruncated: true
+      }
+      return
+    }
+
+    if (cursor !== undefined && cursor <= job.outputCursor) {
+      return
+    }
+
+    commandJobs.value[jobId] = {
+      ...job,
+      output: `${job.output}${output}`,
+      outputCursor: cursor ?? job.outputCursor + output.length
+    }
   }
 
   function touchConversation(conversationId: string): void {
@@ -1126,13 +1988,47 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  async function deleteConversationRemote(conversationId: string): Promise<void> {
+  async function deleteConversationRemote(
+    conversationId: string,
+    confirmTerminateJobs = false
+  ): Promise<void> {
+    const query = confirmTerminateJobs ? '?confirmTerminateJobs=true' : ''
     await requestJson<{ ok: boolean }>(
-      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}${query}`,
       {
         method: 'DELETE'
       },
       '删除会话失败'
+    )
+  }
+
+  async function putWorkspaceRemote(
+    conversationId: string,
+    workspacePath: string
+  ): Promise<WorkspaceOut> {
+    return requestJson<WorkspaceOut>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace`,
+      {
+        method: 'PUT',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ workspacePath, workspacePlatform: getWorkspacePlatform() })
+      },
+      '保存工作区失败'
+    )
+  }
+
+  async function putToolSettingsRemote(
+    conversationId: string,
+    toolApprovalMode: ToolApprovalMode
+  ): Promise<ToolSettingsOut> {
+    return requestJson<ToolSettingsOut>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/tool-settings`,
+      {
+        method: 'PUT',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ toolApprovalMode })
+      },
+      '保存工具设置失败'
     )
   }
 
@@ -1315,8 +2211,231 @@ export const useChatStore = defineStore('chat', () => {
       createdAt: Number(conversation.createdAt) || Date.now(),
       updatedAt: Number(conversation.updatedAt) || Date.now(),
       contextLength: normalizeContextLength(conversation.contextLength),
-      folderId: typeof conversation.folderId === 'string' ? conversation.folderId : null
+      folderId: typeof conversation.folderId === 'string' ? conversation.folderId : null,
+      workspaceId: typeof conversation.workspaceId === 'string' ? conversation.workspaceId : null,
+      workspacePath:
+        typeof conversation.workspacePath === 'string' ? conversation.workspacePath : null,
+      workspacePlatform:
+        typeof conversation.workspacePlatform === 'string' ? conversation.workspacePlatform : null,
+      toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode)
     }
+  }
+
+  function normalizeWorkspace(workspace: WorkspaceOut): WorkspaceOut {
+    return {
+      workspaceId: typeof workspace.workspaceId === 'string' ? workspace.workspaceId : null,
+      workspaceName: typeof workspace.workspaceName === 'string' ? workspace.workspaceName : null,
+      workspacePath: typeof workspace.workspacePath === 'string' ? workspace.workspacePath : null,
+      workspacePlatform:
+        typeof workspace.workspacePlatform === 'string' ? workspace.workspacePlatform : null,
+      folderId: typeof workspace.folderId === 'string' ? workspace.folderId : null,
+      missing: workspace.missing === true || workspace.accessStatus === 'missing',
+      accessStatus: normalizeWorkspaceAccessStatus(workspace.accessStatus),
+      runtimeOwner: typeof workspace.runtimeOwner === 'string' ? workspace.runtimeOwner : null,
+      accessCheckedAt:
+        workspace.accessCheckedAt === null
+          ? null
+          : (numberOrUndefined(workspace.accessCheckedAt) ?? null),
+      accessErrorCode:
+        typeof workspace.accessErrorCode === 'string' ? workspace.accessErrorCode : null
+    }
+  }
+
+  function mergeWorkspaceFolderFromWorkspace(
+    conversationId: string,
+    workspace: WorkspaceOut
+  ): void {
+    const normalizedWorkspace = normalizeWorkspace(workspace)
+
+    if (normalizedWorkspace.folderId) {
+      upsertFolder(
+        normalizeFolder({
+          id: normalizedWorkspace.folderId,
+          name: normalizedWorkspace.workspaceName || '工作区',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          kind: 'workspace',
+          workspaceId: normalizedWorkspace.workspaceId,
+          workspacePath: normalizedWorkspace.workspacePath,
+          missing: normalizedWorkspace.missing
+        })
+      )
+    }
+
+    conversations.value = conversations.value.map((conversation) =>
+      conversation.id === conversationId
+        ? {
+            ...conversation,
+            folderId: normalizedWorkspace.folderId ?? conversation.folderId,
+            workspaceId: normalizedWorkspace.workspaceId ?? conversation.workspaceId ?? null,
+            workspacePath: normalizedWorkspace.workspacePath,
+            workspacePlatform:
+              normalizedWorkspace.workspacePlatform ?? conversation.workspacePlatform ?? null
+          }
+        : conversation
+    )
+  }
+
+  function normalizeToolSettings(settings: ToolSettingsOut): ToolSettingsOut {
+    return {
+      toolApprovalMode: normalizeToolApprovalMode(settings.toolApprovalMode)
+    }
+  }
+
+  function normalizeToolApprovalMode(value: unknown): ToolApprovalMode {
+    return value === 'auto' || value === 'yolo' || value === 'ask' ? value : 'ask'
+  }
+
+  function normalizeWorkspaceAccessStatus(value: unknown): WorkspaceAccessStatus {
+    return value === 'ok' || value === 'missing' || value === 'denied' || value === 'partial'
+      ? value
+      : 'unknown'
+  }
+
+  function isFileToolName(value: string): value is FileToolName {
+    return value === 'read_file' || value === 'write_file' || value === 'edit_file'
+  }
+
+  function getToolRelativePath(args: Record<string, unknown>): string {
+    const path = args.relativePath ?? args.path ?? args.filePath ?? args.targetPath
+
+    if (typeof path !== 'string' || !path.trim()) {
+      return '未提供相对路径'
+    }
+
+    const workspacePath = activeWorkspace.value.workspacePath?.replace(/\/$/, '')
+    const normalizedPath = path.trim()
+
+    if (workspacePath && normalizedPath.startsWith(`${workspacePath}/`)) {
+      return normalizedPath.slice(workspacePath.length + 1)
+    }
+
+    return normalizedPath
+  }
+
+  function normalizeApproval(data: unknown, fallbackRunId: string): AgentApproval {
+    const source = isPlainRecord(data) ? data : {}
+    const rawStatus = String(source.status ?? 'pending')
+
+    return {
+      id: String(source.id ?? source.approvalId ?? createId('approval')),
+      runId: String(source.runId ?? fallbackRunId),
+      tool: String(source.toolName ?? source.tool ?? 'bash'),
+      subject: String(source.subject ?? source.command ?? source.description ?? '待审批命令'),
+      args: isPlainRecord(source.args) ? source.args : undefined,
+      status: normalizeApprovalStatus(rawStatus),
+      createdAt: numberOrUndefined(source.createdAt),
+      resolvedAt: source.resolvedAt === null ? null : numberOrUndefined(source.resolvedAt)
+    }
+  }
+
+  function createApprovalDecisionPayload(decision: ApprovalDecision): ApprovalDecisionPayload {
+    const payloads: Record<ApprovalDecision, ApprovalDecisionPayload> = {
+      allow_once: { decision: 'approved', decisionScope: 'once' },
+      allow_conversation: { decision: 'approved', decisionScope: 'conversation' },
+      allow_workspace: { decision: 'approved', decisionScope: 'workspace' },
+      deny: { decision: 'denied', decisionScope: null }
+    }
+
+    return payloads[decision]
+  }
+
+  function normalizeAgentRun(data: unknown): AgentRun {
+    const source = isPlainRecord(data) ? data : {}
+
+    return {
+      id: String(source.id ?? source.runId ?? createId('run')),
+      conversationId: String(source.conversationId ?? activeConversationId.value),
+      status: normalizeAgentRunStatus(source.status),
+      error: typeof source.error === 'string' ? source.error : undefined,
+      createdAt: numberOrUndefined(source.createdAt),
+      updatedAt: numberOrUndefined(source.updatedAt)
+    }
+  }
+
+  function normalizeCommandJob(data: unknown): CommandJob {
+    const source = isPlainRecord(data) ? data : {}
+
+    return {
+      id: String(source.id ?? source.jobId ?? createId('job')),
+      conversationId: String(source.conversationId ?? activeConversationId.value),
+      runId: typeof source.runId === 'string' ? source.runId : undefined,
+      command: String(source.command ?? source.subject ?? '后台命令'),
+      cwd: typeof source.cwd === 'string' ? source.cwd : undefined,
+      status: normalizeCommandJobStatus(source.status),
+      output: String(source.output ?? ''),
+      outputCursor: Number(source.outputCursor ?? source.cursor ?? 0) || 0,
+      outputTruncated: source.outputTruncated === true || source.truncated === true,
+      exitCode: source.exitCode === null ? null : numberOrUndefined(source.exitCode),
+      updatedAt: numberOrUndefined(source.updatedAt)
+    }
+  }
+
+  function upsertAgentRun(run: AgentRun): void {
+    agentRuns.value[run.id] = {
+      ...agentRuns.value[run.id],
+      ...run
+    }
+  }
+
+  function upsertCommandJob(job: CommandJob): void {
+    const existing = commandJobs.value[job.id]
+    const mergedJob = {
+      ...existing,
+      ...job,
+      output: job.output || existing?.output || '',
+      outputCursor: Math.max(job.outputCursor, existing?.outputCursor ?? 0),
+      outputTruncated: job.outputTruncated || existing?.outputTruncated
+    }
+    commandJobs.value[job.id] = mergedJob
+
+    const order = commandJobOrder.value[job.conversationId] ?? []
+    commandJobOrder.value[job.conversationId] = [job.id, ...order.filter((id) => id !== job.id)]
+
+    if (job.runId) {
+      upsertAgentRun({
+        id: job.runId,
+        conversationId: job.conversationId,
+        status: mergedJob.status === 'running' ? 'running' : 'completed',
+        updatedAt: mergedJob.updatedAt
+      })
+    }
+  }
+
+  function normalizeApprovalStatus(status: string): ApprovalStatus {
+    if (status === 'expired' || status === 'interrupted') {
+      return status
+    }
+
+    return status === 'pending' ? 'pending' : 'resolved'
+  }
+
+  function normalizeAgentRunStatus(status: unknown): AgentRunStatus {
+    return [
+      'running',
+      'waiting_approval',
+      'completed',
+      'failed',
+      'cancelled',
+      'interrupted'
+    ].includes(String(status))
+      ? (status as AgentRunStatus)
+      : 'running'
+  }
+
+  function normalizeCommandJobStatus(status: unknown): CommandJobStatus {
+    return ['running', 'succeeded', 'failed', 'killed', 'interrupted'].includes(String(status))
+      ? (status as CommandJobStatus)
+      : 'running'
+  }
+
+  function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+  }
+
+  function numberOrUndefined(value: unknown): number | undefined {
+    const numberValue = Number(value)
+    return Number.isFinite(numberValue) ? numberValue : undefined
   }
 
   function normalizeFolder(folder: ConversationFolder): ConversationFolder {
@@ -1324,7 +2443,11 @@ export const useChatStore = defineStore('chat', () => {
       id: folder.id,
       name: folder.name || '未命名文件夹',
       createdAt: Number(folder.createdAt) || Date.now(),
-      updatedAt: Number(folder.updatedAt) || Date.now()
+      updatedAt: Number(folder.updatedAt) || Date.now(),
+      kind: folder.kind === 'workspace' ? 'workspace' : 'manual',
+      workspaceId: typeof folder.workspaceId === 'string' ? folder.workspaceId : null,
+      workspacePath: typeof folder.workspacePath === 'string' ? folder.workspacePath : null,
+      missing: folder.missing === true
     }
   }
 
@@ -1376,8 +2499,10 @@ export const useChatStore = defineStore('chat', () => {
       response = await fetch(`${businessApiBaseUrl}${path}`, init)
     } catch (error) {
       if (error instanceof Error && isNetworkError(error)) {
-        throw new Error(
-          `${fallback}：无法连接到 Business API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`
+        throw new ApiRequestError(
+          `${fallback}：无法连接到 Business API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`,
+          0,
+          'network_error'
         )
       }
 
@@ -1385,7 +2510,8 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     if (!response.ok) {
-      throw new Error(await readApiError(response, fallback))
+      const apiError = await readApiError(response, fallback)
+      throw new ApiRequestError(apiError.message, response.status, apiError.code)
     }
 
     if (response.status === 204) {
@@ -1395,20 +2521,39 @@ export const useChatStore = defineStore('chat', () => {
     return (await response.json()) as T
   }
 
-  async function readApiError(response: Response, fallback: string): Promise<string> {
+  async function readApiError(
+    response: Response,
+    fallback: string
+  ): Promise<{ message: string; code: string }> {
     try {
       const data = (await response.json()) as ApiErrorPayload
       const detail = typeof data.detail === 'string' ? data.detail : ''
-      return data.message || detail || `${fallback}：请求失败（${response.status}）。`
+      const detailRecord = isPlainRecord(data.detail) ? data.detail : {}
+      const code = data.code || String(detailRecord.code ?? '')
+      const message =
+        translateApiErrorCode(code) ||
+        data.message ||
+        String(detailRecord.message ?? '') ||
+        detail ||
+        `${fallback}：请求失败（${response.status}）。`
+
+      return { message, code }
     } catch {
-      return `${fallback}：请求失败（${response.status}）。`
+      return { message: `${fallback}：请求失败（${response.status}）。`, code: '' }
     }
   }
 
   async function readHttpError(response: Response): Promise<string> {
     try {
       const data = (await response.json()) as ChatStreamErrorPayload
-      return data.message || `模型调用失败：${response.status}`
+      const detail = isPlainRecord(data.detail) ? data.detail : {}
+      const code = data.code || String(detail.code ?? '')
+      return (
+        translateApiErrorCode(code) ||
+        data.message ||
+        String(detail.message ?? '') ||
+        `模型调用失败：${response.status}`
+      )
     } catch {
       return `模型调用失败：${response.status}`
     }
@@ -1418,8 +2563,24 @@ export const useChatStore = defineStore('chat', () => {
     return error.name === 'TypeError' && /fetch|network|failed/i.test(error.message)
   }
 
+  function getWorkspacePlatform(): 'macos' {
+    const platform = navigator.platform.toLowerCase()
+
+    if (platform.includes('mac')) {
+      // Business API 的 WorkspacePlatform 契约使用 macos，而 Electron/Node
+      // 的平台标识 darwin 不能直接透传到请求体。
+      return 'macos'
+    }
+
+    throw new Error('当前工作区功能暂只支持 macOS。')
+  }
+
   // 只把业务 API 或系统胶水返回的有效原因展示给用户。
   function getReadableErrorMessage(error: unknown, fallback: string): string {
+    if (error instanceof ApiRequestError) {
+      return error.message || fallback
+    }
+
     if (!(error instanceof Error)) {
       return fallback
     }
@@ -1430,6 +2591,30 @@ export const useChatStore = defineStore('chat', () => {
     return markerIndex >= 0
       ? error.message.slice(markerIndex + remoteErrorMarker.length)
       : error.message || fallback
+  }
+
+  function translateApiErrorCode(code?: string): string {
+    if (!code) {
+      return ''
+    }
+
+    const messages: Record<string, string> = {
+      workspace_required: '请先为当前会话选择工作区。',
+      workspace_tcc_permission_denied:
+        'Agent 运行进程无权访问此工作区。请重新选择工作区，或在“系统设置 > 隐私与安全性”中为实际运行主体授权后重新检测。',
+      workspace_subprocess_permission_mismatch:
+        '文件工具可以访问工作区，但命令子进程权限不一致。请为实际运行主体（Uikana、Terminal、Python 或 Electron）授权后重新检测。',
+      workspace_missing: '工作区目录不存在或已移动，请重新选择工作区。',
+      path_escape_denied: '已阻止访问工作区之外的路径，请改用工作区内的相对路径。',
+      sandbox_unavailable:
+        '当前系统沙箱不可用，Bash 命令已被禁用；工作区内的直接文件工具仍会遵守路径和权限检查。',
+      agent_run_interrupted: '本轮 Agent 运行已中断，请重新发送消息。',
+      conversation_has_running_jobs: '此会话仍有运行中的后台任务，请确认是否终止任务并删除会话。',
+      command_job_kill_failed: '终止后台任务失败，会话已保留。',
+      network_error: '无法连接到 Business API，请确认 Python 后端已启动。'
+    }
+
+    return messages[code] ?? ''
   }
 
   // 确保应用启动时至少有一个可用的 Demo 会话。
@@ -1456,16 +2641,30 @@ export const useChatStore = defineStore('chat', () => {
     isLoadingChatHistory,
     isBranchingConversation,
     chatHistoryError,
+    workspaceError,
+    toolSettingsError,
+    runtimeError,
+    isSelectingWorkspace,
+    isCheckingWorkspaceAccess,
+    isSavingToolSettings,
+    pendingDeleteConversationWithJobs,
     activeConversation,
     activeMessages,
     activeContextLength,
     activeContextDividers,
     contextDividerSet,
     canClearContext,
+    activeWorkspace,
+    activeToolApprovalMode,
+    activeCommandJobs,
+    activeApprovals,
+    activeFileToolActivities,
     createConversation,
     selectConversation,
     renameConversation,
     deleteConversation,
+    confirmDeleteConversationWithJobs,
+    cancelDeleteConversationWithJobs,
     addMessage,
     appendMessageContent,
     replaceMessageContent,
@@ -1477,6 +2676,9 @@ export const useChatStore = defineStore('chat', () => {
     deleteFolder,
     moveConversation,
     updateContextLength,
+    selectWorkspace,
+    checkWorkspaceAccess,
+    updateToolApprovalMode,
     clearContextAfterLatestMessage,
     removeContextDivider,
     sendDraft,
@@ -1486,6 +2688,10 @@ export const useChatStore = defineStore('chat', () => {
     retryLastAssistantMessage,
     resendEditedUserMessage,
     stopGeneration,
+    refreshCommandJob,
+    fetchCommandJobOutput,
+    killCommandJob,
+    resolveApproval,
     setDraft,
     initializeChat
   }

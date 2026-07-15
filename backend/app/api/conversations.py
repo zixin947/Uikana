@@ -1,7 +1,6 @@
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, Query
 
-from app.db import get_db_session
+from app.dependencies import get_ai_service_client, get_store
 from app.schemas.conversations import (
     ContextDividerCreateIn,
     ContextDividerOut,
@@ -23,15 +22,17 @@ from app.schemas.conversations import (
     MessagesTruncateIn,
     MessageUpdateIn,
 )
+from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
+from app.store import LocalStore
 
 router = APIRouter(tags=["conversations"])
 
 
 def get_chat_history_service(
-    session: AsyncSession = Depends(get_db_session),
+    store: LocalStore = Depends(get_store),
 ) -> ChatHistoryService:
-    return ChatHistoryService(session)
+    return ChatHistoryService(store)
 
 
 @router.get("/api/v1/conversations", response_model=ConversationsOut)
@@ -99,9 +100,15 @@ async def update_conversation(
 @router.delete("/api/v1/conversations/{conversation_id}", response_model=DeleteOut)
 async def delete_conversation(
     conversation_id: str,
+    confirm_terminate_jobs: bool = Query(False, alias="confirmTerminateJobs"),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> DeleteOut:
-    await service.delete_conversation(conversation_id)
+    await service.delete_conversation(
+        conversation_id,
+        confirm_terminate_jobs=confirm_terminate_jobs,
+        ai_client=ai_client,
+    )
     return DeleteOut()
 
 

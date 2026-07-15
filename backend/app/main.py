@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import Response
 
+from app.api.agent_runtime import router as agent_runtime_router
 from app.api.attachments import router as attachments_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
@@ -12,26 +13,28 @@ from app.api.health import router as health_router
 from app.api.models import router as models_router
 from app.api.settings import router as settings_router
 from app.config import get_config
-from app.db import dispose_engine, get_sessionmaker
+from app.dependencies import get_store
 from app.errors import register_error_handlers
-from app.migrations import run_migrations_or_fail
-from app.services.chat_history import import_legacy_chat_data_once
+from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
+from app.services.ai_client import AiServiceClient
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    await run_migrations_or_fail()
     config = get_config()
-    async with get_sessionmaker()() as session:
-        async with session.begin():
-            await import_legacy_chat_data_once(
-                session,
-                config.data_dir / "chat-data.json",
-            )
+    store = get_store()
+    await store.initialize()
+    ai_client = AiServiceClient(config.ai_service_url)
+    await AgentRuntimeService(store, ai_client).reconcile_runtime()
+    command_job_syncer = CommandJobEventSyncer(
+        store,
+        ai_client,
+    )
+    command_job_syncer.start()
     try:
         yield
     finally:
-        await dispose_engine()
+        await command_job_syncer.stop()
 
 
 app = FastAPI(title="Uikana Business API", lifespan=lifespan)
@@ -63,5 +66,6 @@ app.include_router(health_router, prefix="/api/v1/system")
 app.include_router(settings_router)
 app.include_router(models_router)
 app.include_router(conversations_router)
+app.include_router(agent_runtime_router)
 app.include_router(attachments_router)
 app.include_router(chat_router)

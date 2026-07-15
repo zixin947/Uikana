@@ -1,1 +1,4 @@
 .DS_Store
+.kernel/attachments/
+backend/.data/
+ai_service/.idea/

@@ -6,9 +6,17 @@ export interface SelectedTextFile {
   size: number
 }
 
+export interface WorkspaceSelection {
+  path: string
+  name?: string
+}
+
 export interface UikanaAPI {
   fileContext: {
     selectTextFile: () => Promise<SelectedTextFile | null>
+  }
+  workspace: {
+    selectDirectory: () => Promise<WorkspaceSelection | null>
   }
 }
 

@@ -1,5 +1,5 @@
 # backend:三个并列子域
-#   business_api    → Python + FastAPI 业务入口(PostgreSQL 持久化)
+#   business_api    → Python + FastAPI 业务入口(JSON/JSONL 本地持久化)
 #   ai_orchestration→ Python + LangChain / LangGraph 独立服务
 #   shell           → Electron Main + Preload 胶水
 # 接到任务时必须显式声明工作在哪个子域,遵循该子域规约。
@@ -14,12 +14,12 @@ policy = "接到任务时必须在回执里显式声明工作在哪个子域,不
 # =========================================================
 [business_api]
 purpose     = "对前端唯一暴露的业务入口:会话 / 消息 / 设置 / 附件 / 鉴权 / 转发 AI"
-scope_dir   = "backend/(待建),与 apps/ 同级"
+scope_dir   = "backend/,与 apps/ 同级"
 framework   = "FastAPI + uvicorn"
 async_style = "所有 endpoint 用 async def,I/O 走 asyncio"
-persistence = "PostgreSQL via SQLAlchemy 2.x async(或 SQLModel)+ asyncpg 驱动"
-migration   = "alembic,新增/修改表必须配套 revision 文件"
-config      = "pydantic-settings,读环境变量(含 DATABASE_URL 与 AI_SERVICE_URL),禁止硬编码"
+persistence = "<data_dir>/store/v1 JSON/JSONL 本地 store;原子写、JSONL journal、fcntl/asyncio 锁"
+migration   = "不迁移旧数据、不双写、不保留兼容 shim;store schema 变更由 planner 冻结恢复/压缩策略"
+config      = "pydantic-settings,读环境变量(含 UIKANA_DATA_DIR 与 AI_SERVICE_URL),禁止硬编码"
 
 [business_api.conventions]
 routes       = "/api/v1/<resource>/<action>,复数资源名,如 /api/v1/conversations、/api/v1/messages"
@@ -28,17 +28,17 @@ schemas      = "Pydantic BaseModel;请求体 XxxIn / 响应体 XxxOut,分开命�
 errors       = "统一异常处理器 → JSON:{ code, message, detail } + HTTP 状态码"
 logging      = "structlog 或 logging + JSON formatter,不用 print"
 tests        = "pytest + httpx.AsyncClient,每个 endpoint 至少 1 个 happy + 1 个 error 用例"
-layout       = "app/main.py + app/routers/*.py + app/services/*.py + app/models/*.py + app/db.py + app/schemas/*.py"
+layout       = "app/main.py + app/routers/*.py + app/services/*.py + app/storage/*.py + app/schemas/*.py"
 
 [business_api.must]
 items = [
   "对前端返回结构化 JSON,禁止裸字符串或未定义结构",
-  "所有耗时 I/O 用 async;数据库用 asyncpg 驱动,不用同步 psycopg2",
-  "DB session 每请求独立(FastAPI Depends 注入),不跨请求复用",
-  "schema 变更走 alembic revision,禁止在运行时 create_all 建表(除首个 dev 迭代)",
+  "所有耗时 I/O 用 async;文件 I/O 走 asyncio.to_thread 或等价异步封装,不得阻塞事件循环",
+  "LocalStore 写入必须使用原子写、fcntl 文件锁、asyncio 进程内锁和 JSONL journal 恢复",
+  "store schema 破坏性变更必须由 planner 批准,并配套重启恢复、故障注入和残留扫描验收",
   "对 AI 编排层的调用必须可以 abort(传递取消信号,通常用 httpx.AsyncClient + timeout + task.cancel)",
-  "对外部模型 API 的 Key 只从环境变量或加密的 settings 表读取,不入库明文、不返给前端",
-  "写入数据前用 Pydantic 校验,SQL 全部走 ORM 参数化,禁止字符串拼接",
+  "对外部模型 API 的 Key 只从 Keychain 或环境变量读取,不写入普通 JSON/JSONL、不返给前端",
+  "写入数据前用 Pydantic 校验,文件路径必须归一化并限制在 data_dir/store/v1 内",
   "CORS 只允许 Electron 渲染进程 origin,不开放通配",
 ]
 
@@ -46,7 +46,8 @@ items = [
 items = [
   "在业务 API 里 import langchain / openai(必须转发到 AI 编排服务)",
   "使用同步 requests / time.sleep 阻塞事件循环",
-  "把 DB 会话跨请求复用",
+  "引入 PostgreSQL / SQLAlchemy / Alembic / asyncpg 作为业务持久化链路",
+  "把业务数据写到用户工作区目录",
   "在 endpoint 里做长任务不 stream(要么快返回,要么走 SSE)",
   "在响应中泄露堆栈(仅日志留完整堆栈)",
 ]
@@ -75,13 +76,13 @@ items = [
   "所有对模型 API 的调用可 abort(传入 AbortSignal 或 asyncio cancel)",
   "工具调用必须有超时和重试上限(默认最多 2 次重试,单工具超时 30s)",
   "错误分类:模型错误 / 网络错误 / 工具错误,分别抛出结构化异常",
-  "本层无状态,持久化交给业务 API(通过 HTTP 回调或让业务 API 落库)",
+  "本层无业务持久化,业务数据交给 business_api 的本地 store 管理(通过 HTTP 回调或让业务 API 落盘)",
   "SSE 事件命名与业务 API 保持一致:message / delta / done / error / abort",
 ]
 
 [ai_orchestration.must_not]
 items = [
-  "直接读写业务数据库",
+  "直接读写业务 store",
   "对前端开放路由或监听公网端口",
   "在图或工具里硬编码 API Key / Base URL",
   "为单次调用打开新的进程 / 线程池",
@@ -127,7 +128,9 @@ business_api = [
   "black --check backend",
   "mypy backend",
   "pytest backend -q",
-  "alembic upgrade head  # 保证迁移可执行",
+  "LocalStore 重启恢复测试通过",
+  "LocalStore JSONL 损坏/截断故障注入测试通过",
+  "rg -n \"postgres|postgresql|asyncpg|sqlalchemy|alembic|DATABASE_URL|database_url\" backend config.toml AGENTS.md agents 仅允许历史计划或否定性治理说明命中",
 ]
 ai_orchestration = [
   "ruff check ai_service",
@@ -146,7 +149,7 @@ fields = [
   "本次工作的子域(business_api / ai_orchestration / shell)",
   "命中的验收项",
   "新增或修改的路由 / 事件 / IPC 通道 / 类型定义",
-  "DB schema 变更 + alembic revision id(如有)",
+  "LocalStore / JSON / JSONL schema 变更与恢复策略(如有)",
   "对上下游契约的影响(前端 / AI 层 / 胶水,任一改动都要点名)",
   "遗留 TODO 或已知限制",
 ]

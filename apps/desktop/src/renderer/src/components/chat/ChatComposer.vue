@@ -19,10 +19,9 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
-import type { ContextLength } from '../../stores/chat'
+import type { ContextLength, ToolApprovalMode } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
 
-type ApprovalMode = 'ask' | 'auto' | 'yolo'
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
@@ -30,6 +29,7 @@ const settingsStore = useSettingsStore()
 
 const {
   activeContextLength,
+  activeToolApprovalMode,
   canClearContext,
   contextFileError,
   draft,
@@ -37,12 +37,12 @@ const {
   generationStartedAt,
   isGenerating,
   isSelectingContextFile,
+  isSavingToolSettings,
+  toolSettingsError,
   selectedContextFile
 } = storeToRefs(chatStore)
 const { availableModels, settings } = storeToRefs(settingsStore)
 
-// Demo 阶段的 Composer 控制状态，后续接 Agent 时可以迁移到 Pinia。
-const approvalMode = ref<ApprovalMode>('ask')
 const isCollaborationMenuOpen = ref(false)
 const isContextMenuOpen = ref(false)
 const isPlanModeEnabled = ref(false)
@@ -65,7 +65,9 @@ const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
-const canSend = computed(() => Boolean(draft.value.trim() || selectedContextFile.value))
+const canSend = computed(
+  () => Boolean(draft.value.trim() || selectedContextFile.value) && !isSavingToolSettings.value
+)
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const generationElapsedSeconds = computed(() => {
   if (!generationStartedAt.value) {
@@ -108,6 +110,10 @@ onBeforeUnmount(() => {
 
 // 发送当前输入框内容。
 function handleSend(): void {
+  if (!canSend.value || isSavingToolSettings.value) {
+    return
+  }
+
   chatStore.sendDraft()
 }
 
@@ -160,8 +166,12 @@ function handleStopGeneration(): void {
 }
 
 // 切换询问 / 自动 / Yolo 模式的选中态。
-function setApprovalMode(mode: ApprovalMode): void {
-  approvalMode.value = mode
+async function setApprovalMode(mode: ToolApprovalMode): Promise<void> {
+  if (mode === activeToolApprovalMode.value || isSavingToolSettings.value || isGenerating.value) {
+    return
+  }
+
+  await chatStore.updateToolApprovalMode(mode)
 }
 
 // 打开或关闭协作方式浮层。
@@ -352,7 +362,10 @@ function stopGenerationTimer(): void {
         </button>
       </div>
 
-      <div v-if="selectedContextFile || contextFileError" class="context-file-area">
+      <div
+        v-if="selectedContextFile || contextFileError || toolSettingsError"
+        class="context-file-area"
+      >
         <div v-if="selectedContextFile" class="context-file" :title="selectedContextFile.name">
           <span class="context-file-icon" aria-hidden="true">
             <FileText :size="17" />
@@ -375,6 +388,10 @@ function stopGenerationTimer(): void {
 
         <p v-if="contextFileError" class="context-file-error" role="alert">
           {{ contextFileError }}
+        </p>
+
+        <p v-if="toolSettingsError" class="context-file-error" role="alert">
+          {{ toolSettingsError }}
         </p>
       </div>
 
@@ -472,17 +489,19 @@ function stopGenerationTimer(): void {
           <button
             class="tool-button"
             type="button"
-            :class="{ active: approvalMode === 'ask' }"
+            :class="{ active: activeToolApprovalMode === 'ask' }"
+            :disabled="isGenerating || isSavingToolSettings"
             @click="setApprovalMode('ask')"
           >
             <Shield class="tool-icon" :size="14" />
-            询问
+            {{ isSavingToolSettings && activeToolApprovalMode === 'ask' ? '保存中' : '询问' }}
           </button>
 
           <button
             class="tool-button"
             type="button"
-            :class="{ active: approvalMode === 'auto' }"
+            :class="{ active: activeToolApprovalMode === 'auto' }"
+            :disabled="isGenerating || isSavingToolSettings"
             @click="setApprovalMode('auto')"
           >
             <ShieldCheck class="tool-icon" :size="14" />
@@ -492,11 +511,12 @@ function stopGenerationTimer(): void {
           <button
             class="tool-button danger"
             type="button"
-            :class="{ active: approvalMode === 'yolo' }"
+            :class="{ active: activeToolApprovalMode === 'yolo' }"
+            :disabled="isGenerating || isSavingToolSettings"
             @click="setApprovalMode('yolo')"
           >
             <ShieldAlert class="tool-icon" :size="14" />
-            Yolo
+            YOLO
           </button>
 
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">

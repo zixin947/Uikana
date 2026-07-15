@@ -1,23 +1,21 @@
 import asyncio
 import hashlib
 import mimetypes
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import RowMapping, insert, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.errors import ApiError
-from app.models import attachments
 from app.schemas.attachments import (
     AttachmentCreateIn,
     AttachmentDetailOut,
     AttachmentOut,
 )
+from app.store import JsonObject, LocalStore, now_ms
 
-max_attachment_bytes = 100 * 1024
-supported_extensions = {
+ATTACHMENTS_INDEX = "attachments/index.json"
+MAX_ATTACHMENT_BYTES = 100 * 1024
+SUPPORTED_EXTENSIONS = {
     ".c",
     ".cpp",
     ".cs",
@@ -57,19 +55,17 @@ supported_extensions = {
 
 
 class AttachmentsService:
-    def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+    def __init__(self, store: LocalStore) -> None:
+        self._store = store
 
     async def create_attachment(self, request: AttachmentCreateIn) -> AttachmentOut:
-        path = Path(request.path).expanduser()
+        source = Path(request.path).expanduser()
         name = request.name.replace("\r", " ").replace("\n", " ").strip()
         if not name:
             raise ApiError(400, "invalid_attachment_name", "附件名称不能为空。")
 
         content_bytes = await asyncio.to_thread(
-            self._read_and_validate_file,
-            path,
-            request.size,
+            self._read_and_validate_file, source, request.size
         )
         try:
             content = content_bytes.decode("utf-8")
@@ -77,94 +73,99 @@ class AttachmentsService:
             raise ApiError(
                 400, "invalid_attachment_encoding", "文件不是有效的 UTF-8 文本。"
             ) from error
-
         if "\x00" in content:
             raise ApiError(
                 400, "invalid_attachment_encoding", "文件不是有效的文本文件。"
             )
 
         attachment_id = uuid4()
-        created_at = datetime.now(UTC)
-        await self._session.execute(
-            insert(attachments).values(
-                id=attachment_id,
-                conversation_id=request.conversation_id,
-                name=name,
-                size=len(content_bytes),
-                mime_type=request.mime_type or _guess_mime_type(path),
-                content_text=content,
-                content_sha256=hashlib.sha256(content_bytes).hexdigest(),
-                created_at=created_at,
-                deleted_at=None,
-            )
-        )
+        created_at = now_ms()
+        record: JsonObject = {
+            "id": str(attachment_id),
+            "conversation_id": request.conversation_id,
+            "name": name,
+            "size": len(content_bytes),
+            "mime_type": request.mime_type or _guess_mime_type(source),
+            "content_sha256": hashlib.sha256(content_bytes).hexdigest(),
+            "content_relative_path": str(
+                self._store.attachment_content_path(attachment_id).relative_to(
+                    self._store.root.resolve()
+                )
+            ),
+            "created_at": created_at,
+            "deleted_at": None,
+        }
+        async with self._store.transaction():
+            records = self._store.read_items(ATTACHMENTS_INDEX)
+            self._store.write_attachment_content(attachment_id, content)
+            records.append(record)
+            self._store.write_items(ATTACHMENTS_INDEX, records)
         return AttachmentOut(
-            id=attachment_id,
-            name=name,
-            size=len(content_bytes),
-            createdAt=_to_epoch_ms(created_at),
+            id=attachment_id, name=name, size=len(content_bytes), createdAt=created_at
         )
 
     async def get_attachment(self, attachment_id: UUID) -> AttachmentDetailOut:
-        row = await self._get_attachment_row(attachment_id)
-        return _detail_from_row(row)
+        async with self._store.transaction():
+            record = self._require_record(attachment_id)
+            return self._detail(record)
 
     async def delete_attachment(self, attachment_id: UUID) -> None:
-        await self._get_attachment_row(attachment_id)
-        await self._session.execute(
-            update(attachments)
-            .where(attachments.c.id == attachment_id)
-            .values(deleted_at=datetime.now(UTC))
-        )
+        async with self._store.transaction():
+            records = self._store.read_items(ATTACHMENTS_INDEX)
+            record = self._require_record(attachment_id, records)
+            record["deleted_at"] = now_ms()
+            self._store.write_items(ATTACHMENTS_INDEX, records)
 
     async def get_attachment_contents(
-        self,
-        attachment_ids: list[UUID],
+        self, attachment_ids: list[UUID]
     ) -> list[AttachmentDetailOut]:
-        if not attachment_ids:
-            return []
+        async with self._store.transaction():
+            records = self._store.read_items(ATTACHMENTS_INDEX)
+            active = {
+                item.get("id"): item
+                for item in records
+                if item.get("deleted_at") is None
+            }
+            missing = [str(item) for item in attachment_ids if str(item) not in active]
+            if missing:
+                raise ApiError(
+                    404,
+                    "attachment_not_found",
+                    "附件不存在。",
+                    {"attachmentIds": missing},
+                )
+            return [self._detail(active[str(item)]) for item in attachment_ids]
 
-        rows = (
-            await self._session.execute(
-                select(attachments)
-                .where(attachments.c.id.in_(attachment_ids))
-                .where(attachments.c.deleted_at.is_(None))
-            )
-        ).all()
-        by_id = {row._mapping["id"]: row._mapping for row in rows}
-        missing = [
-            str(attachment_id)
-            for attachment_id in attachment_ids
-            if attachment_id not in by_id
-        ]
-        if missing:
-            raise ApiError(
-                404,
-                "attachment_not_found",
-                "附件不存在。",
-                {"attachmentIds": missing},
-            )
-        return [
-            _detail_from_row(by_id[attachment_id]) for attachment_id in attachment_ids
-        ]
-
-    async def _get_attachment_row(self, attachment_id: UUID) -> RowMapping:
-        row = (
-            await self._session.execute(
-                select(attachments)
-                .where(attachments.c.id == attachment_id)
-                .where(attachments.c.deleted_at.is_(None))
-            )
-        ).one_or_none()
-        if row is None:
+    def _require_record(
+        self, attachment_id: UUID, records: list[JsonObject] | None = None
+    ) -> JsonObject:
+        record = next(
+            (
+                item
+                for item in (records or self._store.read_items(ATTACHMENTS_INDEX))
+                if item.get("id") == str(attachment_id)
+                and item.get("deleted_at") is None
+            ),
+            None,
+        )
+        if record is None:
             raise ApiError(404, "attachment_not_found", "附件不存在。")
-        return row._mapping
+        return record
+
+    def _detail(self, record: JsonObject) -> AttachmentDetailOut:
+        attachment_id = UUID(cast(str, record["id"]))
+        return AttachmentDetailOut(
+            id=attachment_id,
+            name=cast(str, record["name"]),
+            size=cast(int, record["size"]),
+            mimeType=cast(str, record["mime_type"]),
+            content=self._store.read_attachment_content(attachment_id),
+            createdAt=cast(int, record["created_at"]),
+        )
 
     @staticmethod
     def _read_and_validate_file(path: Path, expected_size: int) -> bytes:
-        if not str(path):
-            raise ApiError(400, "invalid_attachment_path", "附件路径不能为空。")
-        if path.suffix.lower() not in supported_extensions:
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             raise ApiError(400, "unsupported_attachment_type", "暂不支持该文件类型。")
         try:
             file_stat = path.stat()
@@ -176,7 +177,7 @@ class AttachmentsService:
             raise ApiError(400, "invalid_attachment_path", "请选择一个文件。")
         if file_stat.st_size == 0:
             raise ApiError(400, "empty_attachment", "不能上传空文件。")
-        if file_stat.st_size > max_attachment_bytes:
+        if file_stat.st_size > MAX_ATTACHMENT_BYTES:
             raise ApiError(400, "attachment_too_large", "文件不能超过 100 KB。")
         if file_stat.st_size != expected_size:
             raise ApiError(400, "attachment_size_mismatch", "文件大小与选择时不一致。")
@@ -193,18 +194,3 @@ class AttachmentsService:
 
 def _guess_mime_type(path: Path) -> str:
     return mimetypes.guess_type(path.name)[0] or "text/plain"
-
-
-def _detail_from_row(row: RowMapping) -> AttachmentDetailOut:
-    return AttachmentDetailOut(
-        id=row["id"],
-        name=row["name"],
-        size=row["size"],
-        mimeType=row["mime_type"],
-        content=row["content_text"] or "",
-        createdAt=_to_epoch_ms(row["created_at"]),
-    )
-
-
-def _to_epoch_ms(value: datetime) -> int:
-    return int(value.timestamp() * 1000)

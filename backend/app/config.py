@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def default_data_dir() -> Path:
-    return Path.home() / "Library" / "Application Support" / "Uikana"
+    return Path(__file__).resolve().parent.parent / ".data"
 
 
 class AppConfig(BaseSettings):
@@ -17,7 +17,6 @@ class AppConfig(BaseSettings):
     )
 
     ai_service_url: str = "http://127.0.0.1:8001"
-    database_url: str = "postgresql+asyncpg://uikana:uikana@127.0.0.1:5432/uikana"
     data_dir: Path = Field(default_factory=default_data_dir)
     keychain_service: str = "Uikana"
     keychain_account: str = "model-api-key"

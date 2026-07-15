@@ -4,19 +4,22 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import get_db_session
-from app.dependencies import get_ai_service_client, get_settings_service
+from app.dependencies import get_ai_service_client, get_settings_service, get_store
 from app.errors import ApiError
 from app.schemas.chat import ChatMessageIn, ChatStreamIn
 from app.schemas.conversations import ContextLength
+from app.services.agent_runtime import (
+    AgentRuntimeService,
+    mark_run_terminal_in_store,
+)
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
 from app.services.keychain import KeychainError
 from app.services.settings import SettingsService
-from app.sse import encode_sse
+from app.sse import encode_sse, iter_sse_events
+from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
@@ -26,9 +29,10 @@ async def stream_chat(
     request: ChatStreamIn,
     settings_service: SettingsService = Depends(get_settings_service),
     ai_client: AiServiceClient = Depends(get_ai_service_client),
-    session: AsyncSession = Depends(get_db_session),
+    store: LocalStore = Depends(get_store),
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
+        run_id = None
         try:
             settings, api_key = await asyncio.gather(
                 settings_service.load_file(),
@@ -43,10 +47,15 @@ async def stream_chat(
                 return
 
             chat_messages = request.messages
+            runtime_context: dict[str, str | None] | None = None
             if request.conversation_id:
-                context_length, latest_divider_message_id = await ChatHistoryService(
-                    session
-                ).get_context_controls(request.conversation_id)
+                chat_history = ChatHistoryService(store)
+                context_length, latest_divider_message_id = (
+                    await chat_history.get_context_controls(request.conversation_id)
+                )
+                runtime_context = await chat_history.get_agent_runtime_context(
+                    request.conversation_id
+                )
                 chat_messages = trim_messages_for_context(
                     chat_messages,
                     context_length,
@@ -56,7 +65,7 @@ async def stream_chat(
             messages = [message.model_dump(exclude={"id"}) for message in chat_messages]
             if request.attachment_ids:
                 attachment_context = await build_attachment_context(
-                    AttachmentsService(session),
+                    AttachmentsService(store),
                     request.attachment_ids,
                 )
                 messages = append_context_to_last_user_message(
@@ -70,9 +79,51 @@ async def stream_chat(
                 "temperature": settings.temperature,
                 "messages": messages,
             }
-            async for chunk in ai_client.stream_chat(payload):
-                yield chunk
+            if request.conversation_id is not None:
+                payload["conversationId"] = request.conversation_id
+            if runtime_context is not None:
+                payload.update(runtime_context)
+                if runtime_context.get("workspacePath"):
+                    conversation_id = request.conversation_id
+                    if conversation_id is None:
+                        raise ApiError(
+                            400,
+                            "conversation_required",
+                            "会话不存在。",
+                        )
+                    runtime_service = AgentRuntimeService(store, ai_client)
+                    run_id = await runtime_service.create_agent_run_record(
+                        conversation_id,
+                        model=settings.model,
+                        trigger_message_id=last_user_message_id(chat_messages),
+                    )
+                    payload["runId"] = str(run_id)
+                    payload["permissionRules"] = (
+                        await runtime_service.runtime_permission_rules(conversation_id)
+                    )
+
+            async for event, ai_payload in iter_sse_events(
+                ai_client.stream_chat(payload)
+            ):
+                if run_id is not None:
+                    ai_payload = await AgentRuntimeService(
+                        store,
+                        ai_client,
+                    ).apply_ai_sse_event(
+                        event,
+                        ai_payload,
+                        default_run_id=run_id,
+                        default_conversation_id=request.conversation_id,
+                    )
+                yield encode_sse(event, ai_payload)
         except asyncio.CancelledError:
+            await asyncio.shield(
+                mark_run_terminal_in_store(
+                    store,
+                    run_id,
+                    "cancelled",
+                )
+            )
             raise
         except KeychainError as error:
             yield encode_sse("message", {"role": "assistant"})
@@ -81,16 +132,50 @@ async def stream_chat(
                 {"code": "settings_storage_error", "message": str(error)},
             )
         except AiServiceError as error:
+            if run_id is not None:
+                await AgentRuntimeService(store).mark_run_failed(run_id, str(error))
             yield encode_sse("message", {"role": "assistant"})
             yield encode_sse(
                 "error",
                 {"code": "ai_service_error", "message": str(error)},
             )
+        except ValueError as error:
+            if run_id is not None:
+                await AgentRuntimeService(store).mark_run_failed(run_id, str(error))
+            yield encode_sse("message", {"role": "assistant"})
+            yield encode_sse(
+                "error",
+                {"code": "ai_service_error", "message": "AI 编排服务返回了无效事件。"},
+            )
         except ApiError as error:
+            if run_id is not None:
+                await asyncio.shield(
+                    mark_run_terminal_in_store(
+                        store,
+                        run_id,
+                        "failed",
+                        reason=error.message,
+                    )
+                )
             yield encode_sse("message", {"role": "assistant"})
             yield encode_sse(
                 "error",
                 {"code": error.code, "message": error.message, "detail": error.detail},
+            )
+        except Exception:
+            if run_id is not None:
+                await asyncio.shield(
+                    mark_run_terminal_in_store(
+                        store,
+                        run_id,
+                        "failed",
+                        reason="聊天运行失败。",
+                    )
+                )
+            yield encode_sse("message", {"role": "assistant"})
+            yield encode_sse(
+                "error",
+                {"code": "chat_stream_failed", "message": "聊天运行失败。"},
             )
 
     return StreamingResponse(
@@ -107,6 +192,13 @@ def trim_messages_for_context(
 ) -> list[ChatMessageIn]:
     messages = trim_messages_after_divider(chat_messages, latest_divider_message_id)
     return trim_messages_by_user_turns(messages, context_length)
+
+
+def last_user_message_id(chat_messages: list[ChatMessageIn]) -> str | None:
+    for message in reversed(chat_messages):
+        if message.role == "user":
+            return message.id
+    return None
 
 
 def trim_messages_after_divider(

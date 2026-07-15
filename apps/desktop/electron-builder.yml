@@ -1,5 +1,5 @@
-appId: com.electron.app
-productName: uikana-desktop
+appId: com.uikana.desktop
+productName: Uikana
 directories:
   buildResources: build
 files:
@@ -19,13 +19,17 @@ nsis:
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
 mac:
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
     - NSCameraUsageDescription: Application requests access to the device's camera.
     - NSMicrophoneUsageDescription: Application requests access to the device's microphone.
-    - NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
-    - NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
-  notarize: false
+    - NSDocumentsFolderUsageDescription: Uikana 需要访问你选择的文稿目录作为 Agent 工作区。
+    - NSDownloadsFolderUsageDescription: Uikana 需要访问你选择的下载目录作为 Agent 工作区。
+    - NSDesktopFolderUsageDescription: Uikana 需要访问你选择的桌面目录作为 Agent 工作区。
+  notarize: true
 dmg:
   artifactName: ${name}-${version}.${ext}
 linux:
