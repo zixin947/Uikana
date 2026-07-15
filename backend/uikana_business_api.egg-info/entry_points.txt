@@ -1,2 +1,0 @@
-[console_scripts]
-uikana-dev-services = devtools.dev_services:main

@@ -4,6 +4,12 @@ from app.config import get_config
 from app.services.ai_client import AiServiceClient
 from app.services.keychain import MacOSKeychain
 from app.services.settings import SettingsFile, SettingsService
+from app.store import LocalStore
+
+
+@lru_cache
+def get_store() -> LocalStore:
+    return LocalStore(get_config().data_dir)
 
 
 @lru_cache

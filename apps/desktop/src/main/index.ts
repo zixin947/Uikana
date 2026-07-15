@@ -2,7 +2,10 @@ import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
+import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
+
+const APP_ID = 'com.uikana.desktop'
 
 // 只允许在系统浏览器中打开常规网页，避免不受信任内容触发本机自定义协议。
 function isAllowedExternalUrl(url: string): boolean {
@@ -55,7 +58,7 @@ function createWindow(): void {
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(() => {
   // Set app user model id for windows
-  electronApp.setAppUserModelId('com.electron')
+  electronApp.setAppUserModelId(APP_ID)
 
   // Default open or close DevTools by F12 in development
   // and ignore CommandOrControl + R in production.
@@ -66,8 +69,9 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
-  // 注册本地文本文件选择与读取 IPC。
+  // 注册本地文本文件元数据选择 IPC。
   registerFileContextIpc()
+  registerWorkspaceIpc()
 
   createWindow()
 

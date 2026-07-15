@@ -1,9 +1,10 @@
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
 import openai
-from langchain_core.messages import BaseMessage, BaseMessageChunk
+from langchain_core.messages import AIMessageChunk, BaseMessage, BaseMessageChunk
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
@@ -15,6 +16,24 @@ class StreamingChatModel(Protocol):
         self,
         input: Sequence[BaseMessage],
     ) -> AsyncIterator[BaseMessageChunk]: ...
+
+
+class ToolStreamingChatModel(Protocol):
+    def bind_tools(self, tools: Sequence[dict[str, Any]]) -> StreamingChatModel: ...
+
+
+@dataclass(frozen=True)
+class ToolCallChunk:
+    index: int
+    id: str | None
+    name: str | None
+    arguments: str
+
+
+@dataclass(frozen=True)
+class AgentModelChunk:
+    content: str
+    tool_calls: tuple[ToolCallChunk, ...]
 
 
 ChatModelFactory = Callable[..., StreamingChatModel]
@@ -121,3 +140,71 @@ class OpenAICompatibleGateway:
             raise NetworkError("模型流式请求网络异常。") from error
         except Exception as error:
             raise ModelError("模型流式请求失败。") from error
+
+    async def stream_agent(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        temperature: float,
+        messages: Sequence[BaseMessage],
+        tools: Sequence[dict[str, Any]],
+    ) -> AsyncIterator[AgentModelChunk]:
+        chat_model = self._chat_model_factory(
+            api_key=SecretStr(api_key),
+            base_url=base_url,
+            model=model,
+            temperature=temperature,
+            streaming=True,
+            timeout=30,
+            max_retries=5,
+        )
+        bind_tools = getattr(chat_model, "bind_tools", None)
+        if not callable(bind_tools):
+            raise ModelError("当前模型网关不支持工具调用。")
+        bound_model: StreamingChatModel = bind_tools(tools)
+        try:
+            async for chunk in bound_model.astream(messages):
+                content = chunk.content if isinstance(chunk.content, str) else ""
+                tool_calls: list[ToolCallChunk] = []
+                if isinstance(chunk, AIMessageChunk):
+                    for item in chunk.tool_call_chunks:
+                        index = item.get("index")
+                        if not isinstance(index, int):
+                            continue
+                        item_id = item.get("id")
+                        name = item.get("name")
+                        arguments = item.get("args")
+                        tool_calls.append(
+                            ToolCallChunk(
+                                index=index,
+                                id=item_id if isinstance(item_id, str) else None,
+                                name=name if isinstance(name, str) else None,
+                                arguments=(
+                                    arguments if isinstance(arguments, str) else ""
+                                ),
+                            )
+                        )
+                if content or tool_calls:
+                    yield AgentModelChunk(content, tuple(tool_calls))
+        except openai.UnprocessableEntityError as error:
+            raise ModelError(
+                "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"
+            ) from error
+        except openai.RateLimitError as error:
+            raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
+        except openai.APIStatusError as error:
+            raise ModelError(f"模型服务请求失败（{error.status_code}）。") from error
+        except openai.APITimeoutError as error:
+            raise NetworkError("模型流式请求超时。") from error
+        except openai.APIConnectionError as error:
+            raise NetworkError("模型流式请求网络异常。") from error
+        except httpx.TimeoutException as error:
+            raise NetworkError("模型流式请求超时。") from error
+        except httpx.RequestError as error:
+            raise NetworkError("模型流式请求网络异常。") from error
+        except (ModelError, NetworkError):
+            raise
+        except Exception as error:
+            raise ModelError("模型工具调用失败。") from error

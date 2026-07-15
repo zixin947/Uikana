@@ -1,1 +1,4 @@
 .DS_Store
+.reasonix/attachments/
+backend/.data/
+ai_service/.idea/

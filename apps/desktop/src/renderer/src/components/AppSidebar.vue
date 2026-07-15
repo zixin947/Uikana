@@ -16,7 +16,13 @@ const collapsedFolderStorageKey = 'uikana.sidebar.collapsedFolderIds'
 
 const chatStore = useChatStore()
 
-const { activeConversationId, chatHistoryError, conversations, folders } = storeToRefs(chatStore)
+const {
+  activeConversationId,
+  chatHistoryError,
+  conversations,
+  folders,
+  pendingDeleteConversationWithJobs
+} = storeToRefs(chatStore)
 
 const editingConversationId = ref('')
 const editingTitle = ref('')
@@ -67,6 +73,8 @@ const ungroupedConversations = computed(() => {
 watch(
   activeFolderId,
   (folderId) => {
+    selectedFolderId.value = folderId ?? null
+
     if (!folderId || !collapsedFolderIds.value.has(folderId)) {
       return
     }
@@ -140,6 +148,14 @@ function sortByTimeThenId(first: FolderGroup, second: FolderGroup): number {
   }
 
   return first.folder.id.localeCompare(second.folder.id)
+}
+
+function getFolderMeta(group: FolderGroup): string {
+  if (group.folder.kind !== 'workspace') {
+    return String(group.conversations.length)
+  }
+
+  return `${group.folder.missing ? '缺失' : '工作区'} · ${group.conversations.length}`
 }
 
 function handleCreateConversation(): void {
@@ -337,6 +353,14 @@ function cancelDeleteConversation(): void {
   pendingDeleteConversation.value = null
 }
 
+function confirmTerminateJobsAndDeleteConversation(): void {
+  void chatStore.confirmDeleteConversationWithJobs()
+}
+
+function cancelTerminateJobsAndDeleteConversation(): void {
+  chatStore.cancelDeleteConversationWithJobs()
+}
+
 function requestDeleteFolder(folder: ConversationFolder): void {
   closeMenus()
   pendingDeleteFolder.value = folder
@@ -523,6 +547,7 @@ function clearDragState(): void {
             :class="{
               active: group.folder.id === activeFolderId,
               selected: group.folder.id === selectedFolderId,
+              missing: group.folder.missing,
               'drop-target': draggingConversationId && dragOverFolderId === group.folder.id
             }"
             @dragover="handleDropZoneDragOver(group.folder.id, $event)"
@@ -560,7 +585,7 @@ function clearDragState(): void {
               @click="handleFolderHeaderClick(group.folder.id)"
             >
               <span class="folder-title">{{ group.folder.name }}</span>
-              <small>{{ group.conversations.length }}</small>
+              <small :class="{ missing: group.folder.missing }">{{ getFolderMeta(group) }}</small>
             </button>
 
             <button
@@ -833,6 +858,17 @@ function clearDragState(): void {
         <button type="button" class="danger" @click="confirmDeleteFolder">确认解散</button>
       </div>
     </section>
+
+    <section v-if="pendingDeleteConversationWithJobs" class="sidebar-confirm" role="dialog">
+      <h2>终止任务并删除会话？</h2>
+      <p>此会话仍有运行中的后台任务。确认后会先终止任务，再删除此会话及其消息记录。</p>
+      <div>
+        <button type="button" @click="cancelTerminateJobsAndDeleteConversation">取消</button>
+        <button type="button" class="danger" @click="confirmTerminateJobsAndDeleteConversation">
+          终止并删除
+        </button>
+      </div>
+    </section>
   </aside>
 </template>
 
@@ -1051,6 +1087,11 @@ function clearDragState(): void {
   background: rgba(187, 153, 85, 0.08);
 }
 
+.folder-row.missing {
+  border-color: rgba(230, 118, 101, 0.3);
+  background: rgba(230, 118, 101, 0.06);
+}
+
 .folder-row.drop-target,
 .ungrouped-block.drop-target {
   border-color: rgba(187, 153, 85, 0.62);
@@ -1109,6 +1150,10 @@ function clearDragState(): void {
   flex: 0 0 auto;
   color: #8d8576;
   font-size: 10px;
+}
+
+.folder-title-button small.missing {
+  color: #ffb2a8;
 }
 
 .row-icon-button,

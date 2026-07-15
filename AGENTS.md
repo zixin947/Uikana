@@ -64,7 +64,7 @@ flowchart LR
   V -->|window.api<br/>仅胶水| E["Electron Main<br/>(Node,窗口/文件/系统)"]
   B -->|内部 HTTP| A["AI 编排服务<br/>(LangGraph / LangChain)"]
   A --> M["模型:DeepSeek / OpenAI / …"]
-  B --> D["PostgreSQL<br/>(+ pgvector 预留)"]
+  B --> D["本地业务 Store<br/>&lt;data_dir&gt;/store/v1 JSON/JSONL"]
 ```
 
 四层职责边界:
@@ -73,8 +73,8 @@ flowchart LR
 |---|---|---|---|
 | Vue 渲染 | frontend | UI、状态、HTTP/SSE 消费、胶水调用 | 模型 SDK、fs、ipcRenderer |
 | Electron 胶水 | backend / shell | 窗口、文件选择、托盘、外链、原生对话框 | 业务逻辑、持久化、AI 调用 |
-| 业务 API | backend / business_api | 业务逻辑、鉴权、DB、会话历史、转发 AI | 直接 import langchain / openai |
-| AI 编排 | backend / ai_orchestration | Graph、工具、Prompt、模型调用、流式 | 业务 DB、对前端暴露 |
+| 业务 API | backend / business_api | 业务逻辑、鉴权、本地 JSON/JSONL store、会话历史、转发 AI | 直接 import langchain / openai |
+| AI 编排 | backend / ai_orchestration | Graph、工具、Prompt、模型调用、流式 | 业务 store、对前端暴露 |
 
 ---
 
@@ -122,7 +122,7 @@ planner 派发任务时必须使用此格式:
 标题   : <一句话概括>
 影响域  : [frontend | business_api | ai_orchestration | shell] 中的一到多个
 契约变更: OpenAPI / SSE / window.api 是否变更?列出 diff
-数据结构: DB schema 是否变更?是否需要 alembic revision?
+数据结构: LocalStore / JSON / JSONL schema 是否变更?是否需要数据恢复或压缩策略?
 依赖新增: 有则列出名称、版本、理由
 验收   : - curl / httpx 断言(business_api / ai_orchestration)
          - 前端手动操作路径(frontend)
@@ -160,9 +160,9 @@ flowchart LR
 以下操作必须由 planner 显式发起,并向用户征得同意:
 
 - 修改现有 HTTP 路由 / SSE 事件语义
-- DB schema 破坏性迁移(删列、改类型、改主键)
+- LocalStore / JSON / JSONL schema 破坏性迁移(删字段、改类型、改主键、废弃旧数据)
 - 升级 Electron / Vue / TypeScript / FastAPI 主版本
-- 新增或替换关键依赖(状态管理、ORM、AI 框架等)
+- 新增或替换关键依赖(状态管理、本地存储层、AI 框架等)
 
 ---
 
@@ -173,18 +173,21 @@ flowchart LR
 | 现有 IPC 通道 | 现状 | 目标 | 迁移动作 |
 |---|---|---|---|
 | `llm:chat-stream` + `:delta` / `:done` / `:error` / `:abort` | Electron Main 直接调 OpenAI 兼容 API | 业务 API `POST /api/v1/chat/stream`(SSE)→ 内部转发 AI 编排 | 前端换 fetch+ReadableStream 消费 SSE;删主进程 llm.ts 业务逻辑,仅保留胶水 |
-| `chat:load` / `chat:save` | 读写 `<userData>/chat-data.json` | 业务 API `GET/POST /api/v1/conversations` + `/messages` | 数据迁移脚本一次性搬运到 Postgres;删 `chatPersistence.ts` |
-| `settings:load` / `settings:save` | 读写 `<userData>/settings.json` | 业务 API `GET/PUT /api/v1/settings`(服务端存);前端仅缓存非敏感 UI 偏好在 localStorage | apiKey 等敏感项一律迁到 Postgres;前端不再持有 |
+| `chat:load` / `chat:save` | 旧版读写 `<userData>/chat-data.json` | 业务 API `GET/POST /api/v1/conversations` + `/messages`,由 `<data_dir>/store/v1` JSON/JSONL 持久化 | 不迁移旧数据、不双写;删 `chatPersistence.ts` 和旧 IPC |
+| `settings:load` / `settings:save` | 旧版读写 `<userData>/settings.json` | 业务 API `GET/PUT /api/v1/settings`;非敏感设置写 JSON,API Key 走 Keychain/env | 前端不持有 apiKey;禁止写入普通 JSON/JSONL |
 | `file-context:select` | 原生文件选择器 + 读文本 | 保留在 shell,但仅返回文件元数据,内容上传由前端走 HTTP 到业务 API | 已迁移(2026-07-13):主进程仅返回 `{ path, name, size }`;正文由前端上传到业务 API,聊天通过 `attachmentIds` 引用 |
+| PostgreSQL / SQLAlchemy / Alembic | 旧治理文档曾作为目标持久化 | 已废弃;business_api 使用 `<data_dir>/store/v1` JSON/JSONL | 不迁移旧数据、不保留兼容 shim、不双写 |
 
 ### 迁移原则
 
 1. **一次迁一个通道**,每次迁移一张任务卡,由 planner 决策顺序
 2. 迁移完成后 **立即删除** 旧 IPC 通道及对应主进程业务代码,不留兼容 shim
 3. 前端旧调用点由 frontend Agent 一次性切换,禁止两套并存
-4. 数据搬运脚本一次性运行后归档(不进主代码),迁移完成后 `<userData>/chat-data.json`、`<userData>/settings.json` 可保留只读快照供回滚
+4. 本地 store 迁移遵守“无旧数据迁移、无双写、无兼容 shim”;如需 store schema 变更,由 planner 冻结恢复/压缩策略
+5. business_api 是业务持久化唯一 owner;Electron shell 不做业务持久化,AI Service 不读业务 store
+6. JSON/JSONL 写入必须具备原子写、fcntl/asyncio 锁、journal 恢复和残留扫描验收
 
-推荐迁移顺序:`settings` → `chat` → `llm:chat-stream` → `file-context`。理由:设置数据结构最简单,先跑通 Postgres + Alembic + FastAPI 全链路;聊天历史次之;流式聊天最复杂放在最后;文件选择胶水本身保留,只调整语义。
+当前持久化规范:business_api 使用 `<data_dir>/store/v1` JSON/JSONL;不使用 PostgreSQL、SQLAlchemy、Alembic、asyncpg;API Key 仍由 Keychain/env 管理。
 
 ---
 

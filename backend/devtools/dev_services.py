@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -13,9 +14,17 @@ class ManagedProcess(NamedTuple):
     process: subprocess.Popen[bytes]
 
 
-def start_process(name: str, command: Sequence[str], cwd: Path) -> ManagedProcess:
+def start_process(
+    name: str,
+    command: Sequence[str],
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> ManagedProcess:
     print(f"启动{name}: {' '.join(command)}", flush=True)
-    process: subprocess.Popen[bytes] = subprocess.Popen(command, cwd=cwd)
+    env = None
+    if extra_env:
+        env = {**os.environ, **extra_env}
+    process: subprocess.Popen[bytes] = subprocess.Popen(command, cwd=cwd, env=env)
     return ManagedProcess(name=name, process=process)
 
 
@@ -62,6 +71,7 @@ def main() -> int:
                     "8001",
                 ],
                 ai_service_dir,
+                extra_env={"UIKANA_DISABLE_SANDBOX": "1"},
             )
         )
         processes.append(

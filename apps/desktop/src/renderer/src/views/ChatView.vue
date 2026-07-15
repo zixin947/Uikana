@@ -1,7 +1,25 @@
 <script setup lang="ts">
+import {
+  Check,
+  Clock,
+  FileText,
+  RefreshCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Terminal,
+  X
+} from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
+import type {
+  AgentApproval,
+  ApprovalDecision,
+  CommandJob,
+  FileToolActivity,
+  FileToolName
+} from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
@@ -10,12 +28,72 @@ import MessageNavigator from '../components/chat/MessageNavigator.vue'
 
 const chatStore = useChatStore()
 
-const { activeMessages, chatHistoryError, isBranchingConversation, isGenerating } =
-  storeToRefs(chatStore)
+const {
+  activeApprovals,
+  activeCommandJobs,
+  activeFileToolActivities,
+  activeMessages,
+  activeToolApprovalMode,
+  activeWorkspace,
+  chatHistoryError,
+  isBranchingConversation,
+  isGenerating,
+  runtimeError
+} = storeToRefs(chatStore)
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 
 const messageListRef = ref<HTMLElement | null>(null)
+const resolvingApprovalId = ref('')
+const pendingApproval = computed(
+  () => activeApprovals.value.find((approval) => approval.status === 'pending') ?? null
+)
+const approvalModeLabel = computed(() => {
+  const labels = {
+    ask: '询问模式',
+    auto: '自动模式',
+    yolo: 'YOLO 模式'
+  }
+
+  return labels[activeToolApprovalMode.value]
+})
+const approvalModeDescription = computed(() => {
+  const descriptions = {
+    ask: '询问模式会逐次确认写入与编辑操作。即使切换到 YOLO，仍受 TCC、内置拒绝规则、工作区边界、系统沙箱和敏感文件二次确认约束。',
+    auto: '自动模式可放行工作区内普通文本操作，敏感文件仍需确认。YOLO 也不会绕过 TCC、内置拒绝规则、工作区边界、系统沙箱或敏感文件二次确认。',
+    yolo: 'YOLO 只放宽普通操作的审批，不会绕过 macOS TCC、内置拒绝规则、工作区边界、系统沙箱和敏感文件二次确认。'
+  }
+
+  return descriptions[activeToolApprovalMode.value]
+})
+const pendingFileToolName = computed<FileToolName | null>(() => {
+  return pendingApproval.value && isFileToolName(pendingApproval.value.tool)
+    ? pendingApproval.value.tool
+    : null
+})
+const approvalTitle = computed(() => {
+  const titles: Record<FileToolName, string> = {
+    read_file: '允许 Agent 读取文件？',
+    write_file: '允许 Agent 写入文件？',
+    edit_file: '允许 Agent 编辑文件？'
+  }
+
+  return pendingFileToolName.value ? titles[pendingFileToolName.value] : '允许 Agent 运行命令？'
+})
+const approvalRelativePath = computed(() => {
+  return pendingApproval.value ? getRelativePath(pendingApproval.value.args) : ''
+})
+const approvalRiskDescription = computed(() => {
+  const risks: Record<FileToolName, string> = {
+    read_file: '文件内容可能进入本轮模型上下文，请确认其中不含不应共享的密钥或隐私信息。',
+    write_file: '此操作可能创建或覆盖工作区内的文本文件，请确认目标路径与写入内容。',
+    edit_file: '此操作会修改工作区内现有文本文件，请确认目标路径和变更范围。'
+  }
+
+  return pendingFileToolName.value
+    ? risks[pendingFileToolName.value]
+    : '命令可能读取或修改工作区内容，请确认命令、工作目录与影响范围。'
+})
 
 // 只有最后一条有用户上下文的助手消息允许重新生成，避免中间消息重试破坏上下文。
 const retryableAssistantMessageId = computed(() => {
@@ -85,6 +163,89 @@ function handleEditMessage(messageId: string, content: string): void {
 function handleRemoveContextDivider(messageId: string): void {
   chatStore.removeContextDivider(messageId)
 }
+
+async function handleResolveApproval(
+  approval: AgentApproval,
+  decision: ApprovalDecision
+): Promise<void> {
+  if (resolvingApprovalId.value) {
+    return
+  }
+
+  resolvingApprovalId.value = approval.id
+  try {
+    await chatStore.resolveApproval(approval, decision)
+  } finally {
+    resolvingApprovalId.value = ''
+  }
+}
+
+function handleRefreshCommandJob(job: CommandJob): void {
+  void chatStore.refreshCommandJob(job.id)
+}
+
+function handleFetchCommandJobOutput(job: CommandJob): void {
+  void chatStore.fetchCommandJobOutput(job.id)
+}
+
+function handleKillCommandJob(job: CommandJob): void {
+  void chatStore.killCommandJob(job.id)
+}
+
+function formatJobStatus(status: CommandJob['status']): string {
+  const labels: Record<CommandJob['status'], string> = {
+    running: '运行中',
+    succeeded: '已完成',
+    failed: '失败',
+    killed: '已终止',
+    interrupted: '已中断'
+  }
+
+  return labels[status]
+}
+
+function isFileToolName(value: string): value is FileToolName {
+  return value === 'read_file' || value === 'write_file' || value === 'edit_file'
+}
+
+function formatFileToolName(toolName: FileToolName): string {
+  const labels: Record<FileToolName, string> = {
+    read_file: '读取文件',
+    write_file: '写入文件',
+    edit_file: '编辑文件'
+  }
+
+  return labels[toolName]
+}
+
+function formatFileToolStatus(status: FileToolActivity['status']): string {
+  const labels: Record<FileToolActivity['status'], string> = {
+    running: '执行中',
+    completed: '已完成',
+    failed: '失败'
+  }
+
+  return labels[status]
+}
+
+function getRelativePath(args?: Record<string, unknown>): string {
+  if (!args) {
+    return '未提供相对路径'
+  }
+
+  const value = args.relativePath ?? args.path ?? args.filePath ?? args.targetPath
+
+  if (typeof value !== 'string' || !value.trim()) {
+    return '未提供相对路径'
+  }
+
+  const normalizedPath = value.trim()
+  const workspacePath = activeWorkspace.value.workspacePath?.replace(/\/$/, '')
+
+  return workspacePath && normalizedPath.startsWith(`${workspacePath}/`)
+    ? normalizedPath.slice(workspacePath.length + 1)
+    : normalizedPath
+}
 </script>
 
 <template>
@@ -96,6 +257,71 @@ function handleRemoveContextDivider(messageId: string): void {
         <p v-if="chatHistoryError" class="history-error" role="alert">
           {{ chatHistoryError }}
         </p>
+
+        <p v-if="runtimeError" class="history-error" role="alert">
+          {{ runtimeError }}
+        </p>
+
+        <section
+          v-if="activeFileToolActivities.length"
+          class="file-tool-section"
+          aria-label="文件工具活动"
+        >
+          <div
+            v-for="activity in activeFileToolActivities"
+            :key="activity.id"
+            class="file-tool-activity"
+            :class="`status-${activity.status}`"
+          >
+            <FileText :size="15" />
+            <div>
+              <strong>{{ formatFileToolName(activity.toolName) }}</strong>
+              <span :title="activity.relativePath">{{ activity.relativePath }}</span>
+            </div>
+            <small>{{ formatFileToolStatus(activity.status) }}</small>
+            <p v-if="activity.error">{{ activity.error }}</p>
+          </div>
+        </section>
+
+        <section v-if="activeCommandJobs.length" class="runtime-section" aria-label="后台任务">
+          <article v-for="job in activeCommandJobs" :key="job.id" class="command-job-panel">
+            <div class="runtime-panel-header">
+              <span class="runtime-icon" aria-hidden="true">
+                <RefreshCcw :size="16" />
+              </span>
+              <div>
+                <h3>{{ job.command }}</h3>
+                <p>{{ formatJobStatus(job.status) }}</p>
+              </div>
+            </div>
+
+            <p v-if="job.outputTruncated" class="job-truncated" role="status">
+              前段输出已截断，仅显示当前保留区内容。
+            </p>
+            <pre v-if="job.output" class="job-output">{{ job.output }}</pre>
+            <p v-else class="job-empty">暂无输出</p>
+
+            <div class="job-actions">
+              <button type="button" @click="handleRefreshCommandJob(job)">
+                <RefreshCcw :size="14" />
+                刷新
+              </button>
+              <button type="button" @click="handleFetchCommandJobOutput(job)">
+                <Clock :size="14" />
+                等待输出
+              </button>
+              <button
+                type="button"
+                class="danger"
+                :disabled="job.status !== 'running'"
+                @click="handleKillCommandJob(job)"
+              >
+                <Square :size="13" />
+                终止
+              </button>
+            </div>
+          </article>
+        </section>
 
         <template v-for="message in activeMessages" :key="message.id">
           <ChatMessage
@@ -121,6 +347,103 @@ function handleRemoveContextDivider(messageId: string): void {
 
       <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
     </div>
+
+    <Teleport to="body">
+      <div v-if="pendingApproval" class="approval-backdrop">
+        <section
+          class="approval-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="approval-dialog-title"
+          aria-describedby="approval-dialog-description"
+        >
+          <header class="approval-dialog-header">
+            <span class="approval-dialog-icon" aria-hidden="true">
+              <ShieldAlert :size="20" />
+            </span>
+            <div>
+              <h2 id="approval-dialog-title">{{ approvalTitle }}</h2>
+              <p id="approval-dialog-description">
+                {{ approvalModeDescription }}
+              </p>
+            </div>
+          </header>
+
+          <dl class="approval-context">
+            <div>
+              <dt>工具</dt>
+              <dd>
+                <FileText v-if="pendingFileToolName" :size="14" />
+                <Terminal v-else :size="14" />
+                {{
+                  pendingFileToolName
+                    ? formatFileToolName(pendingFileToolName)
+                    : pendingApproval.tool
+                }}
+              </dd>
+            </div>
+            <div>
+              <dt>审批模式</dt>
+              <dd>{{ approvalModeLabel }}</dd>
+            </div>
+            <div>
+              <dt>工作区</dt>
+              <dd :title="activeWorkspace.workspacePath || ''">
+                {{ activeWorkspace.workspacePath || '当前工作区' }}
+              </dd>
+            </div>
+            <div v-if="pendingFileToolName">
+              <dt>相对路径</dt>
+              <dd :title="approvalRelativePath">{{ approvalRelativePath }}</dd>
+            </div>
+          </dl>
+
+          <p class="approval-risk"><ShieldAlert :size="15" /> {{ approvalRiskDescription }}</p>
+
+          <div class="approval-command">
+            <span>{{ pendingFileToolName ? '操作详情' : '准备执行' }}</span>
+            <pre>{{ pendingApproval.subject }}</pre>
+          </div>
+
+          <div class="approval-dialog-actions">
+            <button
+              type="button"
+              class="danger"
+              :disabled="Boolean(resolvingApprovalId)"
+              @click="handleResolveApproval(pendingApproval, 'deny')"
+            >
+              <X :size="15" />
+              拒绝
+            </button>
+            <button
+              type="button"
+              :disabled="Boolean(resolvingApprovalId)"
+              @click="handleResolveApproval(pendingApproval, 'allow_conversation')"
+            >
+              <Clock :size="15" />
+              本会话允许
+            </button>
+            <button
+              type="button"
+              :disabled="Boolean(resolvingApprovalId)"
+              @click="handleResolveApproval(pendingApproval, 'allow_workspace')"
+            >
+              <ShieldCheck :size="15" />
+              工作区允许
+            </button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="Boolean(resolvingApprovalId)"
+              @click="handleResolveApproval(pendingApproval, 'allow_once')"
+            >
+              <Check :size="15" />
+              允许一次
+            </button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
 
     <ChatComposer />
   </section>
@@ -164,5 +487,376 @@ function handleRemoveContextDivider(messageId: string): void {
   font-size: 13px;
   line-height: 1.5;
   padding: 10px 12px;
+}
+
+.file-tool-section {
+  display: grid;
+  gap: 6px;
+}
+
+.file-tool-activity {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.06);
+  color: #cdbd9d;
+  padding: 8px 10px;
+}
+
+.file-tool-activity > div {
+  display: flex;
+  min-width: 0;
+  gap: 8px;
+}
+
+.file-tool-activity strong,
+.file-tool-activity span,
+.file-tool-activity small {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-tool-activity strong {
+  flex: 0 0 auto;
+  color: #eadfc9;
+}
+
+.file-tool-activity span {
+  color: #9d9483;
+}
+
+.file-tool-activity small {
+  color: #d0ad64;
+}
+
+.file-tool-activity.status-completed small {
+  color: #9ed5b1;
+}
+
+.file-tool-activity.status-failed {
+  border-color: rgba(230, 118, 101, 0.34);
+}
+
+.file-tool-activity.status-failed small,
+.file-tool-activity.status-failed > p {
+  color: #ffb4a8;
+}
+
+.file-tool-activity > p {
+  grid-column: 2 / -1;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.runtime-section {
+  display: grid;
+  gap: 10px;
+}
+
+.command-job-panel {
+  display: grid;
+  gap: 10px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.07);
+  padding: 12px;
+}
+
+.runtime-panel-header {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.runtime-icon {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.12);
+  color: #bb9955;
+}
+
+.runtime-panel-header h3,
+.runtime-panel-header p {
+  overflow: hidden;
+  margin: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-panel-header h3 {
+  color: #f5efe2;
+  font-size: 13px;
+  font-weight: 760;
+}
+
+.runtime-panel-header p,
+.job-empty,
+.job-truncated {
+  color: #9d9483;
+  font-size: 12px;
+}
+
+.job-output {
+  overflow: auto;
+  max-height: 220px;
+  margin: 0;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.22);
+  color: #ddd2bf;
+  font:
+    12px/1.55 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 10px;
+}
+
+.job-empty {
+  margin: 0;
+}
+
+.job-truncated {
+  margin: 0;
+  color: #d0ad64;
+}
+
+.job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.job-actions button {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.28);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #e7dece;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 10px;
+}
+
+.job-actions button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.56);
+  background: rgba(187, 153, 85, 0.12);
+}
+
+.job-actions button.danger {
+  border-color: rgba(230, 118, 101, 0.42);
+  color: #ffb2a8;
+}
+
+.job-actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.approval-backdrop {
+  position: fixed;
+  z-index: 1000;
+  display: grid;
+  background: rgba(5, 7, 10, 0.72);
+  inset: 0;
+  padding: 20px;
+  place-items: center;
+}
+
+.approval-dialog {
+  display: grid;
+  width: min(560px, 100%);
+  max-height: min(720px, calc(100vh - 40px));
+  gap: 18px;
+  overflow: auto;
+  border: 1px solid rgba(187, 153, 85, 0.42);
+  border-radius: 8px;
+  background: #1b1d22;
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.46);
+  padding: 20px;
+}
+
+.approval-dialog-header {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.approval-dialog-icon {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.14);
+  color: #d8b66d;
+  place-items: center;
+}
+
+.approval-dialog-header h2,
+.approval-dialog-header p {
+  margin: 0;
+  letter-spacing: 0;
+}
+
+.approval-dialog-header h2 {
+  color: #f5efe2;
+  font-size: 17px;
+}
+
+.approval-dialog-header p {
+  margin-top: 4px;
+  color: #a89f8f;
+  font-size: 12px;
+}
+
+.approval-context {
+  display: grid;
+  margin: 0;
+  gap: 8px;
+}
+
+.approval-context > div {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.approval-context dt,
+.approval-context dd {
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+}
+
+.approval-context dt {
+  color: #81796b;
+}
+
+.approval-context dd {
+  display: inline-flex;
+  overflow: hidden;
+  align-items: center;
+  gap: 6px;
+  color: #d8cfbf;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-command {
+  display: grid;
+  gap: 7px;
+}
+
+.approval-risk {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  border: 1px solid rgba(218, 170, 81, 0.28);
+  border-radius: 8px;
+  background: rgba(218, 170, 81, 0.08);
+  color: #d9c28e;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 10px 12px;
+}
+
+.approval-risk svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.approval-command > span {
+  color: #9d9483;
+  font-size: 12px;
+}
+
+.approval-command pre {
+  overflow: auto;
+  max-height: 260px;
+  margin: 0;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 8px;
+  background: #101216;
+  color: #eee3d0;
+  font:
+    13px/1.6 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  padding: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.approval-dialog-actions button {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.3);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #e7dece;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 12px;
+}
+
+.approval-dialog-actions button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.62);
+  background: rgba(187, 153, 85, 0.12);
+}
+
+.approval-dialog-actions button.primary {
+  border-color: #bb9955;
+  background: #bb9955;
+  color: #111318;
+  font-weight: 720;
+}
+
+.approval-dialog-actions button.danger {
+  border-color: rgba(230, 118, 101, 0.42);
+  color: #ffb2a8;
+}
+
+.approval-dialog-actions button:disabled {
+  cursor: wait;
+  opacity: 0.54;
+}
+
+@media (max-width: 620px) {
+  .approval-dialog-actions button {
+    flex: 1 1 calc(50% - 4px);
+  }
 }
 </style>

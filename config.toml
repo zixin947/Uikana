@@ -46,8 +46,8 @@ bridge  = "contextBridge + ipcRenderer(仅胶水通道)"
 [stack.backend_python]
 web      = "fastapi + uvicorn"
 ai       = "langchain + langgraph"
-data     = ["postgresql@>=16", "asyncpg", "sqlalchemy 2.x (async) 或 sqlmodel", "alembic(迁移)"]
-data_ext = ["pgvector(预留,未来 RAG)"]
+data     = ["<data_dir>/store/v1 JSON/JSONL", "原子 JSON 写入", "JSONL 追加日志", "fcntl + asyncio 锁", "journal 恢复"]
+data_ext = ["未来 RAG 另行规划;当前不预留向量数据库运行链路"]
 async    = "async/await(async def endpoints)"
 lint     = ["ruff", "black", "mypy"]
 pkg      = "uv 或 pip + requirements.txt(由 planner 定夺)"
@@ -82,9 +82,11 @@ must_not = [
   "在 Vue 里 import ipcRenderer / fs / path / node:* 模块",
   "在 Electron 主进程里写业务逻辑 / 持久化 / AI 调用",
   "把模型 API Key 塞进前端或 Electron 打包产物",
+  "把模型 API Key 明文写入普通 JSON / JSONL",
   "引入 Tailwind / UnoCSS / SCSS / CSS-in-JS",
   "使用 Pinia Options API 写法",
-  "AI 层直接读写业务数据库(必须走业务 API)",
+  "AI 层直接读写业务 store(必须走业务 API)",
+  "引入 PostgreSQL / SQLAlchemy / Alembic / asyncpg 作为业务持久化链路",
 ]
 
 # ---------------------------------------------------------------
@@ -107,22 +109,21 @@ lint      = "cd apps/desktop && npm run lint"
 format    = "cd apps/desktop && npm run format"
 
 [commands.backend_python]
-# 目录待建,占位约定
 dev  = "uvicorn app.main:app --reload --port 8000"
 ai   = "uvicorn ai_service.main:app --reload --port 8001"
 lint = "ruff check . && black --check ."
 type = "mypy ."
 test = "pytest -q"
-migrate_up   = "alembic upgrade head"
-migrate_new  = "alembic revision --autogenerate -m '<message>'"
+store_scan = "rg -n \"postgres|postgresql|asyncpg|sqlalchemy|alembic|DATABASE_URL|database_url\" backend config.toml AGENTS.md agents"
 
 # ---------------------------------------------------------------
 # 持久化
 # ---------------------------------------------------------------
 [persistence]
-strategy       = "PostgreSQL(由 Python 业务 API 管辖),开发期本地或 Docker,部署期独立实例"
-driver         = "asyncpg + SQLAlchemy 2.x async(或 SQLModel)"
-migration      = "alembic 管理 schema 迁移,禁止 create_all 直接建表(除首个 dev 迭代外)"
-connection     = "从环境变量读取 DATABASE_URL,格式 postgresql+asyncpg://user:pass@host:5432/db"
-vector_ext     = "预留 pgvector 扩展位,真正引入 RAG 时再启用"
+strategy       = "business_api 使用 <data_dir>/store/v1 JSON/JSONL 本地存储"
+driver         = "Python 标准库文件 I/O + 原子写 + JSONL 追加日志;不使用 PostgreSQL、SQLAlchemy、Alembic、asyncpg"
+migration      = "不迁移旧数据、不双写、不保留兼容 shim;破坏性 store schema 调整必须由 planner 冻结"
+consistency    = "JSON 原子写;fcntl 文件锁 + asyncio 进程内锁;journal/JSONL 启动恢复与故障注入测试"
+secrets        = "API Key 仅 Keychain / env,不写入普通 JSON/JSONL"
+workspace      = "业务数据写应用 data_dir,不写用户工作区;工作区只保存 canonical realpath 元数据"
 frontend_local = "只保留 UI 偏好(主题 / 侧栏宽度等),放 localStorage"

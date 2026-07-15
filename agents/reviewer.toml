@@ -48,7 +48,7 @@ checks = [
   "前端业务请求走 HTTP/SSE 到 Python(非 Electron IPC,迁移未完成的通道除外)",
   "前端与 Electron 只走胶水通道(window.api),未出现 ipcRenderer / fs / path 直用",
   "AI 编排层未对前端直接暴露(路由、CORS、端口检查)",
-  "AI 层未直接读写业务 DB",
+  "AI 层未直接读写业务 store",
   "SSE 事件命名符合 message / delta / done / error / abort",
   "Electron 主进程未新增业务逻辑(迁移期只允许保留旧通道,不允许新增)",
 ]
@@ -58,7 +58,7 @@ checks = [
   "OpenAPI schema 与前端 fetch 调用对齐(方法、路径、请求体、响应体)",
   "Pydantic XxxIn / XxxOut 完整,前端 TS 类型能对上",
   "preload/index.d.ts UikanaAPI 与 preload/index.ts、main/*.ts 三处一致",
-  "DB schema 变更配套 alembic revision,且 upgrade / downgrade 均可执行",
+  "LocalStore / JSON / JSONL schema 变更配套恢复、压缩、故障注入和重启恢复测试",
   "SSE 事件序列前后端一致,payload 结构固定",
 ]
 
@@ -83,18 +83,21 @@ checks = [
 [review_checklist.security]
 checks = [
   "API Key / secret 不出现在前端代码 / 打包产物 / 日志",
-  "SQL 走 ORM 参数化,无字符串拼接",
+  "API Key 不写入普通 JSON/JSONL,仅走 Keychain / env",
   "外部输入(HTTP body / SSE payload / IPC 参数)经过 Pydantic 或 normalize* 校验",
+  "业务数据只写应用 data_dir/store/v1,不写用户工作区目录",
   "CORS 只允许 Electron 渲染进程 origin",
   "错误响应不含堆栈",
 ]
 
 [review_checklist.data]
 checks = [
-  "PostgreSQL 使用 asyncpg + async session,未混入同步驱动",
-  "DB session 每请求独立,未跨请求复用",
-  "破坏性 schema 迁移已由 planner 批准",
+  "business_api 使用 <data_dir>/store/v1 JSON/JSONL,未引入 PostgreSQL / SQLAlchemy / Alembic / asyncpg 运行链路",
+  "JSON 写入使用原子写;JSONL 使用追加日志;并发使用 fcntl 文件锁 + asyncio 进程内锁",
+  "启动恢复、journal/JSONL 损坏修复、压缩归档和故障注入测试覆盖关键路径",
+  "破坏性 LocalStore schema 变更已由 planner 批准",
   "迁移路线执行的任务:旧 IPC 通道和主进程业务代码已删除,未留兼容 shim",
+  "残留扫描已执行,PostgreSQL/SQLAlchemy/Alembic/asyncpg 只允许出现在历史计划或否定性治理说明中",
 ]
 
 [review_checklist.i18n]
@@ -128,6 +131,6 @@ fields = [
   "结论:PASS / FAIL",
   "命中的 gate 命令 + 结果",
   "违反的走查条目(分类 + 具体证据 file:line)",
-  "契约一致性摘要(OpenAPI / SSE / window.api / DB)",
+  "契约一致性摘要(OpenAPI / SSE / window.api / LocalStore)",
   "建议下一步(planner 派回给谁、需要什么补充)",
 ]

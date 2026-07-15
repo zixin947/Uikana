@@ -1,0 +1,268 @@
+import asyncio
+from collections.abc import AsyncIterator
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
+
+from app.dependencies import get_ai_service_client, get_store
+from app.errors import ApiError
+from app.schemas.agent_runtime import (
+    AgentRunOut,
+    ApprovalDecisionIn,
+    ApprovalOut,
+    CommandJobOut,
+    CommandJobOutputOut,
+    ToolPermissionRuleCreateIn,
+    ToolPermissionRuleOut,
+    ToolPermissionRulesOut,
+    ToolSettingsIn,
+    ToolSettingsOut,
+    WorkspaceAccessOut,
+    WorkspaceIn,
+    WorkspaceOut,
+)
+from app.schemas.conversations import DeleteOut
+from app.services.agent_runtime import (
+    AgentRuntimeService,
+    mark_run_terminal_in_store,
+)
+from app.services.ai_client import AiServiceClient, AiServiceError
+from app.sse import encode_sse, iter_sse_events
+from app.store import LocalStore
+
+router = APIRouter(tags=["agent-runtime"])
+
+
+def get_agent_runtime_service(
+    store: LocalStore = Depends(get_store),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+) -> AgentRuntimeService:
+    return AgentRuntimeService(store, ai_client)
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/workspace",
+    response_model=WorkspaceOut,
+)
+async def get_workspace(
+    conversation_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> WorkspaceOut:
+    return await service.get_workspace(conversation_id)
+
+
+@router.put(
+    "/api/v1/conversations/{conversation_id}/workspace",
+    response_model=WorkspaceOut,
+)
+async def save_workspace(
+    conversation_id: str,
+    request: WorkspaceIn,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> WorkspaceOut:
+    return await service.save_workspace(conversation_id, request)
+
+
+@router.post(
+    "/api/v1/conversations/{conversation_id}/workspace/check-access",
+    response_model=WorkspaceAccessOut,
+)
+async def check_workspace_access(
+    conversation_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> WorkspaceAccessOut:
+    return await service.check_workspace_access(conversation_id)
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/tool-settings",
+    response_model=ToolSettingsOut,
+)
+async def get_tool_settings(
+    conversation_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ToolSettingsOut:
+    return await service.get_tool_settings(conversation_id)
+
+
+@router.put(
+    "/api/v1/conversations/{conversation_id}/tool-settings",
+    response_model=ToolSettingsOut,
+)
+async def save_tool_settings(
+    conversation_id: str,
+    request: ToolSettingsIn,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ToolSettingsOut:
+    return await service.save_tool_settings(conversation_id, request)
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/tool-permission-rules",
+    response_model=ToolPermissionRulesOut,
+)
+async def list_tool_permission_rules(
+    conversation_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ToolPermissionRulesOut:
+    return await service.list_tool_permission_rules(conversation_id)
+
+
+@router.post(
+    "/api/v1/conversations/{conversation_id}/tool-permission-rules",
+    response_model=ToolPermissionRuleOut,
+)
+async def create_tool_permission_rule(
+    conversation_id: str,
+    request: ToolPermissionRuleCreateIn,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ToolPermissionRuleOut:
+    return await service.create_tool_permission_rule(conversation_id, request)
+
+
+@router.delete(
+    "/api/v1/tool-permission-rules/{rule_id}",
+    response_model=DeleteOut,
+)
+async def delete_tool_permission_rule(
+    rule_id: UUID,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> DeleteOut:
+    await service.delete_tool_permission_rule(rule_id)
+    return DeleteOut()
+
+
+@router.get("/api/v1/agent-runs/{run_id}", response_model=AgentRunOut)
+async def get_agent_run(
+    run_id: UUID,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> AgentRunOut:
+    return await service.get_agent_run(run_id)
+
+
+@router.post(
+    "/api/v1/agent-runs/{run_id}/approvals/{approval_id}",
+    response_model=ApprovalOut,
+)
+async def resolve_approval(
+    run_id: UUID,
+    approval_id: UUID,
+    request: ApprovalDecisionIn,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ApprovalOut:
+    return await service.resolve_approval(run_id, approval_id, request)
+
+
+@router.post(
+    "/api/v1/agent-runs/{run_id}/resume/stream",
+    response_class=StreamingResponse,
+)
+async def resume_agent_run_stream(
+    run_id: UUID,
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+    store: LocalStore = Depends(get_store),
+) -> StreamingResponse:
+    async def stream_events() -> AsyncIterator[bytes]:
+        service = AgentRuntimeService(store, ai_client)
+        run = await service.get_agent_run_snapshot(run_id)
+        try:
+            async for event, payload in iter_sse_events(
+                ai_client.resume_agent_run_stream(str(run_id))
+            ):
+                payload = await service.apply_ai_sse_event(
+                    event,
+                    payload,
+                    default_run_id=run_id,
+                    default_conversation_id=run.conversation_id,
+                )
+                yield encode_sse(event, payload)
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                mark_run_terminal_in_store(
+                    store,
+                    run_id,
+                    "cancelled",
+                )
+            )
+            raise
+        except AiServiceError as error:
+            await service.mark_run_failed(run_id, str(error))
+            yield encode_sse(
+                "error",
+                {"code": "ai_service_error", "message": str(error)},
+            )
+        except ValueError as error:
+            await service.mark_run_failed(run_id, str(error))
+            yield encode_sse(
+                "error",
+                {"code": "ai_service_error", "message": "AI 编排服务返回了无效事件。"},
+            )
+        except ApiError as error:
+            await asyncio.shield(
+                mark_run_terminal_in_store(
+                    store,
+                    run_id,
+                    "failed",
+                    reason=error.message,
+                )
+            )
+            yield encode_sse(
+                "error",
+                {"code": error.code, "message": error.message, "detail": error.detail},
+            )
+        except Exception:
+            await asyncio.shield(
+                mark_run_terminal_in_store(
+                    store,
+                    run_id,
+                    "failed",
+                    reason="恢复运行失败。",
+                )
+            )
+            yield encode_sse(
+                "error",
+                {"code": "agent_run_resume_failed", "message": "恢复运行失败。"},
+            )
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/command-jobs",
+    response_model=list[CommandJobOut],
+)
+async def list_command_jobs(
+    conversation_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> list[CommandJobOut]:
+    return await service.list_command_jobs(conversation_id)
+
+
+@router.get("/api/v1/command-jobs/{job_id}", response_model=CommandJobOut)
+async def get_command_job(
+    job_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> CommandJobOut:
+    return await service.get_command_job(job_id)
+
+
+@router.get("/api/v1/command-jobs/{job_id}/output", response_model=CommandJobOutputOut)
+async def get_command_job_output(
+    job_id: str,
+    cursor: int = Query(default=0, ge=0),
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> CommandJobOutputOut:
+    return await service.get_command_job_output(job_id, cursor)
+
+
+@router.post("/api/v1/command-jobs/{job_id}/kill", response_model=CommandJobOut)
+async def kill_command_job(
+    job_id: str,
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> CommandJobOut:
+    return await service.kill_command_job(job_id)

@@ -1,6 +1,7 @@
 # Uikana Business API
 
-Uikana 的 Python 业务 API。聊天历史由本服务管理，并持久化到 PostgreSQL。
+Uikana 的 Python 业务 API。业务数据持久化到应用数据目录下的
+`store/v1` JSON/JSONL 本地存储；API Key 仍只保存在 macOS Keychain 或环境变量中。
 
 ## 本地环境变量配置
 
@@ -22,11 +23,10 @@ cp .env.example .env
 
 ## 本地运行
 
-开发桌面端模型列表和聊天时，需要先启动 PostgreSQL，再同时启动业务 API(8000)和 AI 编排服务(8001)。推荐在 `backend/` 目录使用：
+开发桌面端模型列表和聊天时，需要同时启动业务 API(8000)和 AI 编排服务(8001)。推荐在 `backend/` 目录使用：
 
 ```bash
 uv sync
-docker compose up -d postgres
 uv run uikana-dev-services
 ```
 
@@ -34,13 +34,10 @@ uv run uikana-dev-services
 
 - 业务 API：`http://127.0.0.1:8000`
 - AI 编排服务：`http://127.0.0.1:8001`
-- PostgreSQL：`postgresql+asyncpg://uikana:uikana@127.0.0.1:5432/uikana`
-
 也可以分别启动两个服务：
 
 ```bash
 uv sync
-docker compose up -d postgres
 uv run uvicorn app.main:app --reload --port 8000
 ```
 

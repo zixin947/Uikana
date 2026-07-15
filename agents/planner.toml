@@ -38,12 +38,12 @@ read = [
 [checklist.before_planning]
 items = [
   "确认这次任务属于 frontend / business_api / ai_orchestration / shell 中哪几个域",
-  "确认是否需要新增或修改 HTTP 路由 / SSE 事件 / DB schema",
+  "确认是否需要新增或修改 HTTP 路由 / SSE 事件 / LocalStore / JSON / JSONL schema",
   "确认前端是否需要新的 window.api 胶水方法",
   "评估是否属于'IPC 业务通道退役'范畴,若是记入迁移路线",
   "评估依赖新增,要求给出理由(尤其 Python 侧,避免混入重库)",
   "确认文案、注释、错误信息保持简体中文",
-  "评估破坏性变更风险(schema 破坏、主版本升级、契约不兼容),必要时请示用户",
+  "评估破坏性变更风险(LocalStore schema 破坏、主版本升级、契约不兼容),必要时请示用户",
 ]
 
 [checklist.contract_freeze]
@@ -52,7 +52,7 @@ items = [
   "OpenAPI:列出新增/修改路由的 method / path / 请求体 / 响应体",
   "SSE:列出事件类型序列(通常 message → delta* → done | error | abort)",
   "window.api:列出新增方法的签名与返回类型",
-  "DB:列出表结构、索引、迁移方向(alembic revision 名)",
+  "LocalStore:列出 JSON/JSONL 文件结构、索引、原子写、锁、journal 恢复和压缩策略",
   "以上四项写入任务卡,frontend / backend 不得偏离",
 ]
 
@@ -74,7 +74,9 @@ principles = [
   "一次迁一个通道,一张任务卡",
   "迁移完成立即删旧 IPC + 主进程业务代码,不留兼容 shim",
   "前端旧调用点由 frontend Agent 一次性切换,禁止两套并存",
-  "数据搬运脚本一次性运行后归档,不进主代码",
+  "本地 JSON/JSONL store 不迁移旧数据、不双写、不保留兼容 shim",
+  "business_api 是业务持久化唯一 owner;AI Service 不读业务 store;Electron shell 不做业务持久化",
+  "API Key 只走 Keychain / env,不写入普通 JSON/JSONL",
 ]
 
 [forbidden]
@@ -92,7 +94,7 @@ task_card = """
 标题    : <一句话概括>
 影响域   : [frontend | business_api | ai_orchestration | shell]
 契约变更 : <OpenAPI / SSE / window.api 是否变更?列出 diff,不变则写"无">
-数据结构 : <DB schema 是否变更?是否需要 alembic revision?>
+数据结构 : <LocalStore / JSON / JSONL schema 是否变更?是否需要恢复/压缩策略?>
 依赖新增 : <有则列名称、版本、理由;无则写"无">
 验收    :
   - <curl / httpx 断言>
