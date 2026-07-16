@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, FileText, GitBranch, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
+import { Check, FileText, Folder, GitBranch, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
 import { ref } from 'vue'
 import type { ChatMessage } from '../../stores/chat'
 import CopyButton from './CopyButton.vue'
@@ -135,6 +135,23 @@ function getRoleLabel(role: ChatMessage['role']): string {
         <span>{{ attachment.name }}</span>
         <small>{{ formatFileSize(attachment.size) }}</small>
       </div>
+    </div>
+
+    <div
+      v-if="message.workspaceReferences?.length"
+      class="message-references"
+      aria-label="工作区引用"
+    >
+      <span
+        v-for="reference in message.workspaceReferences"
+        :key="`${message.id}-${reference.kind}-${reference.path}`"
+        class="message-reference"
+        :title="reference.path"
+      >
+        <Folder v-if="reference.kind === 'directory'" :size="14" />
+        <FileText v-else :size="14" />
+        @{{ reference.path }}
+      </span>
     </div>
 
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
@@ -338,6 +355,36 @@ function getRoleLabel(role: ChatMessage['role']): string {
   color: #9d9483;
   font-size: 10px;
   white-space: nowrap;
+}
+
+.message-references {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.message-reference {
+  display: inline-flex;
+  max-width: min(360px, 100%);
+  min-width: 0;
+  min-height: 28px;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  border: 1px solid rgba(112, 159, 184, 0.3);
+  border-radius: 7px;
+  background: rgba(112, 159, 184, 0.08);
+  color: #b8d2df;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 8px;
+}
+
+.message-reference svg {
+  flex: 0 0 auto;
 }
 
 .edit-form {

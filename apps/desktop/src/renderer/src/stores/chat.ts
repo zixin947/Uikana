@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
+import { useFileChangesStore } from './fileChanges'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -19,6 +20,12 @@ export interface TextFileAttachment {
   id?: string
   name: string
   size: number
+}
+
+export interface WorkspaceContextReference {
+  kind: 'file' | 'directory'
+  path: string
+  name: string
 }
 
 interface SelectedTextFile {
@@ -40,6 +47,7 @@ export interface ChatMessage {
   content: string
   createdAt: number
   attachments?: TextFileAttachment[]
+  workspaceReferences?: WorkspaceContextReference[]
 }
 
 export interface Conversation {
@@ -255,16 +263,6 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
   }))
 }
 
-function cloneMessage(message: ChatMessage): ChatMessage {
-  return {
-    id: message.id,
-    role: message.role,
-    content: message.content,
-    createdAt: message.createdAt,
-    ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
-  }
-}
-
 export const useChatStore = defineStore('chat', () => {
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
@@ -294,6 +292,9 @@ export const useChatStore = defineStore('chat', () => {
 
   // 用户准备随下一条消息发送的本地文本文件快照。
   const selectedContextFile = ref<TextFileAttachment | null>(null)
+
+  // 待发送的工作区 @引用只保存相对路径；后端聊天契约冻结前不拼接进 prompt。
+  const pendingWorkspaceReferences = ref<WorkspaceContextReference[]>([])
 
   // 标记系统文件选择器是否正在读取文件。
   const isSelectingContextFile = ref(false)
@@ -459,6 +460,7 @@ export const useChatStore = defineStore('chat', () => {
     messages.value[conversation.id] = [welcomeMessage]
     contextDividers.value[conversation.id] = []
     activeConversationId.value = conversation.id
+    pendingWorkspaceReferences.value = []
 
     queueChatHistoryMutation(async () => {
       const savedConversation = await createConversationRemote(conversation)
@@ -471,6 +473,7 @@ export const useChatStore = defineStore('chat', () => {
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
     activeConversationId.value = conversationId
+    pendingWorkspaceReferences.value = []
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
@@ -578,7 +581,7 @@ export const useChatStore = defineStore('chat', () => {
     role: MessageRole,
     content: string,
     attachments?: TextFileAttachment[],
-    options: { persist?: boolean } = {}
+    options: { persist?: boolean; workspaceReferences?: WorkspaceContextReference[] } = {}
   ): ChatMessage {
     if (!activeConversationId.value) {
       createConversation()
@@ -590,7 +593,12 @@ export const useChatStore = defineStore('chat', () => {
       role,
       content,
       createdAt: Date.now(),
-      ...(attachments?.length ? { attachments: cloneAttachments(attachments) } : {})
+      ...(attachments?.length ? { attachments: cloneAttachments(attachments) } : {}),
+      ...(options.workspaceReferences?.length
+        ? {
+            workspaceReferences: options.workspaceReferences.map((reference) => ({ ...reference }))
+          }
+        : {})
     }
 
     messages.value[conversationId] = [...(messages.value[conversationId] ?? []), message]
@@ -1247,6 +1255,39 @@ export const useChatStore = defineStore('chat', () => {
     contextFileError.value = ''
   }
 
+  function addWorkspaceReference(reference: WorkspaceContextReference): void {
+    const normalizedPath = normalizeWorkspaceRelativePath(reference.path)
+
+    if (!normalizedPath) {
+      contextFileError.value = '只能引用当前工作区内的相对路径。'
+      return
+    }
+
+    if (
+      pendingWorkspaceReferences.value.some(
+        (item) => item.kind === reference.kind && item.path === normalizedPath
+      )
+    ) {
+      return
+    }
+
+    pendingWorkspaceReferences.value = [
+      ...pendingWorkspaceReferences.value,
+      {
+        kind: reference.kind,
+        path: normalizedPath,
+        name: reference.name || normalizedPath.split('/').at(-1) || normalizedPath
+      }
+    ]
+    contextFileError.value = ''
+  }
+
+  function removeWorkspaceReference(path: string, kind: WorkspaceContextReference['kind']): void {
+    pendingWorkspaceReferences.value = pendingWorkspaceReferences.value.filter(
+      (reference) => reference.path !== path || reference.kind !== kind
+    )
+  }
+
   // 模型上下文文件正文由业务 API 根据 attachmentIds 读取，前端不再拼接正文。
   function createRequestMessageContent(message: ChatMessage): string {
     return message.content
@@ -1344,17 +1385,29 @@ export const useChatStore = defineStore('chat', () => {
   async function sendDraft(): Promise<void> {
     const content = draft.value.trim()
     const contextFile = selectedContextFile.value
+    const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
+      ...reference
+    }))
 
-    if ((!content && !contextFile) || isGenerating.value || isSavingToolSettings.value) {
+    if (
+      (!content && !contextFile && workspaceReferences.length === 0) ||
+      isGenerating.value ||
+      isSavingToolSettings.value
+    ) {
       return
     }
 
-    const messageContent = content || `请阅读并总结文件“${contextFile?.name}”。`
+    const messageContent =
+      content ||
+      (contextFile ? `请阅读并总结文件“${contextFile.name}”。` : '请结合我选择的工作区上下文回答。')
 
     renameActiveConversationFromFirstMessage(messageContent)
-    addMessage('user', messageContent, contextFile ? [contextFile] : undefined)
+    addMessage('user', messageContent, contextFile ? [contextFile] : undefined, {
+      workspaceReferences
+    })
     draft.value = ''
     selectedContextFile.value = null
+    pendingWorkspaceReferences.value = []
     contextFileError.value = ''
 
     await generateAssistantReply()
@@ -1679,6 +1732,15 @@ export const useChatStore = defineStore('chat', () => {
     const payload = data as Record<string, unknown>
     const kind = String(payload.kind ?? '')
     const runId = typeof payload.runId === 'string' ? payload.runId : ''
+    const fileChangesStore = useFileChangesStore()
+
+    if (runId) {
+      void fileChangesStore.registerRun(runId, conversationId)
+    }
+
+    if (fileChangesStore.consumeSseEvent(payload, conversationId)) {
+      return
+    }
 
     if (kind === 'workspace_access_status') {
       applyWorkspaceAccessEvent(payload, conversationId)
@@ -1749,6 +1811,12 @@ export const useChatStore = defineStore('chat', () => {
 
     if (kind === 'run_status') {
       upsertAgentRun(normalizeAgentRun({ ...payload, conversationId }))
+      if (
+        runId &&
+        ['completed', 'failed', 'interrupted', 'cancelled'].includes(String(payload.status))
+      ) {
+        void fileChangesStore.loadRunChanges(runId, true)
+      }
     }
   }
 
@@ -2201,7 +2269,13 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function createMessagePayload(message: ChatMessage): MessagePayload {
-    return cloneMessage(message)
+    return {
+      id: message.id,
+      role: message.role,
+      content: message.content,
+      createdAt: message.createdAt,
+      ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
+    }
   }
 
   function normalizeConversation(conversation: Conversation): Conversation {
@@ -2575,6 +2649,22 @@ export const useChatStore = defineStore('chat', () => {
     throw new Error('当前工作区功能暂只支持 macOS。')
   }
 
+  function normalizeWorkspaceRelativePath(path: string): string {
+    const normalized = path.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+
+    if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:\//.test(normalized)) {
+      return ''
+    }
+
+    const segments = normalized.split('/').filter((segment) => segment && segment !== '.')
+
+    if (!segments.length || segments.some((segment) => segment === '..')) {
+      return ''
+    }
+
+    return segments.join('/')
+  }
+
   // 只把业务 API 或系统胶水返回的有效原因展示给用户。
   function getReadableErrorMessage(error: unknown, fallback: string): string {
     if (error instanceof ApiRequestError) {
@@ -2633,6 +2723,7 @@ export const useChatStore = defineStore('chat', () => {
     activeConversationId,
     draft,
     selectedContextFile,
+    pendingWorkspaceReferences,
     isSelectingContextFile,
     contextFileError,
     isGenerating,
@@ -2685,6 +2776,8 @@ export const useChatStore = defineStore('chat', () => {
     sendDraftOnce,
     selectContextFile,
     removeContextFile,
+    addWorkspaceReference,
+    removeWorkspaceReference,
     retryLastAssistantMessage,
     resendEditedUserMessage,
     stopGeneration,

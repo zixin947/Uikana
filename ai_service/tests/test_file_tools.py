@@ -125,6 +125,57 @@ def test_rejects_binary_and_ambiguous_edit_with_independent_limits(
     assert ambiguous.value.detail == {"matchCount": 2}
 
 
+def test_rejects_non_utf8_without_nul_byte(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-invalid-utf8"
+    workspace.mkdir()
+    (workspace / "invalid.txt").write_bytes(b"\xff\xfeplain")
+    tools = WorkspaceFileTools(protected_roots=())
+
+    with pytest.raises(WorkspaceFileError) as captured:
+        tools.read_file(str(workspace), "invalid.txt")
+
+    assert captured.value.code == "binary_file_denied"
+
+
+def test_mutation_plan_detects_parent_move_and_symlink_escape(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-plan"
+    nested = workspace / "nested"
+    outside = tmp_path / "outside-plan"
+    nested.mkdir(parents=True)
+    outside.mkdir()
+    tools = WorkspaceFileTools(protected_roots=())
+    plan = tools.prepare_write(str(workspace), "nested/new.txt", "planned")
+    moved = workspace / "moved"
+    nested.rename(moved)
+    nested.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(WorkspaceFileError) as captured:
+        tools.apply_mutation(plan)
+
+    assert captured.value.code == "path_escape_denied"
+    assert not (outside / "new.txt").exists()
+
+
+def test_mutation_plan_hashes_and_rechecks_external_changes(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-conflict"
+    workspace.mkdir()
+    target = workspace / "value.txt"
+    target.write_text("before", encoding="utf-8")
+    tools = WorkspaceFileTools(protected_roots=())
+    plan = tools.prepare_write(str(workspace), "value.txt", "after")
+
+    assert plan.before_sha256 is not None
+    assert plan.before_size == len(b"before")
+    assert plan.after_sha256 is not None
+    assert plan.after_size == len(b"after")
+    target.write_text("external", encoding="utf-8")
+    with pytest.raises(WorkspaceFileError) as captured:
+        tools.apply_mutation(plan)
+
+    assert captured.value.code == "file_change_conflict"
+    assert target.read_text(encoding="utf-8") == "external"
+
+
 @pytest.mark.parametrize("error_number", [errno.EPERM, errno.EACCES])
 def test_maps_tcc_permission_errors(
     tmp_path: Path,

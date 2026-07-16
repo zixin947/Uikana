@@ -23,8 +23,10 @@ import type {
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
+import FileChangeReview from '../components/chat/FileChangeReview.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
+import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 
 const chatStore = useChatStore()
 
@@ -252,100 +254,110 @@ function getRelativePath(args?: Record<string, unknown>): string {
   <section class="chat-view">
     <ChatHeader />
 
-    <div class="message-area">
-      <main ref="messageListRef" class="message-list">
-        <p v-if="chatHistoryError" class="history-error" role="alert">
-          {{ chatHistoryError }}
-        </p>
-
-        <p v-if="runtimeError" class="history-error" role="alert">
-          {{ runtimeError }}
-        </p>
-
-        <section
-          v-if="activeFileToolActivities.length"
-          class="file-tool-section"
-          aria-label="文件工具活动"
-        >
-          <div
-            v-for="activity in activeFileToolActivities"
-            :key="activity.id"
-            class="file-tool-activity"
-            :class="`status-${activity.status}`"
-          >
-            <FileText :size="15" />
-            <div>
-              <strong>{{ formatFileToolName(activity.toolName) }}</strong>
-              <span :title="activity.relativePath">{{ activity.relativePath }}</span>
-            </div>
-            <small>{{ formatFileToolStatus(activity.status) }}</small>
-            <p v-if="activity.error">{{ activity.error }}</p>
-          </div>
-        </section>
-
-        <section v-if="activeCommandJobs.length" class="runtime-section" aria-label="后台任务">
-          <article v-for="job in activeCommandJobs" :key="job.id" class="command-job-panel">
-            <div class="runtime-panel-header">
-              <span class="runtime-icon" aria-hidden="true">
-                <RefreshCcw :size="16" />
-              </span>
-              <div>
-                <h3>{{ job.command }}</h3>
-                <p>{{ formatJobStatus(job.status) }}</p>
-              </div>
-            </div>
-
-            <p v-if="job.outputTruncated" class="job-truncated" role="status">
-              前段输出已截断，仅显示当前保留区内容。
+    <div class="chat-workspace-layout">
+      <div class="chat-main-column">
+        <div class="message-area">
+          <main ref="messageListRef" class="message-list">
+            <p v-if="chatHistoryError" class="history-error" role="alert">
+              {{ chatHistoryError }}
             </p>
-            <pre v-if="job.output" class="job-output">{{ job.output }}</pre>
-            <p v-else class="job-empty">暂无输出</p>
 
-            <div class="job-actions">
-              <button type="button" @click="handleRefreshCommandJob(job)">
-                <RefreshCcw :size="14" />
-                刷新
-              </button>
-              <button type="button" @click="handleFetchCommandJobOutput(job)">
-                <Clock :size="14" />
-                等待输出
-              </button>
-              <button
-                type="button"
-                class="danger"
-                :disabled="job.status !== 'running'"
-                @click="handleKillCommandJob(job)"
+            <p v-if="runtimeError" class="history-error" role="alert">
+              {{ runtimeError }}
+            </p>
+
+            <FileChangeReview />
+
+            <section
+              v-if="activeFileToolActivities.length"
+              class="file-tool-section"
+              aria-label="文件工具活动"
+            >
+              <div
+                v-for="activity in activeFileToolActivities"
+                :key="activity.id"
+                class="file-tool-activity"
+                :class="`status-${activity.status}`"
               >
-                <Square :size="13" />
-                终止
-              </button>
-            </div>
-          </article>
-        </section>
+                <FileText :size="15" />
+                <div>
+                  <strong>{{ formatFileToolName(activity.toolName) }}</strong>
+                  <span :title="activity.relativePath">{{ activity.relativePath }}</span>
+                </div>
+                <small>{{ formatFileToolStatus(activity.status) }}</small>
+                <p v-if="activity.error">{{ activity.error }}</p>
+              </div>
+            </section>
 
-        <template v-for="message in activeMessages" :key="message.id">
-          <ChatMessage
-            :data-message-id="message.id"
-            :message="message"
-            :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
-            :can-edit="!isGenerating && message.role === 'user'"
-            :can-delete="!isGenerating"
-            :can-branch="!isGenerating && !isBranchingConversation"
-            @branch="handleBranchMessage"
-            @delete="handleDeleteMessage"
-            @edit="handleEditMessage"
-            @retry="handleRetryMessage"
-          />
+            <section v-if="activeCommandJobs.length" class="runtime-section" aria-label="后台任务">
+              <article v-for="job in activeCommandJobs" :key="job.id" class="command-job-panel">
+                <div class="runtime-panel-header">
+                  <span class="runtime-icon" aria-hidden="true">
+                    <RefreshCcw :size="16" />
+                  </span>
+                  <div>
+                    <h3>{{ job.command }}</h3>
+                    <p>{{ formatJobStatus(job.status) }}</p>
+                  </div>
+                </div>
 
-          <ContextDivider
-            v-if="contextDividerSet.has(message.id)"
-            :message-id="message.id"
-            @remove="handleRemoveContextDivider"
-          />
-        </template>
-      </main>
+                <p v-if="job.outputTruncated" class="job-truncated" role="status">
+                  前段输出已截断，仅显示当前保留区内容。
+                </p>
+                <pre v-if="job.output" class="job-output">{{ job.output }}</pre>
+                <p v-else class="job-empty">暂无输出</p>
 
-      <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
+                <div class="job-actions">
+                  <button type="button" @click="handleRefreshCommandJob(job)">
+                    <RefreshCcw :size="14" />
+                    刷新
+                  </button>
+                  <button type="button" @click="handleFetchCommandJobOutput(job)">
+                    <Clock :size="14" />
+                    等待输出
+                  </button>
+                  <button
+                    type="button"
+                    class="danger"
+                    :disabled="job.status !== 'running'"
+                    @click="handleKillCommandJob(job)"
+                  >
+                    <Square :size="13" />
+                    终止
+                  </button>
+                </div>
+              </article>
+            </section>
+
+            <template v-for="message in activeMessages" :key="message.id">
+              <ChatMessage
+                :data-message-id="message.id"
+                :message="message"
+                :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
+                :can-edit="!isGenerating && message.role === 'user'"
+                :can-delete="!isGenerating"
+                :can-branch="!isGenerating && !isBranchingConversation"
+                @branch="handleBranchMessage"
+                @delete="handleDeleteMessage"
+                @edit="handleEditMessage"
+                @retry="handleRetryMessage"
+              />
+
+              <ContextDivider
+                v-if="contextDividerSet.has(message.id)"
+                :message-id="message.id"
+                @remove="handleRemoveContextDivider"
+              />
+            </template>
+          </main>
+
+          <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
+        </div>
+
+        <ChatComposer />
+      </div>
+
+      <WorkspaceExplorer />
     </div>
 
     <Teleport to="body">
@@ -444,8 +456,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
         </section>
       </div>
     </Teleport>
-
-    <ChatComposer />
   </section>
 </template>
 
@@ -455,9 +465,26 @@ function getRelativePath(args?: Record<string, unknown>): string {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
   background: #15171d;
+}
+
+.chat-workspace-layout {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+
+.chat-main-column {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr) auto;
+  overflow: hidden;
 }
 
 .message-area {

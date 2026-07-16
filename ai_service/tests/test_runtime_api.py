@@ -1,4 +1,6 @@
+import io
 import json
+import logging
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +16,7 @@ from llm.openai_compatible import (
     OpenAICompatibleGateway,
     ToolCallChunk,
 )
-from main import app
+from main import app, disable_uvicorn_access_logging
 from runtime import AgentRuntime
 
 
@@ -95,6 +97,52 @@ def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
         assert isinstance(payload, dict)
         events.append((event, payload))
     return events
+
+
+@pytest.mark.anyio
+async def test_snapshot_routes_disable_uvicorn_access_request_logs() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.disabled = False
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    access_logger.addHandler(handler)
+    deterministic_handle = "h" * 43
+    try:
+        disable_uvicorn_access_logging()
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            fetched = await client.get(
+                f"/internal/v1/file-change-snapshots/{deterministic_handle}"
+            )
+            acknowledged = await client.post(
+                f"/internal/v1/file-change-snapshots/{deterministic_handle}/ack",
+                json={
+                    "runId": "11111111-1111-4111-8111-111111111111",
+                    "changeId": "22222222-2222-4222-8222-222222222222",
+                    "phase": "before",
+                    "persistedSha256": None,
+                },
+            )
+        access_logger.info(
+            '127.0.0.1 - "GET /internal/v1/file-change-snapshots/%s HTTP/1.1" 200',
+            deterministic_handle,
+        )
+        access_logger.info(
+            '127.0.0.1 - "POST /internal/v1/file-change-snapshots/%s/ack HTTP/1.1" 200',
+            deterministic_handle,
+        )
+    finally:
+        access_logger.removeHandler(handler)
+
+    assert access_logger.disabled is True
+    assert stream.getvalue() == ""
+    assert fetched.status_code == 404
+    assert acknowledged.status_code == 404
+    paths = app.openapi()["paths"]
+    assert "/internal/v1/file-change-snapshots/{handle}" in paths
+    assert "/internal/v1/file-change-snapshots/{handle}/ack" in paths
 
 
 def runtime_for(
@@ -226,6 +274,8 @@ async def test_kill_api_shape_and_internal_routes_are_registered() -> None:
     assert "/internal/v1/command-jobs/events/stream" in paths
     assert "/internal/v1/command-jobs/{job_id}/kill" in paths
     assert "/internal/v1/workspace/preflight" in paths
+    assert "/internal/v1/file-change-snapshots/{handle}" in paths
+    assert "/internal/v1/file-change-snapshots/{handle}/ack" in paths
 
 
 @pytest.mark.anyio

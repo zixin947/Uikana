@@ -24,6 +24,7 @@ INDEX_FILES = (
     "agent/command-jobs/index.json",
     "agent/tool-permission-rules.json",
 )
+FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 
 
 def now_ms() -> int:
@@ -35,8 +36,13 @@ class LocalStore:
         self.data_dir = data_dir.expanduser()
         self.root = self.data_dir / "store" / "v1"
         self._lock = asyncio.Lock()
+        self._file_change_locks: dict[str, asyncio.Lock] = {}
         self._lock_handle: Any = None
-        self._pending_writes: dict[str, bytes] | None = None
+        self._pending_writes: dict[str, bytes | None] | None = None
+
+    def file_change_lock(self, workspace_id: str) -> asyncio.Lock:
+        """同一 workspace 的 ingest/decision/recovery 共用串行化边界。"""
+        return self._file_change_locks.setdefault(workspace_id, asyncio.Lock())
 
     async def initialize(self) -> None:
         async with self.transaction():
@@ -55,6 +61,11 @@ class LocalStore:
             for relative in INDEX_FILES:
                 if not self.path(relative).exists():
                     self.write_json(relative, {"items": []})
+            if not self.path(FILE_CHANGES_INDEX).exists():
+                self.write_json(
+                    FILE_CHANGES_INDEX,
+                    {"schema_version": 1, "updated_at": now_ms(), "items": []},
+                )
             if not self.path("desktop-state.json").exists():
                 self.write_json(
                     "desktop-state.json",
@@ -114,6 +125,26 @@ class LocalStore:
             sort_keys=True,
         ).encode("utf-8")
         self._atomic_write_bytes(relative, payload)
+
+    def write_text(self, relative: str, value: str) -> None:
+        self._atomic_write_bytes(relative, value.encode("utf-8"))
+
+    def read_text(self, relative: str) -> str | None:
+        payload = self._read_bytes(relative)
+        if payload is None:
+            return None
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    def delete(self, relative: str) -> None:
+        path = self.path(relative)
+        if self._pending_writes is not None:
+            self._pending_writes[relative] = None
+            return
+        path.unlink(missing_ok=True)
+        self._fsync_directory(path.parent)
 
     def read_items(self, relative: str) -> list[JsonObject]:
         payload = self.read_json(relative, {"items": []})
@@ -183,6 +214,24 @@ class LocalStore:
         relative = f"attachments/content/{normalized[:2]}/{normalized}.txt"
         return self.path(relative)
 
+    def file_change_events_relative(self, run_id: str | UUID) -> str:
+        component = self._uuid_or_opaque_component(run_id)
+        return f"agent/file-changes/{component}.jsonl"
+
+    def file_change_snapshot_relative(
+        self,
+        change_id: str | UUID,
+        phase: str,
+    ) -> str:
+        if phase not in {"before", "after"}:
+            raise ValueError("文件变更快照阶段无效。")
+        component = self._uuid_or_opaque_component(change_id)
+        return f"agent/file-changes/snapshots/{component}/{phase}.txt"
+
+    def file_change_decision_relative(self, decision_id: str | UUID) -> str:
+        component = self._uuid_or_opaque_component(decision_id)
+        return f"agent/file-changes/decisions/{component}.json"
+
     @staticmethod
     def opaque_component(value: str) -> str:
         """将外部 ID 映射为稳定且不可越界、不可碰撞的文件名。"""
@@ -213,12 +262,21 @@ class LocalStore:
             "agent/runs",
             "agent/approvals",
             "agent/command-jobs/output",
+            "agent/file-changes/snapshots",
+            "agent/file-changes/decisions",
             ".transactions",
             "repair",
             "archive",
         )
         for relative in directories:
             self.path(relative).mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _uuid_or_opaque_component(value: str | UUID) -> str:
+        try:
+            return str(UUID(str(value)))
+        except ValueError:
+            return LocalStore.opaque_component(str(value))
 
     def _atomic_write_bytes(self, relative: str, payload: bytes) -> None:
         self.path(relative)
@@ -268,19 +326,23 @@ class LocalStore:
         except OSError:
             return None
 
-    def _commit_batch(self, writes: dict[str, bytes]) -> None:
+    def _commit_batch(self, writes: dict[str, bytes | None]) -> None:
         transaction_id = uuid4().hex
         transaction_dir = self.path(f".transactions/{transaction_id}")
         transaction_dir.mkdir(parents=True, exist_ok=False)
         entries: list[JsonObject] = []
         for index, relative in enumerate(sorted(writes)):
             self.path(relative)
-            staged_name = f"{index:06d}.stage"
             payload = writes[relative]
+            if payload is None:
+                entries.append({"target": relative, "operation": "delete"})
+                continue
+            staged_name = f"{index:06d}.stage"
             self._write_file_fsync(transaction_dir / staged_name, payload)
             entries.append(
                 {
                     "target": relative,
+                    "operation": "write",
                     "staged": staged_name,
                     "sha256": hashlib.sha256(payload).hexdigest(),
                     "size": len(payload),
@@ -321,15 +383,18 @@ class LocalStore:
             if not isinstance(raw_entry, dict):
                 raise RuntimeError("本地存储事务日志格式无效。")
             relative = raw_entry.get("target")
-            staged_name = raw_entry.get("staged")
-            checksum = raw_entry.get("sha256")
-            if (
-                not isinstance(relative, str)
-                or not isinstance(staged_name, str)
-                or not isinstance(checksum, str)
-            ):
+            operation = raw_entry.get("operation", "write")
+            if not isinstance(relative, str) or operation not in {"write", "delete"}:
                 raise RuntimeError("本地存储事务日志格式无效。")
             target = self.path(relative)
+            if operation == "delete":
+                target.unlink(missing_ok=True)
+                self._fsync_directory(target.parent)
+                continue
+            staged_name = raw_entry.get("staged")
+            checksum = raw_entry.get("sha256")
+            if not isinstance(staged_name, str) or not isinstance(checksum, str):
+                raise RuntimeError("本地存储事务日志格式无效。")
             staged = (transaction_dir / staged_name).resolve()
             if staged.parent != transaction_dir.resolve():
                 raise RuntimeError("本地存储事务日志路径越界。")

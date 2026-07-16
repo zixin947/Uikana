@@ -6,7 +6,7 @@
 
 ```bash
 uv sync
-uv run uvicorn main:app --host 127.0.0.1 --port 8001
+uv run uvicorn main:app --host 127.0.0.1 --port 8001 --no-access-log
 ```
 
 不要将该服务监听到公网地址。
@@ -19,4 +19,3 @@ uv run black --check .
 uv run mypy .
 uv run pytest -q
 ```
-

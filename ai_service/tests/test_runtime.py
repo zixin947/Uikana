@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -9,6 +10,7 @@ from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 
 import runtime as runtime_module
 from commands import CommandManager, CommandUpdate
+from file_tools import WorkspaceFileError
 from llm.openai_compatible import (
     AgentModelChunk,
     OpenAICompatibleGateway,
@@ -16,6 +18,7 @@ from llm.openai_compatible import (
 )
 from runtime import AgentRuntime, RuntimeStateError
 from schemas import ApprovalDecisionInternalIn, ChatStreamInternalIn
+from snapshot_spool import SnapshotSpool, SnapshotSpoolError
 
 
 class ScriptedGateway:
@@ -210,11 +213,30 @@ def runtime_with(
 ) -> tuple[AgentRuntime, ScriptedGateway, FakeCommandManager]:
     gateway = ScriptedGateway(rounds)
     commands = FakeCommandManager()
+    spool = SnapshotSpool()
+
+    async def acknowledge_private_event(event: dict[str, Any]) -> None:
+        snapshot = event.get("before") or event.get("after")
+        if not isinstance(snapshot, dict):
+            return
+        handle = snapshot["snapshotHandle"]
+        await spool.get(handle)
+        await spool.acknowledge(
+            handle,
+            run_id=event["runId"],
+            change_id=event["changeId"],
+            phase="before" if event["kind"] == "_file_change_prepare" else "after",
+            persisted_sha256=snapshot["sha256"],
+        )
+
     runtime = AgentRuntime(
         cast(OpenAICompatibleGateway, gateway),
         approval_ttl_seconds=approval_ttl_seconds,
         tombstone_ttl_seconds=tombstone_ttl_seconds,
         command_manager=cast(CommandManager, commands),
+        snapshot_spool=spool,
+        private_event_hook=acknowledge_private_event,
+        snapshot_ack_timeout_seconds=1,
     )
     return runtime, gateway, commands
 
@@ -223,6 +245,25 @@ async def collect_events(
     stream: AsyncIterator[tuple[str, dict[str, Any]]],
 ) -> list[tuple[str, dict[str, Any]]]:
     return [event async for event in stream]
+
+
+async def acknowledge_private_snapshot(
+    spool: SnapshotSpool,
+    event: dict[str, Any],
+) -> None:
+    snapshot = event.get("before") or event.get("after")
+    if not isinstance(snapshot, dict):
+        return
+    handle = snapshot["snapshotHandle"]
+    fetched = await spool.get(handle)
+    assert fetched["content"] is None or isinstance(fetched["content"], str)
+    await spool.acknowledge(
+        handle,
+        run_id=event["runId"],
+        change_id=event["changeId"],
+        phase="before" if event["kind"] == "_file_change_prepare" else "after",
+        persisted_sha256=snapshot["sha256"],
+    )
 
 
 @pytest.mark.anyio
@@ -241,9 +282,10 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
         "assistant_start",
         "run_status",
         "tool_call_started",
-        "tool_call_progress",
+        "tool_step_started",
         "command_job_started",
         "command_job_output",
+        "tool_step_succeeded",
         "tool_call_done",
         None,
         "run_status",
@@ -315,10 +357,531 @@ async def test_agent_loop_executes_file_tools_and_keeps_sse_shape(
         "read_file",
     ]
     assert all(payload["result"]["ok"] is True for payload in done_events)
-    assert done_events[-1]["result"]["content"] == "第二版"
+    assert all(
+        set(payload["result"]) <= {"ok", "code", "size", "sha256", "replacements"}
+        for payload in done_events
+    )
+    assert "content" not in done_events[-1]["result"]
+    assert all("content" not in payload["args"] for payload in done_events)
     assert (workspace / "notes.txt").read_text(encoding="utf-8") == "第二版"
+    prepare_events = [
+        payload
+        for _, payload in events
+        if payload.get("kind") == "_file_change_prepare"
+    ]
+    assert [payload["sequence"] for payload in prepare_events] == [1, 2]
+    assert all("content" not in json.dumps(payload) for payload in prepare_events)
     assert all(len(tools) == 7 for tools in gateway.tools)
     assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+
+
+@pytest.mark.anyio
+async def test_file_change_prepare_and_commit_ack_gate_exact_sequence(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-gate"
+    workspace.mkdir()
+    gateway = ScriptedGateway(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "created.txt", "content": "两阶段正文"},
+                call_id="write-gate",
+            ),
+            [AgentModelChunk("完成", ())],
+        ]
+    )
+    spool = SnapshotSpool(root=tmp_path / "spool-gate")
+    runtime = AgentRuntime(
+        cast(OpenAICompatibleGateway, gateway),
+        command_manager=cast(CommandManager, FakeCommandManager()),
+        snapshot_spool=spool,
+        snapshot_ack_timeout_seconds=1,
+    )
+    stream = runtime.stream(
+        agent_request(
+            workspacePath=str(workspace),
+            toolApprovalMode="yolo",
+        )
+    )
+
+    first = [await anext(stream) for _ in range(5)]
+    prepare = first[-1][1]
+
+    assert [payload.get("kind") for _, payload in first] == [
+        "assistant_start",
+        "run_status",
+        "tool_call_started",
+        "tool_step_started",
+        "_file_change_prepare",
+    ]
+    assert not (workspace / "created.txt").exists()
+    assert prepare["before"]["exists"] is False
+    assert prepare["before"]["sha256"] is None
+    assert (
+        prepare["plannedAfterSha256"]
+        == hashlib.sha256("两阶段正文".encode()).hexdigest()
+    )
+    assert len(prepare["before"]["snapshotHandle"]) >= 43
+
+    await acknowledge_private_snapshot(spool, prepare)
+    commit_event, commit = await anext(stream)
+    assert commit_event == "message"
+    assert commit["kind"] == "_file_change_commit"
+    assert (workspace / "created.txt").read_text(encoding="utf-8") == "两阶段正文"
+    assert commit["changeId"] == prepare["changeId"]
+    assert commit["sequence"] == prepare["sequence"] == 1
+    assert commit["after"]["sha256"] == prepare["plannedAfterSha256"]
+    assert commit["after"]["size"] == prepare["plannedAfterSize"]
+
+    await acknowledge_private_snapshot(spool, commit)
+    step_succeeded = await anext(stream)
+    tool_done = await anext(stream)
+    assert step_succeeded[1]["kind"] == "tool_step_succeeded"
+    assert tool_done[1]["kind"] == "tool_call_done"
+    assert "content" not in json.dumps(tool_done[1], ensure_ascii=False)
+    remaining = [event async for event in stream]
+    assert remaining[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_edit_file_change_hashes_before_planned_and_after_snapshots(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-edit-snapshots"
+    workspace.mkdir()
+    target = workspace / "notes.txt"
+    before_content = "旧值"
+    after_content = "新值"
+    target.write_text(before_content, encoding="utf-8")
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "edit_file",
+                {
+                    "path": "notes.txt",
+                    "oldText": before_content,
+                    "newText": after_content,
+                },
+                call_id="edit-snapshots",
+            ),
+            [AgentModelChunk("完成", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    prepare = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "_file_change_prepare"
+    )
+    commit = next(
+        payload for _, payload in events if payload.get("kind") == "_file_change_commit"
+    )
+    before_bytes = before_content.encode("utf-8")
+    after_bytes = after_content.encode("utf-8")
+
+    assert prepare["before"]["exists"] is True
+    assert prepare["before"]["sha256"] == hashlib.sha256(before_bytes).hexdigest()
+    assert prepare["before"]["size"] == len(before_bytes)
+    assert prepare["plannedAfterSha256"] == hashlib.sha256(after_bytes).hexdigest()
+    assert prepare["plannedAfterSize"] == len(after_bytes)
+    assert commit["after"]["sha256"] == prepare["plannedAfterSha256"]
+    assert commit["after"]["size"] == prepare["plannedAfterSize"]
+    assert commit["changeId"] == prepare["changeId"]
+    assert commit["sequence"] == prepare["sequence"] == 1
+    assert target.read_text(encoding="utf-8") == after_content
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_prepare_ack_timeout_never_writes_file(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-timeout"
+    workspace.mkdir()
+    gateway = ScriptedGateway(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "blocked.txt", "content": "不得写入"},
+                call_id="write-timeout",
+            )
+        ]
+    )
+    runtime = AgentRuntime(
+        cast(OpenAICompatibleGateway, gateway),
+        command_manager=cast(CommandManager, FakeCommandManager()),
+        snapshot_spool=SnapshotSpool(root=tmp_path / "spool-timeout"),
+        snapshot_ack_timeout_seconds=0.001,
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    with pytest.raises(SnapshotSpoolError) as error:
+        async for event in runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        ):
+            events.append(event)
+
+    assert error.value.code == "snapshot_ack_timeout"
+    assert not (workspace / "blocked.txt").exists()
+    kinds = [payload.get("kind") for _, payload in events]
+    assert kinds == [
+        "assistant_start",
+        "run_status",
+        "tool_call_started",
+        "tool_step_started",
+        "_file_change_prepare",
+        "_file_change_abort",
+        "tool_step_failed",
+        "tool_call_done",
+    ]
+    assert not any(
+        payload.get("kind") == "_file_change_commit" for _, payload in events
+    )
+    abort = next(
+        payload for _, payload in events if payload.get("kind") == "_file_change_abort"
+    )
+    assert abort["errorCode"] == "snapshot_ack_timeout"
+    assert "snapshotHandle" not in abort
+    public = [
+        payload
+        for _, payload in events
+        if not str(payload.get("kind", "")).startswith("_")
+    ]
+    serialized = json.dumps(public, ensure_ascii=False)
+    assert "snapshotHandle" not in serialized
+    assert "不得写入" not in serialized
+    assert str(workspace.resolve()) not in serialized
+    assert runtime.health()["activeRunIds"] == []
+    await runtime.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("abort_fails", [False, True])
+async def test_prepare_ack_response_loss_emits_best_effort_abort_and_tool_done(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    abort_fails: bool,
+) -> None:
+    workspace = tmp_path / "workspace-response-loss"
+    workspace.mkdir()
+    spool = SnapshotSpool(root=tmp_path / "spool-response-loss")
+    monkeypatch.setattr(spool, "_new_handle", lambda: "r" * 43)
+    persisted_prepare: list[dict[str, Any]] = []
+    abort_events: list[dict[str, Any]] = []
+
+    async def persist_then_lose_response(event: dict[str, Any]) -> None:
+        if event["kind"] == "_file_change_prepare":
+            persisted_prepare.append(dict(event))
+            await acknowledge_private_snapshot(spool, event)
+            raise SnapshotSpoolError(
+                "snapshot_ack_failed",
+                "模拟 ACK 响应丢失。",
+                502,
+            )
+        if event["kind"] == "_file_change_abort":
+            abort_events.append(dict(event))
+            if abort_fails:
+                raise RuntimeError("模拟 abort 持久化失败")
+
+    gateway = ScriptedGateway(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "lost.txt", "content": "响应丢失正文"},
+                call_id="write-response-loss",
+            )
+        ]
+    )
+    runtime = AgentRuntime(
+        cast(OpenAICompatibleGateway, gateway),
+        command_manager=cast(CommandManager, FakeCommandManager()),
+        snapshot_spool=spool,
+        private_event_hook=persist_then_lose_response,
+        snapshot_ack_timeout_seconds=1,
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    with pytest.raises(SnapshotSpoolError) as error:
+        async for event in runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        ):
+            events.append(event)
+
+    assert error.value.code == "snapshot_ack_failed"
+    assert len(persisted_prepare) == 1
+    assert len(abort_events) == 1
+    assert not (workspace / "lost.txt").exists()
+    kinds = [payload.get("kind") for _, payload in events]
+    assert kinds[-4:] == [
+        "_file_change_prepare",
+        "_file_change_abort",
+        "tool_step_failed",
+        "tool_call_done",
+    ]
+    abort = abort_events[0]
+    assert abort["errorCode"] == "snapshot_ack_failed"
+    assert "snapshotHandle" not in abort
+    assert "content" not in abort
+    assert str(workspace.resolve()) not in json.dumps(abort, ensure_ascii=False)
+    public = [
+        payload
+        for _, payload in events
+        if not str(payload.get("kind", "")).startswith("_")
+    ]
+    serialized = json.dumps(public, ensure_ascii=False)
+    assert "snapshotHandle" not in serialized
+    assert "响应丢失正文" not in serialized
+    assert str(workspace.resolve()) not in serialized
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_commit_ack_timeout_writes_but_never_reports_success(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-commit-timeout"
+    workspace.mkdir()
+    spool = SnapshotSpool(root=tmp_path / "spool-commit-timeout")
+
+    async def acknowledge_prepare_only(event: dict[str, Any]) -> None:
+        if event["kind"] == "_file_change_prepare":
+            await acknowledge_private_snapshot(spool, event)
+
+    gateway = ScriptedGateway(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "recovery.txt", "content": "等待恢复"},
+                call_id="write-commit-timeout",
+            )
+        ]
+    )
+    runtime = AgentRuntime(
+        cast(OpenAICompatibleGateway, gateway),
+        command_manager=cast(CommandManager, FakeCommandManager()),
+        snapshot_spool=spool,
+        private_event_hook=acknowledge_prepare_only,
+        snapshot_ack_timeout_seconds=0.001,
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    with pytest.raises(SnapshotSpoolError) as error:
+        async for event in runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        ):
+            events.append(event)
+
+    assert error.value.code == "snapshot_ack_timeout"
+    assert (workspace / "recovery.txt").read_text(encoding="utf-8") == "等待恢复"
+    kinds = [payload.get("kind") for _, payload in events]
+    assert "_file_change_commit" in kinds
+    assert "_file_change_abort" not in kinds
+    assert "tool_step_succeeded" not in kinds
+    assert kinds[-2:] == ["tool_step_failed", "tool_call_done"]
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_write_conflict_emits_abort_then_public_failure_without_leaks(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-conflict"
+    workspace.mkdir()
+    target = workspace / "conflict.txt"
+    target.write_text("before", encoding="utf-8")
+    spool = SnapshotSpool(root=tmp_path / "spool-conflict")
+
+    async def acknowledge_then_modify(event: dict[str, Any]) -> None:
+        await acknowledge_private_snapshot(spool, event)
+        if event["kind"] == "_file_change_prepare":
+            target.write_text("external", encoding="utf-8")
+
+    gateway = ScriptedGateway(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "conflict.txt", "content": "agent"},
+                call_id="write-conflict",
+            ),
+            [AgentModelChunk("已停止", ())],
+        ]
+    )
+    runtime = AgentRuntime(
+        cast(OpenAICompatibleGateway, gateway),
+        command_manager=cast(CommandManager, FakeCommandManager()),
+        snapshot_spool=spool,
+        private_event_hook=acknowledge_then_modify,
+        snapshot_ack_timeout_seconds=1,
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    kinds = [payload.get("kind") for _, payload in events]
+
+    assert "_file_change_abort" in kinds
+    assert "_file_change_commit" not in kinds
+    assert kinds.index("_file_change_abort") < kinds.index("tool_step_failed")
+    assert kinds.index("tool_step_failed") < kinds.index("tool_call_done")
+    assert target.read_text(encoding="utf-8") == "external"
+    public_events = [
+        payload
+        for _, payload in events
+        if not str(payload.get("kind", "")).startswith("_")
+    ]
+    serialized = json.dumps(public_events, ensure_ascii=False)
+    assert "snapshotHandle" not in serialized
+    assert str(workspace.resolve()) not in serialized
+    assert "agent" not in serialized
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_same_tool_call_retry_reuses_single_change_identity(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace-retry"
+    workspace.mkdir()
+    repeated_round = file_tool_round(
+        "write_file",
+        {"path": "same.txt", "content": "same"},
+        call_id="same-tool-call",
+    )
+    runtime, _, _ = runtime_with(
+        [repeated_round, repeated_round, [AgentModelChunk("完成", ())]]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    prepares = [
+        payload
+        for _, payload in events
+        if payload.get("kind") == "_file_change_prepare"
+    ]
+    commits = [
+        payload for _, payload in events if payload.get("kind") == "_file_change_commit"
+    ]
+
+    assert len(prepares) == len(commits) == 1
+    assert prepares[0]["changeId"] == commits[0]["changeId"]
+    assert prepares[0]["sequence"] == 1
+    assert (workspace / "same.txt").read_text(encoding="utf-8") == "same"
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_read_file_has_no_change_event_or_public_content(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-read"
+    workspace.mkdir()
+    (workspace / "read.txt").write_text("只给模型的正文", encoding="utf-8")
+    runtime, gateway, _ = runtime_with(
+        [
+            file_tool_round("read_file", {"path": "read.txt"}, call_id="read-only"),
+            [AgentModelChunk("完成", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    serialized = json.dumps(events, ensure_ascii=False)
+
+    assert "_file_change_" not in serialized
+    assert "只给模型的正文" not in serialized
+    assert any(
+        "只给模型的正文" in str(message.content)
+        for message in gateway.messages[1]
+        if isinstance(message, ToolMessage)
+    )
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_oversized_write_fails_before_private_event(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace-oversized"
+    workspace.mkdir()
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "large.txt", "content": "x" * (1024 * 1024 + 1)},
+                call_id="write-large",
+            ),
+            [AgentModelChunk("未写入", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    serialized = json.dumps(events, ensure_ascii=False)
+    done = next(
+        payload for _, payload in events if payload.get("kind") == "tool_call_done"
+    )
+
+    assert done["result"]["code"] == "file_too_large"
+    assert "_file_change_" not in serialized
+    assert not (workspace / "large.txt").exists()
+    await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_tcc_tool_error_does_not_expose_workspace_or_runtime_detail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "Documents"
+    workspace.mkdir()
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "blocked.txt", "content": "blocked"},
+                call_id="write-tcc",
+            ),
+            [AgentModelChunk("未写入", ())],
+        ]
+    )
+
+    def deny_prepare(*_: Any, **__: Any) -> None:
+        raise WorkspaceFileError(
+            "workspace_tcc_permission_denied",
+            "macOS 拒绝了工作区文件访问。",
+            detail={
+                "workspacePath": str(workspace.resolve()),
+                "runtimeOwner": "python-secret-owner",
+                "recoveryHint": "private hint",
+            },
+        )
+
+    monkeypatch.setattr(runtime.file_tools, "prepare_write", deny_prepare)
+    events = await collect_events(
+        runtime.stream(
+            agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
+        )
+    )
+    serialized = json.dumps(events, ensure_ascii=False)
+
+    assert "workspacePath" not in serialized
+    assert str(workspace.resolve()) not in serialized
+    assert "python-secret-owner" not in serialized
+    assert "private hint" not in serialized
+    assert "snapshotHandle" not in serialized
+    await runtime.close()
 
 
 @pytest.mark.anyio

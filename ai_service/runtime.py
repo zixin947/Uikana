@@ -2,8 +2,8 @@ import asyncio
 import json
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import uuid4
 
@@ -11,15 +11,19 @@ from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolM
 
 from commands import CommandManager, CommandRuntimeError, CommandUpdate
 from errors import OrchestrationError
-from file_tools import WorkspaceFileError, WorkspaceFileTools
+from file_tools import FileMutationPlan, WorkspaceFileError, WorkspaceFileTools
 from graphs.chat import to_langchain_messages
 from llm.openai_compatible import OpenAICompatibleGateway
 from permissions import ToolApprovalMode, decide_tool_permission
 from schemas import (
+    PRIVATE_FILE_CHANGE_INTERNAL_EVENT_ADAPTER,
     ApprovalDecisionInternalIn,
     ChatStreamInternalIn,
+    ToolStepInternalEvent,
     WorkspacePreflightInternalIn,
+    validate_file_change_relative_path,
 )
+from snapshot_spool import SNAPSHOT_TTL_SECONDS, SnapshotSpool, SnapshotSpoolError
 
 APPROVAL_TTL_SECONDS = 1800.0
 APPROVAL_TOMBSTONE_TTL_SECONDS = 300.0
@@ -195,6 +199,19 @@ class AgentSession:
     messages: list[BaseMessage]
     status: str = "running"
     pending: PendingApproval | None = None
+    mutation_sequence: int = 0
+    mutations: dict[str, "FileMutationIdentity"] = field(default_factory=dict)
+
+
+@dataclass
+class FileMutationIdentity:
+    change_id: str
+    sequence: int
+    tool_name: str
+    relative_path: str
+    planned_after_sha256: str
+    planned_after_size: int
+    result: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +237,9 @@ class AgentRuntime:
         tombstone_ttl_seconds: float = APPROVAL_TOMBSTONE_TTL_SECONDS,
         command_manager: CommandManager | None = None,
         file_tools: WorkspaceFileTools | None = None,
+        snapshot_spool: SnapshotSpool | None = None,
+        private_event_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        snapshot_ack_timeout_seconds: float = SNAPSHOT_TTL_SECONDS,
     ) -> None:
         self.gateway = gateway
         self.runtime_instance_id = str(uuid4())
@@ -238,6 +258,9 @@ class AgentRuntime:
             publish_event=self.publish_job_event,
         )
         self.file_tools = file_tools or WorkspaceFileTools()
+        self.snapshot_spool = snapshot_spool or SnapshotSpool()
+        self._private_event_hook = private_event_hook
+        self._snapshot_ack_timeout_seconds = snapshot_ack_timeout_seconds
 
     def health(self) -> dict[str, Any]:
         self._expire_approvals()
@@ -323,7 +346,7 @@ class AgentRuntime:
                 "approvalId": pending.id,
                 "toolName": pending.tool_call.name,
                 "subject": pending.subject,
-                "args": pending.tool_call.args,
+                "args": self._public_tool_args(pending.tool_call),
                 "status": "approved",
                 "decision": "approved",
                 "decisionScope": pending.decision_scope,
@@ -331,11 +354,22 @@ class AgentRuntime:
             }
             session.pending = None
             result: dict[str, Any] | None = None
-            async for part in self._execute_tool_safely(session, pending.tool_call):
-                if part.event is not None:
-                    yield "message", part.event
-                if part.result is not None:
-                    result = part.result
+            try:
+                async for part in self._execute_tool_safely(
+                    session,
+                    pending.tool_call,
+                ):
+                    if part.event is not None:
+                        yield "message", part.event
+                    if part.result is not None:
+                        result = part.result
+            except SnapshotSpoolError as error:
+                yield "message", self._tool_done_event(
+                    run_id,
+                    pending.tool_call,
+                    self._snapshot_failure_result(error),
+                )
+                raise
             if result is None:
                 result = self._missing_tool_result()
             yield "message", self._tool_done_event(
@@ -458,6 +492,7 @@ class AgentRuntime:
 
     async def close(self) -> None:
         await self.commands.close()
+        await self.snapshot_spool.close()
         self._sessions.clear()
         self._approval_tombstones.clear()
 
@@ -538,14 +573,7 @@ class AgentRuntime:
                 "runId": run_id,
                 "toolCallId": call.id,
                 "toolName": call.name,
-                "args": call.args,
-            }
-            yield "message", {
-                "kind": "tool_call_progress",
-                "runId": run_id,
-                "toolCallId": call.id,
-                "toolName": call.name,
-                "args": call.args,
+                "args": self._public_tool_args(call),
             }
             permission = decide_tool_permission(
                 tool_name=call.name,
@@ -572,7 +600,7 @@ class AgentRuntime:
                     "approvalId": approval.id,
                     "toolName": call.name,
                     "subject": subject,
-                    "args": call.args,
+                    "args": self._public_tool_args(call),
                     "status": "pending",
                 }
                 yield "done", {"status": "waiting_approval", "runId": run_id}
@@ -590,13 +618,32 @@ class AgentRuntime:
                     "code": denied_code,
                     "message": "该工具调用被权限策略拒绝。",
                 }
+                yield "message", self._tool_step_event(
+                    session,
+                    call,
+                    "tool_step_started",
+                )
+                yield "message", self._tool_step_event(
+                    session,
+                    call,
+                    "tool_step_failed",
+                    error_code=denied_code,
+                )
             else:
                 execution_result: dict[str, Any] | None = None
-                async for part in self._execute_tool_safely(session, call):
-                    if part.event is not None:
-                        yield "message", part.event
-                    if part.result is not None:
-                        execution_result = part.result
+                try:
+                    async for part in self._execute_tool_safely(session, call):
+                        if part.event is not None:
+                            yield "message", part.event
+                        if part.result is not None:
+                            execution_result = part.result
+                except SnapshotSpoolError as error:
+                    yield "message", self._tool_done_event(
+                        run_id,
+                        call,
+                        self._snapshot_failure_result(error),
+                    )
+                    raise
                 result = execution_result or self._missing_tool_result()
 
             yield "message", self._tool_done_event(run_id, call, result)
@@ -613,11 +660,25 @@ class AgentRuntime:
         session: AgentSession,
         call: ToolCall,
     ) -> AsyncIterator[ToolExecutionPart]:
+        yield ToolExecutionPart(
+            event=self._tool_step_event(session, call, "tool_step_started")
+        )
+        result: dict[str, Any] | None = None
         try:
             async for part in self._execute_tool(session, call):
+                if part.result is not None:
+                    result = part.result
                 yield part
         except (CommandRuntimeError, WorkspaceFileError) as error:
-            detail = getattr(error, "detail", {})
+            detail = self._safe_error_detail(getattr(error, "detail", {}))
+            yield ToolExecutionPart(
+                event=self._tool_step_event(
+                    session,
+                    call,
+                    "tool_step_failed",
+                    error_code=error.code,
+                )
+            )
             yield ToolExecutionPart(
                 result={
                     "ok": False,
@@ -626,6 +687,33 @@ class AgentRuntime:
                     **detail,
                 }
             )
+            return
+        except SnapshotSpoolError as error:
+            yield ToolExecutionPart(
+                event=self._tool_step_event(
+                    session,
+                    call,
+                    "tool_step_failed",
+                    error_code=error.code,
+                )
+            )
+            raise
+        yield ToolExecutionPart(
+            event=self._tool_step_event(
+                session,
+                call,
+                (
+                    "tool_step_failed"
+                    if result is not None and result.get("ok", True) is False
+                    else "tool_step_succeeded"
+                ),
+                error_code=(
+                    self._string_value(result.get("code"))
+                    if result is not None and result.get("ok", True) is False
+                    else None
+                ),
+            )
+        )
 
     async def _execute_tool(
         self,
@@ -642,10 +730,12 @@ class AgentRuntime:
                     workspace_path,
                     relative_path,
                 )
-            elif call.name == "write_file":
+                yield ToolExecutionPart(result=result)
+                return
+            if call.name == "write_file":
                 content = self._string_arg(call.args, "content")
-                result = await asyncio.to_thread(
-                    self.file_tools.write_file,
+                plan = await asyncio.to_thread(
+                    self.file_tools.prepare_write,
                     workspace_path,
                     relative_path,
                     content,
@@ -653,14 +743,15 @@ class AgentRuntime:
             else:
                 old_text = self._string_arg(call.args, "oldText")
                 new_text = self._string_arg(call.args, "newText")
-                result = await asyncio.to_thread(
-                    self.file_tools.edit_file,
+                plan = await asyncio.to_thread(
+                    self.file_tools.prepare_edit,
                     workspace_path,
                     relative_path,
                     old_text,
                     new_text,
                 )
-            yield ToolExecutionPart(result=result)
+            async for part in self._execute_file_mutation(session, call, plan):
+                yield part
             return
 
         if call.name == "bash":
@@ -697,6 +788,207 @@ class AgentRuntime:
             yield ToolExecutionPart(result=await self.commands.kill(job_id))
         else:
             raise CommandRuntimeError("模型请求了不受支持的工具。")
+
+    async def _execute_file_mutation(
+        self,
+        session: AgentSession,
+        call: ToolCall,
+        plan: FileMutationPlan,
+    ) -> AsyncIterator[ToolExecutionPart]:
+        run_id = self._required(session.request.run_id)
+        conversation_id = self._required(session.request.conversation_id)
+        identity = self._file_mutation_identity(session, call, plan)
+        if identity.result is not None:
+            yield ToolExecutionPart(result=dict(identity.result))
+            return
+
+        before_entry = await self.snapshot_spool.create(
+            run_id=run_id,
+            change_id=identity.change_id,
+            phase="before",
+            content=plan.before_content,
+            sha256=plan.before_sha256,
+            size=plan.before_size,
+        )
+        prepare_event = self._private_file_change_event(
+            kind="_file_change_prepare",
+            run_id=run_id,
+            conversation_id=conversation_id,
+            call=call,
+            identity=identity,
+            captured_at=self._now_ms(),
+            extra={
+                "before": self._private_snapshot_meta(before_entry),
+                "plannedAfterSha256": plan.after_sha256,
+                "plannedAfterSize": plan.after_size,
+            },
+        )
+        yield ToolExecutionPart(event=prepare_event)
+        try:
+            await self._await_private_ack(prepare_event, before_entry.handle)
+            result = await asyncio.to_thread(self.file_tools.apply_mutation, plan)
+            if (
+                result.get("sha256") != identity.planned_after_sha256
+                or result.get("size") != identity.planned_after_size
+            ):
+                raise SnapshotSpoolError(
+                    "file_change_capture_failed",
+                    "写入后的文件快照与计划元数据不一致。",
+                    500,
+                )
+            after_entry = await self.snapshot_spool.create(
+                run_id=run_id,
+                change_id=identity.change_id,
+                phase="after",
+                content=plan.after_content,
+                sha256=plan.after_sha256,
+                size=plan.after_size,
+            )
+            commit_event = self._private_file_change_event(
+                kind="_file_change_commit",
+                run_id=run_id,
+                conversation_id=conversation_id,
+                call=call,
+                identity=identity,
+                captured_at=self._now_ms(),
+                extra={"after": self._private_snapshot_meta(after_entry)},
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            abort_event = self._private_file_change_event(
+                kind="_file_change_abort",
+                run_id=run_id,
+                conversation_id=conversation_id,
+                call=call,
+                identity=identity,
+                captured_at=self._now_ms(),
+                extra={
+                    "errorCode": self._private_failure_code(error),
+                    "message": "文件变更在提交前失败。",
+                },
+            )
+            yield ToolExecutionPart(event=abort_event)
+            await self._notify_private_event_best_effort(abort_event)
+            raise
+        yield ToolExecutionPart(event=commit_event)
+        await self._await_private_ack(commit_event, after_entry.handle)
+        identity.result = dict(result)
+        yield ToolExecutionPart(result=result)
+
+    async def _await_private_ack(
+        self,
+        event: dict[str, Any],
+        handle: str,
+    ) -> None:
+        if self._private_event_hook is not None:
+            try:
+                await self._private_event_hook(dict(event))
+            except SnapshotSpoolError:
+                raise
+            except Exception as error:
+                raise SnapshotSpoolError(
+                    "snapshot_ack_failed",
+                    "文件快照持久化确认失败。",
+                    502,
+                ) from error
+        await self.snapshot_spool.wait_for_ack(
+            handle,
+            timeout=self._snapshot_ack_timeout_seconds,
+        )
+
+    async def _notify_private_event_best_effort(
+        self,
+        event: dict[str, Any],
+    ) -> None:
+        if self._private_event_hook is None:
+            return
+        try:
+            await self._private_event_hook(dict(event))
+        except (Exception, asyncio.CancelledError):
+            return
+
+    @staticmethod
+    def _private_failure_code(error: BaseException) -> str:
+        code = getattr(error, "code", None)
+        if isinstance(code, str) and 1 <= len(code) <= 128:
+            return code
+        return "file_change_prepare_failed"
+
+    def _file_mutation_identity(
+        self,
+        session: AgentSession,
+        call: ToolCall,
+        plan: FileMutationPlan,
+    ) -> FileMutationIdentity:
+        existing = session.mutations.get(call.id)
+        if existing is not None:
+            if (
+                existing.tool_name != call.name
+                or existing.relative_path != plan.relative_path
+                or existing.planned_after_sha256 != plan.after_sha256
+                or existing.planned_after_size != plan.after_size
+            ):
+                raise RuntimeStateError(
+                    "file_change_identity_conflict",
+                    "同一 toolCallId 对应了不同的文件修改。",
+                )
+            return existing
+        session.mutation_sequence += 1
+        identity = FileMutationIdentity(
+            change_id=str(uuid4()),
+            sequence=session.mutation_sequence,
+            tool_name=call.name,
+            relative_path=plan.relative_path,
+            planned_after_sha256=plan.after_sha256,
+            planned_after_size=plan.after_size,
+        )
+        session.mutations[call.id] = identity
+        return identity
+
+    @staticmethod
+    def _private_file_change_event(
+        *,
+        kind: str,
+        run_id: str,
+        conversation_id: str,
+        call: ToolCall,
+        identity: FileMutationIdentity,
+        captured_at: int,
+        extra: dict[str, Any],
+    ) -> dict[str, Any]:
+        phase = {
+            "_file_change_prepare": "prepare",
+            "_file_change_commit": "commit",
+            "_file_change_abort": "abort",
+        }[kind]
+        payload = {
+            "kind": kind,
+            "schemaVersion": 1,
+            "eventId": f"{run_id}:{identity.change_id}:{phase}",
+            "runId": run_id,
+            "conversationId": conversation_id,
+            "changeId": identity.change_id,
+            "toolCallId": call.id,
+            "toolName": call.name,
+            "relativePath": identity.relative_path,
+            "sequence": identity.sequence,
+            "capturedAt": captured_at,
+            **extra,
+        }
+        return PRIVATE_FILE_CHANGE_INTERNAL_EVENT_ADAPTER.validate_python(
+            payload
+        ).model_dump(mode="json", by_alias=True)
+
+    @staticmethod
+    def _private_snapshot_meta(entry: Any) -> dict[str, Any]:
+        return {
+            "exists": entry.exists,
+            "sha256": entry.sha256,
+            "size": entry.size,
+            "encoding": entry.encoding,
+            "binary": False,
+            "truncated": False,
+            "snapshotHandle": entry.handle,
+        }
 
     def _finalize_tool_calls(
         self,
@@ -761,10 +1053,89 @@ class AgentRuntime:
             "runId": run_id,
             "toolCallId": call.id,
             "toolName": call.name,
-            "args": call.args,
-            "result": result,
+            "args": self._public_tool_args(call),
+            "result": self._public_tool_result(call, result),
             "error": error,
         }
+
+    def _tool_step_event(
+        self,
+        session: AgentSession,
+        call: ToolCall,
+        kind: str,
+        *,
+        error_code: str | None = None,
+    ) -> dict[str, Any]:
+        run_id = self._required(session.request.run_id)
+        event = {
+            "kind": kind,
+            "eventId": f"{run_id}:{call.id}:{kind}",
+            "runId": run_id,
+            "conversationId": self._required(session.request.conversation_id),
+            "toolCallId": call.id,
+            "toolName": call.name,
+            "errorCode": error_code,
+            "createdAt": self._now_ms(),
+        }
+        if call.name in {"read_file", "write_file", "edit_file"}:
+            relative_path = call.args.get("path")
+            if isinstance(relative_path, str):
+                try:
+                    event["relativePath"] = validate_file_change_relative_path(
+                        relative_path
+                    )
+                except ValueError:
+                    pass
+        return ToolStepInternalEvent.model_validate(event).model_dump(
+            mode="json",
+            by_alias=True,
+        )
+
+    @staticmethod
+    def _public_tool_args(call: ToolCall) -> dict[str, Any]:
+        if call.name in {"read_file", "write_file", "edit_file"}:
+            relative_path = call.args.get("path")
+            return (
+                {"relativePath": relative_path}
+                if isinstance(relative_path, str)
+                else {}
+            )
+        return dict(call.args)
+
+    @staticmethod
+    def _public_tool_result(
+        call: ToolCall,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        if call.name not in {"read_file", "write_file", "edit_file"}:
+            return result
+        allowed = {
+            "ok",
+            "code",
+            "size",
+            "sha256",
+            "replacements",
+        }
+        return {key: value for key, value in result.items() if key in allowed}
+
+    @staticmethod
+    def _safe_error_detail(detail: Any) -> dict[str, Any]:
+        if not isinstance(detail, dict):
+            return {}
+        return {
+            key: value
+            for key, value in detail.items()
+            if key in {"matchCount", "size", "limit"}
+            and isinstance(value, (str, int, bool, type(None)))
+        }
+
+    @staticmethod
+    def _string_value(value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _now_ms() -> int:
+        return int(time.time() * 1000)
 
     @staticmethod
     def _missing_tool_result() -> dict[str, Any]:
@@ -772,6 +1143,14 @@ class AgentRuntime:
             "ok": False,
             "code": "tool_execution_failed",
             "message": "工具没有返回执行结果。",
+        }
+
+    @staticmethod
+    def _snapshot_failure_result(error: SnapshotSpoolError) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "code": error.code,
+            "message": "文件变更持久化确认失败。",
         }
 
     @staticmethod

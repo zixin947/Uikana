@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.file_changes import AgentFileChangeSummaryOut
+
 ToolApprovalMode = Literal["ask", "auto", "yolo"]
 WorkspacePlatform = Literal["macos"]
 WorkspaceAccessStatus = Literal["unknown", "ok", "missing", "denied", "partial"]
@@ -129,6 +131,29 @@ class AgentRunOut(BaseModel):
     updated_at: int = Field(alias="updatedAt")
     started_at: int | None = Field(alias="startedAt")
     finished_at: int | None = Field(alias="finishedAt")
+
+
+class ConversationAgentRunOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: UUID
+    conversation_id: str = Field(alias="conversationId")
+    trigger_message_id: str | None = Field(alias="triggerMessageId")
+    status: RunStatus
+    has_file_changes: bool = Field(alias="hasFileChanges")
+    file_change_summary: AgentFileChangeSummaryOut = Field(alias="fileChangeSummary")
+    file_change_recovery_required: bool = Field(alias="fileChangeRecoveryRequired")
+    created_at: int = Field(alias="createdAt")
+    updated_at: int = Field(alias="updatedAt")
+    finished_at: int | None = Field(alias="finishedAt")
+
+
+class ConversationAgentRunsOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    conversation_id: str = Field(alias="conversationId")
+    items: list[ConversationAgentRunOut]
+    next_cursor: str | None = Field(default=None, alias="nextCursor")
 
 
 class ApprovalDecisionIn(BaseModel):
