@@ -13,6 +13,7 @@ import {
 import { computed, nextTick, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
+import { useServicesStore } from '../stores/services'
 import type {
   AgentApproval,
   ApprovalDecision,
@@ -29,6 +30,8 @@ import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 
 const chatStore = useChatStore()
+const servicesStore = useServicesStore()
+const { canUseAi } = storeToRefs(servicesStore)
 
 const {
   activeApprovals,
@@ -170,7 +173,7 @@ async function handleResolveApproval(
   approval: AgentApproval,
   decision: ApprovalDecision
 ): Promise<void> {
-  if (resolvingApprovalId.value) {
+  if (!canUseAi.value || resolvingApprovalId.value) {
     return
   }
 
@@ -183,14 +186,17 @@ async function handleResolveApproval(
 }
 
 function handleRefreshCommandJob(job: CommandJob): void {
+  if (!canUseAi.value) return
   void chatStore.refreshCommandJob(job.id)
 }
 
 function handleFetchCommandJobOutput(job: CommandJob): void {
+  if (!canUseAi.value) return
   void chatStore.fetchCommandJobOutput(job.id)
 }
 
 function handleKillCommandJob(job: CommandJob): void {
+  if (!canUseAi.value) return
   void chatStore.killCommandJob(job.id)
 }
 
@@ -308,18 +314,22 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 <p v-else class="job-empty">暂无输出</p>
 
                 <div class="job-actions">
-                  <button type="button" @click="handleRefreshCommandJob(job)">
+                  <button type="button" :disabled="!canUseAi" @click="handleRefreshCommandJob(job)">
                     <RefreshCcw :size="14" />
                     刷新
                   </button>
-                  <button type="button" @click="handleFetchCommandJobOutput(job)">
+                  <button
+                    type="button"
+                    :disabled="!canUseAi"
+                    @click="handleFetchCommandJobOutput(job)"
+                  >
                     <Clock :size="14" />
                     等待输出
                   </button>
                   <button
                     type="button"
                     class="danger"
-                    :disabled="job.status !== 'running'"
+                    :disabled="!canUseAi || job.status !== 'running'"
                     @click="handleKillCommandJob(job)"
                   >
                     <Square :size="13" />
@@ -421,7 +431,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             <button
               type="button"
               class="danger"
-              :disabled="Boolean(resolvingApprovalId)"
+              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
               @click="handleResolveApproval(pendingApproval, 'deny')"
             >
               <X :size="15" />
@@ -429,7 +439,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </button>
             <button
               type="button"
-              :disabled="Boolean(resolvingApprovalId)"
+              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
               @click="handleResolveApproval(pendingApproval, 'allow_conversation')"
             >
               <Clock :size="15" />
@@ -437,7 +447,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </button>
             <button
               type="button"
-              :disabled="Boolean(resolvingApprovalId)"
+              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
               @click="handleResolveApproval(pendingApproval, 'allow_workspace')"
             >
               <ShieldCheck :size="15" />
@@ -446,7 +456,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             <button
               type="button"
               class="primary"
-              :disabled="Boolean(resolvingApprovalId)"
+              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
               @click="handleResolveApproval(pendingApproval, 'allow_once')"
             >
               <Check :size="15" />

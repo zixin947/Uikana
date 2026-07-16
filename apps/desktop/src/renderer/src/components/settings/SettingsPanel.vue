@@ -2,9 +2,12 @@
 import { Check, ChevronsUpDown, RefreshCw } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 
 const settingsStore = useSettingsStore()
+const servicesStore = useServicesStore()
+const { canUseAi } = storeToRefs(servicesStore)
 
 const {
   availableModels,
@@ -150,7 +153,7 @@ function getNumberValue(event: Event): number {
             <button
               class="fetch-models-button"
               type="button"
-              :disabled="!hasApiKey || !settings.baseUrl.trim() || isFetchingModels"
+              :disabled="!canUseAi || !hasApiKey || !settings.baseUrl.trim() || isFetchingModels"
               @click="handleFetchModels"
             >
               <RefreshCw :class="{ spinning: isFetchingModels }" :size="13" />

@@ -1,5 +1,3 @@
-import { ElectronAPI } from '@electron-toolkit/preload'
-
 export interface SelectedTextFile {
   path: string
   name: string
@@ -11,6 +9,54 @@ export interface WorkspaceSelection {
   name?: string
 }
 
+export type ServiceId = 'business_api' | 'ai_service'
+export type ServiceRestartTarget = 'all' | ServiceId
+export type ServicePhase = 'stopped' | 'starting' | 'ready' | 'restarting' | 'failed'
+export type ServicesOverall =
+  'stopped' | 'starting' | 'ready' | 'recovering' | 'degraded' | 'failed'
+
+export type ServiceFailureCode =
+  | 'service_binary_missing'
+  | 'service_port_in_use'
+  | 'service_spawn_failed'
+  | 'service_health_timeout'
+  | 'service_health_invalid'
+  | 'service_process_exited'
+  | 'service_shutdown_timeout'
+  | 'service_external_not_managed'
+
+export interface ManagedServiceStatus {
+  id: ServiceId
+  phase: ServicePhase
+  managed: boolean
+  port: number
+  restartAttempt: number
+  startedAt: number | null
+  readyAt: number | null
+  exitCode: number | null
+  errorCode: ServiceFailureCode | null
+  message: string | null
+}
+
+export interface ServiceSupervisorSnapshot {
+  generation: number
+  overall: ServicesOverall
+  businessApi: ManagedServiceStatus
+  aiService: ManagedServiceStatus
+  updatedAt: number
+}
+
+export interface ServiceActionError {
+  code: ServiceFailureCode | 'invalid_service_target'
+  message: string
+}
+
+export interface ServiceActionOut {
+  ok: boolean
+  snapshot: ServiceSupervisorSnapshot
+  error: ServiceActionError | null
+}
+
 export interface UikanaAPI {
   fileContext: {
     selectTextFile: () => Promise<SelectedTextFile | null>
@@ -18,11 +64,23 @@ export interface UikanaAPI {
   workspace: {
     selectDirectory: () => Promise<WorkspaceSelection | null>
   }
+  services: {
+    getStatus: () => Promise<ServiceSupervisorSnapshot>
+    restart: (target: ServiceRestartTarget) => Promise<ServiceActionOut>
+    openLogs: (target: ServiceRestartTarget) => Promise<ServiceActionOut>
+    onStatusChanged: (listener: (snapshot: ServiceSupervisorSnapshot) => void) => () => void
+  }
+}
+
+export interface UikanaElectronInfo {
+  process: {
+    versions: NodeJS.ProcessVersions
+  }
 }
 
 declare global {
   interface Window {
-    electron: ElectronAPI
+    electron: UikanaElectronInfo
     api: UikanaAPI
   }
 }

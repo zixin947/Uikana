@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { useServicesStore } from './services'
 
 export type FileChangeStatus = 'pending' | 'accepted' | 'rejected' | 'reverted'
 export type FileChangeDecision = 'accepted' | 'rejected' | 'reverted'
@@ -137,6 +138,7 @@ const publicKinds = new Set([
 ])
 
 export const useFileChangesStore = defineStore('file-changes', () => {
+  const servicesStore = useServicesStore()
   const activeConversationId = ref('')
   const knownRunIdsByConversation = ref<Record<string, string[]>>({})
   const changesById = ref<Record<string, AgentFileChange>>({})
@@ -226,7 +228,9 @@ export const useFileChangesStore = defineStore('file-changes', () => {
       eventRevisions.clear()
     }
 
-    if (conversationId) await discoverConversationRuns(captureToken())
+    if (conversationId && servicesStore.canLoadBusinessData) {
+      await discoverConversationRuns(captureToken())
+    }
   }
 
   async function registerRun(runId: string, conversationId: string, load = false): Promise<void> {
@@ -917,6 +921,7 @@ async function requestJson<T>(
   init: RequestInit | undefined,
   fallback: string
 ): Promise<T> {
+  useServicesStore().assertBusinessReady()
   let response: Response
   try {
     response = await fetch(`${businessApiBaseUrl}${path}`, init)
@@ -939,16 +944,21 @@ async function readApiError(
     const data = (await response.json()) as ApiErrorPayload
     const detail = isRecord(data.detail) ? data.detail : isRecord(data.details) ? data.details : {}
     const code = data.code || String(detail.code ?? '')
+    const translatedMessage = translateErrorCode(code)
     return {
       code,
       message:
-        translateErrorCode(code) ||
-        data.message ||
-        String(detail.message ?? '') ||
-        `${fallback}（${response.status}）`
+        translatedMessage ||
+        (response.status === 502
+          ? '服务请求失败，请稍后重试。'
+          : data.message || String(detail.message ?? '') || `${fallback}（${response.status}）`)
     }
   } catch {
-    return { code: '', message: `${fallback}（${response.status}）` }
+    return {
+      code: '',
+      message:
+        response.status === 502 ? '服务请求失败，请稍后重试。' : `${fallback}（${response.status}）`
+    }
   }
 }
 

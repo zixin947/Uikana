@@ -1,6 +1,7 @@
 node_modules
 dist
 out
+build/services/work/
 .DS_Store
 .eslintcache
 *.log*

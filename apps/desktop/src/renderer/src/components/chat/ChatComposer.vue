@@ -21,12 +21,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import type { ContextLength, ToolApprovalMode } from '../../stores/chat'
+import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
+const servicesStore = useServicesStore()
+const { canUseAi } = storeToRefs(servicesStore)
 
 const {
   activeContextLength,
@@ -71,7 +74,9 @@ const canSend = computed(
   () =>
     Boolean(
       draft.value.trim() || selectedContextFile.value || pendingWorkspaceReferences.value.length
-    ) && !isSavingToolSettings.value
+    ) &&
+    canUseAi.value &&
+    !isSavingToolSettings.value
 )
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const generationElapsedSeconds = computed(() => {
@@ -102,6 +107,15 @@ watch(
   }
 )
 
+watch(canUseAi, (ready) => {
+  if (!ready) {
+    isCollaborationMenuOpen.value = false
+    isContextMenuOpen.value = false
+    isModelMenuOpen.value = false
+    isEffortMenuOpen.value = false
+  }
+})
+
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
   document.addEventListener('keydown', handleDocumentKeydown)
@@ -115,7 +129,7 @@ onBeforeUnmount(() => {
 
 // 发送当前输入框内容。
 function handleSend(): void {
-  if (!canSend.value || isSavingToolSettings.value) {
+  if (!canUseAi.value || !canSend.value || isSavingToolSettings.value) {
     return
   }
 
@@ -176,7 +190,12 @@ function handleStopGeneration(): void {
 
 // 切换询问 / 自动 / Yolo 模式的选中态。
 async function setApprovalMode(mode: ToolApprovalMode): Promise<void> {
-  if (mode === activeToolApprovalMode.value || isSavingToolSettings.value || isGenerating.value) {
+  if (
+    !canUseAi.value ||
+    mode === activeToolApprovalMode.value ||
+    isSavingToolSettings.value ||
+    isGenerating.value
+  ) {
     return
   }
 
@@ -233,6 +252,7 @@ function toggleModelMenu(): void {
 
 // 切换当前模型并立即保存，确保下一条消息和下次启动都使用该模型。
 function setModel(model: string): void {
+  if (!canUseAi.value) return
   settingsStore.updateModel(model)
   isModelMenuOpen.value = false
   settingsStore.saveSettings()
@@ -436,7 +456,14 @@ function stopGenerationTimer(): void {
       <div class="input-row">
         <textarea
           v-model="draft"
-          :placeholder="isGenerating ? '' : '给 Uikana 发消息...（/ 命令 · @ 文件 · ! 终端）'"
+          :disabled="!canUseAi"
+          :placeholder="
+            isGenerating
+              ? ''
+              : canUseAi
+                ? '给 Uikana 发消息...（/ 命令 · @ 文件 · ! 终端）'
+                : servicesStore.aiUnavailableMessage
+          "
           @compositionstart="handleCompositionStart"
           @compositionend="handleCompositionEnd"
           @keydown="handleComposerKeydown"
@@ -461,7 +488,7 @@ function stopGenerationTimer(): void {
             type="button"
             title="添加文本文件"
             aria-label="添加文本文件"
-            :disabled="isGenerating || isSelectingContextFile"
+            :disabled="!canUseAi || isGenerating || isSelectingContextFile"
             @click="handleSelectContextFile"
           >
             <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
@@ -474,6 +501,7 @@ function stopGenerationTimer(): void {
             type="button"
             aria-label="协作方式"
             :class="{ active: isCollaborationMenuOpen }"
+            :disabled="!canUseAi"
             @click="toggleCollaborationMenu"
           >
             <SlidersHorizontal :size="17" />
@@ -486,6 +514,7 @@ function stopGenerationTimer(): void {
               aria-haspopup="listbox"
               :aria-expanded="isContextMenuOpen"
               :class="{ active: isContextMenuOpen }"
+              :disabled="!canUseAi"
               @click="toggleContextMenu"
             >
               <List class="tool-icon" :size="14" />
@@ -528,7 +557,7 @@ function stopGenerationTimer(): void {
             class="tool-button"
             type="button"
             :class="{ active: activeToolApprovalMode === 'ask' }"
-            :disabled="isGenerating || isSavingToolSettings"
+            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
             @click="setApprovalMode('ask')"
           >
             <Shield class="tool-icon" :size="14" />
@@ -539,7 +568,7 @@ function stopGenerationTimer(): void {
             class="tool-button"
             type="button"
             :class="{ active: activeToolApprovalMode === 'auto' }"
-            :disabled="isGenerating || isSavingToolSettings"
+            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
             @click="setApprovalMode('auto')"
           >
             <ShieldCheck class="tool-icon" :size="14" />
@@ -550,7 +579,7 @@ function stopGenerationTimer(): void {
             class="tool-button danger"
             type="button"
             :class="{ active: activeToolApprovalMode === 'yolo' }"
-            :disabled="isGenerating || isSavingToolSettings"
+            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
             @click="setApprovalMode('yolo')"
           >
             <ShieldAlert class="tool-icon" :size="14" />
@@ -564,7 +593,7 @@ function stopGenerationTimer(): void {
               aria-haspopup="listbox"
               :aria-expanded="isModelMenuOpen"
               :class="{ active: isModelMenuOpen }"
-              :disabled="isGenerating"
+              :disabled="!canUseAi || isGenerating"
               @click="toggleModelMenu"
             >
               <Gauge class="tool-icon" :size="14" />
@@ -608,6 +637,7 @@ function stopGenerationTimer(): void {
               aria-haspopup="listbox"
               :aria-expanded="isEffortMenuOpen"
               :class="{ active: isEffortMenuOpen }"
+              :disabled="!canUseAi"
               @click="toggleEffortMenu"
             >
               <Gauge class="tool-icon" :size="14" />
@@ -925,6 +955,10 @@ function stopGenerationTimer(): void {
 
 .input-row textarea::placeholder {
   color: #9d9483;
+}
+.input-row textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.64;
 }
 
 .send-button {

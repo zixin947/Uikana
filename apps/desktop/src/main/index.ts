@@ -2,10 +2,18 @@ import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
+import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './services'
 import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
 
 const APP_ID = 'com.uikana.desktop'
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+let supervisor: ServiceSupervisor | null = null
+let shutdownComplete = false
+
+if (!hasSingleInstanceLock) {
+  app.quit()
+}
 
 // 只允许在系统浏览器中打开常规网页，避免不受信任内容触发本机自定义协议。
 function isAllowedExternalUrl(url: string): boolean {
@@ -18,7 +26,7 @@ function isAllowedExternalUrl(url: string): boolean {
   }
 }
 
-function createWindow(): void {
+function createWindow(): BrowserWindow {
   // Create the browser window.
   const mainWindow = new BrowserWindow({
     width: 900,
@@ -47,38 +55,68 @@ function createWindow(): void {
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+    void mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
+
+  return mainWindow
 }
 
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.whenReady().then(() => {
-  // Set app user model id for windows
-  electronApp.setAppUserModelId(APP_ID)
-
-  // Default open or close DevTools by F12 in development
-  // and ignore CommandOrControl + R in production.
-  // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
-  app.on('browser-window-created', (_, window) => {
-    optimizer.watchWindowShortcuts(window)
+if (hasSingleInstanceLock) {
+  app.on('second-instance', () => {
+    const mainWindow = BrowserWindow.getAllWindows()[0]
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.focus()
   })
 
-  // IPC test
-  ipcMain.on('ping', () => console.log('pong'))
-  // 注册本地文本文件元数据选择 IPC。
-  registerFileContextIpc()
-  registerWorkspaceIpc()
+  void app.whenReady().then(() => {
+    electronApp.setAppUserModelId(APP_ID)
 
-  createWindow()
+    app.on('browser-window-created', (_, window) => {
+      optimizer.watchWindowShortcuts(window)
+    })
 
-  app.on('activate', function () {
-    // On macOS it's common to re-create a window in the app when the
-    // dock icon is clicked and there are no other windows open.
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    registerFileContextIpc()
+    registerWorkspaceIpc()
+
+    supervisor = new ServiceSupervisor({
+      isPackaged: app.isPackaged,
+      appPath: app.getAppPath(),
+      resourcesPath: process.resourcesPath,
+      userDataPath: app.getPath('userData'),
+      logsPath: app.getPath('logs'),
+      arch: process.arch,
+      broadcast: (snapshot) => {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) {
+            window.webContents.send(serviceStatusChannel, snapshot)
+          }
+        }
+      },
+      revealLog: (path) => shell.showItemInFolder(path)
+    })
+    registerServicesIpc(ipcMain, supervisor)
+
+    createWindow()
+    void supervisor.start()
+
+    app.on('activate', function () {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+}
+
+app.on('before-quit', (event) => {
+  if (!supervisor || shutdownComplete) return
+  event.preventDefault()
+  void supervisor.shutdown().finally(() => {
+    shutdownComplete = true
+    app.exit(0)
   })
 })
 
