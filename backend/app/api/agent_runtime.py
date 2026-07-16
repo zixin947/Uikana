@@ -1,8 +1,9 @@
 import asyncio
 from collections.abc import AsyncIterator
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
 
 from app.dependencies import get_ai_service_client, get_store
@@ -13,6 +14,7 @@ from app.schemas.agent_runtime import (
     ApprovalOut,
     CommandJobOut,
     CommandJobOutputOut,
+    CommandJobRerunIn,
     ConversationAgentRunsOut,
     ToolApprovalMode,
     ToolAuditEventsOut,
@@ -361,36 +363,76 @@ async def resume_agent_run_stream(
 
 
 @router.get(
-    "/api/v1/conversations/{conversation_id}/command-jobs",
+    "/api/v1/conversations/{conversationId}/command-jobs/stream",
+    response_class=StreamingResponse,
+)
+async def stream_command_jobs(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    cursor: int = Query(default=0, ge=0),
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> StreamingResponse:
+    await service.validate_command_job_stream(conversation_id)
+
+    async def stream_events() -> AsyncIterator[bytes]:
+        async for event, payload in service.stream_command_jobs(
+            conversation_id, cursor
+        ):
+            if event == "heartbeat":
+                yield b": heartbeat\n\n"
+            elif payload is not None:
+                yield encode_sse(event, payload)
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/api/v1/conversations/{conversationId}/command-jobs",
     response_model=list[CommandJobOut],
 )
 async def list_command_jobs(
-    conversation_id: str,
+    conversation_id: Annotated[str, Path(alias="conversationId")],
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> list[CommandJobOut]:
     return await service.list_command_jobs(conversation_id)
 
 
-@router.get("/api/v1/command-jobs/{job_id}", response_model=CommandJobOut)
+@router.get("/api/v1/command-jobs/{jobId}", response_model=CommandJobOut)
 async def get_command_job(
-    job_id: str,
+    job_id: Annotated[str, Path(alias="jobId")],
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> CommandJobOut:
     return await service.get_command_job(job_id)
 
 
-@router.get("/api/v1/command-jobs/{job_id}/output", response_model=CommandJobOutputOut)
+@router.get("/api/v1/command-jobs/{jobId}/output", response_model=CommandJobOutputOut)
 async def get_command_job_output(
-    job_id: str,
-    cursor: int = Query(default=0, ge=0),
+    job_id: Annotated[str, Path(alias="jobId")],
+    cursor: int = Query(default=0),
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> CommandJobOutputOut:
     return await service.get_command_job_output(job_id, cursor)
 
 
-@router.post("/api/v1/command-jobs/{job_id}/kill", response_model=CommandJobOut)
+@router.post("/api/v1/command-jobs/{jobId}/kill", response_model=CommandJobOut)
 async def kill_command_job(
-    job_id: str,
+    job_id: Annotated[str, Path(alias="jobId")],
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> CommandJobOut:
     return await service.kill_command_job(job_id)
+
+
+@router.post(
+    "/api/v1/command-jobs/{jobId}/rerun",
+    response_model=CommandJobOut,
+    status_code=201,
+)
+async def rerun_command_job(
+    request: CommandJobRerunIn,
+    job_id: Annotated[str, Path(alias="jobId")],
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> CommandJobOut:
+    return await service.rerun_command_job(job_id, request)

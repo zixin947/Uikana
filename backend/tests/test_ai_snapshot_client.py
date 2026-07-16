@@ -118,6 +118,115 @@ async def test_snapshot_client_accepts_missing_before_and_rejects_bad_hash(
     assert error.value.code == "ai_service_invalid_response"
 
 
+async def test_command_job_rerun_client_uses_frozen_wrapper_and_error_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_id = "11111111-1111-4111-8111-111111111111"
+    source_job_id = "source-job"
+    FakeAsyncClient.responses = [
+        httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "status": "running",
+                "detail": {
+                    "jobId": "new-job",
+                    "status": "running",
+                    "background": True,
+                    "requestId": request_id,
+                    "rerunFromJobId": source_job_id,
+                },
+            },
+        ),
+        httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "command_job_confirmation_required",
+                    "message": "需要确认。",
+                }
+            },
+        ),
+    ]
+    FakeAsyncClient.requests = []
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    client = AiServiceClient("http://ai.test")
+    arguments: Any = {
+        "request_id": request_id,
+        "source_job_id": source_job_id,
+        "run_id": "22222222-2222-4222-8222-222222222222",
+        "conversation_id": "conversation-1",
+        "workspace_path": "/private/workspace",
+        "cwd": "/private/workspace/subdir",
+        "command": "npm test",
+        "tool_approval_mode": "ask",
+        "permission_rules": [],
+        "confirmed": True,
+    }
+
+    result = await client.rerun_command_job(**arguments)
+    with pytest.raises(AiServiceError) as error:
+        await client.rerun_command_job(**arguments)
+
+    assert result == {
+        "jobId": "new-job",
+        "status": "running",
+        "requestId": request_id,
+        "rerunFromJobId": source_job_id,
+    }
+    assert error.value.code == "command_job_confirmation_required"
+    assert error.value.status_code == 409
+    assert FakeAsyncClient.requests[0] == (
+        "POST",
+        "http://ai.test/internal/v1/command-jobs/rerun",
+        {
+            "requestId": request_id,
+            "sourceJobId": source_job_id,
+            "runId": "22222222-2222-4222-8222-222222222222",
+            "conversationId": "conversation-1",
+            "workspacePath": "/private/workspace",
+            "cwd": "/private/workspace/subdir",
+            "command": "npm test",
+            "toolApprovalMode": "ask",
+            "permissionRules": [],
+            "confirmed": True,
+        },
+    )
+
+
+async def test_command_job_rerun_client_classifies_connect_failure_as_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ConnectFailingAsyncClient(FakeAsyncClient):
+        async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
+            del json
+            raise httpx.ConnectError(
+                "connection refused",
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", ConnectFailingAsyncClient)
+    client = AiServiceClient("http://ai.test")
+
+    with pytest.raises(AiServiceError) as captured:
+        await client.rerun_command_job(
+            request_id="11111111-1111-4111-8111-111111111111",
+            source_job_id="source-job",
+            run_id="22222222-2222-4222-8222-222222222222",
+            conversation_id="conversation-1",
+            workspace_path="/private/workspace",
+            cwd="/private/workspace",
+            command="npm test",
+            tool_approval_mode="ask",
+            permission_rules=[],
+            confirmed=True,
+        )
+
+    assert captured.value.code == "ai_service_unavailable"
+    assert captured.value.status_code == 503
+    assert captured.value.request_not_sent is True
+
+
 def snapshot_ack(
     snapshot: FileChangeSnapshotInternalOut,
 ) -> FileChangeSnapshotAckInternalIn:

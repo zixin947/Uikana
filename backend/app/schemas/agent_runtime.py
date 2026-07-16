@@ -220,24 +220,31 @@ class CommandJobOut(BaseModel):
     id: str
     run_id: UUID | None = Field(alias="runId")
     conversation_id: str = Field(alias="conversationId")
-    command: str
-    cwd: str
-    pid: int | None
-    process_group_id: int | None = Field(alias="processGroupId")
+    display_command: str = Field(alias="displayCommand")
+    cwd_relative: str | None = Field(alias="cwdRelative")
     status: CommandJobStatus
     exit_code: int | None = Field(alias="exitCode")
     run_in_background: bool = Field(alias="runInBackground")
     output_start_offset: int = Field(alias="outputStartOffset")
     output_end_offset: int = Field(alias="outputEndOffset")
-    ai_output_cursor: int = Field(alias="aiOutputCursor")
     output_truncated: bool = Field(alias="outputTruncated")
-    runtime_instance_id: str | None = Field(alias="runtimeInstanceId")
-    runtime_epoch: int | None = Field(alias="runtimeEpoch")
     interrupted_reason: str | None = Field(alias="interruptedReason")
+    duration_ms: int | None = Field(alias="durationMs")
+    can_stop: bool = Field(alias="canStop")
+    can_rerun: bool = Field(alias="canRerun")
+    rerun_block_reason: str | None = Field(alias="rerunBlockReason")
+    rerun_from_job_id: str | None = Field(alias="rerunFromJobId")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
     started_at: int | None = Field(alias="startedAt")
     finished_at: int | None = Field(alias="finishedAt")
+
+
+class CommandJobRerunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    request_id: UUID = Field(alias="requestId")
+    confirmed: bool = False
 
 
 class CommandJobOutputOut(BaseModel):

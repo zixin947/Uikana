@@ -1,23 +1,13 @@
 <script setup lang="ts">
-import {
-  Check,
-  Clock,
-  FileText,
-  RefreshCcw,
-  ShieldAlert,
-  ShieldCheck,
-  Square,
-  Terminal,
-  X
-} from '@lucide/vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { Check, Clock, FileText, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
 import { useServicesStore } from '../stores/services'
+import { useTerminalJobsStore } from '../stores/terminalJobs'
 import type {
   AgentApproval,
   ApprovalDecision,
-  CommandJob,
   FileToolActivity,
   FileToolName
 } from '../stores/chat'
@@ -27,15 +17,17 @@ import ChatComposer from '../components/chat/ChatComposer.vue'
 import FileChangeReview from '../components/chat/FileChangeReview.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
+import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 
 const chatStore = useChatStore()
 const servicesStore = useServicesStore()
-const { canUseAi } = storeToRefs(servicesStore)
+const terminalJobsStore = useTerminalJobsStore()
+const { businessReady, canUseAi } = storeToRefs(servicesStore)
 
 const {
   activeApprovals,
-  activeCommandJobs,
+  activeConversationId,
   activeFileToolActivities,
   activeMessages,
   activeToolApprovalMode,
@@ -140,6 +132,26 @@ watch(
   }
 )
 
+watch(
+  [activeConversationId, businessReady],
+  ([conversationId, ready]) => {
+    if (!conversationId) {
+      terminalJobsStore.deactivate()
+      return
+    }
+    if (!ready) {
+      void terminalJobsStore.activateConversation(conversationId, true)
+      return
+    }
+    void terminalJobsStore.activateConversation(conversationId, true)
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  terminalJobsStore.deactivate()
+})
+
 // 删除单条消息，并由 Store 负责同步本地聊天记录。
 function handleDeleteMessage(messageId: string): void {
   chatStore.deleteMessage(messageId)
@@ -183,33 +195,6 @@ async function handleResolveApproval(
   } finally {
     resolvingApprovalId.value = ''
   }
-}
-
-function handleRefreshCommandJob(job: CommandJob): void {
-  if (!canUseAi.value) return
-  void chatStore.refreshCommandJob(job.id)
-}
-
-function handleFetchCommandJobOutput(job: CommandJob): void {
-  if (!canUseAi.value) return
-  void chatStore.fetchCommandJobOutput(job.id)
-}
-
-function handleKillCommandJob(job: CommandJob): void {
-  if (!canUseAi.value) return
-  void chatStore.killCommandJob(job.id)
-}
-
-function formatJobStatus(status: CommandJob['status']): string {
-  const labels: Record<CommandJob['status'], string> = {
-    running: '运行中',
-    succeeded: '已完成',
-    failed: '失败',
-    killed: '已终止',
-    interrupted: '已中断'
-  }
-
-  return labels[status]
 }
 
 function isFileToolName(value: string): value is FileToolName {
@@ -295,50 +280,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
               </div>
             </section>
 
-            <section v-if="activeCommandJobs.length" class="runtime-section" aria-label="后台任务">
-              <article v-for="job in activeCommandJobs" :key="job.id" class="command-job-panel">
-                <div class="runtime-panel-header">
-                  <span class="runtime-icon" aria-hidden="true">
-                    <RefreshCcw :size="16" />
-                  </span>
-                  <div>
-                    <h3>{{ job.command }}</h3>
-                    <p>{{ formatJobStatus(job.status) }}</p>
-                  </div>
-                </div>
-
-                <p v-if="job.outputTruncated" class="job-truncated" role="status">
-                  前段输出已截断，仅显示当前保留区内容。
-                </p>
-                <pre v-if="job.output" class="job-output">{{ job.output }}</pre>
-                <p v-else class="job-empty">暂无输出</p>
-
-                <div class="job-actions">
-                  <button type="button" :disabled="!canUseAi" @click="handleRefreshCommandJob(job)">
-                    <RefreshCcw :size="14" />
-                    刷新
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="!canUseAi"
-                    @click="handleFetchCommandJobOutput(job)"
-                  >
-                    <Clock :size="14" />
-                    等待输出
-                  </button>
-                  <button
-                    type="button"
-                    class="danger"
-                    :disabled="!canUseAi || job.status !== 'running'"
-                    @click="handleKillCommandJob(job)"
-                  >
-                    <Square :size="13" />
-                    终止
-                  </button>
-                </div>
-              </article>
-            </section>
-
             <template v-for="message in activeMessages" :key="message.id">
               <ChatMessage
                 :data-message-id="message.id"
@@ -369,6 +310,8 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
       <WorkspaceExplorer />
     </div>
+
+    <TerminalDock />
 
     <Teleport to="body">
       <div v-if="pendingApproval" class="approval-backdrop">
@@ -475,7 +418,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
   overflow: hidden;
   background: #15171d;
 }
@@ -590,121 +533,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-}
-
-.runtime-section {
-  display: grid;
-  gap: 10px;
-}
-
-.command-job-panel {
-  display: grid;
-  gap: 10px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
-  border-radius: 8px;
-  background: rgba(187, 153, 85, 0.07);
-  padding: 12px;
-}
-
-.runtime-panel-header {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  align-items: center;
-  gap: 10px;
-}
-
-.runtime-icon {
-  display: grid;
-  width: 32px;
-  height: 32px;
-  place-items: center;
-  border-radius: 8px;
-  background: rgba(187, 153, 85, 0.12);
-  color: #bb9955;
-}
-
-.runtime-panel-header h3,
-.runtime-panel-header p {
-  overflow: hidden;
-  margin: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.runtime-panel-header h3 {
-  color: #f5efe2;
-  font-size: 13px;
-  font-weight: 760;
-}
-
-.runtime-panel-header p,
-.job-empty,
-.job-truncated {
-  color: #9d9483;
-  font-size: 12px;
-}
-
-.job-output {
-  overflow: auto;
-  max-height: 220px;
-  margin: 0;
-  border-radius: 7px;
-  background: rgba(0, 0, 0, 0.22);
-  color: #ddd2bf;
-  font:
-    12px/1.55 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    Monaco,
-    Consolas,
-    monospace;
-  white-space: pre-wrap;
-  word-break: break-word;
-  padding: 10px;
-}
-
-.job-empty {
-  margin: 0;
-}
-
-.job-truncated {
-  margin: 0;
-  color: #d0ad64;
-}
-
-.job-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.job-actions button {
-  display: inline-flex;
-  min-height: 32px;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.28);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #e7dece;
-  cursor: pointer;
-  font-size: 12px;
-  padding: 0 10px;
-}
-
-.job-actions button:hover:not(:disabled) {
-  border-color: rgba(187, 153, 85, 0.56);
-  background: rgba(187, 153, 85, 0.12);
-}
-
-.job-actions button.danger {
-  border-color: rgba(230, 118, 101, 0.42);
-  color: #ffb2a8;
-}
-
-.job-actions button:disabled {
-  cursor: not-allowed;
-  opacity: 0.48;
 }
 
 .approval-backdrop {

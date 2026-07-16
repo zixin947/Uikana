@@ -1,13 +1,22 @@
 <script setup lang="ts">
-import { FolderOpen, LoaderCircle, RefreshCcw, ShieldAlert, ShieldCheck } from '@lucide/vue'
+import {
+  FolderOpen,
+  LoaderCircle,
+  RefreshCcw,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal
+} from '@lucide/vue'
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import type { WorkspaceAccessStatus } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
+import { useTerminalJobsStore } from '../../stores/terminalJobs'
 
 const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
+const terminalJobsStore = useTerminalJobsStore()
 
 const {
   activeConversation,
@@ -16,6 +25,7 @@ const {
   isSelectingWorkspace,
   workspaceError
 } = storeToRefs(chatStore)
+const { isPanelOpen: isTerminalOpen, runningCount } = storeToRefs(terminalJobsStore)
 
 const accessStatus = computed<WorkspaceAccessStatus>(
   () => activeWorkspace.value.accessStatus ?? 'unknown'
@@ -71,6 +81,10 @@ function handleSelectWorkspace(): void {
 function handleCheckWorkspaceAccess(): void {
   void chatStore.checkWorkspaceAccess()
 }
+
+function handleToggleTerminal(): void {
+  terminalJobsStore.togglePanel()
+}
 </script>
 
 <template>
@@ -92,6 +106,20 @@ function handleCheckWorkspaceAccess(): void {
       <p v-if="workspaceError" class="workspace-error" role="alert">{{ workspaceError }}</p>
     </div>
     <div class="header-actions">
+      <button
+        class="terminal-button"
+        type="button"
+        title="终端任务"
+        aria-label="打开终端任务面板"
+        :aria-expanded="isTerminalOpen"
+        @click="handleToggleTerminal"
+      >
+        <Terminal :size="15" />
+        <span>Terminal</span>
+        <span v-if="runningCount" class="running-count" aria-label="运行中的任务数">
+          {{ runningCount > 99 ? '99+' : runningCount }}
+        </span>
+      </button>
       <button
         class="workspace-check-button"
         type="button"
@@ -218,6 +246,7 @@ function handleCheckWorkspaceAccess(): void {
 
 .workspace-button,
 .workspace-check-button,
+.terminal-button,
 .settings-button {
   display: inline-flex;
   flex: 0 0 auto;
@@ -232,6 +261,25 @@ function handleCheckWorkspaceAccess(): void {
   cursor: pointer;
   padding: 0 12px;
   white-space: nowrap;
+}
+
+.terminal-button[aria-expanded='true'] {
+  border-color: rgba(187, 153, 85, 0.62);
+  background: rgba(187, 153, 85, 0.18);
+}
+
+.running-count {
+  display: inline-grid;
+  min-width: 18px;
+  height: 18px;
+  border-radius: 9px;
+  background: #bb9955;
+  color: #111318;
+  font-size: 10px;
+  font-weight: 760;
+  line-height: 1;
+  padding: 0 5px;
+  place-items: center;
 }
 
 .workspace-check-button:disabled,
@@ -263,6 +311,7 @@ function handleCheckWorkspaceAccess(): void {
 
   .workspace-button,
   .workspace-check-button,
+  .terminal-button,
   .settings-button {
     flex: 1 1 0;
   }

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import time
 from collections import deque
@@ -9,7 +10,15 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 
-from commands import CommandManager, CommandRuntimeError, CommandUpdate
+from commands import (
+    CommandJobLimitReachedError,
+    CommandJobWorkspaceChangedError,
+    CommandManager,
+    CommandRuntimeError,
+    CommandUpdate,
+    SandboxUnavailableError,
+    WorkspaceSubprocessPermissionMismatchError,
+)
 from errors import OrchestrationError
 from file_tools import FileMutationPlan, WorkspaceFileError, WorkspaceFileTools
 from graphs.chat import to_langchain_messages
@@ -19,6 +28,7 @@ from schemas import (
     PRIVATE_FILE_CHANGE_INTERNAL_EVENT_ADAPTER,
     ApprovalDecisionInternalIn,
     ChatStreamInternalIn,
+    CommandJobRerunInternalIn,
     ToolStepInternalEvent,
     WorkspacePreflightInternalIn,
     validate_file_change_relative_path,
@@ -252,6 +262,10 @@ class AgentRuntime:
         self._event_cursor = self.runtime_epoch
         self._job_events: deque[dict[str, Any]] = deque(maxlen=JOB_EVENT_BUFFER_SIZE)
         self._event_condition = asyncio.Condition()
+        self._rerun_lock = asyncio.Lock()
+        self._rerun_results: dict[str, dict[str, Any]] = {}
+        self._rerun_fingerprints: dict[str, str] = {}
+        self._rerun_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self.commands = command_manager or CommandManager(
             runtime_instance_id=self.runtime_instance_id,
             runtime_epoch=self.runtime_epoch,
@@ -443,6 +457,115 @@ class AgentRuntime:
     async def kill_job(self, job_id: str) -> dict[str, Any]:
         return await self.commands.kill(job_id)
 
+    async def rerun_job(
+        self,
+        request: CommandJobRerunInternalIn,
+    ) -> dict[str, Any]:
+        request_id = str(request.request_id)
+        fingerprint = hashlib.sha256(
+            request.model_dump_json(
+                by_alias=True,
+                exclude={"confirmed"},
+            ).encode("utf-8")
+        ).hexdigest()
+        async with self._rerun_lock:
+            existing = self._rerun_results.get(request_id)
+            if existing is not None:
+                if self._rerun_fingerprints.get(request_id) != fingerprint:
+                    raise RuntimeStateError(
+                        "invalid_command_job_rerun_request",
+                        "requestId 已用于不同的重新运行请求。",
+                        400,
+                    )
+                return dict(existing)
+
+            task = self._rerun_tasks.get(request_id)
+            if task is not None:
+                if self._rerun_fingerprints.get(request_id) != fingerprint:
+                    raise RuntimeStateError(
+                        "invalid_command_job_rerun_request",
+                        "requestId 已用于不同的重新运行请求。",
+                        400,
+                    )
+            else:
+                self._rerun_fingerprints[request_id] = fingerprint
+                task = asyncio.create_task(
+                    self._execute_rerun(request, request_id),
+                    name=f"command-job-rerun-{request_id}",
+                )
+                self._rerun_tasks[request_id] = task
+
+        return dict(await asyncio.shield(task))
+
+    async def _execute_rerun(
+        self,
+        request: CommandJobRerunInternalIn,
+        request_id: str,
+    ) -> dict[str, Any]:
+        try:
+            result = await self._execute_rerun_once(request, request_id)
+        except BaseException:
+            async with self._rerun_lock:
+                self._rerun_tasks.pop(request_id, None)
+                self._rerun_fingerprints.pop(request_id, None)
+            raise
+        async with self._rerun_lock:
+            self._rerun_results[request_id] = dict(result)
+            self._rerun_tasks.pop(request_id, None)
+        return result
+
+    async def _execute_rerun_once(
+        self,
+        request: CommandJobRerunInternalIn,
+        request_id: str,
+    ) -> dict[str, Any]:
+        permission = decide_tool_permission(
+            tool_name="bash",
+            subject=request.command,
+            mode=request.tool_approval_mode,
+            rules=request.permission_rules,
+        )
+        if permission.decision == "deny":
+            raise RuntimeStateError(
+                "command_job_rerun_denied",
+                "当前权限策略禁止重新运行该命令。",
+                403,
+            )
+        if permission.decision == "ask" and not request.confirmed:
+            raise RuntimeStateError(
+                "command_job_confirmation_required",
+                "重新运行该命令需要用户确认。",
+            )
+
+        try:
+            return await self.commands.rerun_background(
+                request_id=request_id,
+                source_job_id=request.source_job_id,
+                run_id=str(request.run_id),
+                conversation_id=request.conversation_id,
+                workspace_path=request.workspace_path,
+                cwd=request.cwd,
+                command=request.command,
+            )
+        except SandboxUnavailableError as error:
+            raise RuntimeStateError(error.code, str(error), 503) from error
+        except WorkspaceSubprocessPermissionMismatchError as error:
+            raise RuntimeStateError(
+                "workspace_tcc_permission_denied",
+                "Bash 子进程无法访问工作区，请检查 macOS 权限。",
+                403,
+            ) from error
+        except CommandJobLimitReachedError as error:
+            raise RuntimeStateError(error.code, str(error)) from error
+        except CommandJobWorkspaceChangedError as error:
+            raise RuntimeStateError(error.code, str(error)) from error
+        except CommandRuntimeError as error:
+            raise RuntimeStateError(
+                "invalid_command_job_rerun_request",
+                "命令任务重新运行失败。",
+                400,
+            ) from error
+
     async def preflight_workspace(
         self,
         request: WorkspacePreflightInternalIn,
@@ -491,10 +614,18 @@ class AgentRuntime:
         }
 
     async def close(self) -> None:
+        rerun_tasks = list(self._rerun_tasks.values())
+        for task in rerun_tasks:
+            task.cancel()
+        if rerun_tasks:
+            await asyncio.gather(*rerun_tasks, return_exceptions=True)
         await self.commands.close()
         await self.snapshot_spool.close()
         self._sessions.clear()
         self._approval_tombstones.clear()
+        self._rerun_tasks.clear()
+        self._rerun_results.clear()
+        self._rerun_fingerprints.clear()
 
     def mark_failed(self, run_id: str | None) -> None:
         if run_id is None:
