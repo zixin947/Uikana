@@ -118,3 +118,41 @@ async def test_committed_partial_replace_finishes_on_restart(
     assert restarted.read_items("folders/index.json") == [{"id": "new-folder"}]
     assert restarted.read_items("workspaces/index.json") == [{"id": "new-workspace"}]
     assert list(restarted.path(".transactions").iterdir()) == []
+
+
+async def test_committed_transaction_recovers_delete_and_write_together(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = LocalStore(tmp_path)
+    await store.initialize()
+    decision = "agent/file-changes/decisions/recover.json"
+    async with store.transaction():
+        store.write_json(decision, {"state": "file_applied"})
+        store.write_json(
+            "agent/file-changes/index.json",
+            {"schema_version": 1, "updated_at": 1, "items": []},
+        )
+
+    original_replace = os.replace
+
+    def fail_index_replace(source: str | Path, target: str | Path) -> None:
+        if ".transactions" in Path(source).parts:
+            raise OSError("模拟删除 journal 后 index replace 崩溃")
+        original_replace(source, target)
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "replace", fail_index_replace)
+        with pytest.raises(OSError, match="index replace"):
+            async with store.transaction():
+                store.delete(decision)
+                store.write_json(
+                    "agent/file-changes/index.json",
+                    {"schema_version": 1, "updated_at": 2, "items": []},
+                )
+
+    restarted = LocalStore(tmp_path)
+    await restarted.initialize()
+    assert not restarted.path(decision).exists()
+    assert restarted.read_json("agent/file-changes/index.json")["updated_at"] == 2
+    assert list(restarted.path(".transactions").iterdir()) == []

@@ -106,16 +106,19 @@ async def stream_chat(
                 ai_client.stream_chat(payload)
             ):
                 if run_id is not None:
-                    ai_payload = await AgentRuntimeService(
+                    forwarded = await AgentRuntimeService(
                         store,
                         ai_client,
-                    ).apply_ai_sse_event(
+                    ).process_ai_sse_event(
                         event,
                         ai_payload,
                         default_run_id=run_id,
                         default_conversation_id=request.conversation_id,
                     )
-                yield encode_sse(event, ai_payload)
+                    for forwarded_event, forwarded_payload in forwarded:
+                        yield encode_sse(forwarded_event, forwarded_payload)
+                else:
+                    yield encode_sse(event, ai_payload)
         except asyncio.CancelledError:
             await asyncio.shield(
                 mark_run_terminal_in_store(
@@ -157,11 +160,25 @@ async def stream_chat(
                         reason=error.message,
                     )
                 )
-            yield encode_sse("message", {"role": "assistant"})
-            yield encode_sse(
-                "error",
-                {"code": error.code, "message": error.message, "detail": error.detail},
-            )
+            if error.code == "file_change_persistence_failed":
+                yield encode_sse(
+                    "message",
+                    {
+                        "kind": "service_recovery_required",
+                        "code": "file_change_persistence_failed",
+                        "runId": str(run_id) if run_id is not None else None,
+                    },
+                )
+            else:
+                yield encode_sse("message", {"role": "assistant"})
+                yield encode_sse(
+                    "error",
+                    {
+                        "code": error.code,
+                        "message": error.message,
+                        "detail": error.detail,
+                    },
+                )
         except Exception:
             if run_id is not None:
                 await asyncio.shield(

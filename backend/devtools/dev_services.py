@@ -14,6 +14,33 @@ class ManagedProcess(NamedTuple):
     process: subprocess.Popen[bytes]
 
 
+def ai_service_command() -> list[str]:
+    return [
+        "uv",
+        "run",
+        "uvicorn",
+        "main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8001",
+        "--no-access-log",
+    ]
+
+
+def business_api_command() -> list[str]:
+    return [
+        "uv",
+        "run",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+    ]
+
+
 def start_process(
     name: str,
     command: Sequence[str],
@@ -60,16 +87,7 @@ def main() -> int:
         processes.append(
             start_process(
                 "AI 编排服务",
-                [
-                    "uv",
-                    "run",
-                    "uvicorn",
-                    "main:app",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8001",
-                ],
+                ai_service_command(),
                 ai_service_dir,
                 extra_env={"UIKANA_DISABLE_SANDBOX": "1"},
             )
@@ -77,16 +95,7 @@ def main() -> int:
         processes.append(
             start_process(
                 "业务 API",
-                [
-                    "uv",
-                    "run",
-                    "uvicorn",
-                    "app.main:app",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8000",
-                ],
+                business_api_command(),
                 backend_dir,
             )
         )

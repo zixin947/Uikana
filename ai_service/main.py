@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -14,6 +15,9 @@ from runtime import AgentRuntime, RuntimeStateError
 from schemas import (
     ApprovalDecisionInternalIn,
     ChatStreamInternalIn,
+    FileChangeSnapshotAckInternalIn,
+    FileChangeSnapshotAckInternalOut,
+    FileChangeSnapshotInternalOut,
     ModelsListInternalIn,
     ModelsListInternalOut,
     RuntimeActionInternalOut,
@@ -21,11 +25,21 @@ from schemas import (
     WorkspacePreflightInternalIn,
     WorkspacePreflightInternalOut,
 )
+from snapshot_spool import SnapshotSpoolError
 from sse import encode_sse
+
+
+def disable_uvicorn_access_logging() -> None:
+    """AI internal URL 含一次性句柄，禁止 Uvicorn 记录 request line。"""
+    logging.getLogger("uvicorn.access").disabled = True
+
+
+disable_uvicorn_access_logging()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    disable_uvicorn_access_logging()
     yield
     await get_agent_runtime().close()
 
@@ -144,6 +158,43 @@ async def workspace_preflight(
     return await runtime.preflight_workspace(request)
 
 
+@app.get(
+    "/internal/v1/file-change-snapshots/{handle}",
+    response_model=FileChangeSnapshotInternalOut,
+    response_model_by_alias=True,
+)
+async def get_file_change_snapshot(
+    handle: str,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, Any]:
+    try:
+        return await runtime.snapshot_spool.get(handle)
+    except SnapshotSpoolError as error:
+        raise _snapshot_http_error(error) from error
+
+
+@app.post(
+    "/internal/v1/file-change-snapshots/{handle}/ack",
+    response_model=FileChangeSnapshotAckInternalOut,
+    response_model_by_alias=True,
+)
+async def acknowledge_file_change_snapshot(
+    handle: str,
+    request: FileChangeSnapshotAckInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, Any]:
+    try:
+        return await runtime.snapshot_spool.acknowledge(
+            handle,
+            run_id=request.run_id,
+            change_id=request.change_id,
+            phase=request.phase,
+            persisted_sha256=request.persisted_sha256,
+        )
+    except SnapshotSpoolError as error:
+        raise _snapshot_http_error(error) from error
+
+
 @app.post(
     "/internal/v1/agent-runs/{run_id}/approvals/{approval_id}",
     response_model=RuntimeActionInternalOut,
@@ -235,6 +286,13 @@ async def kill_command_job(
 
 
 def _runtime_http_error(error: RuntimeStateError) -> HTTPException:
+    return HTTPException(
+        status_code=error.status_code,
+        detail={"code": error.code, "message": str(error)},
+    )
+
+
+def _snapshot_http_error(error: SnapshotSpoolError) -> HTTPException:
     return HTTPException(
         status_code=error.status_code,
         detail={"code": error.code, "message": str(error)},

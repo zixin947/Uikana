@@ -1,20 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from app.errors import ApiError
+from pydantic import ValidationError
+
+from app.errors import ApiError, FileChangeApiError
 from app.schemas.agent_runtime import (
     AgentRunOut,
     ApprovalDecisionIn,
     ApprovalOut,
     CommandJobOut,
     CommandJobOutputOut,
+    ConversationAgentRunOut,
+    ConversationAgentRunsOut,
     ToolApprovalMode,
     ToolPermissionRuleCreateIn,
     ToolPermissionRuleOut,
@@ -26,7 +33,17 @@ from app.schemas.agent_runtime import (
     WorkspaceIn,
     WorkspaceOut,
 )
+from app.schemas.file_changes import AgentFileChangeSummaryOut
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.file_changes import (
+    PRIVATE_FILE_CHANGE_KINDS,
+    PUBLIC_FILE_CHANGE_KINDS,
+    PUBLIC_TOOL_EVENT_KINDS,
+    FileChangeLedger,
+    FileChangeService,
+    parse_private_file_change_event,
+    strip_public_tool_event,
+)
 from app.sse import iter_sse_events
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -349,6 +366,103 @@ class AgentRuntimeService:
         async with self._store.transaction():
             return self._run_out(self._require_run(run_id))
 
+    async def list_conversation_agent_runs(
+        self,
+        conversation_id: str,
+        *,
+        has_file_changes: bool | None,
+        limit: int,
+        cursor: str | None,
+    ) -> ConversationAgentRunsOut:
+        async with self._store.transaction():
+            self._require_conversation(conversation_id)
+            boundary = self._decode_agent_run_cursor(
+                cursor,
+                conversation_id=conversation_id,
+                has_file_changes=has_file_changes,
+            )
+            runs = [
+                row
+                for row in self._store.read_items(RUNS_INDEX)
+                if row.get("conversation_id") == conversation_id
+            ]
+            run_ids = {cast(str, row["id"]) for row in runs}
+            summaries = {
+                run_id: {
+                    "pending": 0,
+                    "accepted": 0,
+                    "rejected": 0,
+                    "reverted": 0,
+                }
+                for run_id in run_ids
+            }
+            recovery_required: set[str] = set()
+            for record in FileChangeLedger(self._store).read_index().items:
+                run_id = str(record.run_id)
+                if record.conversation_id != conversation_id or run_id not in run_ids:
+                    continue
+                if record.ingest_state == "recovery_required":
+                    recovery_required.add(run_id)
+                elif record.ingest_state == "complete" and record.status is not None:
+                    summaries[run_id][record.status] += 1
+
+            enriched: list[
+                tuple[
+                    JsonObject,
+                    AgentFileChangeSummaryOut,
+                    bool,
+                ]
+            ] = []
+            for row in runs:
+                run_id = cast(str, row["id"])
+                counts = summaries[run_id]
+                summary = AgentFileChangeSummaryOut(
+                    **counts,
+                    total=sum(counts.values()),
+                )
+                needs_recovery = run_id in recovery_required
+                has_changes = summary.total > 0 or needs_recovery
+                if has_file_changes is not None and has_changes != has_file_changes:
+                    continue
+                enriched.append((row, summary, needs_recovery))
+
+            enriched.sort(
+                key=lambda item: (
+                    cast(int, item[0]["created_at"]),
+                    cast(str, item[0]["id"]),
+                ),
+                reverse=True,
+            )
+            if boundary is not None:
+                enriched = [
+                    item
+                    for item in enriched
+                    if (
+                        cast(int, item[0]["created_at"]),
+                        cast(str, item[0]["id"]),
+                    )
+                    < boundary
+                ]
+
+            page = enriched[:limit]
+            next_cursor = None
+            if len(enriched) > limit:
+                last = page[-1][0]
+                next_cursor = self._encode_agent_run_cursor(
+                    conversation_id=conversation_id,
+                    has_file_changes=has_file_changes,
+                    created_at=cast(int, last["created_at"]),
+                    run_id=cast(str, last["id"]),
+                )
+            return ConversationAgentRunsOut(
+                conversationId=conversation_id,
+                items=[
+                    self._conversation_run_out(row, summary, needs_recovery)
+                    for row, summary, needs_recovery in page
+                ],
+                nextCursor=next_cursor,
+            )
+
     async def resolve_approval(
         self, run_id: UUID, approval_id: UUID, request: ApprovalDecisionIn
     ) -> ApprovalOut:
@@ -599,6 +713,15 @@ class AgentRuntimeService:
             if conversation_id is not None:
                 data.setdefault("conversationId", conversation_id)
             if event == "message":
+                kind = self._read_string(data.get("kind"))
+                if kind in PRIVATE_FILE_CHANGE_KINDS | PUBLIC_FILE_CHANGE_KINDS:
+                    raise FileChangeApiError(
+                        503,
+                        "file_change_persistence_failed",
+                        "文件变更事件必须经过持久化处理后再转发。",
+                    )
+                if kind in PUBLIC_TOOL_EVENT_KINDS:
+                    data = strip_public_tool_event(data)
                 cursor = self._apply_message_event(data, run_id, conversation_id)
                 if cursor is not None:
                     data["cursor"] = cursor
@@ -622,6 +745,120 @@ class AgentRuntimeService:
             elif event == "abort":
                 self._finish_run(run_id, "cancelled")
             return data
+
+    async def process_ai_sse_event(
+        self,
+        event: str,
+        payload: dict[str, Any],
+        *,
+        default_run_id: UUID | None = None,
+        default_conversation_id: str | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        data = dict(payload)
+        if event != "message":
+            return [
+                (
+                    event,
+                    await self.apply_ai_sse_event(
+                        event,
+                        data,
+                        default_run_id=default_run_id,
+                        default_conversation_id=default_conversation_id,
+                    ),
+                )
+            ]
+        kind = self._read_string(data.get("kind"))
+        if kind in PUBLIC_FILE_CHANGE_KINDS:
+            raise FileChangeApiError(
+                503,
+                "file_change_persistence_failed",
+                "AI 编排服务不得直接生成公开文件变更事件。",
+            )
+        if kind not in PRIVATE_FILE_CHANGE_KINDS:
+            return [
+                (
+                    event,
+                    await self.apply_ai_sse_event(
+                        event,
+                        data,
+                        default_run_id=default_run_id,
+                        default_conversation_id=default_conversation_id,
+                    ),
+                )
+            ]
+        if self._ai_client is None:
+            raise FileChangeApiError(
+                503,
+                "file_change_persistence_failed",
+                "AI 文件快照客户端不可用。",
+            )
+        try:
+            private_event = parse_private_file_change_event(data)
+            workspace_id = await self._file_change_workspace_id(private_event)
+            public_payloads = await FileChangeLedger(self._store).ingest_private_event(
+                data,
+                workspace_id=workspace_id,
+                ai_client=self._ai_client,
+            )
+            return [("message", item) for item in public_payloads]
+        except (
+            ValidationError,
+            AiServiceError,
+            FileChangeApiError,
+            OSError,
+            RuntimeError,
+        ) as error:
+            logger.warning(
+                "文件变更持久化失败，run=%s kind=%s",
+                data.get("runId"),
+                kind,
+            )
+            raise FileChangeApiError(
+                503,
+                "file_change_persistence_failed",
+                "文件变更持久化失败，需要恢复服务状态。",
+            ) from error
+
+    async def _file_change_workspace_id(self, event: Any) -> str:
+        async with self._store.transaction():
+            run = self._find(self._store.read_items(RUNS_INDEX), str(event.run_id))
+            if run is None:
+                raise FileChangeApiError(
+                    404,
+                    "agent_run_not_found",
+                    "Agent 运行记录不存在。",
+                )
+            if run.get("conversation_id") != event.conversation_id:
+                raise FileChangeApiError(
+                    409,
+                    "file_change_event_conflict",
+                    "文件变更事件不属于该 Agent 运行。",
+                )
+            workspace_path = run.get("workspace_path")
+            if not isinstance(workspace_path, str) or not workspace_path:
+                raise FileChangeApiError(
+                    503,
+                    "file_change_recovery_required",
+                    "Agent 运行缺少工作区快照。",
+                )
+            workspace_hash = hashlib.sha256(workspace_path.encode()).hexdigest()[:16]
+            workspace_id = f"ws_{workspace_hash}"
+            workspace = self._find(
+                self._store.read_items(WORKSPACES_INDEX),
+                workspace_id,
+            )
+            if workspace is None or workspace.get("path") != workspace_path:
+                raise FileChangeApiError(
+                    503,
+                    "file_change_recovery_required",
+                    "Agent 运行工作区记录不可用。",
+                )
+            await asyncio.to_thread(
+                FileChangeService(self._store).validate_ingest_path,
+                run,
+                event.relative_path,
+            )
+            return workspace_id
 
     async def mark_run_failed(self, run_id: UUID | None, reason: str) -> None:
         await mark_run_terminal_in_store(self._store, run_id, "failed", reason=reason)
@@ -1146,7 +1383,9 @@ class AgentRuntimeService:
                     conversation.get("workspace_id") if conversation else None
                 ),
                 "relative_path": self._audit_relative_path(
-                    self._read_string(safe_args.get("path"))
+                    self._read_string(
+                        safe_args.get("relativePath") or safe_args.get("path")
+                    )
                 ),
                 "tool_name": tool_name,
                 "decision": decision,
@@ -1295,6 +1534,99 @@ class AgentRuntimeService:
             createdFrom=row["created_from"],
             createdAt=row["created_at"],
             updatedAt=row["updated_at"],
+        )
+
+    @staticmethod
+    def _encode_agent_run_cursor(
+        *,
+        conversation_id: str,
+        has_file_changes: bool | None,
+        created_at: int,
+        run_id: str,
+    ) -> str:
+        payload = json.dumps(
+            {
+                "conversationId": conversation_id,
+                "hasFileChanges": has_file_changes,
+                "createdAt": created_at,
+                "id": run_id,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+
+    @staticmethod
+    def _decode_agent_run_cursor(
+        cursor: str | None,
+        *,
+        conversation_id: str,
+        has_file_changes: bool | None,
+    ) -> tuple[int, str] | None:
+        if cursor is None:
+            return None
+        try:
+            encoded = cursor.encode("ascii")
+            decoded = base64.b64decode(
+                encoded + b"=" * (-len(encoded) % 4),
+                altchars=b"-_",
+                validate=True,
+            )
+            payload = json.loads(decoded.decode("utf-8"))
+            if not isinstance(payload, dict) or set(payload) != {
+                "conversationId",
+                "hasFileChanges",
+                "createdAt",
+                "id",
+            }:
+                raise ValueError("游标字段无效。")
+            cursor_conversation = payload["conversationId"]
+            cursor_filter = payload["hasFileChanges"]
+            created_at = payload["createdAt"]
+            run_id = payload["id"]
+            if (
+                not isinstance(cursor_conversation, str)
+                or (cursor_filter is not None and type(cursor_filter) is not bool)
+                or type(created_at) is not int
+                or created_at < 0
+                or not isinstance(run_id, str)
+                or str(UUID(run_id)) != run_id
+                or cursor_conversation != conversation_id
+                or cursor_filter != has_file_changes
+            ):
+                raise ValueError("游标绑定信息无效。")
+            return created_at, run_id
+        except (
+            UnicodeEncodeError,
+            UnicodeDecodeError,
+            binascii.Error,
+            json.JSONDecodeError,
+            ValueError,
+        ) as error:
+            raise ApiError(
+                400,
+                "invalid_agent_run_cursor",
+                "Agent 运行记录游标无效。",
+            ) from error
+
+    @staticmethod
+    def _conversation_run_out(
+        row: JsonObject,
+        summary: AgentFileChangeSummaryOut,
+        recovery_required: bool,
+    ) -> ConversationAgentRunOut:
+        return ConversationAgentRunOut(
+            id=UUID(cast(str, row["id"])),
+            conversationId=row["conversation_id"],
+            triggerMessageId=row.get("trigger_message_id"),
+            status=row["status"],
+            hasFileChanges=summary.total > 0 or recovery_required,
+            fileChangeSummary=summary,
+            fileChangeRecoveryRequired=recovery_required,
+            createdAt=row["created_at"],
+            updatedAt=row["updated_at"],
+            finishedAt=row.get("finished_at"),
         )
 
     def _run_out(self, row: JsonObject) -> AgentRunOut:

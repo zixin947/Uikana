@@ -4,6 +4,7 @@ import {
   Check,
   ChevronsUpDown,
   FileText,
+  Folder,
   Gauge,
   List,
   LoaderCircle,
@@ -38,6 +39,7 @@ const {
   isGenerating,
   isSelectingContextFile,
   isSavingToolSettings,
+  pendingWorkspaceReferences,
   toolSettingsError,
   selectedContextFile
 } = storeToRefs(chatStore)
@@ -66,7 +68,10 @@ const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
 const canSend = computed(
-  () => Boolean(draft.value.trim() || selectedContextFile.value) && !isSavingToolSettings.value
+  () =>
+    Boolean(
+      draft.value.trim() || selectedContextFile.value || pendingWorkspaceReferences.value.length
+    ) && !isSavingToolSettings.value
 )
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const generationElapsedSeconds = computed(() => {
@@ -125,6 +130,10 @@ function handleSelectContextFile(): void {
 // 移除待发送的文件快照，不会修改或删除磁盘原文件。
 function handleRemoveContextFile(): void {
   chatStore.removeContextFile()
+}
+
+function handleRemoveWorkspaceReference(path: string, kind: 'file' | 'directory'): void {
+  chatStore.removeWorkspaceReference(path, kind)
 }
 
 // 使用紧凑格式展示文件大小。
@@ -363,7 +372,12 @@ function stopGenerationTimer(): void {
       </div>
 
       <div
-        v-if="selectedContextFile || contextFileError || toolSettingsError"
+        v-if="
+          selectedContextFile ||
+          pendingWorkspaceReferences.length ||
+          contextFileError ||
+          toolSettingsError
+        "
         class="context-file-area"
       >
         <div v-if="selectedContextFile" class="context-file" :title="selectedContextFile.name">
@@ -384,6 +398,30 @@ function stopGenerationTimer(): void {
           >
             <X :size="15" />
           </button>
+        </div>
+
+        <div
+          v-if="pendingWorkspaceReferences.length"
+          class="workspace-reference-list"
+          aria-label="待发送的工作区引用"
+        >
+          <div
+            v-for="reference in pendingWorkspaceReferences"
+            :key="`${reference.kind}:${reference.path}`"
+            class="workspace-reference"
+            :title="reference.path"
+          >
+            <Folder v-if="reference.kind === 'directory'" :size="14" />
+            <FileText v-else :size="14" />
+            <span>@{{ reference.path }}</span>
+            <button
+              type="button"
+              :aria-label="`移除引用 ${reference.path}`"
+              @click="handleRemoveWorkspaceReference(reference.path, reference.kind)"
+            >
+              <X :size="13" />
+            </button>
+          </div>
         </div>
 
         <p v-if="contextFileError" class="context-file-error" role="alert">
@@ -749,6 +787,53 @@ function stopGenerationTimer(): void {
   gap: 8px;
   min-width: 0;
   padding: 12px 16px 0;
+}
+
+.workspace-reference-list {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.workspace-reference {
+  display: inline-grid;
+  max-width: min(420px, 100%);
+  min-width: 0;
+  min-height: 30px;
+  grid-template-columns: 16px minmax(0, 1fr) 24px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(112, 159, 184, 0.32);
+  border-radius: 8px;
+  background: rgba(112, 159, 184, 0.08);
+  color: #b8d2df;
+  padding: 0 4px 0 8px;
+}
+
+.workspace-reference > span {
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-reference > button {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #8ba8b7;
+  cursor: pointer;
+  padding: 0;
+}
+
+.workspace-reference > button:hover {
+  background: rgba(230, 118, 101, 0.12);
+  color: #ffaaa0;
 }
 
 .context-file {

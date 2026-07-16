@@ -2,6 +2,13 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import httpx
+from pydantic import ValidationError
+
+from app.schemas.file_changes import (
+    FileChangeSnapshotAckInternalIn,
+    FileChangeSnapshotAckInternalOut,
+    FileChangeSnapshotInternalOut,
+)
 
 
 class AiServiceError(RuntimeError):
@@ -174,6 +181,78 @@ class AiServiceClient:
             )
         return cast(dict[str, Any], data)
 
+    async def get_file_change_snapshot(
+        self,
+        handle: str,
+    ) -> FileChangeSnapshotInternalOut:
+        try:
+            async with httpx.AsyncClient(
+                timeout=15, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.get(
+                    f"{self._base_url}/internal/v1/file-change-snapshots/{handle}"
+                )
+                if response.is_error:
+                    raise self._snapshot_error(response)
+                return FileChangeSnapshotInternalOut.model_validate(response.json())
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "AI 文件快照服务不可用。",
+                code="ai_service_unavailable",
+                status_code=503,
+            ) from error
+        except httpx.TimeoutException as error:
+            raise AiServiceError(
+                "AI 文件快照读取超时。",
+                code="ai_service_timeout",
+                status_code=504,
+            ) from error
+        except (httpx.HTTPError, ValueError, ValidationError) as error:
+            raise AiServiceError(
+                "AI 文件快照响应无效。",
+                code="ai_service_invalid_response",
+                status_code=502,
+            ) from error
+
+    async def acknowledge_file_change_snapshot(
+        self,
+        handle: str,
+        request: FileChangeSnapshotAckInternalIn,
+    ) -> None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=15, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/file-change-snapshots/{handle}/ack",
+                    json=request.model_dump(mode="json", by_alias=True),
+                )
+                if response.is_error:
+                    raise self._snapshot_error(response)
+                FileChangeSnapshotAckInternalOut.model_validate(response.json())
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "AI 文件快照确认服务不可用。",
+                code="ai_service_unavailable",
+                status_code=503,
+            ) from error
+        except httpx.TimeoutException as error:
+            raise AiServiceError(
+                "AI 文件快照确认超时。",
+                code="ai_service_timeout",
+                status_code=504,
+            ) from error
+        except (httpx.HTTPError, ValueError, ValidationError) as error:
+            raise AiServiceError(
+                "AI 文件快照确认响应无效。",
+                code="ai_service_invalid_response",
+                status_code=502,
+            ) from error
+
     async def resolve_approval(
         self,
         *,
@@ -204,6 +283,25 @@ class AiServiceClient:
             raise AiServiceError(self._unavailable_message()) from error
         except httpx.HTTPError as error:
             raise AiServiceError("AI 运行时审批失败。") from error
+
+    @staticmethod
+    def _snapshot_error(response: httpx.Response) -> AiServiceError:
+        code = "ai_snapshot_request_failed"
+        message = "AI 文件快照请求失败。"
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            detail = payload.get("detail")
+            if isinstance(detail, dict):
+                raw_code = detail.get("code")
+                raw_message = detail.get("message")
+                if isinstance(raw_code, str) and raw_code:
+                    code = raw_code
+                if isinstance(raw_message, str) and raw_message:
+                    message = raw_message
+        return AiServiceError(message, code=code, status_code=response.status_code)
 
     async def resume_agent_run_stream(self, run_id: str) -> AsyncIterator[bytes]:
         try:

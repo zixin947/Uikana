@@ -3,6 +3,7 @@ import hashlib
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,21 @@ class WorkspaceFileError(OrchestrationError):
         super().__init__(message)
         self.code = code
         self.detail = detail or {}
+
+
+@dataclass(repr=False)
+class FileMutationPlan:
+    workspace: str
+    relative_path: str
+    target: Path
+    before_exists: bool
+    before_content: str | None
+    before_sha256: str | None
+    before_size: int
+    after_content: str
+    after_sha256: str
+    after_size: int
+    replacements: int | None
 
 
 class WorkspaceFileTools:
@@ -63,18 +79,9 @@ class WorkspaceFileTools:
         relative_path: str,
         content: str,
     ) -> dict[str, Any]:
-        workspace = self._canonical_workspace(workspace_path)
-        target = self._resolve_target(workspace, relative_path, must_exist=False)
-        encoded = self._validate_text_content(content)
-        if target.exists():
-            self._read_text(target, workspace)
-        self._atomic_write(target, encoded, workspace)
-        return {
-            "ok": True,
-            "path": relative_path,
-            "size": len(encoded),
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-        }
+        return self.apply_mutation(
+            self.prepare_write(workspace_path, relative_path, content)
+        )
 
     def edit_file(
         self,
@@ -83,6 +90,42 @@ class WorkspaceFileTools:
         old_text: str,
         new_text: str,
     ) -> dict[str, Any]:
+        return self.apply_mutation(
+            self.prepare_edit(
+                workspace_path,
+                relative_path,
+                old_text,
+                new_text,
+            )
+        )
+
+    def prepare_write(
+        self,
+        workspace_path: str,
+        relative_path: str,
+        content: str,
+    ) -> FileMutationPlan:
+        workspace = self._canonical_workspace(workspace_path)
+        target = self._resolve_target(workspace, relative_path, must_exist=False)
+        before_content = self._read_text(target, workspace) if target.exists() else None
+        after = self._validate_text_content(content)
+        return self._mutation_plan(
+            workspace,
+            relative_path,
+            target,
+            before_content,
+            content,
+            after,
+            replacements=None,
+        )
+
+    def prepare_edit(
+        self,
+        workspace_path: str,
+        relative_path: str,
+        old_text: str,
+        new_text: str,
+    ) -> FileMutationPlan:
         if not old_text:
             raise WorkspaceFileError(
                 "invalid_edit_request",
@@ -90,24 +133,107 @@ class WorkspaceFileTools:
             )
         workspace = self._canonical_workspace(workspace_path)
         target = self._resolve_target(workspace, relative_path, must_exist=True)
-        content = self._read_text(target, workspace)
-        matches = content.count(old_text)
+        before_content = self._read_text(target, workspace)
+        matches = before_content.count(old_text)
         if matches != 1:
             raise WorkspaceFileError(
                 "edit_match_not_unique",
                 "oldText 必须在文件中恰好匹配一次。",
                 detail={"matchCount": matches},
             )
-        updated = content.replace(old_text, new_text, 1)
+        updated = before_content.replace(old_text, new_text, 1)
         encoded = self._validate_text_content(updated)
+        return self._mutation_plan(
+            workspace,
+            relative_path,
+            target,
+            before_content,
+            updated,
+            encoded,
+            replacements=1,
+        )
+
+    def apply_mutation(self, plan: FileMutationPlan) -> dict[str, Any]:
+        workspace = self._canonical_workspace(plan.workspace)
+        target = self._resolve_target(
+            workspace,
+            plan.relative_path,
+            must_exist=plan.before_exists,
+        )
+        if target != plan.target:
+            raise WorkspaceFileError(
+                "file_change_conflict",
+                "文件路径在写入前发生变化。",
+            )
+        if plan.before_exists:
+            current = self._read_text(target, workspace)
+            current_encoded = current.encode("utf-8")
+            if (
+                hashlib.sha256(current_encoded).hexdigest() != plan.before_sha256
+                or len(current_encoded) != plan.before_size
+            ):
+                raise WorkspaceFileError(
+                    "file_change_conflict",
+                    "文件在写入前已被外部修改。",
+                )
+        elif target.exists():
+            raise WorkspaceFileError(
+                "file_change_conflict",
+                "目标文件在写入前已由其他操作创建。",
+            )
+
+        encoded = plan.after_content.encode("utf-8")
         self._atomic_write(target, encoded, workspace)
-        return {
+        captured = self._read_text(target, workspace).encode("utf-8")
+        if (
+            hashlib.sha256(captured).hexdigest() != plan.after_sha256
+            or len(captured) != plan.after_size
+        ):
+            raise WorkspaceFileError(
+                "file_change_capture_failed",
+                "写入后的文件快照校验失败。",
+            )
+        result: dict[str, Any] = {
             "ok": True,
-            "path": relative_path,
-            "size": len(encoded),
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-            "replacements": 1,
+            "path": plan.relative_path,
+            "size": plan.after_size,
+            "sha256": plan.after_sha256,
         }
+        if plan.replacements is not None:
+            result["replacements"] = plan.replacements
+        return result
+
+    @staticmethod
+    def _mutation_plan(
+        workspace: str,
+        relative_path: str,
+        target: Path,
+        before_content: str | None,
+        after_content: str,
+        after_encoded: bytes,
+        *,
+        replacements: int | None,
+    ) -> FileMutationPlan:
+        before_encoded = (
+            before_content.encode("utf-8") if before_content is not None else None
+        )
+        return FileMutationPlan(
+            workspace=workspace,
+            relative_path=relative_path,
+            target=target,
+            before_exists=before_content is not None,
+            before_content=before_content,
+            before_sha256=(
+                hashlib.sha256(before_encoded).hexdigest()
+                if before_encoded is not None
+                else None
+            ),
+            before_size=len(before_encoded) if before_encoded is not None else 0,
+            after_content=after_content,
+            after_sha256=hashlib.sha256(after_encoded).hexdigest(),
+            after_size=len(after_encoded),
+            replacements=replacements,
+        )
 
     def check_read_access(self, workspace_path: str) -> None:
         workspace = self._canonical_workspace(workspace_path)

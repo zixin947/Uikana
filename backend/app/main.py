@@ -12,11 +12,13 @@ from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
 from app.api.models import router as models_router
 from app.api.settings import router as settings_router
+from app.api.workspace_files import router as workspace_files_router
 from app.config import get_config
 from app.dependencies import get_store
 from app.errors import register_error_handlers
 from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
 from app.services.ai_client import AiServiceClient
+from app.services.file_changes import FileChangeService
 
 
 @asynccontextmanager
@@ -24,6 +26,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config = get_config()
     store = get_store()
     await store.initialize()
+    await FileChangeService(store).recover()
     ai_client = AiServiceClient(config.ai_service_url)
     await AgentRuntimeService(store, ai_client).reconcile_runtime()
     command_job_syncer = CommandJobEventSyncer(
@@ -67,5 +70,6 @@ app.include_router(settings_router)
 app.include_router(models_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)
+app.include_router(workspace_files_router)
 app.include_router(attachments_router)
 app.include_router(chat_router)

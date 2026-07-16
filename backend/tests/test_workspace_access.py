@@ -252,8 +252,19 @@ async def test_tool_audit_excludes_content_is_idempotent_and_survives_restart(
         },
     }
 
-    assert await service.apply_ai_sse_event("message", started) == started
-    assert await service.apply_ai_sse_event("message", done) == done
+    public_started = await service.apply_ai_sse_event("message", started)
+    public_done = await service.apply_ai_sse_event("message", done)
+    assert public_started["args"] == {"relativePath": "src/demo.txt"}
+    assert public_done["args"] == {"relativePath": "src/demo.txt"}
+    assert public_done["result"] == {
+        "ok": True,
+        "size": 24,
+        "sha256": "sha-test",
+    }
+    assert "不得写入审计" not in json.dumps(
+        {"started": public_started, "done": public_done},
+        ensure_ascii=False,
+    )
     await service.apply_ai_sse_event("message", done)
 
     restarted = LocalStore(local_store.data_dir)

@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
 
 from app.dependencies import get_ai_service_client, get_store
@@ -13,6 +13,7 @@ from app.schemas.agent_runtime import (
     ApprovalOut,
     CommandJobOut,
     CommandJobOutputOut,
+    ConversationAgentRunsOut,
     ToolPermissionRuleCreateIn,
     ToolPermissionRuleOut,
     ToolPermissionRulesOut,
@@ -23,11 +24,22 @@ from app.schemas.agent_runtime import (
     WorkspaceOut,
 )
 from app.schemas.conversations import DeleteOut
+from app.schemas.file_changes import (
+    AgentFileChangeDecisionIn,
+    AgentFileChangeDetailOut,
+    AgentFileChangeOut,
+    AgentFileChangesBulkDecisionIn,
+    AgentFileChangesBulkDecisionOut,
+    AgentFileChangesOut,
+)
 from app.services.agent_runtime import (
     AgentRuntimeService,
     mark_run_terminal_in_store,
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.file_changes import (
+    FileChangeService,
+)
 from app.sse import encode_sse, iter_sse_events
 from app.store import LocalStore
 
@@ -133,12 +145,81 @@ async def delete_tool_permission_rule(
     return DeleteOut()
 
 
+@router.get(
+    "/api/v1/conversations/{conversation_id}/agent-runs",
+    response_model=ConversationAgentRunsOut,
+)
+async def list_conversation_agent_runs(
+    conversation_id: str,
+    has_file_changes: bool | None = Query(default=None, alias="hasFileChanges"),
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None),
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ConversationAgentRunsOut:
+    return await service.list_conversation_agent_runs(
+        conversation_id,
+        has_file_changes=has_file_changes,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
 @router.get("/api/v1/agent-runs/{run_id}", response_model=AgentRunOut)
 async def get_agent_run(
     run_id: UUID,
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> AgentRunOut:
     return await service.get_agent_run(run_id)
+
+
+@router.get(
+    "/api/v1/agent-runs/{run_id}/file-changes",
+    response_model=AgentFileChangesOut,
+)
+async def list_agent_file_changes(
+    run_id: UUID,
+    store: LocalStore = Depends(get_store),
+) -> AgentFileChangesOut:
+    return await FileChangeService(store).list_changes(run_id)
+
+
+@router.get(
+    "/api/v1/agent-runs/{run_id}/file-changes/{change_id}",
+    response_model=AgentFileChangeDetailOut,
+)
+async def get_agent_file_change(
+    run_id: UUID,
+    change_id: UUID,
+    response: Response,
+    store: LocalStore = Depends(get_store),
+) -> AgentFileChangeDetailOut:
+    response.headers["Cache-Control"] = "no-store"
+    return await FileChangeService(store).get_detail(run_id, change_id)
+
+
+@router.patch(
+    "/api/v1/agent-runs/{run_id}/file-changes/{change_id}",
+    response_model=AgentFileChangeOut,
+)
+async def decide_agent_file_change(
+    run_id: UUID,
+    change_id: UUID,
+    request: AgentFileChangeDecisionIn,
+    store: LocalStore = Depends(get_store),
+) -> AgentFileChangeOut:
+    return await FileChangeService(store).decide(run_id, change_id, request)
+
+
+@router.patch(
+    "/api/v1/agent-runs/{run_id}/file-changes",
+    response_model=AgentFileChangesBulkDecisionOut,
+)
+async def decide_agent_file_changes_bulk(
+    run_id: UUID,
+    request: AgentFileChangesBulkDecisionIn,
+    store: LocalStore = Depends(get_store),
+) -> AgentFileChangesBulkDecisionOut:
+    return await FileChangeService(store).decide_bulk(run_id, request)
 
 
 @router.post(
@@ -170,13 +251,14 @@ async def resume_agent_run_stream(
             async for event, payload in iter_sse_events(
                 ai_client.resume_agent_run_stream(str(run_id))
             ):
-                payload = await service.apply_ai_sse_event(
+                forwarded = await service.process_ai_sse_event(
                     event,
                     payload,
                     default_run_id=run_id,
                     default_conversation_id=run.conversation_id,
                 )
-                yield encode_sse(event, payload)
+                for forwarded_event, forwarded_payload in forwarded:
+                    yield encode_sse(forwarded_event, forwarded_payload)
         except asyncio.CancelledError:
             await asyncio.shield(
                 mark_run_terminal_in_store(
@@ -207,10 +289,24 @@ async def resume_agent_run_stream(
                     reason=error.message,
                 )
             )
-            yield encode_sse(
-                "error",
-                {"code": error.code, "message": error.message, "detail": error.detail},
-            )
+            if error.code == "file_change_persistence_failed":
+                yield encode_sse(
+                    "message",
+                    {
+                        "kind": "service_recovery_required",
+                        "code": "file_change_persistence_failed",
+                        "runId": str(run_id),
+                    },
+                )
+            else:
+                yield encode_sse(
+                    "error",
+                    {
+                        "code": error.code,
+                        "message": error.message,
+                        "detail": error.detail,
+                    },
+                )
         except Exception:
             await asyncio.shield(
                 mark_run_terminal_in_store(
