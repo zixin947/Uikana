@@ -8,6 +8,9 @@ import hashlib
 import json
 import logging
 import os
+import shlex
+import weakref
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -21,6 +24,7 @@ from app.schemas.agent_runtime import (
     ApprovalOut,
     CommandJobOut,
     CommandJobOutputOut,
+    CommandJobRerunIn,
     ConversationAgentRunOut,
     ConversationAgentRunsOut,
     ToolApprovalMode,
@@ -60,6 +64,7 @@ RUN_EVENTS = "agent/runs/events.jsonl"
 APPROVALS_INDEX = "agent/approvals/index.json"
 APPROVAL_EVENTS = "agent/approvals/events.jsonl"
 JOBS_INDEX = "agent/command-jobs/index.json"
+JOB_EVENTS = "agent/command-jobs/events.jsonl"
 RULES_INDEX = "agent/tool-permission-rules.json"
 RUNTIME_STATE = "agent/runtime-state.json"
 TOOL_AUDIT = "agent/tool-audit.jsonl"
@@ -68,9 +73,52 @@ TOOL_AUDIT_ARCHIVE = "agent/tool-audit-archive"
 TOOL_AUDIT_ARCHIVE_BYTES = 25 * 1024 * 1024
 TOOL_AUDIT_ARCHIVE_LINES = 50_000
 OUTPUT_BUFFER_LIMIT = 1024 * 1024
+JOB_EVENT_MAX_COUNT = 10_000
+JOB_EVENT_MAX_BYTES = 4 * 1024 * 1024
+JOB_SUBSCRIBER_QUEUE_SIZE = 256
+JOB_HEARTBEAT_SECONDS = 15.0
 ACTIVE_RUN_STATUSES = ("running", "waiting_approval")
 TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted")
 TERMINAL_JOB_STATUSES = ("succeeded", "failed", "killed", "interrupted")
+
+
+class CommandJobEventBroker:
+    """仅负责事务提交后的进程内通知，不持有任务事实。"""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[JsonObject]] = set()
+
+    def subscribe(self) -> asyncio.Queue[JsonObject]:
+        queue: asyncio.Queue[JsonObject] = asyncio.Queue(
+            maxsize=JOB_SUBSCRIBER_QUEUE_SIZE
+        )
+        self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[JsonObject]) -> None:
+        self._subscribers.discard(queue)
+
+    def publish(self, payload: JsonObject) -> None:
+        for queue in tuple(self._subscribers):
+            try:
+                queue.put_nowait(dict(payload))
+            except asyncio.QueueFull:
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait({"kind": "__command_job_stream_overflow__"})
+
+
+_COMMAND_JOB_BROKERS: weakref.WeakKeyDictionary[LocalStore, CommandJobEventBroker] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def command_job_event_broker(store: LocalStore) -> CommandJobEventBroker:
+    broker = _COMMAND_JOB_BROKERS.get(store)
+    if broker is None:
+        broker = CommandJobEventBroker()
+        _COMMAND_JOB_BROKERS[store] = broker
+    return broker
 
 
 class ToolAuditLedger:
@@ -262,6 +310,7 @@ class AgentRuntimeService:
     ) -> None:
         self._store = store
         self._ai_client = ai_client
+        self._job_broker = command_job_event_broker(store)
 
     async def get_workspace(self, conversation_id: str) -> WorkspaceOut:
         async with self._store.transaction():
@@ -473,20 +522,7 @@ class AgentRuntimeService:
     ) -> list[dict[str, Any]]:
         async with self._store.transaction():
             conversation = self._require_conversation(conversation_id)
-            return [
-                {
-                    "id": item["id"],
-                    "conversationId": item.get("conversation_id"),
-                    "workspacePath": item.get("workspace_path"),
-                    "scope": item["scope"],
-                    "toolName": item["tool_name"],
-                    "subject": item["subject"],
-                    "matchType": item["match_type"],
-                    "decision": item["decision"],
-                    "createdFrom": item["created_from"],
-                }
-                for item in self._matching_rule_rows(conversation_id, conversation)
-            ]
+            return self._runtime_permission_rule_payloads(conversation_id, conversation)
 
     async def create_tool_permission_rule(
         self, conversation_id: str, request: ToolPermissionRuleCreateIn
@@ -827,11 +863,15 @@ class AgentRuntimeService:
             self._require_conversation(conversation_id)
         await self.reconcile_runtime()
         async with self._store.transaction():
+            all_rows = self._store.read_items(JOBS_INDEX)
             rows = [
                 item
-                for item in self._store.read_items(JOBS_INDEX)
+                for item in all_rows
                 if item.get("conversation_id") == conversation_id
             ]
+            for item in rows:
+                self._refresh_job_projection(item)
+            self._store.write_items(JOBS_INDEX, all_rows)
             rows.sort(
                 key=lambda item: (
                     -cast(int, item.get("updated_at", 0)),
@@ -843,7 +883,10 @@ class AgentRuntimeService:
     async def get_command_job(self, job_id: str) -> CommandJobOut:
         await self.reconcile_runtime()
         async with self._store.transaction():
-            return self._job_out(self._require_job(job_id))
+            job = self._require_job(job_id)
+            self._refresh_job_projection(job)
+            self._write_job(job)
+            return self._job_out(job)
 
     async def get_command_job_output(
         self, job_id: str, cursor: int
@@ -869,7 +912,130 @@ class AgentRuntimeService:
                 truncated=truncated or bool(job.get("output_truncated", False)),
             )
 
+    async def stream_command_jobs(
+        self,
+        conversation_id: str,
+        cursor: int,
+    ) -> AsyncGenerator[tuple[str, JsonObject | None], None]:
+        queue = self._job_broker.subscribe()
+        current_cursor = max(0, cursor)
+        try:
+            async with self._store.transaction():
+                self._require_conversation(conversation_id)
+                records = self._store.read_jsonl(JOB_EVENTS)
+                latest_cursor = self._latest_job_event_cursor(records)
+                retained_start = self._retained_job_event_start(records)
+                reset = (
+                    cursor == 0
+                    or not records
+                    or (retained_start is not None and cursor < retained_start)
+                )
+                if reset:
+                    initial = self._command_jobs_snapshot(
+                        conversation_id,
+                        latest_cursor,
+                    )
+                    replay: list[JsonObject] = []
+                    current_cursor = latest_cursor
+                else:
+                    initial = None
+                    replay = [
+                        dict(item)
+                        for item in records
+                        if item.get("conversationId") == conversation_id
+                        and cast(int, item.get("eventCursor", 0)) > cursor
+                    ]
+            if initial is not None:
+                yield "message", initial
+            for item in replay:
+                event_cursor = cast(int, item.get("eventCursor", 0))
+                if event_cursor <= current_cursor:
+                    continue
+                current_cursor = event_cursor
+                yield "message", item
+
+            while True:
+                try:
+                    payload = await asyncio.wait_for(
+                        queue.get(), timeout=JOB_HEARTBEAT_SECONDS
+                    )
+                except TimeoutError:
+                    yield "heartbeat", None
+                    continue
+                if payload.get("kind") == "__command_job_stream_overflow__":
+                    yield "error", {
+                        "code": "command_job_stream_overflow",
+                        "message": "命令任务事件积压过多，请重新获取任务列表和输出。",
+                    }
+                    return
+                if payload.get("conversationId") != conversation_id:
+                    continue
+                event_cursor = cast(int, payload.get("eventCursor", 0))
+                if event_cursor <= current_cursor:
+                    continue
+                current_cursor = event_cursor
+                yield "message", payload
+        finally:
+            self._job_broker.unsubscribe(queue)
+
+    async def validate_command_job_stream(self, conversation_id: str) -> None:
+        async with self._store.transaction():
+            self._require_conversation(conversation_id)
+
+    def _command_jobs_snapshot(
+        self,
+        conversation_id: str,
+        event_cursor: int,
+    ) -> JsonObject:
+        jobs = [
+            item
+            for item in self._store.read_items(JOBS_INDEX)
+            if item.get("conversation_id") == conversation_id
+        ]
+        for item in jobs:
+            self._refresh_job_projection(item)
+        jobs.sort(
+            key=lambda item: (
+                -cast(int, item.get("updated_at", 0)),
+                str(item.get("id", "")),
+            )
+        )
+        return {
+            "kind": "command_jobs_snapshot",
+            "conversationId": conversation_id,
+            "jobs": [
+                self._job_out(item).model_dump(by_alias=True, mode="json")
+                for item in jobs
+            ],
+            "eventCursor": event_cursor,
+            "reset": True,
+        }
+
+    def _latest_job_event_cursor(self, records: list[JsonObject]) -> int:
+        event_max = max(
+            (cast(int, item.get("eventCursor", 0)) for item in records),
+            default=0,
+        )
+        job_max = max(
+            (
+                cast(int, item.get("public_event_cursor", 0))
+                for item in self._store.read_items(JOBS_INDEX)
+            ),
+            default=0,
+        )
+        return max(event_max, job_max)
+
+    @staticmethod
+    def _retained_job_event_start(records: list[JsonObject]) -> int | None:
+        cursors = [
+            cast(int, item["eventCursor"])
+            for item in records
+            if isinstance(item.get("eventCursor"), int)
+        ]
+        return min(cursors) if cursors else None
+
     async def kill_command_job(self, job_id: str) -> CommandJobOut:
+        delivery: JsonObject | None = None
         async with self._store.transaction():
             job = self._require_job(job_id)
             if job.get("status") == "running":
@@ -883,16 +1049,227 @@ class AgentRuntimeService:
                     }
                 )
                 self._write_job(job)
-            return self._job_out(job)
+                self._refresh_job_projection(job)
+                delivery = self._append_job_delivery("command_job_status", {"job": job})
+            response = self._job_out(job)
+        if delivery is not None:
+            self._job_broker.publish(delivery)
+        return response
+
+    async def rerun_command_job(
+        self,
+        job_id: str,
+        request: CommandJobRerunIn,
+    ) -> CommandJobOut:
+        request_id = str(request.request_id)
+        async with self._store.transaction():
+            jobs = self._store.read_items(JOBS_INDEX)
+            existing = self._rerun_job_for_request(jobs, request_id, job_id)
+            if existing is not None:
+                return self._job_out(existing)
+            source = self._find(jobs, job_id)
+            if source is None:
+                raise ApiError(404, "command_job_not_found", "命令任务不存在。")
+            if source.get("status") == "running":
+                raise ApiError(409, "command_job_running", "运行中的任务不能重新运行。")
+            conversation = self._require_conversation(
+                cast(str, source.get("conversation_id", ""))
+            )
+            reason = self._job_rerun_block_reason(
+                source,
+                conversation,
+                allowed_pending_request_id=request_id,
+            )
+            if reason is not None:
+                code = (
+                    "command_job_workspace_changed"
+                    if reason
+                    in {
+                        "会话工作区已发生变化。",
+                        "命令工作目录已失效。",
+                    }
+                    else "command_job_not_rerunnable"
+                )
+                raise ApiError(409, code, reason)
+            pending = source.get("rerun_pending_request_id")
+            if pending is not None and pending != request_id:
+                raise ApiError(
+                    400,
+                    "invalid_command_job_rerun_request",
+                    "该任务已有不同的重新运行请求正在处理。",
+                )
+            source["rerun_pending_request_id"] = request_id
+            source["rerun_pending_at"] = now_ms()
+            self._refresh_job_projection(source)
+            self._store.write_items(JOBS_INDEX, jobs)
+            run_id = cast(str, source["run_id"])
+            workspace_path = cast(str, conversation["workspace_path"])
+            command = cast(str, source["command"])
+            cwd = cast(str, source["cwd"])
+            mode = cast(ToolApprovalMode, conversation.get("tool_approval_mode", "ask"))
+            permission_rules = self._runtime_permission_rule_payloads(
+                cast(str, source["conversation_id"]), conversation
+            )
+
+        if self._ai_client is None:
+            await self._clear_rerun_pending(job_id, request_id)
+            raise ApiError(
+                503,
+                "ai_service_unavailable",
+                "AI 运行时暂不可用，无法重新运行命令任务。",
+            )
+        try:
+            result = await self._ai_client.rerun_command_job(
+                request_id=request_id,
+                source_job_id=job_id,
+                run_id=run_id,
+                conversation_id=cast(str, source["conversation_id"]),
+                workspace_path=workspace_path,
+                cwd=cwd,
+                command=command,
+                tool_approval_mode=mode,
+                permission_rules=permission_rules,
+                confirmed=request.confirmed,
+            )
+        except AiServiceError as error:
+            if error.code != "ai_service_unavailable" or error.request_not_sent:
+                await self._clear_rerun_pending(job_id, request_id)
+            raise self._rerun_api_error(error) from error
+
+        delivery: JsonObject | None = None
+        async with self._store.transaction():
+            jobs = self._store.read_items(JOBS_INDEX)
+            existing = self._rerun_job_for_request(jobs, request_id, job_id)
+            if existing is not None:
+                source = self._find(jobs, job_id)
+                if source is not None:
+                    source.pop("rerun_pending_request_id", None)
+                    source.pop("rerun_pending_at", None)
+                    self._refresh_job_projection(source)
+                    self._store.write_items(JOBS_INDEX, jobs)
+                return self._job_out(existing)
+            source = self._find(jobs, job_id)
+            if source is None:
+                raise ApiError(404, "command_job_not_found", "命令任务不存在。")
+            if source.get("rerun_pending_request_id") != request_id:
+                raise ApiError(
+                    400,
+                    "invalid_command_job_rerun_request",
+                    "重新运行请求状态已发生变化。",
+                )
+            timestamp = now_ms()
+            new_job = self._new_job(
+                cast(str, source["conversation_id"]),
+                cast(str, result["jobId"]),
+                cast(str, source["command"]),
+                cast(str, source["cwd"]),
+                UUID(cast(str, source["run_id"])),
+                True,
+                timestamp,
+                rerun_request_id=request_id,
+                rerun_from_job_id=job_id,
+            )
+            source.pop("rerun_pending_request_id", None)
+            source.pop("rerun_pending_at", None)
+            self._refresh_job_projection(source)
+            self._refresh_job_projection(new_job)
+            jobs.append(new_job)
+            self._store.write_items(JOBS_INDEX, jobs)
+            delivery = self._append_job_delivery(
+                "command_job_started", {"job": new_job}
+            )
+            response = self._job_out(new_job)
+        if delivery is not None:
+            self._job_broker.publish(delivery)
+        return response
+
+    async def _clear_rerun_pending(self, job_id: str, request_id: str) -> None:
+        async with self._store.transaction():
+            jobs = self._store.read_items(JOBS_INDEX)
+            source = self._find(jobs, job_id)
+            if source is None or source.get("rerun_pending_request_id") != request_id:
+                return
+            source.pop("rerun_pending_request_id", None)
+            source.pop("rerun_pending_at", None)
+            self._refresh_job_projection(source)
+            self._store.write_items(JOBS_INDEX, jobs)
+
+    @staticmethod
+    def _rerun_api_error(error: AiServiceError) -> ApiError:
+        allowed: dict[str, tuple[int, str]] = {
+            "invalid_command_job_rerun_request": (400, "重新运行请求无效。"),
+            "command_job_rerun_denied": (403, "当前权限策略禁止重新运行该命令。"),
+            "workspace_tcc_permission_denied": (
+                403,
+                "AI 运行时无权访问当前工作区。",
+            ),
+            "command_job_confirmation_required": (409, "该命令需要用户确认。"),
+            "command_job_workspace_changed": (409, "工作区或命令目录已发生变化。"),
+            "command_job_limit_reached": (409, "当前会话活动任务已达上限。"),
+            "sandbox_unavailable": (503, "macOS 沙箱不可用，已禁止重新运行。"),
+            "ai_service_unavailable": (
+                503,
+                "AI 运行时暂不可用，无法重新运行命令任务。",
+            ),
+        }
+        status, message = allowed.get(
+            error.code,
+            (503, "AI 运行时暂不可用，无法重新运行命令任务。"),
+        )
+        code = error.code if error.code in allowed else "ai_service_unavailable"
+        return ApiError(status, code, message)
+
+    @staticmethod
+    def _rerun_job_for_request(
+        jobs: list[JsonObject], request_id: str, source_job_id: str
+    ) -> JsonObject | None:
+        existing = next(
+            (item for item in jobs if item.get("rerun_request_id") == request_id),
+            None,
+        )
+        if existing is not None and existing.get("rerun_from_job_id") != source_job_id:
+            raise ApiError(
+                400,
+                "invalid_command_job_rerun_request",
+                "requestId 已用于不同的重新运行请求。",
+            )
+        pending_source = next(
+            (
+                item
+                for item in jobs
+                if item.get("rerun_pending_request_id") == request_id
+            ),
+            None,
+        )
+        if pending_source is not None and pending_source.get("id") != source_job_id:
+            raise ApiError(
+                400,
+                "invalid_command_job_rerun_request",
+                "requestId 已用于不同的重新运行请求。",
+            )
+        return existing
 
     async def append_command_job_output(self, job_id: str, chunk: str) -> None:
+        delivery: JsonObject | None = None
         async with self._store.transaction():
             job = self._require_job(job_id)
             end = cast(int, job.get("output_end_offset", 0)) + len(chunk)
             self._append_output(job, chunk, end)
             self._write_job(job)
+            delivery = self._append_job_delivery(
+                "command_job_output",
+                {
+                    "job": job,
+                    "output": chunk,
+                    "output_cursor": end,
+                    "truncated": bool(job.get("output_truncated", False)),
+                },
+            )
+        if delivery is not None:
+            self._job_broker.publish(delivery)
 
     async def reconcile_runtime(self) -> None:
+        deliveries: list[JsonObject] = []
         async with self._store.transaction():
             try:
                 ToolAuditLedger(self._store).ensure_index()
@@ -917,9 +1294,22 @@ class AgentRuntimeService:
             jobs = self._store.read_items(JOBS_INDEX)
             timestamp = now_ms()
             if not health:
+                active_job_ids = {
+                    cast(str, item["id"])
+                    for item in jobs
+                    if item.get("status") == "running"
+                }
                 self._interrupt_active(
                     runs, jobs, "AI 运行时不可用，活动任务已标记为中断。"
                 )
+                for item in jobs:
+                    if item.get("id") in active_job_ids:
+                        self._refresh_job_projection(item)
+                        deliveries.append(
+                            self._append_job_delivery(
+                                "command_job_status", {"job": item}
+                            )
+                        )
             else:
                 known_runs = set(self._string_list(health.get("activeRunIds")))
                 known_jobs = set(self._string_list(health.get("activeJobIds")))
@@ -939,9 +1329,17 @@ class AgentRuntimeService:
                         self._finish_record(
                             item, "interrupted", timestamp, "AI 运行时未找到活动命令。"
                         )
+                        self._refresh_job_projection(item)
+                        deliveries.append(
+                            self._append_job_delivery(
+                                "command_job_status", {"job": item}
+                            )
+                        )
                 self._store.write_json(RUNTIME_STATE, health)
             self._store.write_items(RUNS_INDEX, runs)
             self._store.write_items(JOBS_INDEX, jobs)
+        for delivery in deliveries:
+            self._job_broker.publish(delivery)
 
     async def create_agent_run_record(
         self,
@@ -1020,6 +1418,7 @@ class AgentRuntimeService:
         default_run_id: UUID | None = None,
         default_conversation_id: str | None = None,
     ) -> dict[str, Any]:
+        delivery: JsonObject | None = None
         async with self._store.transaction():
             data = dict(payload)
             run_id = self._read_uuid(data.get("runId")) or default_run_id
@@ -1040,10 +1439,17 @@ class AgentRuntimeService:
                     )
                 if kind in PUBLIC_TOOL_EVENT_KINDS:
                     data = strip_public_tool_event(data)
-                cursor = self._apply_message_event(data, run_id, conversation_id)
-                if cursor is not None:
-                    data["cursor"] = cursor
-                    data["outputCursor"] = cursor
+                applied = self._apply_message_event(data, run_id, conversation_id)
+                if kind in {
+                    "command_job_started",
+                    "command_job_output",
+                    "command_job_status",
+                }:
+                    if applied is not None:
+                        delivery = self._append_job_delivery(kind, applied)
+                        data = dict(delivery)
+                    else:
+                        data = self._safe_command_event(kind, data)
             elif event == "done":
                 status = self._read_string(data.get("status"))
                 if status == "waiting_approval":
@@ -1062,7 +1468,9 @@ class AgentRuntimeService:
                 )
             elif event == "abort":
                 self._finish_run(run_id, "cancelled")
-            return data
+        if delivery is not None:
+            self._job_broker.publish(delivery)
+        return data
 
     async def process_ai_sse_event(
         self,
@@ -1186,7 +1594,7 @@ class AgentRuntimeService:
 
     def _apply_message_event(
         self, payload: dict[str, Any], run_id: UUID | None, conversation_id: str | None
-    ) -> int | None:
+    ) -> JsonObject | None:
         kind = self._read_string(payload.get("kind"))
         if kind in {"tool_call_started", "tool_call_done"}:
             self._append_tool_audit(payload, run_id, conversation_id, kind)
@@ -1202,11 +1610,11 @@ class AgentRuntimeService:
         elif kind == "approval_resolved":
             self._resolve_approval_event(payload, run_id)
         elif kind == "command_job_started":
-            self._upsert_job(payload, run_id, conversation_id)
+            return self._upsert_job(payload, run_id, conversation_id)
         elif kind == "command_job_output":
             return self._apply_output_event(payload)
         elif kind == "command_job_status":
-            self._apply_job_status(payload)
+            return self._apply_job_status(payload)
         return None
 
     def _upsert_approval(
@@ -1281,12 +1689,22 @@ class AgentRuntimeService:
 
     def _upsert_job(
         self, payload: dict[str, Any], run_id: UUID | None, conversation_id: str | None
-    ) -> None:
+    ) -> JsonObject | None:
         job_id = self._job_id(payload)
         if job_id is None or conversation_id is None:
-            return
+            return None
         records = self._store.read_items(JOBS_INDEX)
         job = self._find(records, job_id)
+        started_already_delivered = bool(
+            job is not None and job.get("public_started", False)
+        )
+        event_cursor = self._read_int(payload.get("eventCursor"))
+        if (
+            job is not None
+            and event_cursor is not None
+            and event_cursor <= cast(int, job.get("ai_output_cursor", 0))
+        ):
+            return None
         timestamp = now_ms()
         if job is None:
             job = self._new_job(
@@ -1297,6 +1715,8 @@ class AgentRuntimeService:
                 self._read_uuid(payload.get("runId")) or run_id,
                 bool(payload.get("runInBackground", True)),
                 timestamp,
+                rerun_request_id=self._read_string(payload.get("requestId")),
+                rerun_from_job_id=self._read_string(payload.get("rerunFromJobId")),
             )
             records.append(job)
         job.update(
@@ -1310,9 +1730,13 @@ class AgentRuntimeService:
                 "updated_at": timestamp,
             }
         )
+        self._set_event_cursor(job, event_cursor)
+        self._clear_source_rerun_pending(job, records)
+        self._refresh_job_projection(job)
         self._store.write_items(JOBS_INDEX, records)
+        return None if started_already_delivered else {"job": job}
 
-    def _apply_output_event(self, payload: dict[str, Any]) -> int | None:
+    def _apply_output_event(self, payload: dict[str, Any]) -> JsonObject | None:
         job_id, output = self._job_id(payload), self._read_string(payload.get("output"))
         if job_id is None or output is None:
             return None
@@ -1322,7 +1746,7 @@ class AgentRuntimeService:
         if event_cursor is not None and event_cursor <= cast(
             int, job.get("ai_output_cursor", 0)
         ):
-            return current_end
+            return None
         output_start = self._read_int(payload.get("outputStartOffset"))
         output_end = (
             self._read_int(payload.get("outputEndOffset"))
@@ -1332,7 +1756,7 @@ class AgentRuntimeService:
         if output_end is not None and output_end <= current_end:
             self._set_event_cursor(job, event_cursor)
             self._write_job(job)
-            return current_end
+            return None
         if output_start is not None and output_end is not None:
             if output_start < current_end:
                 output = output[current_end - output_start :]
@@ -1342,18 +1766,24 @@ class AgentRuntimeService:
         self._append_output(job, output, new_end)
         self._set_event_cursor(job, event_cursor)
         self._write_job(job)
-        return new_end
+        return {
+            "job": job,
+            "output": output,
+            "output_cursor": new_end,
+            "truncated": bool(job.get("output_truncated", False)),
+        }
 
-    def _apply_job_status(self, payload: dict[str, Any]) -> None:
+    def _apply_job_status(self, payload: dict[str, Any]) -> JsonObject | None:
         job_id, status = self._job_id(payload), self._read_string(payload.get("status"))
         if job_id is None or status not in ("running", *TERMINAL_JOB_STATUSES):
-            return
+            return None
         job = self._require_job(job_id)
+        status_already_delivered = job.get("public_status") == status
         event_cursor = self._read_int(payload.get("eventCursor"))
         if event_cursor is not None and event_cursor <= cast(
             int, job.get("ai_output_cursor", 0)
         ):
-            return
+            return None
         timestamp = now_ms()
         job.update(
             {
@@ -1372,7 +1802,135 @@ class AgentRuntimeService:
         self._set_event_cursor(job, event_cursor)
         if status in TERMINAL_JOB_STATUSES:
             job["finished_at"] = timestamp
+        self._refresh_job_projection(job)
         self._write_job(job)
+        return None if status_already_delivered else {"job": job}
+
+    def _append_job_delivery(
+        self,
+        kind: str,
+        applied: JsonObject,
+    ) -> JsonObject:
+        job = cast(JsonObject, applied["job"])
+        records = self._store.read_jsonl(JOB_EVENTS)
+        cursor = self._next_job_event_cursor(records)
+        if kind == "command_job_output":
+            delivery: JsonObject = {
+                "kind": kind,
+                "conversationId": job["conversation_id"],
+                "jobId": job["id"],
+                "eventCursor": cursor,
+                "job": None,
+                "output": cast(str, applied.get("output", "")),
+                "outputCursor": cast(int, applied.get("output_cursor", 0)),
+                "truncated": bool(applied.get("truncated", False)),
+            }
+        else:
+            delivery = {
+                "kind": kind,
+                "conversationId": job["conversation_id"],
+                "jobId": job["id"],
+                "eventCursor": cursor,
+                "job": self._job_out(job).model_dump(by_alias=True, mode="json"),
+                "output": "",
+                "outputCursor": cast(int, job.get("output_end_offset", 0)),
+                "truncated": bool(job.get("output_truncated", False)),
+            }
+        records.append(delivery)
+        self._store._rewrite_jsonl(JOB_EVENTS, self._bounded_job_events(records))
+        job["public_event_cursor"] = cursor
+        if kind == "command_job_started":
+            job["public_started"] = True
+        elif kind == "command_job_status":
+            job["public_status"] = job.get("status")
+        self._write_job(job)
+        return delivery
+
+    def _safe_command_event(self, kind: str, payload: JsonObject) -> JsonObject:
+        job_id = self._job_id(payload)
+        job = self._find(
+            self._store.read_items(JOBS_INDEX),
+            job_id or "",
+        )
+        conversation_id = (
+            cast(str, job.get("conversation_id"))
+            if job is not None
+            else self._read_string(payload.get("conversationId")) or ""
+        )
+        event_cursor = (
+            cast(int, job.get("public_event_cursor", 0)) if job is not None else 0
+        )
+        return {
+            "kind": kind,
+            "conversationId": conversation_id,
+            "jobId": job_id or "",
+            "eventCursor": event_cursor,
+            "job": (
+                self._job_out(job).model_dump(by_alias=True, mode="json")
+                if job is not None and kind != "command_job_output"
+                else None
+            ),
+            "output": "",
+            "outputCursor": (
+                cast(int, job.get("output_end_offset", 0)) if job is not None else 0
+            ),
+            "truncated": bool(job.get("output_truncated", False)) if job else False,
+        }
+
+    def _next_job_event_cursor(self, records: list[JsonObject]) -> int:
+        event_max = max(
+            (cast(int, item.get("eventCursor", 0)) for item in records),
+            default=0,
+        )
+        job_max = max(
+            (
+                cast(int, item.get("public_event_cursor", 0))
+                for item in self._store.read_items(JOBS_INDEX)
+            ),
+            default=0,
+        )
+        return max(event_max, job_max) + 1
+
+    @staticmethod
+    def _bounded_job_events(records: list[JsonObject]) -> list[JsonObject]:
+        sizes = [
+            len(
+                json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+            + 1
+            for item in records
+        ]
+        total = sum(sizes)
+        start = 0
+        while start < len(records) and (
+            len(records) - start > JOB_EVENT_MAX_COUNT or total > JOB_EVENT_MAX_BYTES
+        ):
+            total -= sizes[start]
+            start += 1
+        return records[start:]
+
+    def _clear_source_rerun_pending(
+        self,
+        job: JsonObject,
+        records: list[JsonObject] | None = None,
+    ) -> None:
+        request_id = job.get("rerun_request_id")
+        source_id = job.get("rerun_from_job_id")
+        if not isinstance(request_id, str) or not isinstance(source_id, str):
+            return
+        jobs = records if records is not None else self._store.read_items(JOBS_INDEX)
+        source = self._find(jobs, source_id)
+        if source is not None and source.get("rerun_pending_request_id") == request_id:
+            source.pop("rerun_pending_request_id", None)
+            source.pop("rerun_pending_at", None)
+            self._refresh_job_projection(source)
+            if records is None:
+                self._store.write_items(JOBS_INDEX, jobs)
 
     def _append_output(self, job: JsonObject, output: str, new_end: int) -> None:
         job_id = cast(str, job["id"])
@@ -1895,6 +2453,9 @@ class AgentRuntimeService:
         run_id: UUID | None,
         background: bool,
         timestamp: int,
+        *,
+        rerun_request_id: str | None = None,
+        rerun_from_job_id: str | None = None,
     ) -> JsonObject:
         return {
             "id": job_id,
@@ -1914,6 +2475,13 @@ class AgentRuntimeService:
             "runtime_instance_id": None,
             "runtime_epoch": None,
             "interrupted_reason": None,
+            "display_command": AgentRuntimeService._safe_display_command(command),
+            "cwd_relative": None,
+            "can_rerun": False,
+            "rerun_block_reason": "任务运行中。",
+            "rerun_request_id": rerun_request_id,
+            "rerun_from_job_id": rerun_from_job_id,
+            "public_event_cursor": 0,
             "created_at": timestamp,
             "updated_at": timestamp,
             "started_at": timestamp,
@@ -1969,6 +2537,26 @@ class AgentRuntimeService:
                     )
                 )
             )
+        ]
+
+    def _runtime_permission_rule_payloads(
+        self,
+        conversation_id: str,
+        conversation: JsonObject,
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": item["id"],
+                "conversationId": item.get("conversation_id"),
+                "workspacePath": item.get("workspace_path"),
+                "scope": item["scope"],
+                "toolName": item["tool_name"],
+                "subject": item["subject"],
+                "matchType": item["match_type"],
+                "decision": item["decision"],
+                "createdFrom": item["created_from"],
+            }
+            for item in self._matching_rule_rows(conversation_id, conversation)
         ]
 
     @staticmethod
@@ -2261,29 +2849,191 @@ class AgentRuntimeService:
         )
 
     def _job_out(self, row: JsonObject) -> CommandJobOut:
+        self._refresh_job_projection(row)
+        started_at = self._read_int(row.get("started_at"))
+        finished_at = self._read_int(row.get("finished_at"))
+        updated_at = self._read_int(row.get("updated_at"))
+        duration_ms = (
+            max(0, (finished_at or updated_at or started_at) - started_at)
+            if started_at is not None
+            else None
+        )
         return CommandJobOut(
             id=row["id"],
             runId=UUID(row["run_id"]) if row.get("run_id") else None,
             conversationId=row["conversation_id"],
-            command=row["command"],
-            cwd=row["cwd"],
-            pid=row.get("pid"),
-            processGroupId=row.get("process_group_id"),
+            displayCommand=row.get("display_command", "命令任务"),
+            cwdRelative=row.get("cwd_relative"),
             status=row["status"],
             exitCode=row.get("exit_code"),
             runInBackground=row["run_in_background"],
             outputStartOffset=row.get("output_start_offset", 0),
             outputEndOffset=row.get("output_end_offset", 0),
-            aiOutputCursor=row.get("ai_output_cursor", 0),
             outputTruncated=row.get("output_truncated", False),
-            runtimeInstanceId=row.get("runtime_instance_id"),
-            runtimeEpoch=row.get("runtime_epoch"),
             interruptedReason=row.get("interrupted_reason"),
+            durationMs=duration_ms,
+            canStop=row.get("status") == "running",
+            canRerun=bool(row.get("can_rerun", False)),
+            rerunBlockReason=row.get("rerun_block_reason"),
+            rerunFromJobId=row.get("rerun_from_job_id"),
             createdAt=row["created_at"],
             updatedAt=row["updated_at"],
             startedAt=row.get("started_at"),
             finishedAt=row.get("finished_at"),
         )
+
+    def _refresh_job_projection(self, row: JsonObject) -> None:
+        command = row.get("command")
+        row["display_command"] = self._safe_display_command(
+            command if isinstance(command, str) else ""
+        )
+        conversation = self._find(
+            self._store.read_items(CONVERSATIONS_INDEX),
+            cast(str, row.get("conversation_id", "")),
+        )
+        workspace_path = (
+            conversation.get("workspace_path") if conversation is not None else None
+        )
+        cwd = row.get("cwd")
+        row["cwd_relative"] = self._relative_cwd(cwd, workspace_path)
+        reason = self._job_rerun_block_reason(row, conversation)
+        row["can_rerun"] = reason is None
+        row["rerun_block_reason"] = reason
+
+    def _job_rerun_block_reason(
+        self,
+        row: JsonObject,
+        conversation: JsonObject | None = None,
+        *,
+        allowed_pending_request_id: str | None = None,
+    ) -> str | None:
+        if row.get("status") == "running":
+            return "任务仍在运行。"
+        if row.get("status") not in TERMINAL_JOB_STATUSES:
+            return "任务状态不支持重新运行。"
+        pending_request_id = row.get("rerun_pending_request_id")
+        if (
+            pending_request_id is not None
+            and pending_request_id != allowed_pending_request_id
+        ):
+            return "重新运行请求正在处理中。"
+        if not isinstance(row.get("command"), str) or not row["command"]:
+            return "任务缺少原始命令信息。"
+        if not isinstance(row.get("cwd"), str) or not row["cwd"]:
+            return "任务缺少工作目录信息。"
+        run_id = row.get("run_id")
+        try:
+            UUID(run_id) if isinstance(run_id, str) else None
+        except ValueError:
+            return "任务缺少有效的 Agent 运行信息。"
+        if not isinstance(run_id, str):
+            return "任务缺少有效的 Agent 运行信息。"
+        if conversation is None:
+            conversation = self._find(
+                self._store.read_items(CONVERSATIONS_INDEX),
+                cast(str, row.get("conversation_id", "")),
+            )
+        if conversation is None or conversation.get("deleted_at") is not None:
+            return "任务所属会话不存在。"
+        workspace_path = conversation.get("workspace_path")
+        if not isinstance(workspace_path, str) or not workspace_path:
+            return "会话未绑定工作区。"
+        run = self._find(self._store.read_items(RUNS_INDEX), run_id)
+        if run is None or run.get("conversation_id") != row.get("conversation_id"):
+            return "Agent 运行记录不可用。"
+        if run.get("workspace_path") != workspace_path:
+            return "会话工作区已发生变化。"
+        if self._relative_cwd(row.get("cwd"), workspace_path) is None:
+            return "命令工作目录已失效。"
+        return None
+
+    @staticmethod
+    def _safe_display_command(command: str) -> str:
+        try:
+            tokens = shlex.split(command, posix=True)
+        except ValueError:
+            return "命令任务"
+        if not tokens:
+            return "命令任务"
+        executable = Path(tokens[0]).name
+        safe_executables = {
+            "awk",
+            "black",
+            "bun",
+            "cargo",
+            "cat",
+            "cmake",
+            "deno",
+            "find",
+            "git",
+            "go",
+            "gradle",
+            "grep",
+            "java",
+            "javac",
+            "ls",
+            "make",
+            "mvn",
+            "mypy",
+            "node",
+            "npm",
+            "pnpm",
+            "printf",
+            "pytest",
+            "python",
+            "python3",
+            "rg",
+            "ruff",
+            "sed",
+            "swift",
+            "uv",
+            "xcodebuild",
+            "yarn",
+        }
+        if executable not in safe_executables:
+            return "命令任务"
+        safe = executable
+        safe_subcommands = {
+            "build",
+            "check",
+            "diff",
+            "format",
+            "lint",
+            "list",
+            "log",
+            "run",
+            "status",
+            "test",
+            "typecheck",
+            "version",
+        }
+        if len(tokens) > 1 and tokens[1] in safe_subcommands:
+            safe = f"{safe} {tokens[1]}"
+        if len(tokens) > 1 and (len(tokens) > 2 or tokens[1] not in safe_subcommands):
+            safe = f"{safe} …"
+        return safe
+
+    @staticmethod
+    def _relative_cwd(cwd: Any, workspace_path: Any) -> str | None:
+        if not isinstance(cwd, str) or not isinstance(workspace_path, str):
+            return None
+        canonical_workspace = os.path.realpath(workspace_path)
+        canonical_cwd = os.path.realpath(cwd)
+        try:
+            inside = (
+                os.path.commonpath((canonical_workspace, canonical_cwd))
+                == canonical_workspace
+            )
+        except ValueError:
+            inside = False
+        if (
+            not inside
+            or not os.path.isdir(canonical_workspace)
+            or not os.path.isdir(canonical_cwd)
+        ):
+            return None
+        relative = os.path.relpath(canonical_cwd, canonical_workspace)
+        return "." if relative == "." else Path(relative).as_posix()
 
     @staticmethod
     def _output_relative(job_id: str) -> str:
@@ -2347,12 +3097,12 @@ class AgentRuntimeService:
 
     async def _kill_runtime_job(self, job_id: str) -> None:
         if self._ai_client is None:
-            raise ApiError(502, "command_job_kill_failed", "AI 运行时不可用。")
+            raise ApiError(503, "ai_service_unavailable", "AI 运行时不可用。")
         try:
             await self._ai_client.kill_command_job(job_id)
         except AiServiceError as error:
             raise ApiError(
-                502, "command_job_kill_failed", "终止命令任务失败。"
+                503, "ai_service_unavailable", "AI 运行时不可用，无法终止任务。"
             ) from error
 
     def _interrupt_active(

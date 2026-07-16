@@ -15,6 +15,7 @@ from runtime import AgentRuntime, RuntimeStateError
 from schemas import (
     ApprovalDecisionInternalIn,
     ChatStreamInternalIn,
+    CommandJobRerunInternalIn,
     FileChangeSnapshotAckInternalIn,
     FileChangeSnapshotAckInternalOut,
     FileChangeSnapshotInternalOut,
@@ -262,6 +263,22 @@ async def stream_command_job_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post(
+    "/internal/v1/command-jobs/rerun",
+    response_model=RuntimeActionInternalOut,
+    response_model_by_alias=True,
+)
+async def rerun_command_job(
+    request: CommandJobRerunInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, Any]:
+    try:
+        result = await runtime.rerun_job(request)
+    except RuntimeStateError as error:
+        raise _runtime_http_error(error) from error
+    return {"ok": True, "status": result["status"], "detail": result}
 
 
 @app.post(

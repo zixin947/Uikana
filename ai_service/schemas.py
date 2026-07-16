@@ -1,5 +1,6 @@
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -124,6 +125,21 @@ class RuntimeActionInternalOut(BaseModel):
     ok: bool = True
     status: str
     detail: dict[str, Any] = Field(default_factory=dict)
+
+
+class CommandJobRerunInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    request_id: UUID = Field(alias="requestId")
+    source_job_id: str = Field(alias="sourceJobId")
+    run_id: UUID = Field(alias="runId")
+    conversation_id: str = Field(alias="conversationId")
+    workspace_path: str = Field(alias="workspacePath")
+    cwd: str = Field(max_length=4096)
+    command: str = Field(max_length=16384)
+    tool_approval_mode: Literal["ask", "auto", "yolo"] = Field(alias="toolApprovalMode")
+    permission_rules: list[PermissionRuleInternalIn] = Field(alias="permissionRules")
+    confirmed: bool
 
 
 class WorkspacePreflightInternalIn(BaseModel):

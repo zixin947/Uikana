@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shlex
 from collections.abc import AsyncIterator
@@ -9,6 +10,8 @@ import pytest
 
 import commands as commands_module
 from commands import (
+    CommandJobLimitReachedError,
+    CommandJobWorkspaceChangedError,
     CommandManager,
     CommandRuntimeError,
     CommandUpdate,
@@ -173,6 +176,26 @@ def test_sandbox_profile_and_cwd_stay_inside_workspace(
         manager._canonical_cwd(str(outside), str(workspace.resolve()))
 
 
+def test_sandbox_profile_preserves_unicode_and_escapes_special_characters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, _ = command_manager(tmp_path, monkeypatch)
+    workspace = str(tmp_path / '个人介绍"quoted\\segment')
+
+    literal = manager._sandbox_string_literal(workspace)
+    profile = manager._sandbox_profile(workspace)
+    read_rule = manager._file_read_rule((workspace,))
+
+    assert "个人介绍" in literal
+    assert "\\u4e2a" not in literal
+    assert '\\"quoted' in literal
+    assert "\\\\segment" in literal
+    assert json.loads(literal) == workspace
+    assert f"(subpath {literal})" in profile
+    assert f"(subpath {literal})" in read_rule
+
+
 @pytest.mark.anyio
 async def test_foreground_success_emits_incremental_output_and_cursors(
     tmp_path: Path,
@@ -298,6 +321,17 @@ async def test_background_limit_output_wait_and_kill(
             )
         )
 
+    with pytest.raises(CommandJobLimitReachedError):
+        await manager.rerun_background(
+            request_id="request-limit",
+            source_job_id="source-limit",
+            run_id="run-rerun-limit",
+            conversation_id="conversation-1",
+            workspace_path=str(workspace),
+            cwd=".",
+            command="printf blocked",
+        )
+
     for job_id in job_ids:
         killed = await manager.kill(job_id)
         assert killed["status"] == "killed"
@@ -326,6 +360,121 @@ async def test_background_limit_output_wait_and_kill(
 
 
 @pytest.mark.anyio
+async def test_concurrent_reruns_cannot_exceed_background_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager, _ = command_manager(tmp_path, monkeypatch)
+    for index in range(2):
+        await collect_updates(
+            manager.run_bash(
+                run_id=f"run-existing-{index}",
+                conversation_id="conversation-limit",
+                workspace_path=str(workspace),
+                command="sleep 10",
+                cwd=None,
+                run_in_background=True,
+            )
+        )
+
+    results = await asyncio.gather(
+        *(
+            manager.rerun_background(
+                request_id=f"request-concurrent-{index}",
+                source_job_id=f"source-{index}",
+                run_id=f"run-concurrent-{index}",
+                conversation_id="conversation-limit",
+                workspace_path=str(workspace),
+                cwd=".",
+                command="sleep 10",
+            )
+            for index in range(2)
+        ),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert (
+        sum(isinstance(result, CommandJobLimitReachedError) for result in results) == 1
+    )
+    assert len(manager.active_job_ids) == 3
+    await asyncio.gather(*(manager.kill(job_id) for job_id in manager.active_job_ids))
+    await manager.close()
+
+
+@pytest.mark.anyio
+async def test_rerun_creates_new_job_and_adds_metadata_without_mutating_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    subdir = workspace / "subdir"
+    subdir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape = workspace / "escape"
+    escape.symlink_to(outside, target_is_directory=True)
+    manager, events = command_manager(tmp_path, monkeypatch)
+
+    source_updates = await collect_updates(
+        manager.run_bash(
+            run_id="run-source",
+            conversation_id="conversation-1",
+            workspace_path=str(workspace),
+            command="printf source",
+            cwd=None,
+            run_in_background=False,
+        )
+    )
+    source_result = next(
+        update.result for update in source_updates if update.result is not None
+    )
+    source_job_id = source_result["jobId"]
+
+    rerun = await manager.rerun_background(
+        request_id="request-rerun",
+        source_job_id=source_job_id,
+        run_id="run-rerun",
+        conversation_id="conversation-1",
+        workspace_path=str(workspace),
+        cwd="subdir",
+        command="printf rerun",
+    )
+    await manager.wait(rerun["jobId"], timeout_seconds=2)
+
+    assert rerun["jobId"] != source_job_id
+    assert rerun["requestId"] == "request-rerun"
+    assert rerun["rerunFromJobId"] == source_job_id
+    assert manager.bash_output(source_job_id)["status"] == "succeeded"
+    rerun_events = [
+        event for event in events.events if event.get("jobId") == rerun["jobId"]
+    ]
+    assert [event["kind"] for event in rerun_events] == [
+        "command_job_started",
+        "command_job_output",
+        "command_job_status",
+    ]
+    assert all(event["requestId"] == "request-rerun" for event in rerun_events)
+    assert all(event["rerunFromJobId"] == source_job_id for event in rerun_events)
+
+    for cwd in ("../outside", "escape"):
+        with pytest.raises(CommandJobWorkspaceChangedError):
+            await manager.rerun_background(
+                request_id=f"request-{cwd}",
+                source_job_id=source_job_id,
+                run_id="run-rerun",
+                conversation_id="conversation-1",
+                workspace_path=str(workspace),
+                cwd=cwd,
+                command="printf blocked",
+            )
+    await manager.close()
+
+
+@pytest.mark.anyio
 async def test_real_sandbox_allows_workspace_and_denies_outside_read(
     tmp_path: Path,
 ) -> None:
@@ -334,9 +483,9 @@ async def test_real_sandbox_allows_workspace_and_denies_outside_read(
     if not await CommandManager._probe_sandbox():
         pytest.skip("当前 macOS sandbox-exec 只读 probe 不可用。")
 
-    workspace = tmp_path / "workspace"
+    workspace = tmp_path / "个人介绍"
     workspace.mkdir()
-    runtime_temp = tmp_path / "runtime-temp"
+    runtime_temp = tmp_path / "运行临时"
     runtime_temp.mkdir()
     inside = workspace / "inside.txt"
     inside.write_text("workspace-visible", encoding="utf-8")
@@ -349,6 +498,7 @@ async def test_real_sandbox_allows_workspace_and_denies_outside_read(
         publish_event=events.publish,
         runtime_temp_dir=str(runtime_temp),
     )
+    await manager.preflight_workspace(str(workspace))
 
     async def run(command: str) -> dict[str, Any]:
         updates = await collect_updates(

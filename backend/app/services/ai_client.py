@@ -20,10 +20,12 @@ class AiServiceError(RuntimeError):
         *,
         code: str = "ai_service_error",
         status_code: int = 502,
+        request_not_sent: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.request_not_sent = request_not_sent
 
 
 class AiServiceClient:
@@ -359,6 +361,115 @@ class AiServiceClient:
             raise AiServiceError(self._unavailable_message()) from error
         except httpx.HTTPError as error:
             raise AiServiceError("终止命令任务失败。") from error
+
+    async def rerun_command_job(
+        self,
+        *,
+        request_id: str,
+        source_job_id: str,
+        run_id: str,
+        conversation_id: str,
+        workspace_path: str,
+        cwd: str,
+        command: str,
+        tool_approval_mode: str,
+        permission_rules: list[dict[str, Any]],
+        confirmed: bool,
+    ) -> dict[str, Any]:
+        payload = {
+            "requestId": request_id,
+            "sourceJobId": source_job_id,
+            "runId": run_id,
+            "conversationId": conversation_id,
+            "workspacePath": workspace_path,
+            "cwd": cwd,
+            "command": command,
+            "toolApprovalMode": tool_approval_mode,
+            "permissionRules": permission_rules,
+            "confirmed": confirmed,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=20, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/command-jobs/rerun",
+                    json=payload,
+                )
+                if response.is_error:
+                    code, message = self._structured_error(
+                        response,
+                        "ai_service_unavailable",
+                        "AI 运行时暂不可用，无法重新运行命令任务。",
+                    )
+                    raise AiServiceError(
+                        message,
+                        code=code,
+                        status_code=response.status_code,
+                    )
+                data: Any = response.json()
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "AI 运行时暂不可用，无法重新运行命令任务。",
+                code="ai_service_unavailable",
+                status_code=503,
+                request_not_sent=True,
+            ) from error
+        except httpx.HTTPError as error:
+            raise AiServiceError(
+                "AI 运行时暂不可用，无法重新运行命令任务。",
+                code="ai_service_unavailable",
+                status_code=503,
+            ) from error
+        except ValueError as error:
+            raise AiServiceError(
+                "AI 运行时返回了无效的重新运行响应。",
+                code="ai_service_unavailable",
+                status_code=503,
+            ) from error
+
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if (
+            not isinstance(data, dict)
+            or data.get("ok") is not True
+            or data.get("status") != "running"
+            or not isinstance(detail, dict)
+            or not isinstance(detail.get("jobId"), str)
+            or detail.get("status") != "running"
+            or detail.get("requestId") != request_id
+            or detail.get("rerunFromJobId") != source_job_id
+        ):
+            raise AiServiceError(
+                "AI 运行时返回了无效的重新运行响应。",
+                code="ai_service_unavailable",
+                status_code=503,
+            )
+        return {
+            "jobId": detail["jobId"],
+            "status": "running",
+            "requestId": request_id,
+            "rerunFromJobId": source_job_id,
+        }
+
+    @staticmethod
+    def _structured_error(
+        response: httpx.Response,
+        fallback_code: str,
+        fallback_message: str,
+    ) -> tuple[str, str]:
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            return fallback_code, fallback_message
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        if not isinstance(detail, dict):
+            return fallback_code, fallback_message
+        code = detail.get("code")
+        message = detail.get("message")
+        return (
+            code if isinstance(code, str) and code else fallback_code,
+            message if isinstance(message, str) and message else fallback_message,
+        )
 
     @staticmethod
     def _valid_preflight_payload(data: Any) -> bool:

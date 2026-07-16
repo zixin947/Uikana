@@ -71,6 +71,14 @@ class WorkspaceSubprocessPermissionMismatchError(CommandRuntimeError):
     code = "workspace_subprocess_permission_mismatch"
 
 
+class CommandJobLimitReachedError(CommandRuntimeError):
+    code = "command_job_limit_reached"
+
+
+class CommandJobWorkspaceChangedError(CommandRuntimeError):
+    code = "command_job_workspace_changed"
+
+
 @dataclass
 class CommandJob:
     id: str
@@ -81,6 +89,8 @@ class CommandJob:
     run_in_background: bool
     process: asyncio.subprocess.Process
     process_group_id: int | None
+    request_id: str | None = None
+    rerun_from_job_id: str | None = None
     output: str = ""
     output_start_offset: int = 0
     output_end_offset: int = 0
@@ -115,6 +125,7 @@ class CommandManager:
         self._sandbox_available: bool | None = None
         self._jobs: dict[str, CommandJob] = {}
         self._probe_lock = asyncio.Lock()
+        self._job_start_lock = asyncio.Lock()
 
     @property
     def active_job_ids(self) -> list[str]:
@@ -197,30 +208,37 @@ class CommandManager:
         cwd: str | None,
         run_in_background: bool,
         timeout_seconds: float = FOREGROUND_TIMEOUT_SECONDS,
+        request_id: str | None = None,
+        rerun_from_job_id: str | None = None,
     ) -> AsyncIterator[CommandUpdate]:
         await self.ensure_sandbox()
         canonical_workspace = os.path.realpath(workspace_path)
         canonical_cwd = self._canonical_cwd(cwd, canonical_workspace)
-        if run_in_background:
-            active_count = sum(
-                1
-                for job in self._jobs.values()
-                if job.conversation_id == conversation_id
-                and job.run_in_background
-                and job.status == "running"
-                and job.process.returncode is None
-            )
-            if active_count >= MAX_BACKGROUND_JOBS_PER_CONVERSATION:
-                raise CommandRuntimeError("当前会话最多同时运行 3 个后台任务。")
+        async with self._job_start_lock:
+            if run_in_background:
+                active_count = sum(
+                    1
+                    for job in self._jobs.values()
+                    if job.conversation_id == conversation_id
+                    and job.run_in_background
+                    and job.status == "running"
+                    and job.process.returncode is None
+                )
+                if active_count >= MAX_BACKGROUND_JOBS_PER_CONVERSATION:
+                    raise CommandJobLimitReachedError(
+                        "当前会话最多同时运行 3 个后台任务。"
+                    )
 
-        job = await self._start_job(
-            run_id=run_id,
-            conversation_id=conversation_id,
-            workspace_path=canonical_workspace,
-            command=command,
-            cwd=canonical_cwd,
-            run_in_background=run_in_background,
-        )
+            job = await self._start_job(
+                run_id=run_id,
+                conversation_id=conversation_id,
+                workspace_path=canonical_workspace,
+                command=command,
+                cwd=canonical_cwd,
+                run_in_background=run_in_background,
+                request_id=request_id,
+                rerun_from_job_id=rerun_from_job_id,
+            )
         started = await self._publish_event(self._started_event(job))
         yield CommandUpdate(event=started)
 
@@ -263,6 +281,52 @@ class CommandManager:
                 "output": job.output,
             }
         )
+
+    async def rerun_background(
+        self,
+        *,
+        request_id: str,
+        source_job_id: str,
+        run_id: str,
+        conversation_id: str,
+        workspace_path: str,
+        cwd: str,
+        command: str,
+    ) -> dict[str, Any]:
+        try:
+            await self.preflight_workspace(workspace_path)
+            result: dict[str, Any] | None = None
+            async for update in self.run_bash(
+                run_id=run_id,
+                conversation_id=conversation_id,
+                workspace_path=workspace_path,
+                command=command,
+                cwd=cwd,
+                run_in_background=True,
+                request_id=request_id,
+                rerun_from_job_id=source_job_id,
+            ):
+                if update.result is not None:
+                    result = update.result
+        except (SandboxUnavailableError, WorkspaceSubprocessPermissionMismatchError):
+            raise
+        except CommandJobLimitReachedError:
+            raise
+        except CommandRuntimeError as error:
+            raise CommandJobWorkspaceChangedError(
+                "工作区或命令工作目录已变化，无法重新运行。"
+            ) from error
+        except OSError as error:
+            raise WorkspaceSubprocessPermissionMismatchError(
+                "Bash 子进程无法访问工作区，请检查 macOS 权限。"
+            ) from error
+        if result is None:
+            raise CommandRuntimeError("命令任务启动失败。")
+        return {
+            **result,
+            "requestId": request_id,
+            "rerunFromJobId": source_job_id,
+        }
 
     def bash_output(self, job_id: str, cursor: int = 0) -> dict[str, Any]:
         job = self._require_job(job_id)
@@ -326,6 +390,8 @@ class CommandManager:
         command: str,
         cwd: str,
         run_in_background: bool,
+        request_id: str | None,
+        rerun_from_job_id: str | None,
     ) -> CommandJob:
         env = self._command_environment(workspace_path)
         if DISABLE_SANDBOX:
@@ -367,6 +433,8 @@ class CommandManager:
             run_in_background=run_in_background,
             process=process,
             process_group_id=process_group_id,
+            request_id=request_id,
+            rerun_from_job_id=rerun_from_job_id,
         )
         self._jobs[job_id] = job
         return job
@@ -422,6 +490,7 @@ class CommandManager:
             "cursor": job.output_end_offset,
             "outputCursor": job.output_end_offset,
         }
+        self._add_rerun_metadata(event, job)
         return await self._publish_event(event)
 
     async def _finish_job(
@@ -432,26 +501,26 @@ class CommandManager:
     ) -> dict[str, Any]:
         job.status = status
         job.exit_code = exit_code
-        return await self._publish_event(
-            {
-                "kind": "command_job_status",
-                "runId": job.run_id,
-                "conversationId": job.conversation_id,
-                "jobId": job.id,
-                "command": job.command,
-                "cwd": job.cwd,
-                "pid": job.process.pid,
-                "processGroupId": job.process_group_id,
-                "status": status,
-                "exitCode": exit_code,
-                "runInBackground": job.run_in_background,
-                "runtimeInstanceId": self.runtime_instance_id,
-                "runtimeEpoch": self.runtime_epoch,
-            }
-        )
+        event = {
+            "kind": "command_job_status",
+            "runId": job.run_id,
+            "conversationId": job.conversation_id,
+            "jobId": job.id,
+            "command": job.command,
+            "cwd": job.cwd,
+            "pid": job.process.pid,
+            "processGroupId": job.process_group_id,
+            "status": status,
+            "exitCode": exit_code,
+            "runInBackground": job.run_in_background,
+            "runtimeInstanceId": self.runtime_instance_id,
+            "runtimeEpoch": self.runtime_epoch,
+        }
+        self._add_rerun_metadata(event, job)
+        return await self._publish_event(event)
 
     def _started_event(self, job: CommandJob) -> dict[str, Any]:
-        return {
+        event = {
             "kind": "command_job_started",
             "runId": job.run_id,
             "conversationId": job.conversation_id,
@@ -466,6 +535,15 @@ class CommandManager:
             "runtimeInstanceId": self.runtime_instance_id,
             "runtimeEpoch": self.runtime_epoch,
         }
+        self._add_rerun_metadata(event, job)
+        return event
+
+    @staticmethod
+    def _add_rerun_metadata(event: dict[str, Any], job: CommandJob) -> None:
+        if job.request_id is not None:
+            event["requestId"] = job.request_id
+        if job.rerun_from_job_id is not None:
+            event["rerunFromJobId"] = job.rerun_from_job_id
 
     async def _terminate_job(self, job: CommandJob) -> None:
         if job.process.returncode is not None:
@@ -477,6 +555,7 @@ class CommandManager:
             try:
                 os.killpg(process_group_id, signal.SIGTERM)
             except ProcessLookupError:
+                await job.process.wait()
                 return
         try:
             await asyncio.wait_for(job.process.wait(), TERMINATE_GRACE_SECONDS)
@@ -489,6 +568,7 @@ class CommandManager:
             try:
                 os.killpg(process_group_id, signal.SIGKILL)
             except ProcessLookupError:
+                await job.process.wait()
                 return
         await job.process.wait()
 
@@ -517,8 +597,8 @@ class CommandManager:
         return canonical_cwd
 
     def _sandbox_profile(self, workspace_path: str) -> str:
-        workspace = json.dumps(workspace_path)
-        runtime_temp = json.dumps(self._runtime_temp_dir)
+        workspace = self._sandbox_string_literal(workspace_path)
+        runtime_temp = self._sandbox_string_literal(self._runtime_temp_dir)
         return "\n".join(
             (
                 "(version 1)",
@@ -570,10 +650,21 @@ class CommandManager:
             *extra_subpaths,
         )
         filters = [
-            *(f"  (subpath {json.dumps(path)})" for path in subpaths),
-            *(f"  (literal {json.dumps(path)})" for path in SYSTEM_READ_FILES),
+            *(
+                f"  (subpath {CommandManager._sandbox_string_literal(path)})"
+                for path in subpaths
+            ),
+            *(
+                f"  (literal {CommandManager._sandbox_string_literal(path)})"
+                for path in SYSTEM_READ_FILES
+            ),
         ]
         return "\n".join(("(allow file-read*", *filters, ")"))
+
+    @staticmethod
+    def _sandbox_string_literal(value: str) -> str:
+        """生成 sandbox-exec 可识别且保留 UTF-8 的安全字符串字面量。"""
+        return json.dumps(value, ensure_ascii=False)
 
     @staticmethod
     def _command_path(workspace_path: str) -> str:
