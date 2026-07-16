@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { useServicesStore } from './services'
 
 export interface ModelSettings {
   hasApiKey: boolean
@@ -37,6 +38,7 @@ interface ApiErrorResponse {
 const businessApiBaseUrl = 'http://127.0.0.1:8000'
 
 export const useSettingsStore = defineStore('settings', () => {
+  const servicesStore = useServicesStore()
   // 控制设置面板是否打开。
   const isSettingsOpen = ref(false)
 
@@ -83,10 +85,12 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 从 Python 业务 API 读取设置。
   async function loadSettings(): Promise<void> {
+    if (!servicesStore.canLoadBusinessData) return
     isLoadingSettings.value = true
     settingsError.value = ''
 
     try {
+      servicesStore.assertBusinessReady()
       const response = await fetch(`${businessApiBaseUrl}/api/v1/settings`)
       const data = await parseJsonResponse<SettingsResponse>(response)
 
@@ -103,10 +107,15 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 通过 Python 业务 API 保存设置；只有用户输入新 Key 时才提交 apiKey。
   async function saveSettings(): Promise<void> {
+    if (!servicesStore.canLoadBusinessData) {
+      settingsError.value = servicesStore.businessUnavailableMessage
+      return
+    }
     isSavingSettings.value = true
     settingsError.value = ''
 
     try {
+      servicesStore.assertBusinessReady()
       const apiKey = apiKeyDraft.value.trim()
       const payload = {
         ...(apiKey ? { apiKey } : {}),
@@ -189,6 +198,11 @@ export const useSettingsStore = defineStore('settings', () => {
     const apiKey = apiKeyDraft.value.trim()
     const baseUrl = settings.value.baseUrl.trim()
 
+    if (!servicesStore.canUseAi) {
+      modelFetchError.value = servicesStore.aiUnavailableMessage
+      return
+    }
+
     if ((!apiKey && !settings.value.hasApiKey) || !baseUrl || isFetchingModels.value) {
       modelFetchError.value = '请先填写 API Key 和 Base URL。'
       return
@@ -199,6 +213,7 @@ export const useSettingsStore = defineStore('settings', () => {
     modelFetchStatus.value = ''
 
     try {
+      servicesStore.assertAiReady()
       const response = await fetch(`${businessApiBaseUrl}/api/v1/models/list`, {
         method: 'POST',
         headers: {
@@ -276,6 +291,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
     if (!response.ok) {
       const apiError = data as ApiErrorResponse | null
+      if (response.status === 502) throw new Error('服务请求失败，请稍后重试。')
       throw new Error(
         apiError?.message || apiError?.detail?.toString() || `请求失败：${response.status}`
       )
@@ -295,7 +311,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
 
     if (isNetworkError(error)) {
-      return `${fallback}：无法连接到业务 API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`
+      return `${fallback}：本地服务暂不可用，请稍后重试。`
     }
 
     const remoteErrorMarker = 'Error: '

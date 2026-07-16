@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useFileChangesStore } from './fileChanges'
+import { useServicesStore } from './services'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -264,6 +265,7 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 }
 
 export const useChatStore = defineStore('chat', () => {
+  const servicesStore = useServicesStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -714,6 +716,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 从 Python 业务 API 读取会话列表与当前会话消息。
   async function loadChatHistory(): Promise<void> {
+    if (!servicesStore.canLoadBusinessData) return
     isLoadingChatHistory.value = true
     chatHistoryError.value = ''
 
@@ -900,6 +903,11 @@ export const useChatStore = defineStore('chat', () => {
   async function updateToolApprovalMode(mode: ToolApprovalMode): Promise<void> {
     const conversationId = activeConversationId.value
 
+    if (!servicesStore.canUseAi) {
+      toolSettingsError.value = servicesStore.aiUnavailableMessage
+      return
+    }
+
     if (!conversationId || isSavingToolSettings.value) {
       return
     }
@@ -940,6 +948,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function refreshCommandJob(jobId: string): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     try {
       upsertCommandJob(
         normalizeCommandJob(
@@ -957,6 +969,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function fetchCommandJobOutput(jobId: string): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     const job = commandJobs.value[jobId]
     const cursor = job?.outputCursor ?? 0
 
@@ -982,6 +998,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function killCommandJob(jobId: string): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     try {
       upsertCommandJob(
         normalizeCommandJob(
@@ -1001,6 +1021,10 @@ export const useChatStore = defineStore('chat', () => {
     approval: AgentApproval,
     decision: ApprovalDecision
   ): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     if (approval.status !== 'pending') {
       return
     }
@@ -1383,6 +1407,10 @@ export const useChatStore = defineStore('chat', () => {
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     const content = draft.value.trim()
     const contextFile = selectedContextFile.value
     const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
@@ -1415,6 +1443,10 @@ export const useChatStore = defineStore('chat', () => {
 
   // 删除最后一条助手回复，并基于剩余上下文重新生成。
   async function retryLastAssistantMessage(): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     if (isGenerating.value) {
       return
     }
@@ -1442,6 +1474,10 @@ export const useChatStore = defineStore('chat', () => {
 
   // 编辑已发送的用户消息后重发：保留该用户消息，截断它之后的上下文。
   async function resendEditedUserMessage(messageId: string, content: string): Promise<void> {
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
     const normalizedContent = content.trim()
 
     if (!normalizedContent || isGenerating.value) {
@@ -1493,6 +1529,7 @@ export const useChatStore = defineStore('chat', () => {
     onDelta: (delta: string) => void,
     onMessage: (data: unknown) => void
   ): Promise<ChatStreamDonePayload> {
+    servicesStore.assertAiReady()
     const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
       method: 'POST',
       headers: {
@@ -1651,6 +1688,11 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    if (!servicesStore.canUseAi) {
+      runtimeError.value = servicesStore.aiUnavailableMessage
+      return
+    }
+
     isGenerating.value = true
     generationStartedAt.value = Date.now()
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
@@ -1658,6 +1700,7 @@ export const useChatStore = defineStore('chat', () => {
     activeChatStreamController = streamController
 
     try {
+      servicesStore.assertAiReady()
       const response = await fetch(
         `${businessApiBaseUrl}/api/v1/agent-runs/${encodeURIComponent(runId)}/resume/stream`,
         {
@@ -2567,17 +2610,14 @@ export const useChatStore = defineStore('chat', () => {
     init: RequestInit | undefined,
     fallback: string
   ): Promise<T> {
+    servicesStore.assertBusinessReady()
     let response: Response
 
     try {
       response = await fetch(`${businessApiBaseUrl}${path}`, init)
     } catch (error) {
       if (error instanceof Error && isNetworkError(error)) {
-        throw new ApiRequestError(
-          `${fallback}：无法连接到 Business API，请确认 Python 后端已启动（http://127.0.0.1:8000）。`,
-          0,
-          'network_error'
-        )
+        throw new ApiRequestError(`${fallback}：本地服务暂不可用，请稍后重试。`, 0, 'network_error')
       }
 
       throw error
@@ -2604,16 +2644,26 @@ export const useChatStore = defineStore('chat', () => {
       const detail = typeof data.detail === 'string' ? data.detail : ''
       const detailRecord = isPlainRecord(data.detail) ? data.detail : {}
       const code = data.code || String(detailRecord.code ?? '')
+      if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
+      const translatedMessage = translateApiErrorCode(code)
       const message =
-        translateApiErrorCode(code) ||
-        data.message ||
-        String(detailRecord.message ?? '') ||
-        detail ||
-        `${fallback}：请求失败（${response.status}）。`
+        translatedMessage ||
+        (response.status === 502
+          ? '服务请求失败，请稍后重试。'
+          : data.message ||
+            String(detailRecord.message ?? '') ||
+            detail ||
+            `${fallback}：请求失败（${response.status}）。`)
 
       return { message, code }
     } catch {
-      return { message: `${fallback}：请求失败（${response.status}）。`, code: '' }
+      return {
+        message:
+          response.status === 502
+            ? '服务请求失败，请稍后重试。'
+            : `${fallback}：请求失败（${response.status}）。`,
+        code: ''
+      }
     }
   }
 
@@ -2622,19 +2672,30 @@ export const useChatStore = defineStore('chat', () => {
       const data = (await response.json()) as ChatStreamErrorPayload
       const detail = isPlainRecord(data.detail) ? data.detail : {}
       const code = data.code || String(detail.code ?? '')
+      if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
+      const translatedMessage = translateApiErrorCode(code)
       return (
-        translateApiErrorCode(code) ||
-        data.message ||
-        String(detail.message ?? '') ||
-        `模型调用失败：${response.status}`
+        translatedMessage ||
+        (response.status === 502
+          ? '服务请求失败，请稍后重试。'
+          : data.message || String(detail.message ?? '') || '模型调用失败，请稍后重试。')
       )
     } catch {
-      return `模型调用失败：${response.status}`
+      return response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
     }
   }
 
   function isNetworkError(error: Error): boolean {
     return error.name === 'TypeError' && /fetch|network|failed/i.test(error.message)
+  }
+
+  function isAiServiceErrorCode(code: string): boolean {
+    return [
+      'ai_service_unavailable',
+      'ai_service_timeout',
+      'ai_service_invalid_response',
+      'ai_service_error'
+    ].includes(code)
   }
 
   function getWorkspacePlatform(): 'macos' {
@@ -2701,7 +2762,11 @@ export const useChatStore = defineStore('chat', () => {
       agent_run_interrupted: '本轮 Agent 运行已中断，请重新发送消息。',
       conversation_has_running_jobs: '此会话仍有运行中的后台任务，请确认是否终止任务并删除会话。',
       command_job_kill_failed: '终止后台任务失败，会话已保留。',
-      network_error: '无法连接到 Business API，请确认 Python 后端已启动。'
+      ai_service_unavailable: 'AI 编排服务暂不可用，请稍后重试。',
+      ai_service_timeout: 'AI 编排服务响应超时，请稍后重试。',
+      ai_service_invalid_response: 'AI 编排服务返回异常，请使用恢复入口处理。',
+      ai_service_error: 'AI 编排服务返回异常，请使用恢复入口处理。',
+      network_error: '本地服务暂不可用，请稍后重试。'
     }
 
     return messages[code] ?? ''

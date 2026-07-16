@@ -23,6 +23,12 @@ mac:
   hardenedRuntime: true
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
+  extraResources:
+    - from: build/services/dist/darwin-${arch}
+      to: services/${arch}
+  binaries:
+    - build/services/dist/darwin-${arch}/business_api/uikana-business-api
+    - build/services/dist/darwin-${arch}/ai_service/uikana-ai-service
   extendInfo:
     - NSCameraUsageDescription: Application requests access to the device's camera.
     - NSMicrophoneUsageDescription: Application requests access to the device's microphone.

@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { electronAPI } from '@electron-toolkit/preload'
+import type { IpcRendererEvent } from 'electron'
+import type {
+  ServiceActionOut,
+  ServiceRestartTarget,
+  ServiceSupervisorSnapshot
+} from '../main/services'
 
 // Custom APIs for renderer
 const api = {
@@ -10,6 +15,26 @@ const api = {
   workspace: {
     // 通过系统目录选择器返回工作区路径和显示名称。
     selectDirectory: () => ipcRenderer.invoke('workspace:select-directory')
+  },
+  services: {
+    getStatus: (): Promise<ServiceSupervisorSnapshot> => ipcRenderer.invoke('services:get-status'),
+    restart: (target: ServiceRestartTarget): Promise<ServiceActionOut> =>
+      ipcRenderer.invoke('services:restart', target),
+    openLogs: (target: ServiceRestartTarget): Promise<ServiceActionOut> =>
+      ipcRenderer.invoke('services:open-logs', target),
+    onStatusChanged: (listener: (snapshot: ServiceSupervisorSnapshot) => void): (() => void) => {
+      const wrapped = (_event: IpcRendererEvent, snapshot: ServiceSupervisorSnapshot): void => {
+        listener(snapshot)
+      }
+      ipcRenderer.on('services:status-changed', wrapped)
+      return () => ipcRenderer.removeListener('services:status-changed', wrapped)
+    }
+  }
+}
+
+const electron = {
+  process: {
+    versions: process.versions
   }
 }
 
@@ -18,14 +43,14 @@ const api = {
 // just add to the DOM global.
 if (process.contextIsolated) {
   try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
+    contextBridge.exposeInMainWorld('electron', electron)
     contextBridge.exposeInMainWorld('api', api)
   } catch (error) {
     console.error(error)
   }
 } else {
   // @ts-ignore (define in dts)
-  window.electron = electronAPI
+  window.electron = electron
   // @ts-ignore (define in dts)
   window.api = api
 }

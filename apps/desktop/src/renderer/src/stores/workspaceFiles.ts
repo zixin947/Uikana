@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
+import { useServicesStore } from './services'
 import { useChatStore } from './chat'
 
 export type WorkspaceEntryKind = 'file' | 'directory'
@@ -831,6 +832,7 @@ async function requestJson<T>(
   init: RequestInit | undefined,
   fallback: string
 ): Promise<T> {
+  useServicesStore().assertBusinessReady()
   let response: Response
   try {
     response = await fetch(`${businessApiBaseUrl}${path}`, init)
@@ -838,7 +840,7 @@ async function requestJson<T>(
     if (isAbortError(error)) {
       throw error
     }
-    throw new Error(`${fallback}：无法连接到 Business API，请确认 Python 后端已启动。`)
+    throw new Error(`${fallback}：本地服务暂不可用，请稍后重试。`)
   }
 
   if (!response.ok) {
@@ -856,14 +858,19 @@ async function readApiError(response: Response, fallback: string): Promise<strin
     const data = (await response.json()) as ApiErrorPayload
     const detail = isRecord(data.detail) ? data.detail : {}
     const code = data.code || String(detail.code ?? '')
+    const translatedMessage = translateErrorCode(code)
     return (
-      translateErrorCode(code) ||
-      data.message ||
-      String(detail.message ?? '') ||
-      `${fallback}：请求失败（${response.status}）。`
+      translatedMessage ||
+      (response.status === 502
+        ? '服务请求失败，请稍后重试。'
+        : data.message ||
+          String(detail.message ?? '') ||
+          `${fallback}：请求失败（${response.status}）。`)
     )
   } catch {
-    return `${fallback}：请求失败（${response.status}）。`
+    return response.status === 502
+      ? '服务请求失败，请稍后重试。'
+      : `${fallback}：请求失败（${response.status}）。`
   }
 }
 
