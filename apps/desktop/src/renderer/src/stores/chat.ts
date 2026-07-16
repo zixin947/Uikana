@@ -1,8 +1,9 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useFileChangesStore } from './fileChanges'
 import { useServicesStore } from './services'
+import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -329,7 +330,26 @@ export const useChatStore = defineStore('chat', () => {
   const runtimeError = ref('')
   const isSelectingWorkspace = ref(false)
   const isCheckingWorkspaceAccess = ref(false)
-  const isSavingToolSettings = ref(false)
+  const savingToolSettingsByConversation = ref<Record<string, boolean>>({})
+  const toolSettingsRequestRegistry = createToolSettingsRequestRegistry()
+  const isSavingToolSettings = computed(() =>
+    activeConversationId.value
+      ? Boolean(savingToolSettingsByConversation.value[activeConversationId.value])
+      : false
+  )
+
+  watch(
+    activeConversationId,
+    (conversationId) => {
+      toolSettingsError.value = ''
+      const cancelled = toolSettingsRequestRegistry.cancelExcept(conversationId)
+      if (!cancelled.length) return
+      const next = { ...savingToolSettingsByConversation.value }
+      for (const owner of cancelled) delete next[owner.conversationId]
+      savingToolSettingsByConversation.value = next
+    },
+    { flush: 'sync' }
+  )
 
   // 串行化远端写入，避免连续操作时旧请求后完成并覆盖新状态。
   let chatHistoryMutationQueue: Promise<void> = Promise.resolve()
@@ -903,20 +923,31 @@ export const useChatStore = defineStore('chat', () => {
   async function updateToolApprovalMode(mode: ToolApprovalMode): Promise<void> {
     const conversationId = activeConversationId.value
 
-    if (!servicesStore.canUseAi) {
-      toolSettingsError.value = servicesStore.aiUnavailableMessage
+    if (!servicesStore.canLoadBusinessData) {
+      toolSettingsError.value = servicesStore.businessUnavailableMessage
       return
     }
 
-    if (!conversationId || isSavingToolSettings.value) {
-      return
-    }
+    if (!conversationId) return
+    const owner = toolSettingsRequestRegistry.begin(conversationId)
+    if (!owner) return
 
-    isSavingToolSettings.value = true
+    savingToolSettingsByConversation.value = {
+      ...savingToolSettingsByConversation.value,
+      [conversationId]: true
+    }
     toolSettingsError.value = ''
 
     try {
-      const settings = normalizeToolSettings(await putToolSettingsRemote(conversationId, mode))
+      const settings = normalizeToolSettings(
+        await putToolSettingsRemote(conversationId, mode, owner.controller.signal)
+      )
+      if (
+        !toolSettingsRequestRegistry.owns(owner) ||
+        activeConversationId.value !== conversationId
+      ) {
+        return
+      }
       toolSettings.value[conversationId] = settings
       conversations.value = conversations.value.map((conversation) =>
         conversation.id === conversationId
@@ -924,9 +955,19 @@ export const useChatStore = defineStore('chat', () => {
           : conversation
       )
     } catch (error) {
-      toolSettingsError.value = getReadableErrorMessage(error, '保存工具设置失败')
+      if (
+        toolSettingsRequestRegistry.owns(owner) &&
+        activeConversationId.value === conversationId &&
+        !isAbortError(error)
+      ) {
+        toolSettingsError.value = getReadableErrorMessage(error, '保存工具设置失败')
+      }
     } finally {
-      isSavingToolSettings.value = false
+      if (toolSettingsRequestRegistry.finish(owner)) {
+        const next = { ...savingToolSettingsByConversation.value }
+        delete next[conversationId]
+        savingToolSettingsByConversation.value = next
+      }
     }
   }
 
@@ -2130,14 +2171,16 @@ export const useChatStore = defineStore('chat', () => {
 
   async function putToolSettingsRemote(
     conversationId: string,
-    toolApprovalMode: ToolApprovalMode
+    toolApprovalMode: ToolApprovalMode,
+    signal?: AbortSignal
   ): Promise<ToolSettingsOut> {
     return requestJson<ToolSettingsOut>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/tool-settings`,
       {
         method: 'PUT',
         headers: jsonHeaders(),
-        body: JSON.stringify({ toolApprovalMode })
+        body: JSON.stringify({ toolApprovalMode }),
+        signal
       },
       '保存工具设置失败'
     )
@@ -2687,6 +2730,10 @@ export const useChatStore = defineStore('chat', () => {
 
   function isNetworkError(error: Error): boolean {
     return error.name === 'TypeError' && /fetch|network|failed/i.test(error.message)
+  }
+
+  function isAbortError(error: unknown): boolean {
+    return error instanceof Error && error.name === 'AbortError'
   }
 
   function isAiServiceErrorCode(code: string): boolean {

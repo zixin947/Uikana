@@ -23,6 +23,11 @@ RunStatus = Literal[
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 DecisionScope = Literal["once", "conversation", "workspace"]
 CommandJobStatus = Literal["running", "succeeded", "failed", "killed", "interrupted"]
+ToolAuditRecordType = Literal["tool_execution", "approval_decision"]
+ToolAuditEventName = Literal["started", "done", "approval_resolved"]
+ToolAuditStatus = Literal[
+    "started", "succeeded", "failed", "denied", "approved", "expired"
+]
 
 
 class WorkspaceIn(BaseModel):
@@ -95,7 +100,7 @@ class ToolPermissionRuleOut(BaseModel):
 
     id: UUID
     conversation_id: str | None = Field(alias="conversationId")
-    workspace_path: str | None = Field(alias="workspacePath")
+    workspace_id: str | None = Field(alias="workspaceId")
     scope: RuleScope
     tool_name: str = Field(alias="toolName")
     subject: str
@@ -110,6 +115,35 @@ class ToolPermissionRulesOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     rules: list[ToolPermissionRuleOut]
+
+
+class ToolAuditEventOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    record_type: ToolAuditRecordType = Field(alias="recordType")
+    event: ToolAuditEventName
+    run_id: UUID | None = Field(alias="runId")
+    conversation_id: str | None = Field(alias="conversationId")
+    workspace_id: str | None = Field(alias="workspaceId")
+    approval_id: UUID | None = Field(alias="approvalId")
+    relative_path: str | None = Field(alias="relativePath")
+    tool_name: str = Field(alias="toolName")
+    decision: RuleDecision | None
+    decision_scope: DecisionScope | None = Field(alias="decisionScope")
+    mode: ToolApprovalMode
+    status: ToolAuditStatus
+    error_code: str | None = Field(alias="errorCode")
+    byte_count: int | None = Field(alias="byteCount")
+    content_sha256: str | None = Field(alias="contentSha256")
+    created_at: int = Field(alias="createdAt")
+
+
+class ToolAuditEventsOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    items: list[ToolAuditEventOut]
+    next_cursor: str | None = Field(default=None, alias="nextCursor")
 
 
 class AgentRunOut(BaseModel):

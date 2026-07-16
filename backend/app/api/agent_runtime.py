@@ -14,6 +14,9 @@ from app.schemas.agent_runtime import (
     CommandJobOut,
     CommandJobOutputOut,
     ConversationAgentRunsOut,
+    ToolApprovalMode,
+    ToolAuditEventsOut,
+    ToolAuditStatus,
     ToolPermissionRuleCreateIn,
     ToolPermissionRuleOut,
     ToolPermissionRulesOut,
@@ -143,6 +146,35 @@ async def delete_tool_permission_rule(
 ) -> DeleteOut:
     await service.delete_tool_permission_rule(rule_id)
     return DeleteOut()
+
+
+@router.get(
+    "/api/v1/tool-audit-events",
+    response_model=ToolAuditEventsOut,
+)
+async def list_tool_audit_events(
+    conversation_id: str | None = Query(default=None, alias="conversationId"),
+    tool_name: str | None = Query(default=None, alias="toolName"),
+    relative_path: str | None = Query(default=None, alias="relativePath"),
+    status: ToolAuditStatus | None = Query(default=None),
+    mode: ToolApprovalMode | None = Query(default=None),
+    created_from: int | None = Query(default=None, alias="createdFrom"),
+    created_to: int | None = Query(default=None, alias="createdTo"),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=50),
+    service: AgentRuntimeService = Depends(get_agent_runtime_service),
+) -> ToolAuditEventsOut:
+    return await service.list_tool_audit_events(
+        conversation_id=conversation_id,
+        tool_name=tool_name,
+        relative_path=relative_path,
+        status=status,
+        mode=mode,
+        created_from=created_from,
+        created_to=created_to,
+        cursor=cursor,
+        limit=limit,
+    )
 
 
 @router.get(
