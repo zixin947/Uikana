@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { Check, ChevronsUpDown, RefreshCw } from '@lucide/vue'
+import { Check, ChevronsUpDown, RefreshCw, ShieldCheck, SlidersHorizontal } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
+import PermissionAuditPanel from './PermissionAuditPanel.vue'
 
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
@@ -26,6 +27,7 @@ const {
 const isModelMenuOpen = ref(false)
 const modelPickerRef = ref<HTMLElement | null>(null)
 const apiKeyInputRef = ref<HTMLInputElement | null>(null)
+const activeTab = ref<'model' | 'permissions'>('model')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -45,6 +47,7 @@ watch([isSettingsOpen, availableModels], ([isOpen, models]) => {
   if (!isOpen || models.length === 0) {
     isModelMenuOpen.value = false
   }
+  if (!isOpen) activeTab.value = 'model'
 })
 
 // 保存设置并关闭面板。
@@ -114,17 +117,36 @@ function getNumberValue(event: Event): number {
 
 <template>
   <div v-if="isSettingsOpen" class="settings-layer" @click.self="settingsStore.closeSettings">
-    <aside class="settings-panel">
+    <aside class="settings-panel" :class="{ wide: activeTab === 'permissions' }">
       <header class="settings-header">
         <div>
-          <h2>Model Settings</h2>
-          <p>Configure your OpenAI-compatible provider.</p>
+          <h2>设置</h2>
+          <p>{{ activeTab === 'model' ? '配置模型服务。' : '管理工具权限与安全审计。' }}</p>
         </div>
 
         <button type="button" class="icon-button" @click="settingsStore.closeSettings">×</button>
       </header>
 
-      <section class="settings-body">
+      <nav class="settings-tabs" aria-label="设置分类">
+        <button
+          type="button"
+          :class="{ active: activeTab === 'model' }"
+          @click="activeTab = 'model'"
+        >
+          <SlidersHorizontal :size="15" />
+          模型设置
+        </button>
+        <button
+          type="button"
+          :class="{ active: activeTab === 'permissions' }"
+          @click="activeTab = 'permissions'"
+        >
+          <ShieldCheck :size="15" />
+          权限与审计
+        </button>
+      </nav>
+
+      <section v-if="activeTab === 'model'" class="settings-body">
         <label class="field">
           <span>API Key</span>
           <input
@@ -248,8 +270,9 @@ function getNumberValue(event: Event): number {
           {{ settingsError }}
         </p>
       </section>
+      <PermissionAuditPanel v-else />
 
-      <footer class="settings-footer">
+      <footer v-if="activeTab === 'model'" class="settings-footer">
         <button type="button" class="ghost-button" @click="settingsStore.resetSettings">
           Reset
         </button>
@@ -290,16 +313,21 @@ function getNumberValue(event: Event): number {
 }
 
 .settings-panel {
+  position: relative;
   box-sizing: border-box;
   display: grid;
   width: min(420px, 100%);
   height: 100%;
   min-width: 0;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   border-left: 1px solid rgba(187, 153, 85, 0.22);
   background: linear-gradient(180deg, rgba(187, 153, 85, 0.1), transparent 260px), #14161c;
   color: #f5efe2;
   box-shadow: -24px 0 60px rgba(0, 0, 0, 0.32);
+}
+
+.settings-panel.wide {
+  width: min(760px, 100%);
 }
 
 .settings-header {
@@ -336,6 +364,35 @@ function getNumberValue(event: Event): number {
   color: #f5efe2;
   cursor: pointer;
   font-size: 20px;
+}
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+  padding: 10px 22px;
+}
+
+.settings-tabs button {
+  display: inline-flex;
+  min-width: 0;
+  min-height: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #9d9483;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.settings-tabs button.active {
+  border-color: rgba(187, 153, 85, 0.26);
+  background: rgba(187, 153, 85, 0.11);
+  color: #e4ca88;
 }
 
 .settings-body {

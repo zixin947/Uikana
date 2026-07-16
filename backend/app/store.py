@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -138,6 +139,35 @@ class LocalStore:
         except UnicodeDecodeError:
             return None
 
+    def read_bytes(self, relative: str) -> bytes | None:
+        """读取 store 内二进制内容，包含当前事务尚未提交的写集。"""
+        return self._read_bytes(relative)
+
+    def write_bytes(self, relative: str, value: bytes) -> None:
+        """写入 store 内二进制内容，并复用现有事务 journal。"""
+        self._atomic_write_bytes(relative, value)
+
+    def read_gzip_jsonl(self, relative: str) -> list[JsonObject]:
+        payload = self._read_bytes(relative)
+        if payload is None:
+            return []
+        try:
+            raw = gzip.decompress(payload)
+        except (OSError, EOFError) as error:
+            raise RuntimeError("工具审计归档损坏。") from error
+        values: list[JsonObject] = []
+        for line in raw.splitlines():
+            if not line:
+                continue
+            try:
+                value = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise RuntimeError("工具审计归档损坏。") from error
+            if not isinstance(value, dict):
+                raise RuntimeError("工具审计归档格式无效。")
+            values.append(value)
+        return values
+
     def delete(self, relative: str) -> None:
         path = self.path(relative)
         if self._pending_writes is not None:
@@ -264,6 +294,7 @@ class LocalStore:
             "agent/command-jobs/output",
             "agent/file-changes/snapshots",
             "agent/file-changes/decisions",
+            "agent/tool-audit-archive",
             ".transactions",
             "repair",
             "archive",
