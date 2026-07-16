@@ -1,0 +1,357 @@
+#!/bin/zsh
+
+set -u
+
+ROOT_DIR="${0:A:h}"
+STATE_DIR="$ROOT_DIR/.uikana"
+RUN_DIR="$STATE_DIR/run"
+LOG_DIR="$STATE_DIR/logs"
+
+BACKEND_PID_FILE="$RUN_DIR/backend.pid"
+DESKTOP_PID_FILE="$RUN_DIR/desktop.pid"
+BACKEND_LOG="$LOG_DIR/backend.log"
+DESKTOP_LOG="$LOG_DIR/desktop.log"
+
+BACKEND_DIR="$ROOT_DIR/backend"
+DESKTOP_DIR="$ROOT_DIR/apps/desktop"
+
+WAIT_TIMEOUT=30
+STOP_TIMEOUT=8
+
+info() {
+  print -r -- "[Uikana] $*"
+}
+
+error() {
+  print -ru2 -- "[Uikana] 错误：$*"
+}
+
+ensure_state_dirs() {
+  mkdir -p "$RUN_DIR" "$LOG_DIR"
+}
+
+require_command() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    error "未找到命令：$1"
+    return 1
+  fi
+}
+
+read_pid() {
+  local pid_file="$1"
+  if [[ ! -f "$pid_file" ]]; then
+    return 1
+  fi
+
+  local pid
+  pid="$(<"$pid_file")"
+  if [[ "$pid" != <-> ]]; then
+    rm -f "$pid_file"
+    return 1
+  fi
+
+  print -r -- "$pid"
+}
+
+group_is_running() {
+  local pid_file="$1"
+  local pid
+  pid="$(read_pid "$pid_file")" || return 1
+
+  if kill -0 -- "-$pid" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  rm -f "$pid_file"
+  return 1
+}
+
+port_owner() {
+  local port="$1"
+  lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1
+}
+
+require_free_port() {
+  local port="$1"
+  local owner
+  owner="$(port_owner "$port")"
+  if [[ -n "$owner" ]]; then
+    error "端口 $port 已被 PID $owner 占用。请先确认该进程，脚本不会自动误杀。"
+    return 1
+  fi
+}
+
+start_group() {
+  local name="$1"
+  local cwd="$2"
+  local pid_file="$3"
+  local log_file="$4"
+  shift 4
+
+  : > "$log_file"
+  info "启动$name，日志：$log_file"
+
+  nohup python3 -c \
+    'import os, sys; os.chdir(sys.argv[1]); os.setsid(); os.execvp(sys.argv[2], sys.argv[2:])' \
+    "$cwd" "$@" >> "$log_file" 2>&1 < /dev/null &
+
+  local pid=$!
+  print -r -- "$pid" > "$pid_file"
+  sleep 0.4
+
+  if ! group_is_running "$pid_file"; then
+    error "$name启动失败。"
+    tail -n 30 "$log_file" >&2 2>/dev/null
+    return 1
+  fi
+}
+
+stop_group() {
+  local name="$1"
+  local pid_file="$2"
+  local pid
+  pid="$(read_pid "$pid_file")" || {
+    info "$name未运行。"
+    return 0
+  }
+
+  if ! kill -0 -- "-$pid" >/dev/null 2>&1; then
+    rm -f "$pid_file"
+    info "$name未运行。"
+    return 0
+  fi
+
+  info "停止$name（进程组 $pid）..."
+  kill -TERM -- "-$pid" >/dev/null 2>&1 || true
+
+  local waited=0
+  while kill -0 -- "-$pid" >/dev/null 2>&1; do
+    if (( waited >= STOP_TIMEOUT * 10 )); then
+      info "$name未及时退出，执行强制停止。"
+      kill -KILL -- "-$pid" >/dev/null 2>&1 || true
+      break
+    fi
+    sleep 0.1
+    (( waited += 1 ))
+  done
+
+  rm -f "$pid_file"
+}
+
+wait_for_url() {
+  local name="$1"
+  local url="$2"
+  local pid_file="$3"
+  local elapsed=0
+
+  while (( elapsed < WAIT_TIMEOUT * 2 )); do
+    if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then
+      info "$name已就绪。"
+      return 0
+    fi
+    if ! group_is_running "$pid_file"; then
+      error "$name进程已退出。"
+      return 1
+    fi
+    sleep 0.5
+    (( elapsed += 1 ))
+  done
+
+  error "等待$name超时：$url"
+  return 1
+}
+
+backend_healthy() {
+  curl -fsS --max-time 1 http://127.0.0.1:8000/api/v1/system/health >/dev/null 2>&1 &&
+    curl -fsS --max-time 1 http://127.0.0.1:8001/openapi.json >/dev/null 2>&1
+}
+
+desktop_healthy() {
+  curl -fsS --max-time 1 http://localhost:5173/ >/dev/null 2>&1
+}
+
+all_running() {
+  group_is_running "$BACKEND_PID_FILE" &&
+    group_is_running "$DESKTOP_PID_FILE" &&
+    backend_healthy &&
+    desktop_healthy
+}
+
+start_project() {
+  ensure_state_dirs
+  require_command python3 || return 1
+  require_command uv || return 1
+  require_command npm || return 1
+  require_command curl || return 1
+  require_command lsof || return 1
+
+  local started_backend=0
+  local started_desktop=0
+
+  if group_is_running "$BACKEND_PID_FILE"; then
+    info "后端服务已经运行。"
+  else
+    require_free_port 8000 || return 1
+    require_free_port 8001 || return 1
+    start_group \
+      "后端服务" \
+      "$BACKEND_DIR" \
+      "$BACKEND_PID_FILE" \
+      "$BACKEND_LOG" \
+      env -u VIRTUAL_ENV uv run uikana-dev-services || return 1
+    started_backend=1
+  fi
+
+  if ! wait_for_url "Business API" "http://127.0.0.1:8000/api/v1/system/health" "$BACKEND_PID_FILE" ||
+    ! wait_for_url "AI Service" "http://127.0.0.1:8001/openapi.json" "$BACKEND_PID_FILE"; then
+    (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
+    return 1
+  fi
+
+  if group_is_running "$DESKTOP_PID_FILE"; then
+    info "Electron 开发端已经运行。"
+  else
+    require_free_port 5173 || {
+      (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
+      return 1
+    }
+    start_group \
+      "Electron 开发端" \
+      "$DESKTOP_DIR" \
+      "$DESKTOP_PID_FILE" \
+      "$DESKTOP_LOG" \
+      npm run dev || {
+      (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
+      return 1
+    }
+    started_desktop=1
+  fi
+
+  if ! wait_for_url "Electron Renderer" "http://localhost:5173/" "$DESKTOP_PID_FILE"; then
+    (( started_desktop )) && stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
+    (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
+    return 1
+  fi
+
+  info "项目已完整启动。"
+}
+
+stop_project() {
+  ensure_state_dirs
+  stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
+  stop_group "后端服务" "$BACKEND_PID_FILE"
+  info "项目已停止。"
+}
+
+status_line() {
+  local name="$1"
+  local pid_file="$2"
+  local healthy_command="$3"
+  local pid="-"
+  local process_state="已停止"
+  local health_state="不可用"
+
+  if group_is_running "$pid_file"; then
+    pid="$(read_pid "$pid_file")"
+    process_state="运行中"
+    if eval "$healthy_command"; then
+      health_state="正常"
+    else
+      health_state="启动中或异常"
+    fi
+  fi
+
+  printf '%-18s 进程：%-12s PID/PGID：%-8s 健康：%s\n' "$name" "$process_state" "$pid" "$health_state"
+}
+
+show_status() {
+  ensure_state_dirs
+  status_line "Backend + AI" "$BACKEND_PID_FILE" "backend_healthy"
+  status_line "Electron Desktop" "$DESKTOP_PID_FILE" "desktop_healthy"
+  if all_running; then
+    info "整体状态：运行正常"
+    return 0
+  fi
+  info "整体状态：未完整运行"
+  return 1
+}
+
+show_logs() {
+  ensure_state_dirs
+  local target="${1:-all}"
+  case "$target" in
+    backend)
+      touch "$BACKEND_LOG"
+      tail -n 80 -f "$BACKEND_LOG"
+      ;;
+    desktop)
+      touch "$DESKTOP_LOG"
+      tail -n 80 -f "$DESKTOP_LOG"
+      ;;
+    all)
+      touch "$BACKEND_LOG" "$DESKTOP_LOG"
+      tail -n 80 -f "$BACKEND_LOG" "$DESKTOP_LOG"
+      ;;
+    *)
+      error "logs 只支持 backend、desktop 或 all。"
+      return 1
+      ;;
+  esac
+}
+
+show_help() {
+  cat <<'EOF'
+Uikana 本地项目控制器
+
+用法：
+  ./uikana start              启动完整项目
+  ./uikana stop               停止完整项目
+  ./uikana restart            重启完整项目
+  ./uikana status             查看进程与健康状态
+  ./uikana logs [all|backend|desktop]
+                              实时查看日志，默认 all
+  ./uikana toggle             运行中则停止，否则启动
+  ./uikana help               显示帮助
+
+也可以双击根目录的 Uikana.command 执行 toggle。
+EOF
+}
+
+main() {
+  local command="${1:-status}"
+  case "$command" in
+    start)
+      start_project
+      ;;
+    stop)
+      stop_project
+      ;;
+    restart)
+      stop_project && start_project
+      ;;
+    status)
+      show_status
+      ;;
+    logs)
+      show_logs "${2:-all}"
+      ;;
+    toggle)
+      if all_running; then
+        stop_project
+      else
+        stop_project
+        start_project
+      fi
+      ;;
+    help|-h|--help)
+      show_help
+      ;;
+    *)
+      error "未知命令：$command"
+      show_help
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
