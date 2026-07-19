@@ -3,6 +3,7 @@ import { Check, Clock, FileText, ShieldAlert, ShieldCheck, Terminal, X } from '@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
+import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
 import { useTerminalJobsStore } from '../stores/terminalJobs'
 import type {
@@ -21,9 +22,11 @@ import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 
 const chatStore = useChatStore()
+const ragStore = useRagStore()
 const servicesStore = useServicesStore()
 const terminalJobsStore = useTerminalJobsStore()
 const { businessReady, canUseAi } = storeToRefs(servicesStore)
+const { isSavingConversationSetting } = storeToRefs(ragStore)
 
 const {
   activeApprovals,
@@ -159,7 +162,7 @@ function handleDeleteMessage(messageId: string): void {
 
 // 重新生成最后一条助手回复。
 function handleRetryMessage(messageId: string): void {
-  if (messageId !== retryableAssistantMessageId.value) {
+  if (isSavingConversationSetting.value || messageId !== retryableAssistantMessageId.value) {
     return
   }
 
@@ -173,6 +176,10 @@ function handleBranchMessage(messageId: string): void {
 
 // 编辑已发送的用户消息后重发，并截断这条消息之后的上下文。
 function handleEditMessage(messageId: string, content: string): void {
+  if (isSavingConversationSetting.value) {
+    return
+  }
+
   chatStore.resendEditedUserMessage(messageId, content)
 }
 
@@ -284,8 +291,12 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <ChatMessage
                 :data-message-id="message.id"
                 :message="message"
-                :can-retry="!isGenerating && message.id === retryableAssistantMessageId"
-                :can-edit="!isGenerating && message.role === 'user'"
+                :can-retry="
+                  !isGenerating &&
+                  !isSavingConversationSetting &&
+                  message.id === retryableAssistantMessageId
+                "
+                :can-edit="!isGenerating && !isSavingConversationSetting && message.role === 'user'"
                 :can-delete="!isGenerating"
                 :can-branch="!isGenerating && !isBranchingConversation"
                 @branch="handleBranchMessage"

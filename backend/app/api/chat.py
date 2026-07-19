@@ -1,11 +1,16 @@
 import asyncio
 from collections.abc import AsyncIterator
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
-from app.dependencies import get_ai_service_client, get_settings_service, get_store
+from app.dependencies import (
+    get_ai_service_client,
+    get_rag_service,
+    get_settings_service,
+    get_store,
+)
 from app.errors import ApiError
 from app.schemas.chat import ChatMessageIn, ChatStreamIn
 from app.schemas.conversations import ContextLength
@@ -17,6 +22,7 @@ from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
 from app.services.keychain import KeychainError
+from app.services.rag import RagService
 from app.services.settings import SettingsService
 from app.sse import encode_sse, iter_sse_events
 from app.store import LocalStore
@@ -30,10 +36,20 @@ async def stream_chat(
     settings_service: SettingsService = Depends(get_settings_service),
     ai_client: AiServiceClient = Depends(get_ai_service_client),
     store: LocalStore = Depends(get_store),
+    rag_service: RagService = Depends(get_rag_service),
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
         run_id = None
+        rag_enabled_for_request = False
+        rag_terminal_seen = False
+        rag_completed_pending = False
+        stream_done = False
+        rag_request_id: str | None = None
+        rag_preflight_degraded: dict[str, object] | None = None
+        target_user_message_id: str | None = None
         try:
+            if request.conversation_id is not None:
+                await rag_service.clear_pending_citations(request.conversation_id)
             settings, api_key = await asyncio.gather(
                 settings_service.load_file(),
                 settings_service.get_api_key(),
@@ -81,6 +97,33 @@ async def stream_chat(
             }
             if request.conversation_id is not None:
                 payload["conversationId"] = request.conversation_id
+                rag_request_id = f"ragreq_{uuid4().hex}"
+                target_user_message_id = last_user_message_id(chat_messages)
+                try:
+                    rag_payload = await rag_service.conversation_chat_rag(
+                        request.conversation_id,
+                        disabled=request.rag_mode == "disabled",
+                        request_id=rag_request_id,
+                    )
+                except ApiError as error:
+                    if error.code not in {
+                        "rag_embedding_not_configured",
+                        "rag_service_unavailable",
+                    }:
+                        raise
+                    rag_payload = None
+                    rag_preflight_degraded = rag_service.chat_runtime_degraded(
+                        rag_request_id,
+                        error.code,
+                    )
+                if rag_payload is not None:
+                    payload["rag"] = rag_payload
+                    rag_enabled_for_request = True
+                    await rag_service.begin_citation_request(
+                        request.conversation_id,
+                        request_id=rag_request_id,
+                        target_user_message_id=target_user_message_id,
+                    )
             if runtime_context is not None:
                 payload.update(runtime_context)
                 if runtime_context.get("workspacePath"):
@@ -102,9 +145,49 @@ async def stream_chat(
                         await runtime_service.runtime_permission_rules(conversation_id)
                     )
 
+            if rag_preflight_degraded is not None:
+                yield encode_sse("message", rag_preflight_degraded)
+
             async for event, ai_payload in iter_sse_events(
                 ai_client.stream_chat(payload)
             ):
+                rag_kind = ai_payload.get("kind") if event == "message" else None
+                if (
+                    rag_kind
+                    in {
+                        "rag_retrieval_started",
+                        "rag_retrieval_completed",
+                        "rag_retrieval_degraded",
+                    }
+                    and not rag_enabled_for_request
+                ):
+                    continue
+                if rag_kind in {
+                    "rag_retrieval_completed",
+                    "rag_retrieval_degraded",
+                }:
+                    if rag_terminal_seen:
+                        continue
+                    rag_terminal_seen = True
+                if rag_kind in {
+                    "rag_retrieval_started",
+                    "rag_retrieval_completed",
+                    "rag_retrieval_degraded",
+                }:
+                    ai_payload = await rag_service.sanitize_rag_message(
+                        ai_payload,
+                        conversation_id=request.conversation_id,
+                        expected_request_id=rag_request_id,
+                        target_user_message_id=target_user_message_id,
+                    )
+                    rag_completed_pending = (
+                        ai_payload.get("kind") == "rag_retrieval_completed"
+                        and ai_payload.get("used") is True
+                    )
+                if event in {"error", "abort"}:
+                    rag_completed_pending = False
+                if event == "done":
+                    stream_done = True
                 if run_id is not None:
                     forwarded = await AgentRuntimeService(
                         store,
@@ -194,6 +277,13 @@ async def stream_chat(
                 "error",
                 {"code": "chat_stream_failed", "message": "聊天运行失败。"},
             )
+        finally:
+            if request.conversation_id is not None and not (
+                stream_done and rag_completed_pending
+            ):
+                await asyncio.shield(
+                    rag_service.clear_pending_citations(request.conversation_id)
+                )
 
     return StreamingResponse(
         stream_events(),

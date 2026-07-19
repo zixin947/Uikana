@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, Query
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Path, Query
 
 from app.dependencies import get_ai_service_client, get_store
 from app.schemas.conversations import (
@@ -21,6 +23,10 @@ from app.schemas.conversations import (
     MessagesOut,
     MessagesTruncateIn,
     MessageUpdateIn,
+)
+from app.schemas.rag import (
+    ConversationRagSettingsIn,
+    ConversationRagSettingsOut,
 )
 from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
@@ -95,6 +101,21 @@ async def update_conversation(
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> ConversationOut:
     return await service.update_conversation(conversation_id, request)
+
+
+@router.put(
+    "/api/v1/conversations/{conversationId}/rag-settings",
+    response_model=ConversationRagSettingsOut,
+)
+async def update_conversation_rag_settings(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    request: ConversationRagSettingsIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ConversationRagSettingsOut:
+    return await service.update_conversation_rag_settings(
+        conversation_id,
+        request.enabled,
+    )
 
 
 @router.delete("/api/v1/conversations/{conversation_id}", response_model=DeleteOut)

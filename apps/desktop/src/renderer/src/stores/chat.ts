@@ -3,6 +3,8 @@ import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useFileChangesStore } from './fileChanges'
 import { useServicesStore } from './services'
+import { canStartChatGeneration, useRagStore } from './rag'
+import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
@@ -50,6 +52,7 @@ export interface ChatMessage {
   createdAt: number
   attachments?: TextFileAttachment[]
   workspaceReferences?: WorkspaceContextReference[]
+  ragCitations?: RagCitation[]
 }
 
 export interface Conversation {
@@ -63,6 +66,7 @@ export interface Conversation {
   workspacePath?: string | null
   workspacePlatform?: string | null
   toolApprovalMode?: ToolApprovalMode
+  ragEnabled?: boolean
 }
 
 export type ConversationFolderKind = 'manual' | 'workspace'
@@ -267,6 +271,7 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 
 export const useChatStore = defineStore('chat', () => {
   const servicesStore = useServicesStore()
+  const ragStore = useRagStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -375,6 +380,12 @@ export const useChatStore = defineStore('chat', () => {
 
   const activeContextLength = computed<ContextLength>(() => {
     return activeConversation.value?.contextLength ?? defaultContextLength
+  })
+
+  const activeRagEnabled = computed(() => {
+    return (
+      activeConversation.value?.ragEnabled ?? ragStore.settings?.defaultConversationEnabled ?? true
+    )
   })
 
   const activeContextDividers = computed(() => {
@@ -499,7 +510,7 @@ export const useChatStore = defineStore('chat', () => {
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
-    void loadMessagesForConversation(conversationId)
+    void loadMessagesForConversation(conversationId, true)
     void loadRuntimeStateForConversation(conversationId)
   }
 
@@ -971,6 +982,16 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  async function updateRagEnabled(enabled: boolean): Promise<void> {
+    const conversationId = activeConversationId.value
+    if (!conversationId) return
+    const saved = await ragStore.saveConversationEnabled(conversationId, enabled)
+    if (!saved || activeConversationId.value !== conversationId) return
+    conversations.value = conversations.value.map((conversation) =>
+      conversation.id === conversationId ? { ...conversation, ragEnabled: enabled } : conversation
+    )
+  }
+
   async function loadCommandJobs(conversationId: string): Promise<void> {
     try {
       const jobs = await requestJson<CommandJob[]>(
@@ -1360,7 +1381,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
   async function generateAssistantReply(): Promise<void> {
-    if (isGenerating.value || isSavingToolSettings.value) {
+    if (!canStartGeneration()) {
       return
     }
 
@@ -1382,6 +1403,7 @@ export const useChatStore = defineStore('chat', () => {
     }))
     const attachmentIds = collectAttachmentIds(activeMessages.value)
     const conversationId = activeConversationId.value
+    const ragMode = ragStore.consumeNextRagMode()
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
@@ -1391,13 +1413,14 @@ export const useChatStore = defineStore('chat', () => {
         {
           conversationId,
           messages: requestMessages,
-          ...(attachmentIds.length ? { attachmentIds } : {})
+          ...(attachmentIds.length ? { attachmentIds } : {}),
+          ...(ragMode ? { ragMode } : {})
         },
         streamController.signal,
         (delta) => {
           appendMessageContent(assistantMessage.id, delta)
         },
-        (data) => handleToolStreamMessage(data, conversationId)
+        (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
       )
 
       if (donePayload.status === 'waiting_approval' && donePayload.runId) {
@@ -1458,11 +1481,7 @@ export const useChatStore = defineStore('chat', () => {
       ...reference
     }))
 
-    if (
-      (!content && !contextFile && workspaceReferences.length === 0) ||
-      isGenerating.value ||
-      isSavingToolSettings.value
-    ) {
+    if ((!content && !contextFile && workspaceReferences.length === 0) || !canStartGeneration()) {
       return
     }
 
@@ -1488,7 +1507,7 @@ export const useChatStore = defineStore('chat', () => {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
     }
-    if (isGenerating.value) {
+    if (!canStartGeneration()) {
       return
     }
 
@@ -1521,7 +1540,7 @@ export const useChatStore = defineStore('chat', () => {
     }
     const normalizedContent = content.trim()
 
-    if (!normalizedContent || isGenerating.value) {
+    if (!normalizedContent || !canStartGeneration()) {
       return
     }
 
@@ -1555,6 +1574,14 @@ export const useChatStore = defineStore('chat', () => {
     await sendDraft()
   }
 
+  function canStartGeneration(): boolean {
+    return canStartChatGeneration({
+      isGenerating: isGenerating.value,
+      isSavingToolSettings: isSavingToolSettings.value,
+      isSavingConversationSetting: ragStore.isSavingConversationSetting
+    })
+  }
+
   // 从输入框组件更新草稿内容。
   function setDraft(value: string): void {
     draft.value = value
@@ -1565,6 +1592,7 @@ export const useChatStore = defineStore('chat', () => {
       conversationId: string
       messages: { id: string; role: MessageRole; content: string }[]
       attachmentIds?: string[]
+      ragMode?: 'disabled'
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
@@ -1771,7 +1799,7 @@ export const useChatStore = defineStore('chat', () => {
           const result = consumeSseBuffer(
             buffer,
             (delta) => appendMessageContent(assistantMessage.id, delta),
-            (data) => handleToolStreamMessage(data, conversationId)
+            (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
           )
           buffer = result.buffer
         }
@@ -1780,7 +1808,7 @@ export const useChatStore = defineStore('chat', () => {
         consumeSseBuffer(
           buffer,
           (delta) => appendMessageContent(assistantMessage.id, delta),
-          (data) => handleToolStreamMessage(data, conversationId),
+          (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id),
           true
         )
       } finally {
@@ -1808,7 +1836,11 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function handleToolStreamMessage(data: unknown, conversationId: string): void {
+  function handleToolStreamMessage(
+    data: unknown,
+    conversationId: string,
+    assistantMessageId?: string
+  ): void {
     if (!data || typeof data !== 'object' || !('kind' in data)) {
       return
     }
@@ -1817,6 +1849,16 @@ export const useChatStore = defineStore('chat', () => {
     const kind = String(payload.kind ?? '')
     const runId = typeof payload.runId === 'string' ? payload.runId : ''
     const fileChangesStore = useFileChangesStore()
+
+    if (ragStore.consumeSseEvent(payload, conversationId, assistantMessageId)) {
+      if (assistantMessageId) {
+        const { message } = findMessage(assistantMessageId)
+        const citations = ragStore.citationsByMessageId[assistantMessageId]
+        if (message && citations)
+          message.ragCitations = citations.map((citation) => ({ ...citation }))
+      }
+      return
+    }
 
     if (runId) {
       void fileChangesStore.registerRun(runId, conversationId)
@@ -2377,7 +2419,8 @@ export const useChatStore = defineStore('chat', () => {
         typeof conversation.workspacePath === 'string' ? conversation.workspacePath : null,
       workspacePlatform:
         typeof conversation.workspacePlatform === 'string' ? conversation.workspacePlatform : null,
-      toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode)
+      toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode),
+      ragEnabled: typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined
     }
   }
 
@@ -2629,12 +2672,16 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function normalizeMessage(message: ChatMessage): ChatMessage {
+    const ragCitations = ragStore.restoreMessageCitations(message.id, message.ragCitations)
     return {
       id: message.id,
       role: isMessageRole(message.role) ? message.role : 'assistant',
       content: message.content ?? '',
       createdAt: Number(message.createdAt) || Date.now(),
-      ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
+      ...(message.attachments?.length
+        ? { attachments: cloneAttachments(message.attachments) }
+        : {}),
+      ...(ragCitations.length ? { ragCitations } : {})
     }
   }
 
@@ -2859,6 +2906,7 @@ export const useChatStore = defineStore('chat', () => {
     canClearContext,
     activeWorkspace,
     activeToolApprovalMode,
+    activeRagEnabled,
     activeCommandJobs,
     activeApprovals,
     activeFileToolActivities,
@@ -2882,6 +2930,7 @@ export const useChatStore = defineStore('chat', () => {
     selectWorkspace,
     checkWorkspaceAccess,
     updateToolApprovalMode,
+    updateRagEnabled,
     clearContextAfterLatestMessage,
     removeContextDivider,
     sendDraft,

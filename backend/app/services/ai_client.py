@@ -9,6 +9,11 @@ from app.schemas.file_changes import (
     FileChangeSnapshotAckInternalOut,
     FileChangeSnapshotInternalOut,
 )
+from app.schemas.rag import (
+    RagCapabilitiesInternalOut,
+    RagIndexTaskInternalOut,
+    RagSourceContentInternalOut,
+)
 
 
 class AiServiceError(RuntimeError):
@@ -21,11 +26,13 @@ class AiServiceError(RuntimeError):
         code: str = "ai_service_error",
         status_code: int = 502,
         request_not_sent: bool = False,
+        structured_response: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
         self.request_not_sent = request_not_sent
+        self.structured_response = structured_response
 
 
 class AiServiceClient:
@@ -36,6 +43,133 @@ class AiServiceClient:
 
     def _unavailable_message(self) -> str:
         return f"AI 编排服务不可用，请确认已启动 {self._base_url}。"
+
+    async def get_rag_capabilities(self) -> RagCapabilitiesInternalOut:
+        return RagCapabilitiesInternalOut.model_validate(
+            await self._rag_json_request("GET", "/internal/v1/rag/capabilities")
+        )
+
+    async def stage_rag_source(
+        self,
+        *,
+        source_id: str,
+        content: bytes,
+        content_sha256: str,
+        media_type: str,
+        display_name_b64: str,
+    ) -> RagSourceContentInternalOut:
+        data = await self._rag_json_request(
+            "PUT",
+            f"/internal/v1/rag/sources/{source_id}/content",
+            content=content,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Uikana-Content-Sha256": content_sha256,
+                "X-Uikana-Media-Type": media_type,
+                "X-Uikana-Display-Name-B64": display_name_b64,
+            },
+        )
+        return RagSourceContentInternalOut.model_validate(data)
+
+    async def create_rag_index_task(
+        self,
+        payload: dict[str, Any],
+    ) -> RagIndexTaskInternalOut:
+        try:
+            return RagIndexTaskInternalOut.model_validate(
+                await self._rag_json_request(
+                    "POST",
+                    "/internal/v1/rag/index-tasks",
+                    json=payload,
+                )
+            )
+        except ValidationError as error:
+            raise AiServiceError(
+                "RAG 服务返回了无效响应。",
+                code="rag_service_unavailable",
+                status_code=503,
+            ) from error
+
+    async def get_rag_index_task(self, task_id: str) -> RagIndexTaskInternalOut:
+        try:
+            return RagIndexTaskInternalOut.model_validate(
+                await self._rag_json_request(
+                    "GET",
+                    f"/internal/v1/rag/index-tasks/{task_id}",
+                )
+            )
+        except ValidationError as error:
+            raise AiServiceError(
+                "RAG 服务返回了无效响应。",
+                code="rag_service_unavailable",
+                status_code=503,
+            ) from error
+
+    async def cancel_rag_index_task(self, task_id: str) -> RagIndexTaskInternalOut:
+        try:
+            return RagIndexTaskInternalOut.model_validate(
+                await self._rag_json_request(
+                    "POST",
+                    f"/internal/v1/rag/index-tasks/{task_id}/cancel",
+                )
+            )
+        except ValidationError as error:
+            raise AiServiceError(
+                "RAG 服务返回了无效响应。",
+                code="rag_service_unavailable",
+                status_code=503,
+            ) from error
+
+    async def _rag_json_request(
+        self,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            async with httpx.AsyncClient(
+                timeout=30,
+                trust_env=self._TRUST_ENV,
+            ) as client:
+                response = await client.request(
+                    method,
+                    f"{self._base_url}{path}",
+                    **kwargs,
+                )
+                if response.is_error:
+                    code, message = self._structured_error(
+                        response,
+                        "rag_service_unavailable",
+                        "RAG 服务暂不可用。",
+                    )
+                    raise AiServiceError(
+                        message,
+                        code=code,
+                        status_code=response.status_code,
+                        structured_response=True,
+                    )
+                return response.json()
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "RAG 服务暂不可用。",
+                code="rag_service_unavailable",
+                status_code=503,
+                request_not_sent=True,
+            ) from error
+        except httpx.TimeoutException as error:
+            raise AiServiceError(
+                "RAG 服务响应超时，请稍后手动重试。",
+                code="rag_service_unavailable",
+                status_code=503,
+            ) from error
+        except (httpx.HTTPError, ValueError, ValidationError) as error:
+            raise AiServiceError(
+                "RAG 服务返回了无效响应。",
+                code="rag_service_unavailable",
+                status_code=503,
+            ) from error
 
     async def list_models(
         self,

@@ -1,10 +1,18 @@
 <script setup lang="ts">
-import { Check, ChevronsUpDown, RefreshCw, ShieldCheck, SlidersHorizontal } from '@lucide/vue'
+import {
+  Check,
+  ChevronsUpDown,
+  Database,
+  RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal
+} from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import PermissionAuditPanel from './PermissionAuditPanel.vue'
+import RagSettingsPanel from '../rag/RagSettingsPanel.vue'
 
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
@@ -27,7 +35,7 @@ const {
 const isModelMenuOpen = ref(false)
 const modelPickerRef = ref<HTMLElement | null>(null)
 const apiKeyInputRef = ref<HTMLInputElement | null>(null)
-const activeTab = ref<'model' | 'permissions'>('model')
+const activeTab = ref<'model' | 'permissions' | 'rag'>('model')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -117,11 +125,19 @@ function getNumberValue(event: Event): number {
 
 <template>
   <div v-if="isSettingsOpen" class="settings-layer" @click.self="settingsStore.closeSettings">
-    <aside class="settings-panel" :class="{ wide: activeTab === 'permissions' }">
+    <aside class="settings-panel" :class="{ wide: activeTab !== 'model' }">
       <header class="settings-header">
         <div>
           <h2>设置</h2>
-          <p>{{ activeTab === 'model' ? '配置模型服务。' : '管理工具权限与安全审计。' }}</p>
+          <p>
+            {{
+              activeTab === 'model'
+                ? '配置模型服务。'
+                : activeTab === 'permissions'
+                  ? '管理工具权限与安全审计。'
+                  : '配置本地优先知识检索。'
+            }}
+          </p>
         </div>
 
         <button type="button" class="icon-button" @click="settingsStore.closeSettings">×</button>
@@ -143,6 +159,10 @@ function getNumberValue(event: Event): number {
         >
           <ShieldCheck :size="15" />
           权限与审计
+        </button>
+        <button type="button" :class="{ active: activeTab === 'rag' }" @click="activeTab = 'rag'">
+          <Database :size="15" />
+          知识库
         </button>
       </nav>
 
@@ -270,7 +290,8 @@ function getNumberValue(event: Event): number {
           {{ settingsError }}
         </p>
       </section>
-      <PermissionAuditPanel v-else />
+      <PermissionAuditPanel v-else-if="activeTab === 'permissions'" />
+      <RagSettingsPanel v-else />
 
       <footer v-if="activeTab === 'model'" class="settings-footer">
         <button type="button" class="ghost-button" @click="settingsStore.resetSettings">
@@ -368,7 +389,7 @@ function getNumberValue(event: Event): number {
 
 .settings-tabs {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   border-bottom: 1px solid rgba(187, 153, 85, 0.14);
   padding: 10px 22px;

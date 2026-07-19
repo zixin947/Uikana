@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.rag import RagCitationOut
+
 
 class DeleteOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -83,6 +85,7 @@ class ConversationOut(BaseModel):
     workspace_id: str | None = Field(default=None, alias="workspaceId")
     workspace_path: str | None = Field(default=None, alias="workspacePath")
     context_length: ContextLength = Field(alias="contextLength")
+    rag_enabled: bool = Field(alias="ragEnabled")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
 
@@ -129,7 +132,7 @@ class MessageCreateIn(BaseModel):
 
 
 class MessageUpdateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     content: str | None = None
     attachments: list[AttachmentIn] | None = None
@@ -143,6 +146,10 @@ class MessageOut(BaseModel):
     content: str
     created_at: int = Field(alias="createdAt")
     attachments: list[AttachmentOut] | None = None
+    rag_citations: list[RagCitationOut] = Field(
+        default_factory=list,
+        alias="ragCitations",
+    )
 
 
 class MessagesOut(BaseModel):

@@ -9,6 +9,13 @@ export interface WorkspaceSelection {
   name?: string
 }
 
+export interface KnowledgeSourceSelection {
+  path: string
+  name: string
+  size: number
+  mediaType: string
+}
+
 export type ServiceId = 'business_api' | 'ai_service'
 export type ServiceRestartTarget = 'all' | ServiceId
 export type ServicePhase = 'stopped' | 'starting' | 'ready' | 'restarting' | 'failed'
@@ -63,6 +70,9 @@ export interface UikanaAPI {
   }
   workspace: {
     selectDirectory: () => Promise<WorkspaceSelection | null>
+  }
+  knowledge: {
+    selectFiles: () => Promise<KnowledgeSourceSelection[]>
   }
   services: {
     getStatus: () => Promise<ServiceSupervisorSnapshot>

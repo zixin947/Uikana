@@ -38,12 +38,17 @@ class LocalStore:
         self.root = self.data_dir / "store" / "v1"
         self._lock = asyncio.Lock()
         self._file_change_locks: dict[str, asyncio.Lock] = {}
+        self._rag_task_locks: dict[str, asyncio.Lock] = {}
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
 
     def file_change_lock(self, workspace_id: str) -> asyncio.Lock:
         """同一 workspace 的 ingest/decision/recovery 共用串行化边界。"""
         return self._file_change_locks.setdefault(workspace_id, asyncio.Lock())
+
+    def rag_task_lock(self, task_id: str) -> asyncio.Lock:
+        """同一 RAG 子任务的投递、刷新与取消共用串行化边界。"""
+        return self._rag_task_locks.setdefault(task_id, asyncio.Lock())
 
     async def initialize(self) -> None:
         async with self.transaction():
@@ -295,6 +300,13 @@ class LocalStore:
             "agent/file-changes/snapshots",
             "agent/file-changes/decisions",
             "agent/tool-audit-archive",
+            "rag/sources/content",
+            "rag/tasks",
+            "rag/generations",
+            "rag/journal/pending",
+            "rag/journal/archive",
+            "rag/journal/staging",
+            "rag/pending-citations",
             ".transactions",
             "repair",
             "archive",

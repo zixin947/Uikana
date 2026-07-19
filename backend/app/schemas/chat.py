@@ -18,3 +18,7 @@ class ChatStreamIn(BaseModel):
     messages: list[ChatMessageIn] = Field(min_length=1)
     attachment_ids: list[UUID] = Field(default_factory=list, alias="attachmentIds")
     conversation_id: str | None = Field(default=None, alias="conversationId")
+    rag_mode: Literal["default", "disabled"] = Field(
+        default="default",
+        alias="ragMode",
+    )
