@@ -1,7 +1,18 @@
 <script setup lang="ts">
-import { Check, FileText, Folder, GitBranch, Pencil, RotateCcw, Trash2, X } from '@lucide/vue'
+import {
+  BookOpen,
+  Check,
+  FileText,
+  Folder,
+  GitBranch,
+  Pencil,
+  RotateCcw,
+  Trash2,
+  X
+} from '@lucide/vue'
 import { ref } from 'vue'
 import type { ChatMessage } from '../../stores/chat'
+import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
 
@@ -64,7 +75,7 @@ function cancelEdit(): void {
 function submitEdit(): void {
   const content = editDraft.value.trim()
 
-  if (!content) {
+  if (!content || !props.canEdit) {
     return
   }
 
@@ -114,7 +125,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
           <X :size="14" />
           取消
         </button>
-        <button class="edit-button primary" type="submit" :disabled="!editDraft.trim()">
+        <button class="edit-button primary" type="submit" :disabled="!editDraft.trim() || !canEdit">
           <Check :size="14" />
           发送
         </button>
@@ -153,6 +164,38 @@ function getRoleLabel(role: ChatMessage['role']): string {
         @{{ reference.path }}
       </span>
     </div>
+
+    <details
+      v-if="message.ragCitations?.length"
+      class="message-citations"
+      :aria-label="`知识引用，共 ${message.ragCitations.length} 项`"
+    >
+      <summary>
+        <BookOpen :size="14" />
+        知识引用 · {{ message.ragCitations.length }}
+      </summary>
+      <div class="citation-list">
+        <article
+          v-for="citation in message.ragCitations"
+          :key="citation.citationId"
+          class="citation-item"
+          :aria-label="`${citation.displayName}，${citation.sourceScope === 'workspace' ? '工作区来源' : '全局来源'}`"
+        >
+          <header>
+            <strong :title="citation.displayName">{{ citation.displayName }}</strong>
+            <span>{{ citation.sourceScope === 'workspace' ? '工作区' : '全局' }}</span>
+          </header>
+          <small
+            v-if="formatRagCitationLocation(citation)"
+            :title="formatRagCitationLocation(citation)"
+            :aria-label="formatRagCitationLocation(citation)"
+          >
+            {{ formatRagCitationLocation(citation) }}
+          </small>
+          <p v-if="citation.excerpt">{{ citation.excerpt }}</p>
+        </article>
+      </div>
+    </details>
 
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
       <CopyButton :content="message.content" />
@@ -385,6 +428,84 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .message-reference svg {
   flex: 0 0 auto;
+}
+
+.message-citations {
+  max-width: 100%;
+  margin-top: 10px;
+  border-top: 1px solid rgba(112, 159, 184, 0.2);
+  padding-top: 8px;
+}
+
+.message-citations summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #b8d2df;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 750;
+  list-style: none;
+}
+
+.message-citations summary::-webkit-details-marker {
+  display: none;
+}
+
+.citation-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.citation-item {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  border-left: 2px solid rgba(112, 159, 184, 0.42);
+  background: rgba(112, 159, 184, 0.06);
+  padding: 7px 9px;
+}
+
+.citation-item header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.citation-item strong {
+  overflow: hidden;
+  color: #d8e2e5;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.citation-item header span,
+.citation-item small {
+  color: #8fa7b2;
+  font-size: 10px;
+}
+
+.citation-item small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.citation-item header span {
+  flex: 0 0 auto;
+}
+
+.citation-item p {
+  margin: 0;
+  color: #c7c5bd;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
 }
 
 .edit-form {

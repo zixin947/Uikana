@@ -20,6 +20,8 @@ class AppConfig(BaseSettings):
     data_dir: Path = Field(default_factory=default_data_dir)
     keychain_service: str = "Uikana"
     keychain_account: str = "model-api-key"
+    embedding_keychain_account: str = "embedding-api-key"
+    embedding_api_key: str = ""
     api_key: str = ""
     base_url: str = "https://api.deepseek.com/v1"
     model: str = "deepseek-chat"

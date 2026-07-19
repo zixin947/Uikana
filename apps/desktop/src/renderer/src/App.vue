@@ -9,14 +9,20 @@ import SettingsPanel from './components/settings/SettingsPanel.vue'
 import ServiceRecoveryView from './components/ServiceRecoveryView.vue'
 import ServiceStatusBanner from './components/ServiceStatusBanner.vue'
 import { useSettingsStore } from './stores/settings'
+import { useRagStore } from './stores/rag'
 
 const settingsStore = useSettingsStore()
 const chatStore = useChatStore()
 const servicesStore = useServicesStore()
+const ragStore = useRagStore()
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
 
 const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (reason) => {
-  await Promise.all([chatStore.loadChatHistory(), settingsStore.loadSettings()])
+  await Promise.all([
+    chatStore.loadChatHistory(),
+    settingsStore.loadSettings(),
+    ragStore.loadControlPlane()
+  ])
   if (chatStore.chatHistoryError || settingsStore.settingsError) {
     throw new Error('只读业务数据加载失败')
   }
@@ -36,6 +42,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  ragStore.invalidateReads()
   unregisterReadyLoader()
   servicesStore.dispose()
 })

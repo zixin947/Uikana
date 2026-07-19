@@ -2,6 +2,7 @@ import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
+import { registerKnowledgeIpc } from './knowledge'
 import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './services'
 import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
@@ -82,6 +83,7 @@ if (hasSingleInstanceLock) {
     })
 
     registerFileContextIpc()
+    registerKnowledgeIpc()
     registerWorkspaceIpc()
 
     supervisor = new ServiceSupervisor({

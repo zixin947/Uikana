@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Check,
   ChevronsUpDown,
+  Database,
   FileText,
   Folder,
   Gauge,
@@ -12,6 +13,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  SearchX,
   SlidersHorizontal,
   Square,
   Target,
@@ -23,16 +25,20 @@ import { useChatStore } from '../../stores/chat'
 import type { ContextLength, ToolApprovalMode } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
+import { useRagStore } from '../../stores/rag'
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
+const ragStore = useRagStore()
 const { canUseAi } = storeToRefs(servicesStore)
 
 const {
   activeContextLength,
+  activeConversationId,
+  activeRagEnabled,
   activeToolApprovalMode,
   canClearContext,
   contextFileError,
@@ -46,6 +52,13 @@ const {
   toolSettingsError,
   selectedContextFile
 } = storeToRefs(chatStore)
+const {
+  conversationError: ragConversationError,
+  disableNextRetrieval,
+  isSavingConversationSetting,
+  retrievalsByRequestId,
+  settings: ragSettings
+} = storeToRefs(ragStore)
 const { availableModels, settings } = storeToRefs(settingsStore)
 
 const isCollaborationMenuOpen = ref(false)
@@ -76,9 +89,15 @@ const canSend = computed(
       draft.value.trim() || selectedContextFile.value || pendingWorkspaceReferences.value.length
     ) &&
     canUseAi.value &&
-    !isSavingToolSettings.value
+    !isSavingToolSettings.value &&
+    !isSavingConversationSetting.value
 )
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
+const activeRagRetrieval = computed(() => {
+  return Object.values(retrievalsByRequestId.value)
+    .filter((item) => item.conversationId === activeConversationId.value)
+    .at(-1)
+})
 const generationElapsedSeconds = computed(() => {
   if (!generationStartedAt.value) {
     return 0
@@ -116,6 +135,15 @@ watch(canUseAi, (ready) => {
   }
 })
 
+watch(
+  activeConversationId,
+  () => {
+    ragStore.cancelConversationSetting()
+    ragStore.setDisableNextRetrieval(false)
+  },
+  { flush: 'sync' }
+)
+
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
   document.addEventListener('keydown', handleDocumentKeydown)
@@ -129,7 +157,12 @@ onBeforeUnmount(() => {
 
 // 发送当前输入框内容。
 function handleSend(): void {
-  if (!canUseAi.value || !canSend.value || isSavingToolSettings.value) {
+  if (
+    !canUseAi.value ||
+    !canSend.value ||
+    isSavingToolSettings.value ||
+    isSavingConversationSetting.value
+  ) {
     return
   }
 
@@ -148,6 +181,28 @@ function handleRemoveContextFile(): void {
 
 function handleRemoveWorkspaceReference(path: string, kind: 'file' | 'directory'): void {
   chatStore.removeWorkspaceReference(path, kind)
+}
+
+function toggleConversationRag(): void {
+  if (
+    !canUseAi.value ||
+    ragSettings.value?.enabled === false ||
+    isGenerating.value ||
+    isSavingConversationSetting.value
+  )
+    return
+  void chatStore.updateRagEnabled(!activeRagEnabled.value)
+}
+
+function toggleDisableNextRetrieval(): void {
+  if (
+    !canUseAi.value ||
+    !activeRagEnabled.value ||
+    ragSettings.value?.enabled === false ||
+    isGenerating.value
+  )
+    return
+  ragStore.setDisableNextRetrieval(!disableNextRetrieval.value)
 }
 
 // 使用紧凑格式展示文件大小。
@@ -396,7 +451,9 @@ function stopGenerationTimer(): void {
           selectedContextFile ||
           pendingWorkspaceReferences.length ||
           contextFileError ||
-          toolSettingsError
+          toolSettingsError ||
+          ragConversationError ||
+          activeRagRetrieval
         "
         class="context-file-area"
       >
@@ -450,6 +507,39 @@ function stopGenerationTimer(): void {
 
         <p v-if="toolSettingsError" class="context-file-error" role="alert">
           {{ toolSettingsError }}
+        </p>
+
+        <p v-if="ragConversationError" class="context-file-error" role="alert">
+          {{ ragConversationError }}
+        </p>
+
+        <p
+          v-if="activeRagRetrieval?.status === 'retrieving'"
+          class="rag-retrieval-status"
+          role="status"
+        >
+          正在检索知识库…
+        </p>
+        <p
+          v-else-if="activeRagRetrieval?.status === 'degraded'"
+          class="rag-retrieval-status degraded"
+          role="status"
+        >
+          {{ activeRagRetrieval.message || '知识检索暂不可用，本次已继续普通聊天。' }}
+        </p>
+        <p
+          v-else-if="activeRagRetrieval?.status === 'completed' && activeRagRetrieval.used"
+          class="rag-retrieval-status"
+          role="status"
+        >
+          已引用 {{ activeRagRetrieval.citations.length }} 个知识片段。
+        </p>
+        <p
+          v-else-if="activeRagRetrieval?.status === 'completed' && !activeRagRetrieval.used"
+          class="rag-retrieval-status"
+          role="status"
+        >
+          未找到可用的知识引用，本次已按普通聊天回答。
         </p>
       </div>
 
@@ -584,6 +674,45 @@ function stopGenerationTimer(): void {
           >
             <ShieldAlert class="tool-icon" :size="14" />
             YOLO
+          </button>
+
+          <button
+            class="tool-button"
+            type="button"
+            :class="{ active: activeRagEnabled }"
+            :disabled="
+              !canUseAi ||
+              ragSettings?.enabled === false ||
+              isGenerating ||
+              isSavingConversationSetting
+            "
+            :title="
+              ragSettings?.enabled === false
+                ? '知识检索已在设置中关闭'
+                : activeRagEnabled
+                  ? '关闭当前会话知识检索'
+                  : '启用当前会话知识检索'
+            "
+            @click="toggleConversationRag"
+          >
+            <Database class="tool-icon" :size="14" />
+            {{
+              isSavingConversationSetting ? '保存中' : activeRagEnabled ? '知识库开' : '知识库关'
+            }}
+          </button>
+
+          <button
+            class="tool-button"
+            type="button"
+            :class="{ active: disableNextRetrieval }"
+            :disabled="
+              !canUseAi || !activeRagEnabled || ragSettings?.enabled === false || isGenerating
+            "
+            title="只让下一次发送跳过知识检索"
+            @click="toggleDisableNextRetrieval"
+          >
+            <SearchX class="tool-icon" :size="14" />
+            本次不检索
           </button>
 
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
@@ -935,6 +1064,17 @@ function stopGenerationTimer(): void {
   color: #ef705d;
   font-size: 12px;
   line-height: 1.5;
+}
+
+.rag-retrieval-status {
+  margin: 0;
+  color: #d6bc82;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rag-retrieval-status.degraded {
+  color: #e1a477;
 }
 
 .input-row textarea {

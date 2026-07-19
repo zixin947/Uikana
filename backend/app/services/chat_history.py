@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
@@ -24,7 +25,12 @@ from app.schemas.conversations import (
     MessagesOut,
     MessageUpdateIn,
 )
+from app.schemas.rag import (
+    ConversationRagSettingsOut,
+    RagCitationOut,
+)
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.rag import RAG_SETTINGS, pending_citations_relative
 from app.store import JsonObject, LocalStore, now_ms
 
 CONVERSATIONS_INDEX = "conversations/index.json"
@@ -151,6 +157,7 @@ class ChatHistoryService:
                 "workspace_platform": "macos",
                 "context_length": request.context_length,
                 "tool_approval_mode": "ask",
+                "rag_enabled": self._default_rag_enabled(),
                 "branched_from_conversation_id": None,
                 "branched_from_message_id": None,
                 "created_at": created_at,
@@ -231,6 +238,10 @@ class ChatHistoryService:
                 "workspace_platform": source.get("workspace_platform", "macos"),
                 "context_length": source.get("context_length", "infinite"),
                 "tool_approval_mode": source.get("tool_approval_mode", "ask"),
+                "rag_enabled": source.get(
+                    "rag_enabled",
+                    self._default_rag_enabled(),
+                ),
                 "branched_from_conversation_id": conversation_id,
                 "branched_from_message_id": request.message_id,
                 "created_at": now,
@@ -312,6 +323,23 @@ class ChatHistoryService:
                 record["updated_at"] = request.updated_at or now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
             return self._conversation_out(record)
+
+    async def update_conversation_rag_settings(
+        self,
+        conversation_id: str,
+        enabled: bool,
+    ) -> ConversationRagSettingsOut:
+        async with self._store.transaction():
+            conversations = self._conversation_records()
+            record = self._require_conversation_record(conversation_id, conversations)
+            record["rag_enabled"] = enabled
+            record["updated_at"] = now_ms()
+            self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            return ConversationRagSettingsOut(
+                conversationId=conversation_id,
+                enabled=enabled,
+                updatedAt=datetime.now(UTC),
+            )
 
     async def delete_conversation(
         self,
@@ -400,6 +428,12 @@ class ChatHistoryService:
                 "attachments": [
                     item.model_dump() for item in (request.attachments or [])
                 ],
+                "rag_citations": self._message_citations_for_create(
+                    conversation_id,
+                    request,
+                    messages,
+                    conversation,
+                ),
             }
             self._append_message(conversation_id, "upsert", record)
             conversation["updated_at"] = now_ms()
@@ -573,7 +607,11 @@ class ChatHistoryService:
             return DesktopStateOut(activeConversationId=active_conversation_id)
 
     def _conversation_records(self) -> list[JsonObject]:
-        return self._store.read_items(CONVERSATIONS_INDEX)
+        records = self._store.read_items(CONVERSATIONS_INDEX)
+        default = self._default_rag_enabled()
+        for record in records:
+            record.setdefault("rag_enabled", default)
+        return records
 
     def _folder_records(self) -> list[JsonObject]:
         return self._store.read_items(FOLDERS_INDEX)
@@ -698,6 +736,7 @@ class ChatHistoryService:
             workspaceId=cast(str | None, record.get("workspace_id")),
             workspacePath=cast(str | None, record.get("workspace_path")),
             contextLength=cast(ContextLength, record.get("context_length", "infinite")),
+            ragEnabled=bool(record.get("rag_enabled", self._default_rag_enabled())),
             createdAt=cast(int, record["created_at"]),
             updatedAt=cast(int, record["updated_at"]),
         )
@@ -726,6 +765,60 @@ class ChatHistoryService:
             content=cast(str, record.get("content", "")),
             createdAt=cast(int, record["created_at"]),
             attachments=parsed_attachments,
+            ragCitations=[
+                RagCitationOut.model_validate(item)
+                for item in record.get("rag_citations", [])
+                if isinstance(item, dict)
+            ],
+        )
+
+    def _message_citations_for_create(
+        self,
+        conversation_id: str,
+        request: MessageCreateIn,
+        current_messages: list[JsonObject],
+        conversation: JsonObject,
+    ) -> list[JsonObject]:
+        if request.role != "assistant":
+            return []
+        pending_relative = pending_citations_relative(conversation_id)
+        pending = self._store.read_json(pending_relative, {})
+        self._store.delete(pending_relative)
+        pending_request_id = conversation.pop("rag_pending_request_id", None)
+        pending_target_user_message_id = conversation.pop(
+            "rag_pending_target_user_message_id",
+            None,
+        )
+        latest_user_message_id = next(
+            (
+                item.get("id")
+                for item in reversed(current_messages)
+                if item.get("role") == "user" and isinstance(item.get("id"), str)
+            ),
+            None,
+        )
+        if (
+            not isinstance(pending, dict)
+            or not isinstance(pending.get("requestId"), str)
+            or not pending["requestId"].startswith("ragreq_")
+            or pending["requestId"] != pending_request_id
+            or pending.get("targetUserMessageId") != pending_target_user_message_id
+            or pending.get("targetUserMessageId") != latest_user_message_id
+        ):
+            return []
+        raw = pending.get("citations") if isinstance(pending, dict) else None
+        return (
+            [item for item in raw if isinstance(item, dict)]
+            if isinstance(raw, list)
+            else []
+        )
+
+    def _default_rag_enabled(self) -> bool:
+        settings = self._store.read_json(RAG_SETTINGS, {})
+        return bool(
+            settings.get("defaultConversationEnabled", True)
+            if isinstance(settings, dict)
+            else True
         )
 
     def _folders_sorted_by_activity(

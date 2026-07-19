@@ -2,15 +2,27 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import (
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    status,
+)
 from fastapi.responses import StreamingResponse
 
-from dependencies import get_agent_runtime, get_chat_graph, get_gateway
+from dependencies import get_agent_runtime, get_chat_graph, get_gateway, get_rag_service
 from errors import OrchestrationError
 from graphs.chat import ChatGraph
 from llm.openai_compatible import OpenAICompatibleGateway
+from rag_service import RagService, RagServiceError
+from rag_spike import capabilities as rag_capabilities
+from rag_spike import maybe_run_packaged_spike
 from runtime import AgentRuntime, RuntimeStateError
 from schemas import (
     ApprovalDecisionInternalIn,
@@ -21,6 +33,10 @@ from schemas import (
     FileChangeSnapshotInternalOut,
     ModelsListInternalIn,
     ModelsListInternalOut,
+    RagCapabilitiesInternalOut,
+    RagIndexTaskInternalIn,
+    RagIndexTaskInternalOut,
+    RagSourceContentInternalOut,
     RuntimeActionInternalOut,
     RuntimeHealthInternalOut,
     WorkspacePreflightInternalIn,
@@ -28,6 +44,8 @@ from schemas import (
 )
 from snapshot_spool import SnapshotSpoolError
 from sse import encode_sse
+
+maybe_run_packaged_spike()
 
 
 def disable_uvicorn_access_logging() -> None:
@@ -42,7 +60,10 @@ disable_uvicorn_access_logging()
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     disable_uvicorn_access_logging()
     yield
-    await get_agent_runtime().close()
+    await asyncio.gather(
+        get_agent_runtime().close(),
+        get_rag_service().close(),
+    )
 
 
 app = FastAPI(
@@ -51,6 +72,13 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+
+
+def _rag_http_error(error: RagServiceError) -> HTTPException:
+    return HTTPException(
+        status_code=error.status_code,
+        detail={"code": error.code, "message": str(error)},
+    )
 
 
 @app.post("/internal/v1/models/list", response_model=ModelsListInternalOut)
@@ -76,30 +104,35 @@ async def stream_chat(
     request: ChatStreamInternalIn,
     graph: ChatGraph = Depends(get_chat_graph),
     runtime: AgentRuntime = Depends(get_agent_runtime),
+    rag_service: RagService = Depends(get_rag_service),
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
         try:
-            if request.run_id is not None:
+            prepared = await rag_service.prepare_chat(request)
+            for event, payload in prepared.events:
+                yield encode_sse(event, payload)
+            chat_request = prepared.request
+            if chat_request.run_id is not None:
                 try:
-                    async for event, payload in runtime.stream(request):
+                    async for event, payload in runtime.stream(chat_request):
                         yield encode_sse(event, payload)
                 except asyncio.CancelledError:
                     raise
                 except OrchestrationError as error:
-                    runtime.mark_failed(request.run_id)
+                    runtime.mark_failed(chat_request.run_id)
                     yield encode_sse(
                         "error",
                         {
                             "code": error.code,
                             "message": str(error),
-                            "runId": request.run_id,
+                            "runId": chat_request.run_id,
                         },
                     )
                 return
 
             yield encode_sse("message", {"role": "assistant"})
             try:
-                async for delta in graph.stream(request):
+                async for delta in graph.stream(chat_request):
                     yield encode_sse("delta", {"delta": delta})
             except asyncio.CancelledError:
                 yield encode_sse("abort", {})
@@ -145,6 +178,111 @@ async def runtime_health(
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> dict[str, Any]:
     return runtime.health()
+
+
+@app.get(
+    "/internal/v1/rag/capabilities",
+    response_model=RagCapabilitiesInternalOut,
+    response_model_by_alias=True,
+)
+async def rag_runtime_capabilities() -> RagCapabilitiesInternalOut:
+    return rag_capabilities()
+
+
+@app.put(
+    "/internal/v1/rag/sources/{sourceId}/content",
+    response_model=RagSourceContentInternalOut,
+    response_model_by_alias=True,
+)
+async def stage_rag_source(
+    source_id: Annotated[str, Path(alias="sourceId")],
+    request: Request,
+    content_sha256: str = Header(alias="X-Uikana-Content-Sha256"),
+    media_type: str = Header(alias="X-Uikana-Media-Type"),
+    display_name_b64: str = Header(alias="X-Uikana-Display-Name-B64"),
+    rag_service: RagService = Depends(get_rag_service),
+) -> RagSourceContentInternalOut:
+    if request.headers.get("content-type", "").split(";", 1)[0].strip() != (
+        "application/octet-stream"
+    ):
+        raise HTTPException(
+            status_code=415,
+            detail={
+                "code": "rag_unsupported_source",
+                "message": "知识来源必须使用二进制流上传。",
+            },
+        )
+    try:
+        return await rag_service.stage_source(
+            source_id=source_id,
+            content_sha256=content_sha256,
+            media_type=media_type,
+            display_name_b64=display_name_b64,
+            body=request.stream(),
+        )
+    except RagServiceError as error:
+        raise _rag_http_error(error) from error
+
+
+@app.post(
+    "/internal/v1/rag/index-tasks",
+    response_model=RagIndexTaskInternalOut,
+    response_model_by_alias=True,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_rag_index_task(
+    request: RagIndexTaskInternalIn,
+    rag_service: RagService = Depends(get_rag_service),
+) -> RagIndexTaskInternalOut:
+    try:
+        return await rag_service.create_index_task(request)
+    except RagServiceError as error:
+        raise _rag_http_error(error) from error
+
+
+@app.get(
+    "/internal/v1/rag/index-tasks/{taskId}",
+    response_model=RagIndexTaskInternalOut,
+    response_model_by_alias=True,
+)
+async def get_rag_index_task(
+    task_id: Annotated[str, Path(alias="taskId")],
+    rag_service: RagService = Depends(get_rag_service),
+) -> RagIndexTaskInternalOut:
+    try:
+        return await rag_service.get_index_task(task_id)
+    except RagServiceError as error:
+        raise _rag_http_error(error) from error
+
+
+@app.post(
+    "/internal/v1/rag/index-tasks/{taskId}/resume",
+    response_model=RagIndexTaskInternalOut,
+    response_model_by_alias=True,
+)
+async def resume_rag_index_task(
+    task_id: Annotated[str, Path(alias="taskId")],
+    rag_service: RagService = Depends(get_rag_service),
+) -> RagIndexTaskInternalOut:
+    try:
+        return await rag_service.resume_index_task(task_id)
+    except RagServiceError as error:
+        raise _rag_http_error(error) from error
+
+
+@app.post(
+    "/internal/v1/rag/index-tasks/{taskId}/cancel",
+    response_model=RagIndexTaskInternalOut,
+    response_model_by_alias=True,
+)
+async def cancel_rag_index_task(
+    task_id: Annotated[str, Path(alias="taskId")],
+    rag_service: RagService = Depends(get_rag_service),
+) -> RagIndexTaskInternalOut:
+    try:
+        return await rag_service.cancel_index_task(task_id)
+    except RagServiceError as error:
+        raise _rag_http_error(error) from error
 
 
 @app.post(

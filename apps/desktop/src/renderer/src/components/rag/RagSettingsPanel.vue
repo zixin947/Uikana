@@ -1,0 +1,1009 @@
+<script setup lang="ts">
+import {
+  Cloud,
+  Database,
+  FilePlus2,
+  FileText,
+  Folder,
+  Globe2,
+  HardDriveDownload,
+  LoaderCircle,
+  RefreshCw,
+  Square,
+  Trash2,
+  X
+} from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useRagStore } from '../../stores/rag'
+import type {
+  RagEmbeddingProvider,
+  RagSettingsInput,
+  RagSource,
+  RagSourceStatus,
+  RagTask,
+  RagTaskStatus
+} from '../../stores/rag'
+import { useServicesStore } from '../../stores/services'
+import { useChatStore } from '../../stores/chat'
+
+const ragStore = useRagStore()
+const servicesStore = useServicesStore()
+const chatStore = useChatStore()
+const { businessReady } = storeToRefs(servicesStore)
+const { activeWorkspace } = storeToRefs(chatStore)
+const {
+  cancellingTaskIds,
+  deletingSourceIds,
+  integrationUnavailable,
+  isDownloadingLocalModel,
+  isLoading,
+  isLoadingMoreSources,
+  isLoadingMoreTasks,
+  isRefreshingRuntime,
+  isReindexing,
+  isSavingSettings,
+  isSelectingSources,
+  loadError,
+  settings,
+  settingsError,
+  sourceError,
+  sourceNextCursor,
+  sources,
+  status,
+  taskError,
+  taskNextCursor,
+  tasks
+} = storeToRefs(ragStore)
+
+const draft = ref<RagSettingsInput | null>(null)
+const onlineApiKeyDraft = ref('')
+const pendingDeleteSource = ref<RagSource | null>(null)
+let runtimeRefreshTimer: number | null = null
+
+const availabilityLabel = computed(() => {
+  const labels = {
+    disabled: '已关闭',
+    not_ready: '未就绪',
+    ready: '可用',
+    degraded: '降级运行',
+    unavailable: '不可用'
+  }
+  return status.value ? labels[status.value.availability] : '等待状态'
+})
+
+const hasRunningTasks = computed(() =>
+  tasks.value.some((task) => task.status === 'queued' || task.status === 'running')
+)
+const canIndexWorkspace = computed(
+  () =>
+    Boolean(activeWorkspace.value.workspaceId) &&
+    !activeWorkspace.value.missing &&
+    activeWorkspace.value.accessStatus !== 'denied'
+)
+const localModelReady = computed(
+  () => settings.value?.localModelStatus === 'ready' && Boolean(settings.value.localModelId)
+)
+const indexLimitLabel = computed(() => {
+  const maxFiles = status.value?.limits.maxFiles
+  const maxChunks = status.value?.limits.maxChunks
+  return maxFiles && maxChunks
+    ? `${maxFiles.toLocaleString()} 个文件 / ${maxChunks.toLocaleString()} 个分块`
+    : '等待服务返回限制'
+})
+
+watch(
+  settings,
+  (value) => {
+    if (!value) {
+      draft.value = null
+      return
+    }
+    draft.value = {
+      enabled: value.enabled,
+      embeddingProvider: value.embeddingProvider,
+      onlineBaseUrl: value.onlineBaseUrl,
+      onlineModel: value.onlineModel,
+      embeddingDimensions: value.embeddingDimensions,
+      localModelId: value.localModelId,
+      defaultConversationEnabled: value.defaultConversationEnabled,
+      topK: value.topK,
+      scoreThreshold: value.scoreThreshold,
+      maxContextChars: value.maxContextChars
+    }
+    onlineApiKeyDraft.value = ''
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  if (!settings.value || !status.value) void ragStore.loadControlPlane()
+  else void ragStore.refreshStatusAndTasks()
+  syncRuntimeRefreshTimer()
+})
+
+onBeforeUnmount(() => clearRuntimeRefreshTimer())
+
+watch([hasRunningTasks, businessReady], () => syncRuntimeRefreshTimer())
+
+function setProvider(provider: RagEmbeddingProvider): void {
+  if (draft.value) draft.value.embeddingProvider = provider
+}
+
+async function saveSettings(): Promise<void> {
+  if (!draft.value) return
+  const onlineApiKey = onlineApiKeyDraft.value.trim()
+  const saved = await ragStore.saveSettings({
+    ...draft.value,
+    ...(onlineApiKey ? { onlineApiKey } : {})
+  })
+  if (saved) onlineApiKeyDraft.value = ''
+}
+
+async function confirmDeleteSource(): Promise<void> {
+  const source = pendingDeleteSource.value
+  if (!source) return
+  if (await ragStore.deleteSource(source.id)) pendingDeleteSource.value = null
+}
+
+function clearRuntimeRefreshTimer(): void {
+  if (runtimeRefreshTimer !== null) window.clearInterval(runtimeRefreshTimer)
+  runtimeRefreshTimer = null
+}
+
+function syncRuntimeRefreshTimer(): void {
+  clearRuntimeRefreshTimer()
+  if (!businessReady.value || !hasRunningTasks.value) return
+  runtimeRefreshTimer = window.setInterval(() => {
+    void ragStore.refreshStatusAndTasks()
+  }, 2000)
+}
+
+function formatBytes(value: number | null): string {
+  if (value === null) return '大小未知'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / 1024 / 1024).toFixed(1)} MB`
+}
+
+function formatSourceStatus(value: RagSourceStatus): string {
+  const labels: Record<RagSourceStatus, string> = {
+    pending: '等待索引',
+    indexed: '已索引',
+    failed: '失败',
+    deleted: '已删除'
+  }
+  return labels[value]
+}
+
+function formatTaskStatus(value: RagTaskStatus): string {
+  const labels: Record<RagTaskStatus, string> = {
+    queued: '排队中',
+    running: '进行中',
+    succeeded: '已完成',
+    failed: '失败',
+    cancelled: '已取消',
+    interrupted: '已中断'
+  }
+  return labels[value]
+}
+
+function formatTaskTitle(task: RagTask): string {
+  const kinds = {
+    index: '增量索引',
+    rebuild: '重建索引',
+    repair: '修复索引',
+    local_model_download: '下载本地模型'
+  }
+  return kinds[task.kind]
+}
+
+function formatTaskScope(task: RagTask): string {
+  const labels = {
+    global: '全局来源',
+    workspace: '当前工作区',
+    all: '全部来源',
+    local_model: '本地模型'
+  }
+  return labels[task.scope]
+}
+
+function canCancelTask(task: RagTask): boolean {
+  return task.status === 'queued' || task.status === 'running'
+}
+</script>
+
+<template>
+  <section class="rag-panel" aria-label="知识库设置">
+    <header class="rag-summary">
+      <div>
+        <h3>本地优先知识库</h3>
+        <p>检索当前工作区与全局来源；故障时继续普通聊天。</p>
+      </div>
+      <button type="button" :disabled="isLoading" @click="ragStore.loadControlPlane">
+        <LoaderCircle v-if="isLoading" class="spin" :size="14" />
+        <RefreshCw v-else :size="14" />
+        重试读取
+      </button>
+    </header>
+
+    <p v-if="!businessReady" class="integration-state" role="status">
+      本地业务服务正在恢复，恢复后可手动重新读取知识库状态。
+    </p>
+    <p v-else-if="integrationUnavailable" class="integration-state" role="status">
+      知识库服务暂未就绪。历史消息仍可浏览，服务恢复后请手动重试。
+    </p>
+    <p v-if="loadError" class="error-text" role="alert">{{ loadError }}</p>
+
+    <section class="rag-section">
+      <div class="section-heading">
+        <div>
+          <h4>Embedding Provider</h4>
+          <p>在线密钥与聊天 API Key 相互独立；响应仅返回 hasApiKey 状态。</p>
+        </div>
+        <span class="availability" :class="status?.availability">
+          {{ availabilityLabel }}
+        </span>
+      </div>
+
+      <div class="provider-selector" aria-label="Embedding Provider">
+        <button
+          type="button"
+          :class="{ active: draft?.embeddingProvider === 'online' }"
+          :disabled="!draft"
+          @click="setProvider('online')"
+        >
+          <Cloud :size="16" />
+          online
+        </button>
+        <button
+          type="button"
+          :class="{ active: draft?.embeddingProvider === 'local' }"
+          :disabled="!draft || !localModelReady"
+          title="当前版本没有已验证的本地 Embedding 模型"
+          @click="setProvider('local')"
+        >
+          <Database :size="16" />
+          local
+        </button>
+      </div>
+
+      <template v-if="draft">
+        <div v-if="draft.embeddingProvider === 'online'" class="settings-grid">
+          <label>
+            <span>Base URL</span>
+            <input v-model="draft.onlineBaseUrl" type="text" />
+          </label>
+          <label>
+            <span>Embedding 模型</span>
+            <input v-model="draft.onlineModel" type="text" />
+          </label>
+          <label>
+            <span>Embedding 维度</span>
+            <input v-model.number="draft.embeddingDimensions" type="number" min="1" />
+          </label>
+          <label>
+            <span>在线 API Key</span>
+            <input
+              v-model="onlineApiKeyDraft"
+              type="password"
+              :placeholder="settings?.hasOnlineApiKey ? '已安全保存，留空保持不变' : '尚未配置'"
+            />
+            <small class="key-status" :class="{ configured: settings?.hasOnlineApiKey }">
+              {{ settings?.hasOnlineApiKey ? '在线密钥：已配置' : '在线密钥：未配置' }}
+            </small>
+          </label>
+          <p v-if="!settings?.hasOnlineApiKey" class="provider-warning" role="status">
+            在线 Embedding 缺少 API Key。保存密钥后再重建索引。
+          </p>
+        </div>
+
+        <div v-else class="local-model-area">
+          <div class="model-download-row">
+            <span>
+              {{ settings?.localModelId || '当前无可选模型' }} · 状态：{{
+                settings?.localModelStatus ?? '未加载'
+              }}
+              ·
+              {{ formatBytes(settings?.localModelBytes ?? null) }}
+            </span>
+            <button type="button" disabled title="当前版本没有已验证的本地 Embedding 模型">
+              <LoaderCircle v-if="isDownloadingLocalModel" class="spin" :size="14" />
+              <HardDriveDownload v-else :size="14" />
+              下载模型
+            </button>
+          </div>
+          <p class="provider-warning" role="status">
+            当前版本没有已验证的本地 Embedding 模型，下载入口将在能力清单可用后开放。
+          </p>
+        </div>
+
+        <div class="settings-grid compact-grid">
+          <label>
+            <span>Top K</span>
+            <input v-model.number="draft.topK" type="number" min="1" max="50" />
+          </label>
+          <label>
+            <span>分数阈值</span>
+            <input
+              v-model.number="draft.scoreThreshold"
+              type="number"
+              min="0"
+              max="1"
+              step="0.05"
+            />
+          </label>
+          <label>
+            <span>最大上下文字符</span>
+            <input v-model.number="draft.maxContextChars" type="number" min="1000" max="50000" />
+          </label>
+        </div>
+        <label class="check-row">
+          <input v-model="draft.enabled" type="checkbox" />
+          启用知识检索
+        </label>
+        <label class="check-row">
+          <input v-model="draft.defaultConversationEnabled" type="checkbox" />
+          新会话默认启用
+        </label>
+        <div class="section-actions">
+          <p v-if="settingsError" class="error-text" role="alert">{{ settingsError }}</p>
+          <button type="button" :disabled="isSavingSettings" @click="saveSettings">
+            <LoaderCircle v-if="isSavingSettings" class="spin" :size="14" />
+            保存 RAG 设置
+          </button>
+        </div>
+      </template>
+      <p v-else-if="!isLoading" class="empty-state">尚未读取到 RAG 设置。</p>
+    </section>
+
+    <section class="rag-section">
+      <div class="section-heading">
+        <div>
+          <h4>索引状态</h4>
+          <p>硬上限：{{ indexLimitLabel }}，超限不会切换旧代次。</p>
+        </div>
+        <button
+          type="button"
+          :disabled="isRefreshingRuntime"
+          @click="ragStore.refreshStatusAndTasks"
+        >
+          <LoaderCircle v-if="isRefreshingRuntime" class="spin" :size="14" />
+          <RefreshCw v-else :size="14" />
+          刷新状态
+        </button>
+      </div>
+      <dl class="index-metrics">
+        <div>
+          <dt>已索引文件</dt>
+          <dd>{{ status?.indexedFileCount ?? '—' }}</dd>
+        </div>
+        <div>
+          <dt>已索引分块</dt>
+          <dd>{{ status?.indexedChunkCount ?? '—' }}</dd>
+        </div>
+        <div>
+          <dt>排队任务</dt>
+          <dd>{{ status?.queuedTaskCount ?? '—' }}</dd>
+        </div>
+      </dl>
+      <div class="generation-grid">
+        <div>
+          <Globe2 :size="16" />
+          <span>
+            <strong>全局来源</strong>
+            <small v-if="status?.globalGeneration">
+              {{ status.globalGeneration.fileCount }} 个文件 ·
+              {{ status.globalGeneration.chunkCount }} 个分块
+            </small>
+            <small v-else>尚无可用索引</small>
+          </span>
+          <button
+            type="button"
+            :disabled="isReindexing || !settings?.enabled"
+            @click="ragStore.reindex('global')"
+          >
+            重建全局
+          </button>
+        </div>
+        <div>
+          <Folder :size="16" />
+          <span>
+            <strong>当前工作区</strong>
+            <small v-if="status?.workspaceGeneration">
+              {{ status.workspaceGeneration.fileCount }} 个文件 ·
+              {{ status.workspaceGeneration.chunkCount }} 个分块
+            </small>
+            <small v-else-if="canIndexWorkspace">尚无可用索引</small>
+            <small v-else>当前会话未绑定可访问工作区</small>
+          </span>
+          <button
+            type="button"
+            :disabled="isReindexing || !settings?.enabled || !canIndexWorkspace"
+            @click="ragStore.reindex('workspace', activeWorkspace.workspaceId || undefined)"
+          >
+            重建工作区
+          </button>
+        </div>
+      </div>
+      <div class="index-actions">
+        <button
+          type="button"
+          :disabled="isReindexing || !settings?.enabled || !canIndexWorkspace"
+          @click="ragStore.reindex('all', activeWorkspace.workspaceId || undefined)"
+        >
+          <LoaderCircle v-if="isReindexing" class="spin" :size="14" />
+          <RefreshCw v-else :size="14" />
+          重建全部
+        </button>
+      </div>
+    </section>
+
+    <section class="rag-section">
+      <div class="section-heading">
+        <div>
+          <h4>全局知识来源</h4>
+          <p>来源正文由 Business API 复制，Renderer 不长期保存原始路径。</p>
+        </div>
+        <button
+          type="button"
+          :disabled="!businessReady || isSelectingSources"
+          @click="ragStore.selectGlobalSources"
+        >
+          <LoaderCircle v-if="isSelectingSources" class="spin" :size="14" />
+          <FilePlus2 v-else :size="14" />
+          添加文件
+        </button>
+      </div>
+      <p v-if="sourceError" class="error-text" role="alert">{{ sourceError }}</p>
+      <p v-if="!isLoading && !sources.length" class="empty-state">暂无全局知识来源。</p>
+      <div v-else class="source-list">
+        <div v-for="source in sources" :key="source.id" class="source-row">
+          <FileText :size="16" />
+          <div>
+            <strong :title="source.displayName">{{ source.displayName }}</strong>
+            <small>{{ formatBytes(source.size) }} · {{ source.mediaType || '未知类型' }}</small>
+          </div>
+          <span :class="`status-${source.status}`">{{ formatSourceStatus(source.status) }}</span>
+          <button
+            type="button"
+            title="删除来源"
+            aria-label="删除知识来源"
+            :disabled="deletingSourceIds.includes(source.id)"
+            @click="pendingDeleteSource = source"
+          >
+            <Trash2 :size="14" />
+          </button>
+        </div>
+      </div>
+      <button
+        v-if="sourceNextCursor"
+        type="button"
+        class="load-more"
+        :disabled="isLoadingMoreSources"
+        @click="ragStore.loadMoreSources"
+      >
+        <LoaderCircle v-if="isLoadingMoreSources" class="spin" :size="14" />
+        加载更多来源
+      </button>
+    </section>
+
+    <section class="rag-section">
+      <div class="section-heading">
+        <div>
+          <h4>索引任务</h4>
+          <p>任务状态来自 Business API，刷新后可重新加载。</p>
+        </div>
+      </div>
+      <p v-if="taskError" class="error-text" role="alert">{{ taskError }}</p>
+      <p v-if="!isLoading && !tasks.length" class="empty-state">暂无索引任务。</p>
+      <div v-else class="task-list">
+        <div v-for="task in tasks" :key="task.id" class="task-row">
+          <div>
+            <strong>{{ formatTaskTitle(task) }}</strong>
+            <small>
+              {{ formatTaskScope(task) }} · {{ task.progress.phase || '等待进度' }} · 已扫描
+              {{ task.progress.scannedFiles }} · 已索引 {{ task.progress.indexedFiles }} · 分块
+              {{ task.progress.chunks }}
+            </small>
+            <small v-if="task.errorMessage" class="task-error">{{ task.errorMessage }}</small>
+          </div>
+          <span :class="`status-${task.status}`">{{ formatTaskStatus(task.status) }}</span>
+          <button
+            v-if="canCancelTask(task)"
+            type="button"
+            :disabled="cancellingTaskIds.includes(task.id)"
+            @click="ragStore.cancelTask(task.id)"
+          >
+            <Square :size="13" />
+            取消
+          </button>
+        </div>
+      </div>
+      <button
+        v-if="taskNextCursor"
+        type="button"
+        class="load-more"
+        :disabled="isLoadingMoreTasks"
+        @click="ragStore.loadMoreTasks"
+      >
+        <LoaderCircle v-if="isLoadingMoreTasks" class="spin" :size="14" />
+        加载更多任务
+      </button>
+    </section>
+
+    <Teleport to="body">
+      <div v-if="pendingDeleteSource" class="confirm-backdrop">
+        <section
+          class="confirm-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-rag-source-title"
+        >
+          <header>
+            <h2 id="delete-rag-source-title">删除知识来源？</h2>
+            <button type="button" aria-label="关闭" @click="pendingDeleteSource = null">
+              <X :size="16" />
+            </button>
+          </header>
+          <p>将删除“{{ pendingDeleteSource.displayName }}”并排队重建索引，无法撤销。</p>
+          <div class="confirm-actions">
+            <button type="button" @click="pendingDeleteSource = null">取消</button>
+            <button
+              type="button"
+              class="danger"
+              :disabled="deletingSourceIds.includes(pendingDeleteSource.id)"
+              @click="confirmDeleteSource"
+            >
+              <LoaderCircle
+                v-if="deletingSourceIds.includes(pendingDeleteSource.id)"
+                class="spin"
+                :size="14"
+              />
+              确认删除
+            </button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+  </section>
+</template>
+
+<style scoped>
+.rag-panel {
+  overflow: auto;
+  min-height: 0;
+  padding: 20px 22px 28px;
+}
+
+.rag-summary,
+.section-heading,
+.model-download-row,
+.section-actions,
+.index-actions,
+.confirm-dialog header,
+.confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+h3,
+h4,
+p {
+  margin: 0;
+  letter-spacing: 0;
+}
+
+h3 {
+  font-size: 17px;
+}
+
+h4 {
+  color: #eee4d3;
+  font-size: 14px;
+}
+
+.rag-summary p,
+.section-heading p {
+  margin-top: 4px;
+  color: #958d80;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.rag-section {
+  display: grid;
+  gap: 13px;
+  border-top: 1px solid rgba(187, 153, 85, 0.17);
+  margin-top: 18px;
+  padding-top: 18px;
+}
+
+button {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid rgba(187, 153, 85, 0.28);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.08);
+  color: #ddd2be;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 10px;
+}
+
+button:hover:not(:disabled) {
+  border-color: rgba(187, 153, 85, 0.58);
+  background: rgba(187, 153, 85, 0.14);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.46;
+}
+
+.integration-state,
+.error-text,
+.empty-state,
+.task-error {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.integration-state {
+  margin-top: 14px;
+  border: 1px solid rgba(218, 170, 81, 0.3);
+  border-radius: 8px;
+  background: rgba(218, 170, 81, 0.08);
+  color: #d9bf87;
+  padding: 9px 11px;
+}
+
+.error-text,
+.task-error {
+  color: #ffafa4;
+}
+
+.empty-state {
+  color: #8f887c;
+}
+
+.availability {
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #a59d8e;
+  font-size: 10px;
+  padding: 5px 8px;
+}
+
+.availability.ready {
+  background: rgba(105, 184, 135, 0.12);
+  color: #9ed4af;
+}
+
+.availability.degraded,
+.availability.not_ready {
+  background: rgba(218, 170, 81, 0.12);
+  color: #e0be78;
+}
+
+.provider-selector {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.provider-selector button {
+  min-height: 40px;
+  font-size: 12px;
+}
+
+.provider-selector button.active {
+  border-color: #bb9955;
+  background: rgba(187, 153, 85, 0.17);
+  color: #f1dfb4;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.compact-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.settings-grid label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+}
+
+.settings-grid span,
+.model-download-row > span,
+.check-row {
+  color: #aaa294;
+  font-size: 11px;
+}
+
+.key-status {
+  color: #958d80;
+  font-size: 10px;
+}
+
+.key-status.configured {
+  color: #95cea8;
+}
+
+.provider-warning {
+  grid-column: 1 / -1;
+  color: #d9bf87;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.local-model-area {
+  display: grid;
+  gap: 9px;
+}
+
+input[type='text'],
+input[type='password'],
+input[type='number'] {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  border: 1px solid rgba(187, 153, 85, 0.22);
+  border-radius: 7px;
+  outline: none;
+  background: #101217;
+  color: #e5dccd;
+  padding: 0 9px;
+}
+
+input:focus {
+  border-color: rgba(187, 153, 85, 0.58);
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.check-row input {
+  accent-color: #bb9955;
+}
+
+.section-actions {
+  min-height: 34px;
+}
+
+.section-actions .error-text {
+  flex: 1 1 auto;
+}
+
+.index-actions {
+  justify-content: flex-end;
+}
+
+.index-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.index-metrics > div {
+  min-width: 0;
+  border-left: 2px solid rgba(187, 153, 85, 0.35);
+  padding: 4px 8px;
+}
+
+.index-metrics dt {
+  color: #8e877a;
+  font-size: 10px;
+}
+
+.index-metrics dd {
+  overflow: hidden;
+  margin: 3px 0 0;
+  color: #eee2ce;
+  font-size: 15px;
+  font-weight: 720;
+  text-overflow: ellipsis;
+}
+
+.generation-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+
+.generation-grid > div {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border-block: 1px solid rgba(112, 159, 184, 0.14);
+  padding: 9px 0;
+}
+
+.generation-grid > div > svg {
+  color: #91b8ca;
+}
+
+.generation-grid span {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.generation-grid strong,
+.generation-grid small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-grid strong {
+  color: #ded8ca;
+  font-size: 11px;
+}
+
+.generation-grid small {
+  color: #90897d;
+  font-size: 10px;
+}
+
+.source-list,
+.task-list {
+  display: grid;
+  gap: 5px;
+}
+
+.load-more {
+  justify-self: center;
+}
+
+.source-row,
+.task-row {
+  display: grid;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+  border-bottom: 1px solid rgba(187, 153, 85, 0.1);
+  padding: 8px 4px;
+}
+
+.source-row {
+  grid-template-columns: 22px minmax(0, 1fr) auto 32px;
+}
+
+.task-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.source-row > div,
+.task-row > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.source-row strong,
+.source-row small,
+.task-row strong,
+.task-row small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-row strong,
+.task-row strong {
+  font-size: 12px;
+}
+
+.source-row small,
+.task-row small {
+  color: #90897d;
+  font-size: 10px;
+}
+
+.source-row > span,
+.task-row > span {
+  color: #aaa294;
+  font-size: 10px;
+}
+
+.status-indexed,
+.status-succeeded {
+  color: #95cea8 !important;
+}
+
+.status-failed,
+.status-interrupted {
+  color: #ffafa4 !important;
+}
+
+.confirm-backdrop {
+  position: fixed;
+  z-index: 1200;
+  display: grid;
+  background: rgba(4, 6, 9, 0.74);
+  inset: 0;
+  padding: 20px;
+  place-items: center;
+}
+
+.confirm-dialog {
+  display: grid;
+  width: min(430px, 100%);
+  gap: 15px;
+  border: 1px solid rgba(187, 153, 85, 0.4);
+  border-radius: 8px;
+  background: #1b1d22;
+  box-shadow: 0 22px 68px rgba(0, 0, 0, 0.5);
+  padding: 18px;
+}
+
+.confirm-dialog h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.confirm-dialog p {
+  color: #aaa294;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.confirm-dialog header button {
+  width: 30px;
+  padding: 0;
+}
+
+.confirm-actions {
+  justify-content: flex-end;
+}
+
+.confirm-actions .danger {
+  border-color: rgba(231, 119, 102, 0.42);
+  color: #ffafa4;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 620px) {
+  .rag-summary,
+  .section-heading,
+  .model-download-row,
+  .section-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .settings-grid,
+  .compact-grid,
+  .generation-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>
