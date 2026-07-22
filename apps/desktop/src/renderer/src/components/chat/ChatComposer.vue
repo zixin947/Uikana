@@ -46,6 +46,10 @@ const {
 const {
   activeContextLength,
   activeConversationId,
+  activeGoalStatus,
+  activeGoalText,
+  activeGoalState,
+  activePlan,
   activeRagEnabled,
   activeToolApprovalMode,
   canClearContext,
@@ -233,8 +237,60 @@ function handleSend(): void {
     return
   }
 
-  chatStore.sendDraft()
+  const collaborationMode = isPlanModeEnabled.value
+    ? 'plan'
+    : isGoalModeEnabled.value
+      ? 'goal'
+      : 'chat'
+  chatStore.sendDraft({ collaborationMode })
+  if (collaborationMode === 'plan') {
+    isPlanModeEnabled.value = false
+  }
+  if (collaborationMode === 'goal') {
+    isGoalModeEnabled.value = false
+  }
   clearSlashSkills()
+}
+
+// Plan 与 Goal 属于同一协作方式轴，切换时保持互斥。
+function togglePlanMode(): void {
+  isPlanModeEnabled.value = !isPlanModeEnabled.value
+  if (isPlanModeEnabled.value) {
+    isGoalModeEnabled.value = false
+  }
+}
+
+function toggleGoalMode(): void {
+  isGoalModeEnabled.value = !isGoalModeEnabled.value
+  if (isGoalModeEnabled.value) {
+    isPlanModeEnabled.value = false
+  }
+}
+
+function clearGoal(): void {
+  chatStore.clearGoal()
+}
+
+function confirmGoalCompleted(): void {
+  chatStore.confirmGoalCompleted()
+}
+
+function resumeGoal(): void {
+  chatStore.resumeGoal()
+}
+
+function goalStatusLabel(): string {
+  if (activeGoalStatus.value === 'waiting_confirmation') return '待确认'
+  if (activeGoalStatus.value === 'blocked') return '阻塞'
+  if (activeGoalStatus.value === 'completed') return '已完成'
+  return '进行中'
+}
+
+function evidenceKindLabel(kind: string): string {
+  if (kind === 'verification') return '验证'
+  if (kind === 'diff') return 'Diff'
+  if (kind === 'files') return '文件'
+  return '手动'
 }
 
 // ── / 触发的 Skill 发送后自动清除 ──
@@ -588,7 +644,7 @@ function stopGenerationTimer(): void {
         <button
           class="collaboration-item"
           type="button"
-          @click="isPlanModeEnabled = !isPlanModeEnabled"
+          @click="togglePlanMode"
         >
           <span class="collaboration-icon" aria-hidden="true">
             <List :size="20" />
@@ -603,7 +659,7 @@ function stopGenerationTimer(): void {
         <button
           class="collaboration-item"
           type="button"
-          @click="isGoalModeEnabled = !isGoalModeEnabled"
+          @click="toggleGoalMode"
         >
           <span class="collaboration-icon" aria-hidden="true">
             <Target :size="20" />
@@ -624,10 +680,114 @@ function stopGenerationTimer(): void {
           contextFileError ||
           toolSettingsError ||
           ragConversationError ||
+          isPlanModeEnabled ||
+          isGoalModeEnabled ||
+          activeGoalText ||
+          activeGoalState ||
+          activePlan ||
           activeRagRetrieval
         "
         class="context-file-area"
       >
+        <div v-if="isPlanModeEnabled" class="context-file mode-chip" title="下一轮只读产出计划">
+          <span class="context-file-icon" aria-hidden="true">
+            <List :size="17" />
+          </span>
+          <span class="context-file-copy">
+            <strong>计划模式</strong>
+            <small>只读分析，确认后再执行</small>
+          </span>
+          <button
+            type="button"
+            class="context-file-remove"
+            aria-label="关闭计划模式"
+            @click="isPlanModeEnabled = false"
+          >
+            <X :size="14" />
+          </button>
+        </div>
+
+        <div v-if="isGoalModeEnabled" class="context-file mode-chip" title="下一条消息将作为目标启动">
+          <span class="context-file-icon" aria-hidden="true">
+            <Target :size="17" />
+          </span>
+          <span class="context-file-copy">
+            <strong>目标草稿</strong>
+            <small>发送后持续追踪这个目标</small>
+          </span>
+          <button
+            type="button"
+            class="context-file-remove"
+            aria-label="关闭目标草稿"
+            @click="isGoalModeEnabled = false"
+          >
+            <X :size="14" />
+          </button>
+        </div>
+
+        <div v-if="activeGoalText" class="context-file mode-chip" title="当前会话目标">
+          <span class="context-file-icon" aria-hidden="true">
+            <Target :size="17" />
+          </span>
+          <span class="context-file-copy">
+            <strong>目标 · {{ goalStatusLabel() }}</strong>
+            <small>{{ activeGoalText }}</small>
+          </span>
+          <button type="button" class="context-file-remove" aria-label="结束目标" @click="clearGoal">
+            <X :size="14" />
+          </button>
+        </div>
+        <div v-if="activeGoalStatus === 'waiting_confirmation'" class="mode-actions">
+          <button type="button" class="mode-action primary" @click="confirmGoalCompleted">
+            确认完成
+          </button>
+          <button type="button" class="mode-action" @click="resumeGoal">继续推进</button>
+        </div>
+
+        <div v-if="activeGoalState" class="goal-state-panel" aria-label="目标进度">
+          <div class="goal-state-header">
+            <strong>目标进度</strong>
+            <small>验证：{{ activeGoalState.verificationStatus }}</small>
+          </div>
+          <p v-if="activeGoalState.summary">{{ activeGoalState.summary }}</p>
+          <ul v-if="activeGoalState.todos.length">
+            <li
+              v-for="todo in activeGoalState.todos"
+              :key="todo.id"
+              :class="`todo-${todo.status}`"
+            >
+              <span>{{ todo.status === 'completed' ? '✓' : todo.status === 'blocked' ? '!' : '•' }}</span>
+              <span>{{ todo.text }}</span>
+            </li>
+          </ul>
+          <details v-if="activeGoalState.evidenceDetails.length || activeGoalState.evidence.length">
+            <summary>
+              证据 · {{ activeGoalState.evidenceDetails.length || activeGoalState.evidence.length }}
+            </summary>
+            <ol v-if="activeGoalState.evidenceDetails.length" class="goal-evidence-list">
+              <li v-for="item in activeGoalState.evidenceDetails" :key="item.id">
+                <span class="goal-evidence-kind">{{ evidenceKindLabel(item.kind) }}</span>
+                <span>{{ item.summary }}</span>
+                <code v-if="item.command">{{ item.command }}</code>
+                <small v-if="item.paths.length">{{ item.paths.join(', ') }}</small>
+              </li>
+            </ol>
+            <ol v-else>
+              <li v-for="item in activeGoalState.evidence" :key="item">{{ item }}</li>
+            </ol>
+          </details>
+        </div>
+
+        <div v-if="activePlan" class="context-file mode-chip" title="当前待确认计划">
+          <span class="context-file-icon" aria-hidden="true">
+            <List :size="17" />
+          </span>
+          <span class="context-file-copy">
+            <strong>计划待确认</strong>
+            <small>刷新后已恢复，可回到计划消息下方开始执行或退出。</small>
+          </span>
+        </div>
+
         <div v-if="selectedContextFile" class="context-file" :title="selectedContextFile.name">
           <span class="context-file-icon" aria-hidden="true">
             <FileText :size="17" />
@@ -1389,6 +1549,126 @@ function stopGenerationTimer(): void {
 .context-file-remove:hover {
   background: rgba(231, 77, 83, 0.12);
   color: #ef705d;
+}
+
+.mode-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mode-action {
+  min-height: 30px;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #d8d0c2;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 0 10px;
+}
+
+.mode-action:hover {
+  border-color: rgba(187, 153, 85, 0.44);
+  background: rgba(187, 153, 85, 0.12);
+  color: #f5efe2;
+}
+
+.mode-action.primary {
+  border-color: rgba(82, 168, 111, 0.42);
+  background: rgba(82, 168, 111, 0.12);
+  color: #a8e6b5;
+}
+
+.goal-state-panel {
+  display: grid;
+  width: min(520px, 100%);
+  gap: 8px;
+  border: 1px solid rgba(82, 168, 111, 0.2);
+  border-radius: 10px;
+  background: rgba(82, 168, 111, 0.07);
+  color: #d8d0c2;
+  padding: 10px 12px;
+}
+
+.goal-state-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.goal-state-header strong {
+  color: #dff1df;
+  font-size: 13px;
+}
+
+.goal-state-header small,
+.goal-state-panel p,
+.goal-state-panel summary,
+.goal-state-panel li {
+  color: #aeb8a8;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.goal-state-panel p,
+.goal-state-panel ul,
+.goal-state-panel ol {
+  margin: 0;
+}
+
+.goal-state-panel ul,
+.goal-state-panel ol {
+  display: grid;
+  gap: 4px;
+  padding-left: 18px;
+}
+
+.goal-state-panel li {
+  padding-left: 2px;
+}
+
+.goal-state-panel li.todo-completed {
+  color: #a8e6b5;
+}
+
+.goal-state-panel li.todo-blocked {
+  color: #ffb1a6;
+}
+
+.goal-evidence-list li {
+  display: grid;
+  gap: 3px;
+}
+
+.goal-evidence-kind {
+  width: fit-content;
+  border-radius: 999px;
+  background: rgba(187, 153, 85, 0.14);
+  color: #dfc879;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 1px 6px;
+}
+
+.goal-evidence-list code {
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.24);
+  color: #d8d0c2;
+  font-size: 11px;
+  padding: 2px 5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goal-evidence-list small {
+  color: #879180;
+  font-size: 11px;
 }
 
 .context-file-error {

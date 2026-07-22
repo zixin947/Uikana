@@ -58,6 +58,7 @@ async def stream_chat(
         rag_request_id: str | None = None
         rag_preflight_degraded: dict[str, object] | None = None
         target_user_message_id: str | None = None
+        plan_deltas: list[str] = []
         try:
             if request.conversation_id is not None:
                 await rag_service.clear_pending_citations(request.conversation_id)
@@ -90,6 +91,9 @@ async def stream_chat(
                 )
 
             messages = [message.model_dump(exclude={"id"}) for message in chat_messages]
+            collaboration_mode = request.collaboration_mode
+            goal_text = request.goal_text.strip() if request.goal_text else None
+            source_user_message_id = last_user_message_id(chat_messages)
             if request.attachment_ids:
                 attachment_context = await build_attachment_context(
                     AttachmentsService(store),
@@ -98,6 +102,26 @@ async def stream_chat(
                 messages = append_context_to_last_user_message(
                     messages, attachment_context
                 )
+            if (
+                request.conversation_id is not None
+                and request.plan_id
+                and collaboration_mode != "plan"
+            ):
+                plan_context = await ChatHistoryService(store).confirmed_plan_context(
+                    request.conversation_id,
+                    request.plan_id,
+                )
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "用户已经确认以下计划。本轮必须按该计划执行；如计划与当前上下文冲突，"
+                            "先说明冲突并请求用户确认，不要擅自扩大范围。\n\n"
+                            f"{plan_context}"
+                        ),
+                    },
+                    *messages,
+                ]
 
             payload = {
                 "apiKey": api_key,
@@ -106,6 +130,10 @@ async def stream_chat(
                 "temperature": settings.temperature,
                 "messages": messages,
             }
+            if collaboration_mode != "chat":
+                payload["collaborationMode"] = collaboration_mode
+            if goal_text:
+                payload["goalText"] = goal_text
             if request.conversation_id is not None:
                 payload["conversationId"] = request.conversation_id
                 rag_request_id = f"ragreq_{uuid4().hex}"
@@ -136,7 +164,32 @@ async def stream_chat(
                         target_user_message_id=target_user_message_id,
                     )
             if runtime_context is not None:
+                effective_collaboration_mode = collaboration_mode
+                if (
+                    collaboration_mode == "chat"
+                    and runtime_context.get("collaborationMode") == "goal"
+                ):
+                    effective_collaboration_mode = "goal"
+                if not goal_text and runtime_context.get("goalText"):
+                    payload["goalText"] = runtime_context.get("goalText")
+                if runtime_context.get("goalStatus"):
+                    payload["goalStatus"] = runtime_context.get("goalStatus")
                 payload.update(runtime_context)
+                if effective_collaboration_mode != "chat":
+                    payload["collaborationMode"] = effective_collaboration_mode
+                else:
+                    payload.pop("collaborationMode", None)
+                if goal_text:
+                    payload["goalText"] = goal_text
+                if payload.get("collaborationMode") == "goal":
+                    active_goal = await ChatHistoryService(store).get_active_goal(
+                        request.conversation_id,
+                    )
+                    if active_goal is not None:
+                        payload["goalState"] = active_goal.model_dump(
+                            mode="json",
+                            by_alias=True,
+                        )
                 extensions_payload: dict[str, object] | None = None
                 try:
                     snapshot = await ExtensionSnapshotService(
@@ -198,6 +251,19 @@ async def stream_chat(
             ):
                 rag_kind = ai_payload.get("kind") if event == "message" else None
                 if (
+                    event == "message"
+                    and ai_payload.get("kind") == "goal_state"
+                    and request.conversation_id is not None
+                ):
+                    goal = await ChatHistoryService(store).persist_goal_state(
+                        request.conversation_id,
+                        ai_payload,
+                    )
+                    ai_payload = {
+                        **ai_payload,
+                        "goal": goal.model_dump(mode="json", by_alias=True),
+                    }
+                if (
                     rag_kind
                     in {
                         "rag_retrieval_started",
@@ -233,6 +299,40 @@ async def stream_chat(
                     rag_completed_pending = False
                 if event == "done":
                     stream_done = True
+                    if (
+                        request.conversation_id is not None
+                        and ai_payload.get("status") == "goal_waiting_confirmation"
+                    ):
+                        await ChatHistoryService(store).set_goal_status(
+                            request.conversation_id,
+                            "waiting_confirmation",
+                        )
+                    if (
+                        request.conversation_id is not None
+                        and ai_payload.get("status") == "plan_ready"
+                    ):
+                        plan = await ChatHistoryService(store).create_plan(
+                            request.conversation_id,
+                            source_message_id=source_user_message_id,
+                            content_markdown="".join(plan_deltas),
+                        )
+                        yield encode_sse(
+                            "message",
+                            {
+                                "kind": "plan_proposed",
+                                "plan": plan.model_dump(
+                                    mode="json",
+                                    by_alias=True,
+                                ),
+                            },
+                        )
+                        ai_payload = {
+                            **ai_payload,
+                            "planId": plan.id,
+                            "status": "plan_ready",
+                        }
+                if event == "delta" and ai_payload.get("delta"):
+                    plan_deltas.append(str(ai_payload.get("delta")))
                 if run_id is not None:
                     forwarded = await AgentRuntimeService(
                         store,

@@ -23,3 +23,9 @@ class ChatStreamIn(BaseModel):
         alias="ragMode",
     )
     skill_ids: list[str] = Field(default_factory=list, alias="skillIds", max_length=50)
+    collaboration_mode: Literal["chat", "plan", "goal"] = Field(
+        default="chat",
+        alias="collaborationMode",
+    )
+    goal_text: str | None = Field(default=None, alias="goalText", max_length=4000)
+    plan_id: str | None = Field(default=None, alias="planId")

@@ -59,7 +59,9 @@ const {
 const draft = ref<RagSettingsInput | null>(null)
 const onlineApiKeyDraft = ref('')
 const pendingDeleteSource = ref<RagSource | null>(null)
+const runtimeLastRefreshedAt = ref<number | null>(null)
 let runtimeRefreshTimer: number | null = null
+let runtimeRefreshInFlight = false
 
 const availabilityLabel = computed(() => {
   const labels = {
@@ -72,8 +74,11 @@ const availabilityLabel = computed(() => {
   return status.value ? labels[status.value.availability] : '等待状态'
 })
 
-const hasRunningTasks = computed(() =>
-  tasks.value.some((task) => task.status === 'queued' || task.status === 'running')
+const hasActiveIndexRuntime = computed(
+  () =>
+    tasks.value.some((task) => ['queued', 'running', 'interrupted'].includes(task.status)) ||
+    Boolean(status.value?.runningTask) ||
+    Number(status.value?.queuedTaskCount ?? 0) > 0
 )
 const canIndexWorkspace = computed(
   () =>
@@ -118,13 +123,13 @@ watch(
 
 onMounted(() => {
   if (!settings.value || !status.value) void ragStore.loadControlPlane()
-  else void ragStore.refreshStatusAndTasks()
+  else void refreshRuntimeSnapshot()
   syncRuntimeRefreshTimer()
 })
 
 onBeforeUnmount(() => clearRuntimeRefreshTimer())
 
-watch([hasRunningTasks, businessReady], () => syncRuntimeRefreshTimer())
+watch([hasActiveIndexRuntime, businessReady], () => syncRuntimeRefreshTimer())
 
 function setProvider(provider: RagEmbeddingProvider): void {
   if (draft.value) draft.value.embeddingProvider = provider
@@ -153,10 +158,22 @@ function clearRuntimeRefreshTimer(): void {
 
 function syncRuntimeRefreshTimer(): void {
   clearRuntimeRefreshTimer()
-  if (!businessReady.value || !hasRunningTasks.value) return
+  if (!businessReady.value || !hasActiveIndexRuntime.value) return
+  void refreshRuntimeSnapshot()
   runtimeRefreshTimer = window.setInterval(() => {
-    void ragStore.refreshStatusAndTasks()
-  }, 2000)
+    void refreshRuntimeSnapshot()
+  }, 1500)
+}
+
+async function refreshRuntimeSnapshot(): Promise<void> {
+  if (runtimeRefreshInFlight) return
+  runtimeRefreshInFlight = true
+  try {
+    await ragStore.refreshStatusAndTasks()
+    runtimeLastRefreshedAt.value = Date.now()
+  } finally {
+    runtimeRefreshInFlight = false
+  }
 }
 
 function formatBytes(value: number | null): string {
@@ -188,6 +205,48 @@ function formatTaskStatus(value: RagTaskStatus): string {
   return labels[value]
 }
 
+function formatTaskPhase(task: RagTask): string {
+  const labels: Record<string, string> = {
+    queued: '等待投递',
+    delivery_pending: '等待投递',
+    scanning: '扫描文件',
+    extracting: '提取正文',
+    embedding: '生成向量',
+    publishing: '发布索引',
+    running: '同步子任务',
+    succeeded: '完成',
+    failed: '失败',
+    cancelled: '取消',
+    interrupted: '等待恢复'
+  }
+  return labels[task.progress.phase] ?? (task.progress.phase || '等待进度')
+}
+
+function formatTaskProgress(task: RagTask): string {
+  const total = task.progress.totalEstimate
+  if (total && total > 0) {
+    return `${Math.min(100, Math.round((task.progress.scannedFiles / total) * 100))}%`
+  }
+  if (task.status === 'succeeded') return '100%'
+  return '—'
+}
+
+function taskProgressPercent(task: RagTask): number {
+  const total = task.progress.totalEstimate
+  if (total && total > 0) {
+    return Math.max(0, Math.min(100, (task.progress.scannedFiles / total) * 100))
+  }
+  return task.status === 'succeeded' ? 100 : 0
+}
+
+function formatRuntimeLastRefreshed(): string {
+  if (runtimeLastRefreshedAt.value === null) return '尚未同步'
+  const seconds = Math.max(0, Math.round((Date.now() - runtimeLastRefreshedAt.value) / 1000))
+  if (seconds < 3) return '刚刚同步'
+  if (seconds < 60) return `${seconds} 秒前同步`
+  return `${Math.floor(seconds / 60)} 分钟前同步`
+}
+
 function formatTaskTitle(task: RagTask): string {
   const kinds = {
     index: '增量索引',
@@ -209,7 +268,7 @@ function formatTaskScope(task: RagTask): string {
 }
 
 function canCancelTask(task: RagTask): boolean {
-  return task.status === 'queued' || task.status === 'running'
+  return task.status === 'queued' || task.status === 'running' || task.status === 'interrupted'
 }
 </script>
 
@@ -492,8 +551,18 @@ function canCancelTask(task: RagTask): boolean {
       <div class="section-heading">
         <div>
           <h4>索引任务</h4>
-          <p>任务状态来自 Business API，刷新后可重新加载。</p>
+          <p>
+            任务状态会在索引运行时自动同步；
+            <span :class="{ live: hasActiveIndexRuntime }">
+              {{ hasActiveIndexRuntime ? '实时刷新中' : formatRuntimeLastRefreshed() }}
+            </span>
+          </p>
         </div>
+        <button type="button" :disabled="isRefreshingRuntime" @click="refreshRuntimeSnapshot">
+          <LoaderCircle v-if="isRefreshingRuntime" class="spin" :size="14" />
+          <RefreshCw v-else :size="14" />
+          刷新状态
+        </button>
       </div>
       <p v-if="taskError" class="error-text" role="alert">{{ taskError }}</p>
       <p v-if="!isLoading && !tasks.length" class="empty-state">暂无索引任务。</p>
@@ -502,12 +571,22 @@ function canCancelTask(task: RagTask): boolean {
           <div>
             <strong>{{ formatTaskTitle(task) }}</strong>
             <small>
-              {{ formatTaskScope(task) }} · {{ task.progress.phase || '等待进度' }} · 已扫描
+              {{ formatTaskScope(task) }} · {{ formatTaskPhase(task) }} · 已扫描
               {{ task.progress.scannedFiles }} · 已索引 {{ task.progress.indexedFiles }} · 分块
               {{ task.progress.chunks }}
             </small>
+            <div
+              class="task-progress"
+              role="progressbar"
+              :aria-valuenow="Math.round(taskProgressPercent(task))"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <span :style="{ width: `${taskProgressPercent(task)}%` }" />
+            </div>
             <small v-if="task.errorMessage" class="task-error">{{ task.errorMessage }}</small>
           </div>
+          <span class="task-percent">{{ formatTaskProgress(task) }}</span>
           <span :class="`status-${task.status}`">{{ formatTaskStatus(task.status) }}</span>
           <button
             v-if="canCancelTask(task)"
@@ -611,6 +690,10 @@ h4 {
   color: #958d80;
   font-size: 11px;
   line-height: 1.5;
+}
+
+.section-heading .live {
+  color: #9ed5b1;
 }
 
 .rag-section {
@@ -889,7 +972,7 @@ input:focus {
 }
 
 .task-row {
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
 }
 
 .source-row > div,
@@ -923,6 +1006,29 @@ input:focus {
 .task-row > span {
   color: #aaa294;
   font-size: 10px;
+}
+
+.task-percent {
+  min-width: 38px;
+  color: #d2b66f !important;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.task-progress {
+  overflow: hidden;
+  width: min(260px, 100%);
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(187, 153, 85, 0.12);
+}
+
+.task-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #bb9955, #9ed5b1);
+  transition: width 180ms ease;
 }
 
 .status-indexed,

@@ -24,6 +24,8 @@ INDEX_FILES = (
     "agent/approvals/index.json",
     "agent/command-jobs/index.json",
     "agent/tool-permission-rules.json",
+    "agent/plans/index.json",
+    "agent/goals/index.json",
 )
 FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 

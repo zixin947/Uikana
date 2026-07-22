@@ -12,6 +12,12 @@ class DeleteOut(BaseModel):
 
 
 ContextLength = Literal[0, 5, 10, 15, 20, "infinite"]
+CollaborationMode = Literal["chat", "plan", "goal"]
+GoalStatus = Literal["idle", "running", "waiting_confirmation", "blocked", "completed"]
+PlanStatus = Literal["pending", "confirmed", "revising", "exited"]
+GoalTodoStatus = Literal["pending", "in_progress", "completed", "blocked"]
+GoalVerificationStatus = Literal["unknown", "pending", "passed", "failed"]
+GoalEvidenceKind = Literal["verification", "diff", "files", "manual"]
 
 
 def context_length_to_db(value: ContextLength) -> str:
@@ -73,6 +79,12 @@ class ConversationUpdateIn(BaseModel):
     title: str | None = None
     folder_id: str | None = Field(default=None, alias="folderId")
     context_length: ContextLength | None = Field(default=None, alias="contextLength")
+    collaboration_mode: CollaborationMode | None = Field(
+        default=None,
+        alias="collaborationMode",
+    )
+    goal_text: str | None = Field(default=None, alias="goalText", max_length=4000)
+    goal_status: GoalStatus | None = Field(default=None, alias="goalStatus")
     updated_at: int | None = Field(default=None, alias="updatedAt")
 
 
@@ -86,6 +98,9 @@ class ConversationOut(BaseModel):
     workspace_path: str | None = Field(default=None, alias="workspacePath")
     context_length: ContextLength = Field(alias="contextLength")
     rag_enabled: bool = Field(alias="ragEnabled")
+    collaboration_mode: CollaborationMode = Field(default="chat", alias="collaborationMode")
+    goal_text: str | None = Field(default=None, alias="goalText")
+    goal_status: GoalStatus = Field(default="idle", alias="goalStatus")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
 
@@ -169,6 +184,84 @@ class ConversationBranchOut(BaseModel):
     source_conversation: ConversationOut = Field(alias="sourceConversation")
     source_conversation_id: str = Field(alias="sourceConversationId")
     source_message_id: str = Field(alias="sourceMessageId")
+
+
+class PlanOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    conversation_id: str = Field(alias="conversationId")
+    source_message_id: str | None = Field(default=None, alias="sourceMessageId")
+    assistant_message_id: str | None = Field(default=None, alias="assistantMessageId")
+    status: PlanStatus
+    revision: int
+    content_markdown: str = Field(alias="contentMarkdown")
+    created_at: int = Field(alias="createdAt")
+    updated_at: int = Field(alias="updatedAt")
+    confirmed_at: int | None = Field(default=None, alias="confirmedAt")
+    exited_at: int | None = Field(default=None, alias="exitedAt")
+
+
+class ActivePlanOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    plan: PlanOut | None = None
+
+
+class PlanDecisionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    decision: Literal["revise", "start", "exit"]
+    assistant_message_id: str | None = Field(default=None, alias="assistantMessageId")
+
+
+class GoalTodoOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    text: str
+    status: GoalTodoStatus
+
+
+class GoalEvidenceOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    kind: GoalEvidenceKind
+    summary: str
+    command: str | None = None
+    paths: list[str] = Field(default_factory=list)
+    created_at: int = Field(alias="createdAt")
+
+
+class GoalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    conversation_id: str = Field(alias="conversationId")
+    status: GoalStatus
+    user_prompt: str = Field(alias="userPrompt")
+    summary: str = ""
+    todos: list[GoalTodoOut] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    evidence_details: list[GoalEvidenceOut] = Field(
+        default_factory=list,
+        alias="evidenceDetails",
+    )
+    verification_status: GoalVerificationStatus = Field(
+        default="unknown",
+        alias="verificationStatus",
+    )
+    created_at: int = Field(alias="createdAt")
+    updated_at: int = Field(alias="updatedAt")
+    completed_at: int | None = Field(default=None, alias="completedAt")
+    stopped_at: int | None = Field(default=None, alias="stoppedAt")
+
+
+class ActiveGoalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    goal: GoalOut | None = None
 
 
 class ContextDividerCreateIn(BaseModel):
