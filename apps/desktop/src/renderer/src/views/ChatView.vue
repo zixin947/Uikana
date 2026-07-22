@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { Check, Clock, FileText, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
+import { Check, Clock, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
 import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
 import { useTerminalJobsStore } from '../stores/terminalJobs'
+import { useExtensionsStore } from '../stores/extensions'
 import type {
   AgentApproval,
   ApprovalDecision,
@@ -20,13 +21,17 @@ import ContextDivider from '../components/chat/ContextDivider.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
+import ExtensionActivityFeed from '../components/chat/ExtensionActivityFeed.vue'
+import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
 
 const chatStore = useChatStore()
 const ragStore = useRagStore()
 const servicesStore = useServicesStore()
 const terminalJobsStore = useTerminalJobsStore()
+const extensionsStore = useExtensionsStore()
 const { businessReady, canUseAi } = storeToRefs(servicesStore)
 const { isSavingConversationSetting } = storeToRefs(ragStore)
+const { isSavingOverrides } = storeToRefs(extensionsStore)
 
 const {
   activeApprovals,
@@ -45,6 +50,7 @@ const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers
 
 const messageListRef = ref<HTMLElement | null>(null)
 const resolvingApprovalId = ref('')
+const pendingMcpDecision = ref<ApprovalDecision | null>(null)
 const pendingApproval = computed(
   () => activeApprovals.value.find((approval) => approval.status === 'pending') ?? null
 )
@@ -93,6 +99,29 @@ const approvalRiskDescription = computed(() => {
   return pendingFileToolName.value
     ? risks[pendingFileToolName.value]
     : '命令可能读取或修改工作区内容，请确认命令、工作目录与影响范围。'
+})
+const isMcpApproval = computed(() => pendingApproval.value?.provider === 'mcp')
+const approvalWorkspaceLabel = computed(
+  () => activeWorkspace.value.workspaceName || activeWorkspace.value.workspaceId || '当前工作区'
+)
+const approvalDisplayTool = computed(() => {
+  if (!pendingApproval.value) return ''
+  if (isMcpApproval.value) {
+    return sanitizeExtensionText(
+      pendingApproval.value.mcpOriginalToolName || pendingApproval.value.tool,
+      'MCP 工具'
+    )
+  }
+  return pendingFileToolName.value
+    ? formatFileToolName(pendingFileToolName.value)
+    : pendingApproval.value.tool
+})
+const approvalSafeSubject = computed(() => {
+  if (!pendingApproval.value) return ''
+  if (isMcpApproval.value) {
+    return `${sanitizeExtensionText(pendingApproval.value.mcpServerName, 'MCP 服务')} · ${approvalDisplayTool.value}`
+  }
+  return pendingApproval.value.subject
 })
 
 // 只有最后一条有用户上下文的助手消息允许重新生成，避免中间消息重试破坏上下文。
@@ -162,7 +191,11 @@ function handleDeleteMessage(messageId: string): void {
 
 // 重新生成最后一条助手回复。
 function handleRetryMessage(messageId: string): void {
-  if (isSavingConversationSetting.value || messageId !== retryableAssistantMessageId.value) {
+  if (
+    isSavingConversationSetting.value ||
+    isSavingOverrides.value ||
+    messageId !== retryableAssistantMessageId.value
+  ) {
     return
   }
 
@@ -176,7 +209,7 @@ function handleBranchMessage(messageId: string): void {
 
 // 编辑已发送的用户消息后重发，并截断这条消息之后的上下文。
 function handleEditMessage(messageId: string, content: string): void {
-  if (isSavingConversationSetting.value) {
+  if (isSavingConversationSetting.value || isSavingOverrides.value) {
     return
   }
 
@@ -190,9 +223,19 @@ function handleRemoveContextDivider(messageId: string): void {
 
 async function handleResolveApproval(
   approval: AgentApproval,
-  decision: ApprovalDecision
+  decision: ApprovalDecision,
+  confirmed = false
 ): Promise<void> {
   if (!canUseAi.value || resolvingApprovalId.value) {
+    return
+  }
+
+  if (
+    decision !== 'deny' &&
+    requiresMcpApprovalConfirmation(approval.provider, activeToolApprovalMode.value) &&
+    !confirmed
+  ) {
+    pendingMcpDecision.value = decision
     return
   }
 
@@ -201,8 +244,13 @@ async function handleResolveApproval(
     await chatStore.resolveApproval(approval, decision)
   } finally {
     resolvingApprovalId.value = ''
+    pendingMcpDecision.value = null
   }
 }
+
+watch(pendingApproval, (approval) => {
+  if (!approval) pendingMcpDecision.value = null
+})
 
 function isFileToolName(value: string): value is FileToolName {
   return value === 'read_file' || value === 'write_file' || value === 'edit_file'
@@ -265,6 +313,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </p>
 
             <FileChangeReview />
+            <ExtensionActivityFeed />
 
             <section
               v-if="activeFileToolActivities.length"
@@ -294,9 +343,15 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :can-retry="
                   !isGenerating &&
                   !isSavingConversationSetting &&
+                  !isSavingOverrides &&
                   message.id === retryableAssistantMessageId
                 "
-                :can-edit="!isGenerating && !isSavingConversationSetting && message.role === 'user'"
+                :can-edit="
+                  !isGenerating &&
+                  !isSavingConversationSetting &&
+                  !isSavingOverrides &&
+                  message.role === 'user'
+                "
                 :can-delete="!isGenerating"
                 :can-branch="!isGenerating && !isBranchingConversation"
                 @branch="handleBranchMessage"
@@ -350,12 +405,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <dt>工具</dt>
               <dd>
                 <FileText v-if="pendingFileToolName" :size="14" />
+                <Plug v-else-if="isMcpApproval" :size="14" />
                 <Terminal v-else :size="14" />
-                {{
-                  pendingFileToolName
-                    ? formatFileToolName(pendingFileToolName)
-                    : pendingApproval.tool
-                }}
+                {{ approvalDisplayTool }}
               </dd>
             </div>
             <div>
@@ -364,9 +416,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </div>
             <div>
               <dt>工作区</dt>
-              <dd :title="activeWorkspace.workspacePath || ''">
-                {{ activeWorkspace.workspacePath || '当前工作区' }}
-              </dd>
+              <dd :title="approvalWorkspaceLabel">{{ approvalWorkspaceLabel }}</dd>
             </div>
             <div v-if="pendingFileToolName">
               <dt>相对路径</dt>
@@ -378,10 +428,15 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
           <div class="approval-command">
             <span>{{ pendingFileToolName ? '操作详情' : '准备执行' }}</span>
-            <pre>{{ pendingApproval.subject }}</pre>
+            <pre>{{ approvalSafeSubject }}</pre>
           </div>
 
-          <div class="approval-dialog-actions">
+          <p v-if="isMcpApproval" class="approval-risk">
+            <ShieldAlert :size="15" /> MCP 外部工具始终受权限规则约束；高风险操作即使在 YOLO
+            模式下也必须二次确认。
+          </p>
+
+          <div v-if="!pendingMcpDecision" class="approval-dialog-actions">
             <button
               type="button"
               class="danger"
@@ -416,6 +471,20 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <Check :size="15" />
               允许一次
             </button>
+          </div>
+          <div v-else class="mcp-confirmation" role="alert">
+            <p>请再次确认允许此 MCP 工具操作。服务端仍会执行工作区、沙箱与内置拒绝检查。</p>
+            <div class="approval-dialog-actions">
+              <button type="button" @click="pendingMcpDecision = null">返回</button>
+              <button
+                type="button"
+                class="primary"
+                :disabled="!canUseAi || Boolean(resolvingApprovalId)"
+                @click="handleResolveApproval(pendingApproval, pendingMcpDecision, true)"
+              >
+                <ShieldCheck :size="15" /> 二次确认允许
+              </button>
+            </div>
           </div>
         </section>
       </div>
@@ -691,6 +760,20 @@ function getRelativePath(args?: Record<string, unknown>): string {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.mcp-confirmation {
+  display: grid;
+  gap: 12px;
+  border-top: 1px solid rgba(218, 170, 81, 0.2);
+  padding-top: 12px;
+}
+
+.mcp-confirmation > p {
+  margin: 0;
+  color: #d8c99f;
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .approval-dialog-actions button {

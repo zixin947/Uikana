@@ -10,6 +10,14 @@ class ApiKeyStore(Protocol):
     async def delete(self) -> None: ...
 
 
+class McpSecretStore(Protocol):
+    async def get(self, account: str) -> str | None: ...
+
+    async def set(self, account: str, value: str) -> None: ...
+
+    async def delete(self, account: str) -> None: ...
+
+
 class KeychainError(RuntimeError):
     """macOS Keychain 操作失败。"""
 
@@ -72,3 +80,19 @@ class MacOSKeychain:
         )
         if code not in {0, 44}:
             raise KeychainError("删除 API Key 失败。")
+
+
+class MacOSMcpSecretStore:
+    """按安全 account 标识读写 MCP secret，不持久化 account 映射。"""
+
+    def __init__(self, service: str) -> None:
+        self._service = service
+
+    async def get(self, account: str) -> str | None:
+        return await MacOSKeychain(self._service, account).get()
+
+    async def set(self, account: str, value: str) -> None:
+        await MacOSKeychain(self._service, account).set(value)
+
+    async def delete(self, account: str) -> None:
+        await MacOSKeychain(self._service, account).delete()

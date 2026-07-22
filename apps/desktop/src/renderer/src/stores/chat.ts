@@ -6,6 +6,7 @@ import { useServicesStore } from './services'
 import { canStartChatGeneration, useRagStore } from './rag'
 import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
+import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -174,6 +175,10 @@ export interface AgentApproval {
   tool: string
   subject: string
   args?: Record<string, unknown>
+  provider?: 'builtin' | 'mcp'
+  mcpServerId?: string
+  mcpServerName?: string
+  mcpOriginalToolName?: string
   status: ApprovalStatus
   createdAt?: number
   resolvedAt?: number | null
@@ -272,6 +277,7 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 export const useChatStore = defineStore('chat', () => {
   const servicesStore = useServicesStore()
   const ragStore = useRagStore()
+  const extensionsStore = useExtensionsStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -1103,12 +1109,49 @@ export const useChatStore = defineStore('chat', () => {
         '提交审批失败'
       )
       approvals.value[approval.id] = normalizeApproval(resolved, approval.runId)
+      extensionsStore.resolveMcpApprovalActivity(
+        agentRuns.value[approval.runId]?.conversationId ?? activeConversationId.value,
+        approval.runId,
+        approval.id,
+        approvalPayload.decision === 'approved'
+      )
 
       if (approvalPayload.decision === 'approved') {
         await resumeAgentRun(approval.runId)
       }
     } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        await reconcileApprovalConflict(approval)
+        return
+      }
+      if (error instanceof ApiRequestError && error.code === 'approval_expired') {
+        approvals.value[approval.id] = { ...approval, status: 'expired', resolvedAt: Date.now() }
+      }
       runtimeError.value = getReadableErrorMessage(error, '提交审批失败')
+    }
+  }
+
+  async function reconcileApprovalConflict(approval: AgentApproval): Promise<void> {
+    try {
+      const run = normalizeAgentRun(
+        await requestJson<AgentRun>(
+          `/api/v1/agent-runs/${encodeURIComponent(approval.runId)}`,
+          undefined,
+          '重新读取审批状态失败'
+        )
+      )
+      upsertAgentRun(run)
+      approvals.value[approval.id] = {
+        ...approval,
+        status: run.status === 'waiting_approval' ? 'pending' : 'resolved',
+        resolvedAt: run.status === 'waiting_approval' ? null : Date.now()
+      }
+      runtimeError.value =
+        run.status === 'waiting_approval'
+          ? '审批状态发生变化，请重新选择。'
+          : '审批已在其他位置处理，已重新读取运行状态。'
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '重新读取审批状态失败')
     }
   }
 
@@ -1404,6 +1447,7 @@ export const useChatStore = defineStore('chat', () => {
     const attachmentIds = collectAttachmentIds(activeMessages.value)
     const conversationId = activeConversationId.value
     const ragMode = ragStore.consumeNextRagMode()
+    const skillIds = extensionsStore.selectedSkillIds(conversationId)
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
@@ -1414,7 +1458,8 @@ export const useChatStore = defineStore('chat', () => {
           conversationId,
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {}),
-          ...(ragMode ? { ragMode } : {})
+          ...(ragMode ? { ragMode } : {}),
+          ...createSkillIdsRequest(skillIds)
         },
         streamController.signal,
         (delta) => {
@@ -1575,6 +1620,9 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function canStartGeneration(): boolean {
+    if (extensionsStore.isSavingOverrides) {
+      return false
+    }
     return canStartChatGeneration({
       isGenerating: isGenerating.value,
       isSavingToolSettings: isSavingToolSettings.value,
@@ -1593,6 +1641,7 @@ export const useChatStore = defineStore('chat', () => {
       messages: { id: string; role: MessageRole; content: string }[]
       attachmentIds?: string[]
       ragMode?: 'disabled'
+      skillIds?: string[]
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
@@ -1865,6 +1914,18 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     if (fileChangesStore.consumeSseEvent(payload, conversationId)) {
+      return
+    }
+
+    if (extensionsStore.consumeSseEvent(payload, conversationId)) {
+      if (runId) {
+        upsertAgentRun({
+          id: runId,
+          conversationId,
+          status: 'running',
+          updatedAt: Date.now()
+        })
+      }
       return
     }
 
@@ -2526,6 +2587,11 @@ export const useChatStore = defineStore('chat', () => {
       tool: String(source.toolName ?? source.tool ?? 'bash'),
       subject: String(source.subject ?? source.command ?? source.description ?? '待审批命令'),
       args: isPlainRecord(source.args) ? source.args : undefined,
+      provider: source.provider === 'mcp' ? 'mcp' : 'builtin',
+      mcpServerId: typeof source.mcpServerId === 'string' ? source.mcpServerId : undefined,
+      mcpServerName: typeof source.mcpServerName === 'string' ? source.mcpServerName : undefined,
+      mcpOriginalToolName:
+        typeof source.mcpOriginalToolName === 'string' ? source.mcpOriginalToolName : undefined,
       status: normalizeApprovalStatus(rawStatus),
       createdAt: numberOrUndefined(source.createdAt),
       resolvedAt: source.resolvedAt === null ? null : numberOrUndefined(source.resolvedAt)

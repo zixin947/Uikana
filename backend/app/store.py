@@ -28,6 +28,22 @@ INDEX_FILES = (
 FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 
 
+class StoreTransactionCommitError(RuntimeError):
+    """当前 LocalStore 批量提交失败，并携带该事务的持久化阶段证据。"""
+
+    def __init__(
+        self,
+        *,
+        transaction_id: str,
+        committed: bool,
+        write_set: tuple[str, ...],
+    ) -> None:
+        super().__init__("本地存储事务提交失败。")
+        self.transaction_id = transaction_id
+        self.committed = committed
+        self.write_set = write_set
+
+
 def now_ms() -> int:
     return int(datetime.now(UTC).timestamp() * 1000)
 
@@ -39,6 +55,9 @@ class LocalStore:
         self._lock = asyncio.Lock()
         self._file_change_locks: dict[str, asyncio.Lock] = {}
         self._rag_task_locks: dict[str, asyncio.Lock] = {}
+        self._skill_lock = asyncio.Lock()
+        self._mcp_lock = asyncio.Lock()
+        self._extensions_lock = asyncio.Lock()
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
 
@@ -49,6 +68,21 @@ class LocalStore:
     def rag_task_lock(self, task_id: str) -> asyncio.Lock:
         """同一 RAG 子任务的投递、刷新与取消共用串行化边界。"""
         return self._rag_task_locks.setdefault(task_id, asyncio.Lock())
+
+    @property
+    def skill_lock(self) -> asyncio.Lock:
+        """Skill 内容目录、事件与投影共用串行化边界。"""
+        return self._skill_lock
+
+    @property
+    def mcp_lock(self) -> asyncio.Lock:
+        """MCP 配置、Keychain 补偿与运行态投影共用串行化边界。"""
+        return self._mcp_lock
+
+    @property
+    def extensions_lock(self) -> asyncio.Lock:
+        """全局扩展 reset、manifest 与会话例外共用串行化边界。"""
+        return self._extensions_lock
 
     async def initialize(self) -> None:
         async with self.transaction():
@@ -300,6 +334,15 @@ class LocalStore:
             "agent/file-changes/snapshots",
             "agent/file-changes/decisions",
             "agent/tool-audit-archive",
+            "extensions/journal/pending",
+            "extensions/journal/archive",
+            "extensions/skills/content",
+            "extensions/skills/staging",
+            "extensions/skills/journal",
+            "extensions/skills/archive",
+            "extensions/mcp/servers",
+            "extensions/mcp/runtime",
+            "extensions/mcp/repair",
             "rag/sources/content",
             "rag/tasks",
             "rag/generations",
@@ -340,6 +383,21 @@ class LocalStore:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
 
+    def write_durable_json(self, relative: str, value: Any) -> None:
+        """绕过事务写集立即落盘，供跨目录恢复 journal 使用。"""
+        payload = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        pending = self._pending_writes
+        self._pending_writes = None
+        try:
+            self._atomic_write_bytes(relative, payload)
+        finally:
+            self._pending_writes = pending
+
     def _rewrite_jsonl(self, relative: str, values: list[JsonObject]) -> None:
         payload = b"".join(
             json.dumps(
@@ -372,42 +430,54 @@ class LocalStore:
     def _commit_batch(self, writes: dict[str, bytes | None]) -> None:
         transaction_id = uuid4().hex
         transaction_dir = self.path(f".transactions/{transaction_id}")
-        transaction_dir.mkdir(parents=True, exist_ok=False)
-        entries: list[JsonObject] = []
-        for index, relative in enumerate(sorted(writes)):
-            self.path(relative)
-            payload = writes[relative]
-            if payload is None:
-                entries.append({"target": relative, "operation": "delete"})
-                continue
-            staged_name = f"{index:06d}.stage"
-            self._write_file_fsync(transaction_dir / staged_name, payload)
-            entries.append(
-                {
-                    "target": relative,
-                    "operation": "write",
-                    "staged": staged_name,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "size": len(payload),
-                }
+        committed = False
+        write_set = tuple(sorted(writes))
+        try:
+            transaction_dir.mkdir(parents=True, exist_ok=False)
+            entries: list[JsonObject] = []
+            for index, relative in enumerate(write_set):
+                self.path(relative)
+                payload = writes[relative]
+                if payload is None:
+                    entries.append({"target": relative, "operation": "delete"})
+                    continue
+                staged_name = f"{index:06d}.stage"
+                self._write_file_fsync(transaction_dir / staged_name, payload)
+                entries.append(
+                    {
+                        "target": relative,
+                        "operation": "write",
+                        "staged": staged_name,
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                        "size": len(payload),
+                    }
+                )
+            journal = {
+                "transactionId": transaction_id,
+                "createdAt": now_ms(),
+                "entries": entries,
+            }
+            self._write_file_fsync(
+                transaction_dir / "journal.json",
+                json.dumps(
+                    journal,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8"),
             )
-        journal = {
-            "transactionId": transaction_id,
-            "createdAt": now_ms(),
-            "entries": entries,
-        }
-        self._write_file_fsync(
-            transaction_dir / "journal.json",
-            json.dumps(
-                journal,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8"),
-        )
-        self._fsync_directory(transaction_dir)
-        self._mark_transaction_committed(transaction_dir)
-        self._apply_committed_transaction(transaction_dir, journal)
+            self._fsync_directory(transaction_dir)
+            self._mark_transaction_committed(transaction_dir)
+            committed = True
+            self._apply_committed_transaction(transaction_dir, journal)
+        except StoreTransactionCommitError:
+            raise
+        except Exception as error:
+            raise StoreTransactionCommitError(
+                transaction_id=transaction_id,
+                committed=committed,
+                write_set=write_set,
+            ) from error
 
     def _mark_transaction_committed(self, transaction_dir: Path) -> None:
         self._write_file_fsync(transaction_dir / "COMMITTED", b"commit\n")

@@ -16,7 +16,7 @@ from app.schemas.conversations import ConversationCreateIn
 from app.services import agent_runtime as runtime_module
 from app.services.agent_runtime import AgentRuntimeService, ToolAuditLedger
 from app.services.chat_history import ChatHistoryService
-from app.store import LocalStore
+from app.store import LocalStore, StoreTransactionCommitError
 
 pytestmark = pytest.mark.anyio
 
@@ -447,13 +447,14 @@ async def test_audit_fact_and_index_share_transaction_journal(
 
     with monkeypatch.context() as context:
         context.setattr(local_store, "_mark_transaction_committed", fail_before_commit)
-        with pytest.raises(OSError, match="提交前中断"):
+        with pytest.raises(StoreTransactionCommitError) as captured:
             await append_facts(
                 local_store,
                 audit_fact(
                     audit_id="interrupted", conversation_id="conv", created_at=1
                 ),
             )
+        assert captured.value.committed is False
 
     assert {
         "agent/tool-audit.jsonl",

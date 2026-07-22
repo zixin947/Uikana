@@ -16,6 +16,7 @@ analysis = Analysis(
         collect_submodules("graphs")
         + collect_submodules("llm")
         + collect_submodules("langchain_openai")
+        + collect_submodules("mcp")
         + collect_submodules("openai")
     ),
     hookspath=[],

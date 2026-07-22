@@ -4,6 +4,7 @@ from pathlib import Path
 
 from graphs.chat import ChatGraph
 from llm.openai_compatible import OpenAICompatibleGateway
+from mcp_runtime import McpHost
 from rag_service import RagService
 from runtime import AgentRuntime
 
@@ -19,7 +20,12 @@ def get_chat_graph() -> ChatGraph:
 
 @lru_cache
 def get_agent_runtime() -> AgentRuntime:
-    return AgentRuntime(get_gateway())
+    return AgentRuntime(get_gateway(), mcp_host=get_mcp_host())
+
+
+@lru_cache
+def get_mcp_host() -> McpHost:
+    return McpHost()
 
 
 @lru_cache

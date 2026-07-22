@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     Depends,
@@ -14,12 +14,21 @@ from fastapi import (
     Request,
     status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from dependencies import get_agent_runtime, get_chat_graph, get_gateway, get_rag_service
+from dependencies import (
+    get_agent_runtime,
+    get_chat_graph,
+    get_gateway,
+    get_mcp_host,
+    get_rag_service,
+)
 from errors import OrchestrationError
 from graphs.chat import ChatGraph
 from llm.openai_compatible import OpenAICompatibleGateway
+from mcp_runtime import McpHost, McpRuntimeError
 from rag_service import RagService, RagServiceError
 from rag_spike import capabilities as rag_capabilities
 from rag_spike import maybe_run_packaged_spike
@@ -31,6 +40,9 @@ from schemas import (
     FileChangeSnapshotAckInternalIn,
     FileChangeSnapshotAckInternalOut,
     FileChangeSnapshotInternalOut,
+    McpCapabilityPageInternalOut,
+    McpProbeInternalOut,
+    McpServerManagementInternalIn,
     ModelsListInternalIn,
     ModelsListInternalOut,
     RagCapabilitiesInternalOut,
@@ -72,6 +84,24 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_internal_mcp_validation_error(
+    request: Request,
+    error: RequestValidationError,
+) -> JSONResponse:
+    if request.url.path.startswith("/internal/v1/mcp/servers/"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "mcp_protocol_error",
+                    "message": "MCP 管理请求参数无效。",
+                }
+            },
+        )
+    return await request_validation_exception_handler(request, error)
 
 
 def _rag_http_error(error: RagServiceError) -> HTTPException:
@@ -178,6 +208,101 @@ async def runtime_health(
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> dict[str, Any]:
     return runtime.health()
+
+
+@app.post(
+    "/internal/v1/mcp/servers/{serverId}/probe",
+    response_model=McpProbeInternalOut,
+    response_model_by_alias=True,
+)
+async def probe_mcp_server(
+    server_id: Annotated[str, Path(alias="serverId")],
+    request: McpServerManagementInternalIn,
+    host: McpHost = Depends(get_mcp_host),
+) -> dict[str, Any]:
+    if request.server.id != server_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "mcp_protocol_error", "message": "MCP Server 标识不一致。"},
+        )
+    try:
+        return await host.probe(
+            request.server,
+            request.workspace_path,
+            request.workspace_id,
+        )
+    except McpRuntimeError as error:
+        raise _mcp_http_error(error) from error
+
+
+@app.post(
+    "/internal/v1/mcp/servers/{serverId}/restart",
+    response_model=McpProbeInternalOut,
+    response_model_by_alias=True,
+)
+async def restart_mcp_server(
+    server_id: Annotated[str, Path(alias="serverId")],
+    request: McpServerManagementInternalIn,
+    host: McpHost = Depends(get_mcp_host),
+) -> dict[str, Any]:
+    if request.server.id != server_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "mcp_protocol_error", "message": "MCP Server 标识不一致。"},
+        )
+    try:
+        return await host.restart(
+            request.server,
+            request.workspace_path,
+            request.workspace_id,
+        )
+    except McpRuntimeError as error:
+        raise _mcp_http_error(error) from error
+
+
+@app.delete(
+    "/internal/v1/mcp/servers/{serverId}/connection",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_mcp_connection(
+    server_id: Annotated[str, Path(alias="serverId")],
+    host: McpHost = Depends(get_mcp_host),
+) -> None:
+    await host.delete(server_id)
+
+
+@app.post(
+    "/internal/v1/mcp/servers/{serverId}/capabilities/query",
+    response_model=McpCapabilityPageInternalOut,
+    response_model_by_alias=True,
+)
+async def list_mcp_capabilities(
+    server_id: Annotated[str, Path(alias="serverId")],
+    request: McpServerManagementInternalIn,
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=100),
+    capability_type: Annotated[
+        Literal["tool", "resource", "prompt"],
+        Query(alias="type"),
+    ] = "tool",
+    host: McpHost = Depends(get_mcp_host),
+) -> dict[str, Any]:
+    if request.server.id != server_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "mcp_protocol_error", "message": "MCP Server 标识不一致。"},
+        )
+    try:
+        return await host.management_capabilities(
+            request.server,
+            request.workspace_path,
+            request.workspace_id,
+            capability_type,
+            cursor=cursor,
+            limit=limit,
+        )
+    except McpRuntimeError as error:
+        raise _mcp_http_error(error) from error
 
 
 @app.get(
@@ -448,6 +573,13 @@ def _runtime_http_error(error: RuntimeStateError) -> HTTPException:
 
 
 def _snapshot_http_error(error: SnapshotSpoolError) -> HTTPException:
+    return HTTPException(
+        status_code=error.status_code,
+        detail={"code": error.code, "message": str(error)},
+    )
+
+
+def _mcp_http_error(error: McpRuntimeError) -> HTTPException:
     return HTTPException(
         status_code=error.status_code,
         detail={"code": error.code, "message": str(error)},

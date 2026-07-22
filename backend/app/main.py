@@ -10,18 +10,23 @@ from app.api.attachments import router as attachments_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
+from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
 from app.api.rag import router as rag_router
 from app.api.settings import router as settings_router
+from app.api.skills import router as skills_router
 from app.api.workspace_files import router as workspace_files_router
 from app.config import get_config
 from app.dependencies import get_store
 from app.errors import register_error_handlers
 from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
 from app.services.ai_client import AiServiceClient
+from app.services.extensions import ExtensionRegistryService
 from app.services.file_changes import FileChangeService
-from app.services.keychain import MacOSKeychain
+from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
+from app.services.mcp import McpOrphanCleanupWorker, McpService
 from app.services.rag import RagService
+from app.services.skills import SkillService
 
 
 @asynccontextmanager
@@ -29,9 +34,19 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config = get_config()
     store = get_store()
     await store.initialize()
-    await RagService(
+    mcp_secrets = MacOSMcpSecretStore(config.keychain_service)
+    await ExtensionRegistryService(store, mcp_secrets).initialize()
+    await SkillService(store).initialize()
+    mcp_service = McpService(
         store,
         ai_client := AiServiceClient(config.ai_service_url),
+        mcp_secrets,
+    )
+    await mcp_service.initialize()
+    mcp_cleanup_worker = McpOrphanCleanupWorker(mcp_service)
+    await RagService(
+        store,
+        ai_client,
         MacOSKeychain(config.keychain_service, config.embedding_keychain_account),
         config.embedding_api_key,
     ).initialize()
@@ -42,9 +57,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         ai_client,
     )
     command_job_syncer.start()
+    mcp_cleanup_worker.start()
     try:
         yield
     finally:
+        await mcp_cleanup_worker.stop()
         await command_job_syncer.stop()
 
 
@@ -79,6 +96,8 @@ app.include_router(models_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)
+app.include_router(skills_router)
+app.include_router(mcp_router)
 app.include_router(workspace_files_router)
 app.include_router(attachments_router)
 app.include_router(chat_router)

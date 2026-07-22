@@ -6,6 +6,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.dependencies import get_store
 from app.main import app
+from app.services.extensions import ExtensionRegistryService
 from app.store import LocalStore
 
 
@@ -18,6 +19,7 @@ def anyio_backend() -> str:
 async def local_store(tmp_path: Path) -> AsyncIterator[LocalStore]:
     store = LocalStore(tmp_path / "data")
     await store.initialize()
+    await ExtensionRegistryService(store).initialize()
     yield store
 
 

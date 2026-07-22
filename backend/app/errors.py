@@ -43,6 +43,17 @@ def register_error_handlers(app: FastAPI) -> None:
     async def handle_request_validation_error(
         request: Request, error: RequestValidationError
     ) -> JSONResponse:
+        if "/mcp-servers" in request.url.path and any(
+            item.get("loc", ())[:1] == ("body",) for item in error.errors()
+        ):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "code": "mcp_config_invalid",
+                    "message": "MCP 配置请求无效。",
+                    "detail": None,
+                },
+            )
         if request.method == "PATCH" and "/file-changes" in request.url.path:
             return JSONResponse(
                 status_code=422,

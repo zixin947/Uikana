@@ -1351,8 +1351,6 @@ class AgentRuntimeService:
         async with self._store.transaction():
             conversation = self._require_conversation(conversation_id)
             workspace_path = cast(str | None, conversation.get("workspace_path"))
-            if workspace_path is None:
-                raise ApiError(400, "workspace_required", "请先为会话绑定工作区。")
             run_id = uuid4()
             timestamp = now_ms()
             record: JsonObject = {
@@ -1380,6 +1378,22 @@ class AgentRuntimeService:
             self._store.write_items(RUNS_INDEX, records)
             self._append_run_event(record)
             return run_id
+
+    async def conversation_workspace_id(self, conversation_id: str) -> str:
+        """返回可用于显式 Skill 选择的稳定 workspace id。"""
+        async with self._store.transaction():
+            conversation = self._require_conversation(conversation_id)
+            workspace_id = conversation.get("workspace_id")
+            if not isinstance(workspace_id, str) or not workspace_id:
+                raise ApiError(400, "skill_invalid", "请先为会话绑定可用工作区。")
+            workspace = self._find(
+                self._store.read_items(WORKSPACES_INDEX), workspace_id
+            )
+            if workspace is None or workspace.get("missing") is True:
+                raise ApiError(400, "skill_invalid", "会话绑定的工作区当前不可用。")
+            if workspace.get("access_status") in {"missing", "denied", "partial"}:
+                raise ApiError(400, "skill_invalid", "会话绑定的工作区当前不可用。")
+            return workspace_id
 
     async def create_command_job_record(
         self,

@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.store import LocalStore
+from app.store import LocalStore, StoreTransactionCommitError
 
 pytestmark = pytest.mark.anyio
 
@@ -71,9 +71,11 @@ async def test_uncommitted_staging_is_rolled_back_on_restart(
 
     with monkeypatch.context() as context:
         context.setattr(store, "_mark_transaction_committed", fail_before_marker)
-        with pytest.raises(RuntimeError, match="commit marker"):
+        with pytest.raises(StoreTransactionCommitError) as captured:
             async with store.transaction():
                 store.write_json("folders/index.json", {"items": [{"id": "new"}]})
+        assert captured.value.committed is False
+        assert captured.value.write_set == ("folders/index.json",)
 
     restarted = LocalStore(tmp_path)
     await restarted.initialize()
@@ -103,7 +105,7 @@ async def test_committed_partial_replace_finishes_on_restart(
 
     with monkeypatch.context() as context:
         context.setattr(os, "replace", fail_second_target)
-        with pytest.raises(OSError, match="部分 replace"):
+        with pytest.raises(StoreTransactionCommitError) as captured:
             async with store.transaction():
                 store.write_json(
                     "folders/index.json", {"items": [{"id": "new-folder"}]}
@@ -112,6 +114,11 @@ async def test_committed_partial_replace_finishes_on_restart(
                     "workspaces/index.json",
                     {"items": [{"id": "new-workspace"}]},
                 )
+        assert captured.value.committed is True
+        assert captured.value.write_set == (
+            "folders/index.json",
+            "workspaces/index.json",
+        )
 
     restarted = LocalStore(tmp_path)
     await restarted.initialize()
@@ -143,13 +150,15 @@ async def test_committed_transaction_recovers_delete_and_write_together(
 
     with monkeypatch.context() as context:
         context.setattr(os, "replace", fail_index_replace)
-        with pytest.raises(OSError, match="index replace"):
+        with pytest.raises(StoreTransactionCommitError) as captured:
             async with store.transaction():
                 store.delete(decision)
                 store.write_json(
                     "agent/file-changes/index.json",
                     {"schema_version": 1, "updated_at": 2, "items": []},
                 )
+        assert captured.value.committed is True
+        assert decision in captured.value.write_set
 
     restarted = LocalStore(tmp_path)
     await restarted.initialize()
