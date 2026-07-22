@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SearchX,
+  Sparkles,
   SlidersHorizontal,
   Square,
   Target,
@@ -26,6 +27,7 @@ import type { ContextLength, ToolApprovalMode } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
+import { useExtensionsStore } from '../../stores/extensions'
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
@@ -33,7 +35,13 @@ const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
-const { canUseAi } = storeToRefs(servicesStore)
+const extensionsStore = useExtensionsStore()
+const {
+  businessReady,
+  canUseAi,
+  readyCycle,
+  snapshot: servicesSnapshot
+} = storeToRefs(servicesStore)
 
 const {
   activeContextLength,
@@ -59,6 +67,16 @@ const {
   retrievalsByRequestId,
   settings: ragSettings
 } = storeToRefs(ragStore)
+const {
+  disabledSkillIds,
+  enabledSkills,
+  integrationUnavailable: extensionsUnavailable,
+  isLoading: isLoadingExtensions,
+  isLoadingOverrides,
+  isSavingOverrides,
+  loadError: extensionsLoadError,
+  overridesKnown
+} = storeToRefs(extensionsStore)
 const { availableModels, settings } = storeToRefs(settingsStore)
 
 const isCollaborationMenuOpen = ref(false)
@@ -67,6 +85,10 @@ const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
 const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
+const isSkillMenuOpen = ref(false)
+const skillSlashOpen = ref(false)
+const skillSlashQuery = ref('')
+const skillSlashIndex = ref(0)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
 const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
@@ -75,6 +97,7 @@ const collaborationPopoverRef = ref<HTMLElement | null>(null)
 const contextMenuRef = ref<HTMLElement | null>(null)
 const modelMenuRef = ref<HTMLElement | null>(null)
 const effortMenuRef = ref<HTMLElement | null>(null)
+const skillMenuRef = ref<HTMLElement | null>(null)
 const isInputComposing = ref(false)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
@@ -90,7 +113,8 @@ const canSend = computed(
     ) &&
     canUseAi.value &&
     !isSavingToolSettings.value &&
-    !isSavingConversationSetting.value
+    !isSavingConversationSetting.value &&
+    !isSavingOverrides.value
 )
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const activeRagRetrieval = computed(() => {
@@ -98,6 +122,15 @@ const activeRagRetrieval = computed(() => {
     .filter((item) => item.conversationId === activeConversationId.value)
     .at(-1)
 })
+const selectedSkillIds = computed(() =>
+  extensionsStore.selectedSkillIds(activeConversationId.value)
+)
+const selectedSkills = computed(() =>
+  enabledSkills.value.filter((skill) => selectedSkillIds.value.includes(skill.id))
+)
+const availableSkills = computed(() =>
+  enabledSkills.value.filter((skill) => !disabledSkillIds.value.includes(skill.id))
+)
 const generationElapsedSeconds = computed(() => {
   if (!generationStartedAt.value) {
     return 0
@@ -132,8 +165,25 @@ watch(canUseAi, (ready) => {
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
+    isSkillMenuOpen.value = false
   }
 })
+
+watch(
+  [businessReady, readyCycle, () => servicesSnapshot.value?.generation ?? 0],
+  ([ready, cycle, serviceGeneration]) => {
+    void extensionsStore.syncServiceState(ready, cycle, serviceGeneration)
+  },
+  { immediate: true }
+)
+
+watch(
+  [activeConversationId, businessReady],
+  ([conversationId, ready]) => {
+    if (ready) void extensionsStore.activateConversationOverrides(conversationId, true)
+  },
+  { immediate: true }
+)
 
 watch(
   activeConversationId,
@@ -143,6 +193,22 @@ watch(
   },
   { flush: 'sync' }
 )
+
+// 输入 "/" 时自动弹出 Skill 快速选择器。
+watch(draft, (value) => {
+  if (!canUseAi.value || !activeConversationId.value || isInputComposing.value) {
+    closeSlashSkillPicker()
+    return
+  }
+  const match = value.match(/^\/[\S]*/)
+  if (match) {
+    if (!skillSlashOpen.value) openSlashSkillPicker()
+    skillSlashQuery.value = match[0].slice(1)
+    skillSlashIndex.value = Math.min(skillSlashIndex.value, Math.max(0, skillSlashCandidates.value.length - 1))
+    return
+  }
+  closeSlashSkillPicker()
+})
 
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
@@ -161,12 +227,26 @@ function handleSend(): void {
     !canUseAi.value ||
     !canSend.value ||
     isSavingToolSettings.value ||
-    isSavingConversationSetting.value
+    isSavingConversationSetting.value ||
+    isSavingOverrides.value
   ) {
     return
   }
 
   chatStore.sendDraft()
+  clearSlashSkills()
+}
+
+// ── / 触发的 Skill 发送后自动清除 ──
+
+const slashSelectedSkillIds = ref<Set<string>>(new Set())
+
+function clearSlashSkills(): void {
+  if (slashSelectedSkillIds.value.size === 0) return
+  for (const skillId of slashSelectedSkillIds.value) {
+    extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
+  }
+  slashSelectedSkillIds.value = new Set()
 }
 
 // 通过主进程打开系统文件选择器，并添加一个文本文件快照。
@@ -222,6 +302,10 @@ function handleCompositionEnd(): void {
 
 // 仅让普通 Enter 发送；输入法确认和带修饰键的 Enter 保留给输入框处理。
 function handleComposerKeydown(event: KeyboardEvent): void {
+  if (skillSlashOpen.value) {
+    handleSlashKeydown(event)
+    return
+  }
   if (event.key !== 'Enter') {
     return
   }
@@ -265,6 +349,7 @@ function toggleCollaborationMenu(): void {
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
+    isSkillMenuOpen.value = false
   }
 }
 
@@ -276,6 +361,7 @@ function toggleContextMenu(): void {
     isCollaborationMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
+    isSkillMenuOpen.value = false
   }
 }
 
@@ -302,6 +388,7 @@ function toggleModelMenu(): void {
     isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isEffortMenuOpen.value = false
+    isSkillMenuOpen.value = false
   }
 }
 
@@ -321,6 +408,83 @@ function toggleEffortMenu(): void {
     isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
+    isSkillMenuOpen.value = false
+  }
+}
+
+function toggleSkillMenu(): void {
+  isSkillMenuOpen.value = !isSkillMenuOpen.value
+
+  if (isSkillMenuOpen.value) {
+    isCollaborationMenuOpen.value = false
+    isContextMenuOpen.value = false
+    isModelMenuOpen.value = false
+    isEffortMenuOpen.value = false
+  }
+}
+
+function toggleSkill(skillId: string): void {
+  extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
+}
+
+// ── / 触发 Skill 快速选择 ──
+
+const skillSlashCandidates = computed(() => {
+  if (!skillSlashQuery.value) return availableSkills.value.slice(0, 8)
+  const q = skillSlashQuery.value.toLowerCase()
+  return availableSkills.value.filter(
+    (skill) =>
+      skill.name.toLowerCase().includes(q) ||
+      skill.description.toLowerCase().includes(q)
+  ).slice(0, 8)
+})
+
+function openSlashSkillPicker(): void {
+  skillSlashOpen.value = true
+  skillSlashQuery.value = ''
+  skillSlashIndex.value = 0
+}
+
+function closeSlashSkillPicker(): void {
+  skillSlashOpen.value = false
+  skillSlashQuery.value = ''
+  skillSlashIndex.value = 0
+}
+
+function handleSlashSkillSelect(skillId: string): void {
+  toggleSkill(skillId)
+  slashSelectedSkillIds.value = new Set(slashSelectedSkillIds.value).add(skillId)
+  draft.value = draft.value.replace(/^\/[\S]*\s*/, '')
+  closeSlashSkillPicker()
+}
+
+function handleSlashKeydown(event: KeyboardEvent): void {
+  if (!skillSlashOpen.value) return
+  const items = skillSlashCandidates.value
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    skillSlashIndex.value = Math.min(skillSlashIndex.value + 1, items.length - 1)
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    skillSlashIndex.value = Math.max(skillSlashIndex.value - 1, 0)
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    if (items.length > 0) {
+      const skillId = items[skillSlashIndex.value].id
+      toggleSkill(skillId)
+      slashSelectedSkillIds.value = new Set(slashSelectedSkillIds.value).add(skillId)
+      draft.value = draft.value.replace(/^\/[\S]*\s*/, '')
+      closeSlashSkillPicker()
+    }
+    return
+  }
+  if (event.key === 'Escape') {
+    closeSlashSkillPicker()
+    return
   }
 }
 
@@ -344,6 +508,7 @@ function handleDocumentPointerDown(event: PointerEvent): void {
   const isInsideContextMenu = contextMenuRef.value?.contains(target)
   const isInsideEffortMenu = effortMenuRef.value?.contains(target)
   const isInsideModelMenu = modelMenuRef.value?.contains(target)
+  const isInsideSkillMenu = skillMenuRef.value?.contains(target)
 
   if (!isInsideCollaborationMenu) {
     isCollaborationMenuOpen.value = false
@@ -360,6 +525,10 @@ function handleDocumentPointerDown(event: PointerEvent): void {
   if (!isInsideModelMenu) {
     isModelMenuOpen.value = false
   }
+
+  if (!isInsideSkillMenu) {
+    isSkillMenuOpen.value = false
+  }
 }
 
 // Escape 键提供与桌面应用一致的快速关闭行为。
@@ -372,6 +541,7 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
   isContextMenuOpen.value = false
   isModelMenuOpen.value = false
   isEffortMenuOpen.value = false
+  isSkillMenuOpen.value = false
 }
 
 // 清理生成计时器。
@@ -450,6 +620,7 @@ function stopGenerationTimer(): void {
         v-if="
           selectedContextFile ||
           pendingWorkspaceReferences.length ||
+          selectedSkills.length ||
           contextFileError ||
           toolSettingsError ||
           ragConversationError ||
@@ -501,6 +672,29 @@ function stopGenerationTimer(): void {
           </div>
         </div>
 
+        <div
+          v-if="selectedSkills.length"
+          class="selected-skill-list"
+          aria-label="显式启用的 Skills"
+        >
+          <span
+            v-for="skill in selectedSkills"
+            :key="skill.id"
+            class="selected-skill"
+            :title="skill.name"
+          >
+            <Sparkles :size="13" />
+            <span>{{ skill.name }}</span>
+            <button
+              type="button"
+              :aria-label="`移除 Skill ${skill.name}`"
+              @click="toggleSkill(skill.id)"
+            >
+              <X :size="12" />
+            </button>
+          </span>
+        </div>
+
         <p v-if="contextFileError" class="context-file-error" role="alert">
           {{ contextFileError }}
         </p>
@@ -544,6 +738,36 @@ function stopGenerationTimer(): void {
       </div>
 
       <div class="input-row">
+        <div
+          v-if="skillSlashOpen && skillSlashCandidates.length > 0"
+          class="slash-skill-picker"
+          role="listbox"
+          aria-label="选择 Skill"
+        >
+          <div class="skill-popover-title">
+            <span>Skill 快速选择</span>
+            <small>↑↓ 导航 · Enter 确认 · Esc 关闭</small>
+          </div>
+          <button
+            v-for="(skill, index) in skillSlashCandidates"
+            :key="skill.id"
+            class="skill-option"
+            :class="{ active: index === skillSlashIndex }"
+            type="button"
+            role="option"
+            :aria-selected="index === skillSlashIndex"
+            @mousedown.prevent="handleSlashSkillSelect(skill.id)"
+            @mouseenter="skillSlashIndex = index"
+          >
+            <Check v-if="selectedSkillIds.includes(skill.id)" :size="13" />
+            <span v-else />
+            <span>
+              <strong>{{ skill.name }}</strong>
+              <small>{{ skill.description }}</small>
+            </span>
+            <span />
+          </button>
+        </div>
         <textarea
           v-model="draft"
           :disabled="!canUseAi"
@@ -639,6 +863,70 @@ function stopGenerationTimer(): void {
                 @click="handleClearContext"
               >
                 清除上下文
+              </button>
+            </div>
+          </div>
+
+          <div ref="skillMenuRef" class="tool-popover-anchor">
+            <button
+              class="tool-select compact"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="isSkillMenuOpen"
+              :class="{ active: isSkillMenuOpen || selectedSkillIds.length > 0 }"
+              :disabled="
+                !canUseAi ||
+                !activeConversationId ||
+                !overridesKnown ||
+                isLoadingOverrides ||
+                isSavingOverrides
+              "
+              @click="toggleSkillMenu"
+            >
+              <Sparkles class="tool-icon" :size="14" />
+              {{ selectedSkillIds.length ? `${selectedSkillIds.length} Skills` : 'Skills' }}
+              <ChevronsUpDown class="chevron" :size="12" />
+            </button>
+
+            <div
+              v-if="isSkillMenuOpen"
+              class="skill-popover"
+              role="listbox"
+              aria-label="选择 Skills"
+            >
+              <div class="skill-popover-title">
+                <span>本轮显式启用</span>
+                <small>空选为自动发现</small>
+              </div>
+              <p v-if="isLoadingExtensions" class="skill-popover-state">
+                <LoaderCircle class="loading-icon" :size="14" /> 正在读取
+              </p>
+              <p
+                v-else-if="extensionsLoadError || extensionsUnavailable"
+                class="skill-popover-error"
+                role="alert"
+              >
+                {{ extensionsLoadError || '集成未就绪，请稍后手动重试。' }}
+              </p>
+              <p v-else-if="!availableSkills.length" class="skill-popover-state">
+                当前会话没有可用 Skill。
+              </p>
+              <button
+                v-for="skill in availableSkills"
+                :key="skill.id"
+                type="button"
+                role="option"
+                class="skill-option"
+                :aria-selected="selectedSkillIds.includes(skill.id)"
+                :class="{ active: selectedSkillIds.includes(skill.id) }"
+                @click="toggleSkill(skill.id)"
+              >
+                <Sparkles :size="14" />
+                <span
+                  ><strong :title="skill.name">{{ skill.name }}</strong
+                  ><small>{{ skill.description || '暂无描述' }}</small></span
+                >
+                <Check v-if="selectedSkillIds.includes(skill.id)" :size="14" />
               </button>
             </div>
           </div>
@@ -934,6 +1222,7 @@ function stopGenerationTimer(): void {
 }
 
 .input-row {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
@@ -953,6 +1242,49 @@ function stopGenerationTimer(): void {
   min-width: 0;
   flex-wrap: wrap;
   gap: 7px;
+}
+
+.selected-skill-list {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.selected-skill {
+  display: inline-grid;
+  max-width: min(300px, 100%);
+  min-width: 0;
+  min-height: 28px;
+  grid-template-columns: 15px minmax(0, 1fr) 22px;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(187, 153, 85, 0.28);
+  border-radius: 8px;
+  background: rgba(187, 153, 85, 0.08);
+  color: #d8c489;
+  padding: 0 3px 0 8px;
+}
+
+.selected-skill > span {
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selected-skill button {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #9d9483;
+  cursor: pointer;
+  padding: 0;
 }
 
 .workspace-reference {
@@ -1317,7 +1649,8 @@ function stopGenerationTimer(): void {
 
 .context-popover,
 .effort-popover,
-.model-popover {
+.model-popover,
+.skill-popover {
   position: absolute;
   right: 0;
   bottom: calc(100% + 10px);
@@ -1331,6 +1664,108 @@ function stopGenerationTimer(): void {
   background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 10px;
+}
+
+.skill-popover {
+  right: auto;
+  left: 0;
+  width: min(320px, calc(100vw - 48px));
+  max-height: 320px;
+  overflow: auto;
+}
+
+.slash-skill-picker {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 25;
+  box-sizing: border-box;
+  display: grid;
+  width: min(360px, calc(100vw - 48px));
+  max-height: 300px;
+  gap: 4px;
+  overflow: auto;
+  border: 1px solid rgba(187, 153, 85, 0.24);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
+  padding: 10px;
+}
+
+.skill-popover-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #a79e90;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 2px 8px 6px;
+}
+
+.skill-popover-title small {
+  color: #777168;
+  font-size: 9px;
+}
+
+.skill-option {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  grid-template-columns: 18px minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #cfc8bd;
+  cursor: pointer;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+.skill-option:hover,
+.skill-option.active {
+  background: rgba(187, 153, 85, 0.11);
+  color: #e4ca88;
+}
+
+.skill-option > span {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.skill-option strong,
+.skill-option small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-option strong {
+  font-size: 11px;
+}
+
+.skill-option small,
+.skill-popover-state,
+.skill-popover-error {
+  color: #878177;
+  font-size: 10px;
+}
+
+.skill-popover-state,
+.skill-popover-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 8px;
+  line-height: 1.5;
+}
+
+.skill-popover-error {
+  color: #ef9b87;
 }
 
 .context-popover {
@@ -1577,6 +2012,18 @@ function stopGenerationTimer(): void {
     right: 0;
     left: auto;
     width: min(300px, 100%);
+  }
+
+  .skill-popover {
+    right: 0;
+    left: auto;
+    width: min(320px, 100%);
+  }
+
+  .slash-skill-picker {
+    right: 0;
+    left: auto;
+    width: min(360px, 100%);
   }
 }
 

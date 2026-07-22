@@ -4,9 +4,12 @@ from fastapi import Depends
 
 from app.config import get_config
 from app.services.ai_client import AiServiceClient
-from app.services.keychain import MacOSKeychain
+from app.services.extensions import ExtensionRegistryService
+from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
+from app.services.mcp import McpService
 from app.services.rag import RagService
 from app.services.settings import SettingsFile, SettingsService
+from app.services.skills import SkillService
 from app.store import LocalStore
 
 
@@ -48,4 +51,26 @@ def get_rag_service(
         ai_client,
         MacOSKeychain(config.keychain_service, config.embedding_keychain_account),
         config.embedding_api_key,
+    )
+
+
+def get_skill_service(store: LocalStore = Depends(get_store)) -> SkillService:
+    return SkillService(store)
+
+
+def get_extension_registry_service(
+    store: LocalStore = Depends(get_store),
+) -> ExtensionRegistryService:
+    return ExtensionRegistryService(store)
+
+
+def get_mcp_service(
+    store: LocalStore = Depends(get_store),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+) -> McpService:
+    config = get_config()
+    return McpService(
+        store,
+        ai_client,
+        MacOSMcpSecretStore(config.keychain_service),
     )

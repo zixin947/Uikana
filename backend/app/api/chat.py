@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 
 from app.dependencies import (
     get_ai_service_client,
+    get_mcp_service,
     get_rag_service,
     get_settings_service,
     get_store,
@@ -21,13 +22,16 @@ from app.services.agent_runtime import (
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
+from app.services.extension_snapshot import ExtensionSnapshotService
 from app.services.keychain import KeychainError
+from app.services.mcp import McpService
 from app.services.rag import RagService
 from app.services.settings import SettingsService
 from app.sse import encode_sse, iter_sse_events
 from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
+SAFE_AI_STREAM_UNAVAILABLE_MESSAGE = "AI 编排服务暂不可用，请稍后重试。"
 
 
 @router.post("/stream", response_class=StreamingResponse)
@@ -37,7 +41,14 @@ async def stream_chat(
     ai_client: AiServiceClient = Depends(get_ai_service_client),
     store: LocalStore = Depends(get_store),
     rag_service: RagService = Depends(get_rag_service),
+    mcp_service: McpService = Depends(get_mcp_service),
 ) -> StreamingResponse:
+    if request.skill_ids:
+        await ExtensionSnapshotService(store, mcp_service).build_snapshot(
+            conversation_id=request.conversation_id,
+            selected_skill_ids=request.skill_ids,
+        )
+
     async def stream_events() -> AsyncIterator[bytes]:
         run_id = None
         rag_enabled_for_request = False
@@ -126,7 +137,39 @@ async def stream_chat(
                     )
             if runtime_context is not None:
                 payload.update(runtime_context)
-                if runtime_context.get("workspacePath"):
+                extensions_payload: dict[str, object] | None = None
+                try:
+                    snapshot = await ExtensionSnapshotService(
+                        store,
+                        mcp_service,
+                    ).build_snapshot(
+                        conversation_id=request.conversation_id,
+                        selected_skill_ids=request.skill_ids,
+                    )
+                    extensions_payload = snapshot.model_dump(
+                        mode="json",
+                        by_alias=True,
+                    )
+                except ApiError as error:
+                    if request.skill_ids:
+                        raise
+                    yield encode_sse(
+                        "message",
+                        {
+                            "kind": "extensions_degraded",
+                            "code": error.code,
+                            "message": "扩展快照暂不可用，本次已继续普通聊天。",
+                        },
+                    )
+                should_start_run = bool(runtime_context.get("workspacePath")) or (
+                    extensions_payload is not None
+                    and (
+                        bool(extensions_payload.get("skills"))
+                        or bool(extensions_payload.get("mcpServers"))
+                        or bool(extensions_payload.get("degradedReasons"))
+                    )
+                )
+                if should_start_run:
                     conversation_id = request.conversation_id
                     if conversation_id is None:
                         raise ApiError(
@@ -144,6 +187,8 @@ async def stream_chat(
                     payload["permissionRules"] = (
                         await runtime_service.runtime_permission_rules(conversation_id)
                     )
+                    if extensions_payload is not None:
+                        payload["extensions"] = extensions_payload
 
             if rag_preflight_degraded is not None:
                 yield encode_sse("message", rag_preflight_degraded)
@@ -217,13 +262,19 @@ async def stream_chat(
                 "error",
                 {"code": "settings_storage_error", "message": str(error)},
             )
-        except AiServiceError as error:
+        except AiServiceError:
             if run_id is not None:
-                await AgentRuntimeService(store).mark_run_failed(run_id, str(error))
+                await AgentRuntimeService(store).mark_run_failed(
+                    run_id,
+                    SAFE_AI_STREAM_UNAVAILABLE_MESSAGE,
+                )
             yield encode_sse("message", {"role": "assistant"})
             yield encode_sse(
                 "error",
-                {"code": "ai_service_error", "message": str(error)},
+                {
+                    "code": "ai_service_error",
+                    "message": SAFE_AI_STREAM_UNAVAILABLE_MESSAGE,
+                },
             )
         except ValueError as error:
             if run_id is not None:

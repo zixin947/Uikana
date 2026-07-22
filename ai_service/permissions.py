@@ -10,7 +10,17 @@ from schemas import PermissionRuleInternalIn
 PermissionDecision = Literal["allow", "ask", "deny"]
 ToolApprovalMode = Literal["ask", "auto", "yolo"]
 
-READ_ONLY_TOOLS = frozenset({"bash_output", "wait", "read_file"})
+READ_ONLY_TOOLS = frozenset(
+    {
+        "bash_output",
+        "wait",
+        "read_file",
+        "load_skill",
+        "read_skill_resource",
+        "mcp_read_resource",
+        "mcp_get_prompt",
+    }
+)
 FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 
 _BUILTIN_DENY_PATTERNS = (
@@ -83,6 +93,38 @@ def decide_tool_permission(
     if mode == "auto" and tool_name in FILE_WRITE_TOOLS:
         return PermissionResult("allow", "mode_auto")
     return PermissionResult("ask", f"mode_{mode}")
+
+
+def decide_mcp_tool_permission(
+    *,
+    tool_name: str,
+    subject: str,
+    mode: ToolApprovalMode,
+    rules: list[PermissionRuleInternalIn],
+    read_only: bool,
+    destructive: bool,
+) -> PermissionResult:
+    """MCP annotation 只参与风险分类，不能覆盖用户 deny 或 destructive ask。"""
+
+    matching_decisions = {
+        rule.decision
+        for rule in rules
+        if rule.tool_name == tool_name and _rule_matches(rule, subject)
+    }
+    if "deny" in matching_decisions:
+        return PermissionResult("deny", "user_deny")
+    if destructive:
+        return PermissionResult("ask", "builtin_ask")
+    for decision in ("ask", "allow"):
+        if decision in matching_decisions:
+            return PermissionResult(decision, f"user_{decision}")
+    if mode == "ask":
+        return PermissionResult("ask", "mode_ask")
+    if read_only:
+        return PermissionResult("allow", "mcp_read_only")
+    if mode == "yolo":
+        return PermissionResult("allow", "mode_yolo")
+    return PermissionResult("ask", "mode_auto")
 
 
 def _matches_any(patterns: tuple[re.Pattern[str], ...], subject: str) -> bool:

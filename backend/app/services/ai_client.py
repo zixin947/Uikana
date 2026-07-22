@@ -9,6 +9,7 @@ from app.schemas.file_changes import (
     FileChangeSnapshotAckInternalOut,
     FileChangeSnapshotInternalOut,
 )
+from app.schemas.mcp import McpCapabilityPageOut, McpCapabilityType, McpProbeOut
 from app.schemas.rag import (
     RagCapabilitiesInternalOut,
     RagIndexTaskInternalOut,
@@ -43,6 +44,119 @@ class AiServiceClient:
 
     def _unavailable_message(self) -> str:
         return f"AI 编排服务不可用，请确认已启动 {self._base_url}。"
+
+    async def probe_mcp_server(
+        self, server_id: str, payload: dict[str, Any]
+    ) -> McpProbeOut:
+        try:
+            return McpProbeOut.model_validate(
+                await self._mcp_json_request(
+                    "POST",
+                    f"/internal/v1/mcp/servers/{server_id}/probe",
+                    json=payload,
+                )
+            )
+        except ValidationError as error:
+            raise self._invalid_mcp_response() from error
+
+    async def restart_mcp_server(
+        self, server_id: str, payload: dict[str, Any]
+    ) -> McpProbeOut:
+        try:
+            return McpProbeOut.model_validate(
+                await self._mcp_json_request(
+                    "POST",
+                    f"/internal/v1/mcp/servers/{server_id}/restart",
+                    json=payload,
+                )
+            )
+        except ValidationError as error:
+            raise self._invalid_mcp_response() from error
+
+    async def delete_mcp_connection(self, server_id: str) -> None:
+        await self._mcp_json_request(
+            "DELETE", f"/internal/v1/mcp/servers/{server_id}/connection"
+        )
+
+    async def list_mcp_capabilities(
+        self,
+        server_id: str,
+        payload: dict[str, Any],
+        *,
+        cursor: str | None,
+        limit: int,
+        capability_type: McpCapabilityType,
+    ) -> McpCapabilityPageOut:
+        params: dict[str, str | int] = {
+            "limit": limit,
+            "type": capability_type,
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        try:
+            return McpCapabilityPageOut.model_validate(
+                await self._mcp_json_request(
+                    "POST",
+                    f"/internal/v1/mcp/servers/{server_id}/capabilities/query",
+                    json=payload,
+                    params=params,
+                )
+            )
+        except ValidationError as error:
+            raise self._invalid_mcp_response() from error
+
+    @staticmethod
+    def _invalid_mcp_response() -> AiServiceError:
+        return AiServiceError(
+            "MCP 运行时返回了无效响应。",
+            code="mcp_runtime_unavailable",
+            status_code=503,
+        )
+
+    async def _mcp_json_request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            async with httpx.AsyncClient(
+                timeout=30, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.request(
+                    method, f"{self._base_url}{path}", **kwargs
+                )
+                if response.is_error:
+                    code, message = self._structured_error(
+                        response,
+                        "mcp_runtime_unavailable",
+                        "MCP 运行时暂不可用。",
+                    )
+                    raise AiServiceError(
+                        message,
+                        code=code,
+                        status_code=response.status_code,
+                        structured_response=True,
+                    )
+                if response.status_code == 204:
+                    return {}
+                return response.json()
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "MCP 运行时暂不可用。",
+                code="mcp_runtime_unavailable",
+                status_code=503,
+                request_not_sent=True,
+            ) from error
+        except httpx.TimeoutException as error:
+            raise AiServiceError(
+                "MCP 运行时响应超时。",
+                code="mcp_timeout",
+                status_code=504,
+            ) from error
+        except (httpx.HTTPError, ValueError, ValidationError) as error:
+            raise AiServiceError(
+                "MCP 运行时返回了无效响应。",
+                code="mcp_runtime_unavailable",
+                status_code=503,
+            ) from error
 
     async def get_rag_capabilities(self) -> RagCapabilitiesInternalOut:
         return RagCapabilitiesInternalOut.model_validate(

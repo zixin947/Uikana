@@ -2,7 +2,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
 
-from app.dependencies import get_ai_service_client, get_store
+from app.dependencies import (
+    get_ai_service_client,
+    get_extension_registry_service,
+    get_store,
+)
 from app.schemas.conversations import (
     ContextDividerCreateIn,
     ContextDividerOut,
@@ -24,12 +28,17 @@ from app.schemas.conversations import (
     MessagesTruncateIn,
     MessageUpdateIn,
 )
+from app.schemas.extensions import (
+    ConversationExtensionOverridesIn,
+    ConversationExtensionOverridesOut,
+)
 from app.schemas.rag import (
     ConversationRagSettingsIn,
     ConversationRagSettingsOut,
 )
 from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
+from app.services.extensions import ExtensionRegistryService
 from app.store import LocalStore
 
 router = APIRouter(tags=["conversations"])
@@ -116,6 +125,29 @@ async def update_conversation_rag_settings(
         conversation_id,
         request.enabled,
     )
+
+
+@router.get(
+    "/api/v1/conversations/{conversationId}/extension-overrides",
+    response_model=ConversationExtensionOverridesOut,
+)
+async def get_conversation_extension_overrides(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    service: ExtensionRegistryService = Depends(get_extension_registry_service),
+) -> ConversationExtensionOverridesOut:
+    return await service.get_overrides(conversation_id)
+
+
+@router.put(
+    "/api/v1/conversations/{conversationId}/extension-overrides",
+    response_model=ConversationExtensionOverridesOut,
+)
+async def put_conversation_extension_overrides(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    request: ConversationExtensionOverridesIn,
+    service: ExtensionRegistryService = Depends(get_extension_registry_service),
+) -> ConversationExtensionOverridesOut:
+    return await service.put_overrides(conversation_id, request)
 
 
 @router.delete("/api/v1/conversations/{conversation_id}", response_model=DeleteOut)

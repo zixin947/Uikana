@@ -1,0 +1,1895 @@
+import { computed, ref, watch } from 'vue'
+import { defineStore } from 'pinia'
+// @ts-expect-error 零依赖聚焦测试由 Node 直接加载真实 store，需要显式扩展名。
+import { useServicesStore } from './services.ts'
+
+export type SkillValidationStatus = 'valid' | 'invalid'
+export type McpTransport = 'stdio' | 'streamable_http'
+export type McpRuntimeStatus = 'unknown' | 'starting' | 'connected' | 'degraded' | 'stopped'
+export type McpCapabilityType = 'tool' | 'resource' | 'prompt'
+
+export interface SkillValidationErrorOut {
+  code?: string
+  message?: string
+  field?: string | null
+}
+
+export interface SkillOut {
+  id: string
+  revision: number
+  name: string
+  description: string
+  license: string | null
+  compatibility: string | null
+  metadata: Record<string, string>
+  allowedTools: string[]
+  enabled: boolean
+  version: string | null
+  contentSha256: string
+  validationStatus: SkillValidationStatus
+  validationErrors: SkillValidationErrorOut[]
+  resourceCount: number
+  totalBytes: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface SkillResourceMetadata {
+  relativePath: string
+  mediaType: string | null
+  size: number
+  binary: boolean
+}
+
+export interface SkillResourceContentOut extends SkillResourceMetadata {
+  content: string | null
+}
+
+export interface SkillDetailOut extends SkillOut {
+  instructions: string
+  resources?: SkillResourceMetadata[]
+}
+
+export interface SkillCreateIn {
+  name: string
+  description: string
+  instructions: string
+  license: string | null
+  compatibility: string | null
+  metadata: Record<string, string>
+  allowedTools: string[]
+  enabled: boolean
+}
+
+export type SkillUpdateFields = Partial<SkillCreateIn>
+export type SkillUpdateIn = SkillUpdateFields & { expectedRevision: number }
+
+export interface McpSecretValueIn {
+  name: string
+  value: string
+}
+
+export interface McpStdioConfigIn {
+  command: string
+  args: string[]
+  env: Record<string, string>
+  secretEnvNames: string[]
+  networkAccess: boolean
+}
+
+export interface McpHttpConfigIn {
+  url: string
+  headers: Record<string, string>
+  secretHeaderNames: string[]
+}
+
+export interface McpServerCreateIn {
+  name: string
+  slug: string
+  transport: McpTransport
+  enabled: boolean
+  stdio: McpStdioConfigIn | null
+  http: McpHttpConfigIn | null
+  secretValues: McpSecretValueIn[]
+}
+
+export type McpServerUpdateIn = Partial<McpServerCreateIn> & {
+  clearSecretNames?: string[]
+}
+
+export type McpEditField =
+  | 'name'
+  | 'slug'
+  | 'transport'
+  | 'enabled'
+  | 'command'
+  | 'args'
+  | 'env'
+  | 'secretNames'
+  | 'networkAccess'
+  | 'url'
+  | 'headers'
+  | 'secretValues'
+  | 'clearSecretNames'
+
+export interface McpUpdatePayloadResult {
+  payload: McpServerUpdateIn | null
+  error: string
+}
+
+export interface McpStdioConfigOut {
+  command: string
+  args: string[]
+  env: Record<string, string>
+  secretEnvNames: string[]
+  networkAccess: boolean
+}
+
+export interface McpHttpConfigOut {
+  url: string
+  headers: Record<string, string>
+  secretHeaderNames: string[]
+}
+
+export interface McpSecretStateOut {
+  name: string
+  configured: boolean
+}
+
+export interface McpServerOut {
+  id: string
+  name: string
+  slug: string
+  transport: McpTransport
+  enabled: boolean
+  stdio: McpStdioConfigOut | null
+  http: McpHttpConfigOut | null
+  secretStates: McpSecretStateOut[]
+  configRevision: number
+  configSha256: string
+  runtimeStatus: McpRuntimeStatus
+  negotiatedProtocolVersion: string | null
+  toolCount: number
+  resourceCount: number
+  promptCount: number
+  lastErrorCode: string | null
+  lastCheckedAt: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type McpServerDetailOut = McpServerOut
+
+export interface McpProbeOut {
+  serverId?: string
+  runtimeStatus?: McpRuntimeStatus
+  negotiatedProtocolVersion?: string | null
+  toolCount?: number
+  resourceCount?: number
+  promptCount?: number
+  errorCode?: string | null
+  message?: string | null
+}
+
+export interface McpRuntimeContextIn {
+  workspaceId: string | null
+}
+
+export interface ConversationExtensionOverridesOut {
+  conversationId: string
+  disabledSkillIds: string[]
+  disabledMcpServerIds: string[]
+  revision: number
+  updatedAt: number
+}
+
+export interface ConversationExtensionOverridesIn {
+  disabledSkillIds: string[]
+  disabledMcpServerIds: string[]
+  expectedRevision: number
+}
+
+export interface McpCapabilityItem {
+  id: string
+  name: string
+  description: string
+  type: McpCapabilityType
+  inputSchema: Record<string, unknown> | null
+}
+
+export interface ExtensionActivity {
+  id: string
+  conversationId: string
+  runId: string
+  kind: 'skill' | 'mcp_tool' | 'mcp_approval' | 'mcp_degraded'
+  name: string
+  status: 'running' | 'completed' | 'failed' | 'degraded'
+  detail: string
+  retryable: boolean
+  updatedAt: number
+}
+
+interface PageOut<T> {
+  items: T[]
+  nextCursor: string | null
+}
+
+interface ExtensionContextToken {
+  generation: number
+  readyCycle: number
+  serviceGeneration: number
+}
+
+interface OverrideContextToken extends ExtensionContextToken {
+  conversationId: string
+}
+
+interface OperationOwner extends ExtensionContextToken {
+  id: number
+  key: string
+  controller: AbortController
+}
+
+interface ApiErrorBody {
+  code?: string
+  message?: string
+  detail?: unknown
+}
+
+class ExtensionApiError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(message: string, status: number, code: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+const businessApiBaseUrl = 'http://127.0.0.1:8000'
+
+export function createSkillIdsRequest(skillIds: string[]): { skillIds: string[] } {
+  return { skillIds: [...new Set(skillIds.filter(Boolean))] }
+}
+
+export function requiresMcpApprovalConfirmation(provider: unknown, mode: unknown): boolean {
+  return provider === 'mcp' && mode === 'yolo'
+}
+
+export function createMcpUpdatePayload(
+  candidate: McpServerCreateIn,
+  dirtyFields: McpEditField[],
+  clearSecretNames: string[] = []
+): McpUpdatePayloadResult {
+  const dirty = new Set(dirtyFields)
+  const payload: McpServerUpdateIn = {}
+  if (dirty.has('name')) payload.name = candidate.name
+  if (dirty.has('slug')) payload.slug = candidate.slug
+  if (dirty.has('transport')) payload.transport = candidate.transport
+  if (dirty.has('enabled')) payload.enabled = candidate.enabled
+
+  const stdioDirty = ['command', 'args', 'env', 'secretNames', 'networkAccess'].some((field) =>
+    dirty.has(field as McpEditField)
+  )
+  const httpDirty = ['url', 'headers', 'secretNames'].some((field) =>
+    dirty.has(field as McpEditField)
+  )
+  const runtimeDirty = dirty.has('transport') || stdioDirty || httpDirty
+
+  if (runtimeDirty && candidate.transport === 'stdio') {
+    if (!dirty.has('command') || !dirty.has('args') || !dirty.has('env')) {
+      return {
+        payload: null,
+        error: '修改 stdio 运行配置时，请完整重新填写 Executable、Args 和环境变量。'
+      }
+    }
+    if (!candidate.stdio?.command.trim()) {
+      return { payload: null, error: 'Executable 不能为空。' }
+    }
+    payload.stdio = candidate.stdio
+    if (dirty.has('transport')) payload.http = null
+  }
+
+  if (runtimeDirty && candidate.transport === 'streamable_http') {
+    if (!dirty.has('url') || !dirty.has('headers')) {
+      return {
+        payload: null,
+        error: '修改 Streamable HTTP 配置时，请完整重新填写 URL 和 Headers。'
+      }
+    }
+    if (!candidate.http?.url.trim()) {
+      return { payload: null, error: 'Streamable HTTP URL 不能为空。' }
+    }
+    payload.http = candidate.http
+    if (dirty.has('transport')) payload.stdio = null
+  }
+
+  if (dirty.has('secretValues') && candidate.secretValues.length) {
+    payload.secretValues = candidate.secretValues
+  }
+  if (dirty.has('clearSecretNames')) {
+    payload.clearSecretNames = clearSecretNames
+  }
+  if (!Object.keys(payload).length) {
+    return { payload: null, error: '没有需要保存的更改。' }
+  }
+  return { payload, error: '' }
+}
+
+export const useExtensionsStore = defineStore('extensions', () => {
+  const servicesStore = useServicesStore()
+  const skills = ref<SkillOut[]>([])
+  const skillNextCursor = ref<string | null>(null)
+  const selectedSkillId = ref('')
+  const selectedSkillDetail = ref<SkillDetailOut | null>(null)
+  const selectedSkillResources = ref<SkillResourceMetadata[]>([])
+  const skillResourceNextCursor = ref<string | null>(null)
+  const selectedSkillResource = ref<SkillResourceContentOut | null>(null)
+  const mcpServers = ref<McpServerOut[]>([])
+  const mcpNextCursor = ref<string | null>(null)
+  const selectedMcpServerId = ref('')
+  const selectedMcpServerDetail = ref<McpServerDetailOut | null>(null)
+  const mcpCapabilities = ref<Record<string, Record<McpCapabilityType, McpCapabilityItem[]>>>({})
+  const mcpCapabilityNextCursors = ref<Record<string, Record<McpCapabilityType, string | null>>>({})
+  const selectedSkillIdsByConversation = ref<Record<string, string[]>>({})
+  const activitiesByConversation = ref<Record<string, ExtensionActivity[]>>({})
+  const isLoading = ref(false)
+  const isLoadingDetail = ref(false)
+  const isLoadingMoreSkills = ref(false)
+  const isLoadingMoreMcp = ref(false)
+  const isLoadingSkillResources = ref(false)
+  const isLoadingSkillResource = ref(false)
+  const loadingCapabilityKeys = ref<string[]>([])
+  const pendingActionKeys = ref<string[]>([])
+  const activeConversationId = ref('')
+  const disabledSkillIds = ref<string[]>([])
+  const disabledMcpServerIds = ref<string[]>([])
+  const overridesRevision = ref(1)
+  const overridesKnown = ref(false)
+  const isLoadingOverrides = ref(false)
+  const isSavingOverrides = ref(false)
+  const overridesError = ref('')
+  const loadError = ref('')
+  const skillError = ref('')
+  const mcpError = ref('')
+  const capabilityError = ref('')
+  const integrationUnavailable = ref(false)
+  const globalRegistryLoaded = ref(false)
+
+  let generation = 0
+  let overrideGeneration = 0
+  let skillMutationEpoch = 0
+  let mcpMutationEpoch = 0
+  let operationId = 0
+  const skillReadControllers = new Set<AbortController>()
+  const mcpReadControllers = new Set<AbortController>()
+  const operationOwners = new Map<string, OperationOwner>()
+  const eventKeys = new Set<string>()
+  let overrideReadController: AbortController | null = null
+  let overrideWriteOwner: OperationOwner | null = null
+  let serviceOwnerKey = ''
+  let serviceOwnerReady = false
+  let serviceSyncPromise: Promise<void> | null = null
+
+  const enabledSkills = computed(() =>
+    skills.value.filter((skill) => skill.enabled && skill.validationStatus === 'valid')
+  )
+  const enabledSkillCount = computed(() => skills.value.filter((skill) => skill.enabled).length)
+  const enabledMcpCount = computed(() => mcpServers.value.filter((server) => server.enabled).length)
+
+  watch(
+    () =>
+      [
+        servicesStore.businessReady,
+        servicesStore.readyCycle,
+        servicesStore.snapshot?.generation ?? 0
+      ] as const,
+    ([ready, readyCycle, serviceGeneration]) => {
+      void syncServiceState(ready, readyCycle, serviceGeneration)
+    },
+    { immediate: true }
+  )
+
+  async function syncServiceState(
+    ready: boolean,
+    readyCycle: number,
+    serviceGeneration: number
+  ): Promise<void> {
+    const ownerKey = `${serviceGeneration}:${readyCycle}:${ready ? 'ready' : 'unavailable'}`
+    if (ownerKey === serviceOwnerKey) {
+      if (serviceSyncPromise) await serviceSyncPromise
+      return
+    }
+
+    serviceOwnerKey = ownerKey
+    serviceOwnerReady = ready
+    if (!ready) {
+      invalidateForServiceLoss()
+      return
+    }
+
+    const conversationId = activeConversationId.value
+    const promise = Promise.all([
+      activateGlobalRegistry(true),
+      conversationId ? activateConversationOverrides(conversationId, true, true) : Promise.resolve()
+    ]).then(() => undefined)
+    serviceSyncPromise = promise
+    try {
+      await promise
+    } finally {
+      if (serviceSyncPromise === promise) serviceSyncPromise = null
+    }
+  }
+
+  function invalidateForServiceLoss(): void {
+    invalidateContext()
+    beginOverrideContext(activeConversationId.value)
+    resetRegistryState()
+    disabledSkillIds.value = []
+    disabledMcpServerIds.value = []
+    overridesRevision.value = 1
+    overridesKnown.value = false
+    loadError.value = servicesStore.businessUnavailableMessage
+    overridesError.value = servicesStore.businessUnavailableMessage
+    integrationUnavailable.value = true
+  }
+
+  function resetRegistryState(): void {
+    selectedSkillId.value = ''
+    selectedSkillDetail.value = null
+    selectedSkillResources.value = []
+    skillResourceNextCursor.value = null
+    selectedSkillResource.value = null
+    selectedMcpServerId.value = ''
+    selectedMcpServerDetail.value = null
+    skills.value = []
+    mcpServers.value = []
+    skillNextCursor.value = null
+    mcpNextCursor.value = null
+    mcpCapabilities.value = {}
+    mcpCapabilityNextCursors.value = {}
+    globalRegistryLoaded.value = false
+  }
+
+  async function activateGlobalRegistry(force = false): Promise<void> {
+    if (!servicesStore.canLoadBusinessData) {
+      integrationUnavailable.value = true
+      loadError.value = servicesStore.businessUnavailableMessage
+      return
+    }
+    if (!force && (globalRegistryLoaded.value || isLoading.value)) return
+    invalidateContext()
+    resetRegistryState()
+    clearErrors()
+    await refreshGlobalRegistry(false)
+  }
+
+  async function refreshGlobalRegistry(restartGeneration = true): Promise<void> {
+    if (restartGeneration) {
+      invalidateContext()
+      selectedSkillDetail.value = null
+      selectedSkillResources.value = []
+      skillResourceNextCursor.value = null
+      selectedSkillResource.value = null
+      selectedMcpServerDetail.value = null
+      mcpCapabilities.value = {}
+      mcpCapabilityNextCursors.value = {}
+      markMcpRuntimeUnavailable('unknown', null)
+    }
+    if (!servicesStore.canLoadBusinessData) {
+      integrationUnavailable.value = true
+      loadError.value = servicesStore.businessUnavailableMessage
+      return
+    }
+    abortReads()
+    isLoading.value = true
+    clearErrors()
+    const token = currentToken()
+    if (!token) return
+    const results = await Promise.allSettled([loadSkills(token), loadMcpServers(token)])
+    if (!ownsToken(token)) return
+    const failure = results.find((result) => result.status === 'rejected')
+    if (failure?.status === 'rejected') {
+      loadError.value = getExtensionErrorMessage(failure.reason, '读取 Agent 扩展失败。')
+      integrationUnavailable.value = isIntegrationUnavailable(failure.reason)
+    }
+    if (results.every((result) => result.status === 'fulfilled')) globalRegistryLoaded.value = true
+    isLoading.value = false
+  }
+
+  async function activateConversationOverrides(
+    conversationId: string | null,
+    businessReady = servicesStore.canLoadBusinessData,
+    force = false
+  ): Promise<void> {
+    const normalized = conversationId?.trim() ?? ''
+    if (
+      !force &&
+      normalized === activeConversationId.value &&
+      (overridesKnown.value || isLoadingOverrides.value)
+    ) {
+      return
+    }
+    const token = beginOverrideContext(normalized)
+    activeConversationId.value = normalized
+    disabledSkillIds.value = []
+    disabledMcpServerIds.value = []
+    overridesRevision.value = 1
+    overridesKnown.value = false
+    overridesError.value = ''
+    if (!normalized || !businessReady) {
+      if (!businessReady) overridesError.value = servicesStore.businessUnavailableMessage
+      return
+    }
+    isLoadingOverrides.value = true
+    const controller = new AbortController()
+    overrideReadController = controller
+    try {
+      const data = await requestJson<unknown>(
+        `/api/v1/conversations/${encodeURIComponent(normalized)}/extension-overrides`,
+        { signal: controller.signal }
+      )
+      if (!ownsOverrideToken(token)) return
+      const normalizedOverrides = normalizeOverrides(data, normalized)
+      disabledSkillIds.value = normalizedOverrides.disabledSkillIds
+      disabledMcpServerIds.value = normalizedOverrides.disabledMcpServerIds
+      overridesRevision.value = normalizedOverrides.revision
+      overridesKnown.value = true
+    } catch (error) {
+      if (ownsOverrideToken(token) && !isAbortError(error)) {
+        overridesError.value = getExtensionErrorMessage(error, '读取会话扩展设置失败。')
+      }
+    } finally {
+      if (overrideReadController === controller) overrideReadController = null
+      if (ownsOverrideToken(token)) isLoadingOverrides.value = false
+    }
+  }
+
+  async function loadSkills(
+    token: ExtensionContextToken,
+    cursor: string | null = null,
+    append = false
+  ): Promise<void> {
+    const query = new URLSearchParams({ limit: '50' })
+    if (cursor) query.set('cursor', cursor)
+    const page = await readJson<PageOut<unknown>>(`/api/v1/skills?${query}`, token)
+    if (!page || !ownsToken(token)) return
+    const incoming = Array.isArray(page.items) ? page.items.map(normalizeSkill) : []
+    skills.value = append ? mergeById(skills.value, incoming) : incoming
+    skillNextCursor.value = nullableString(page.nextCursor)
+    if (
+      selectedSkillId.value &&
+      !skills.value.some((skill) => skill.id === selectedSkillId.value)
+    ) {
+      selectedSkillId.value = ''
+      selectedSkillDetail.value = null
+    }
+  }
+
+  async function loadMcpServers(
+    token: ExtensionContextToken,
+    cursor: string | null = null,
+    append = false
+  ): Promise<void> {
+    const query = new URLSearchParams({ limit: '50' })
+    if (cursor) query.set('cursor', cursor)
+    const page = await readJson<PageOut<unknown>>(`/api/v1/mcp-servers?${query}`, token)
+    if (!page || !ownsToken(token)) return
+    const incoming = Array.isArray(page.items) ? page.items.map(normalizeMcpServer) : []
+    mcpServers.value = append ? mergeById(mcpServers.value, incoming) : incoming
+    mcpNextCursor.value = nullableString(page.nextCursor)
+    if (
+      selectedMcpServerId.value &&
+      !mcpServers.value.some((server) => server.id === selectedMcpServerId.value)
+    ) {
+      selectedMcpServerId.value = ''
+      selectedMcpServerDetail.value = null
+    }
+  }
+
+  async function loadMoreSkills(): Promise<void> {
+    const token = currentToken()
+    if (!token || !skillNextCursor.value || isLoadingMoreSkills.value) return
+    isLoadingMoreSkills.value = true
+    skillError.value = ''
+    try {
+      await loadSkills(token, skillNextCursor.value, true)
+    } catch (error) {
+      if (ownsToken(token))
+        skillError.value = getExtensionErrorMessage(error, '继续读取 Skills 失败。')
+    } finally {
+      if (ownsToken(token)) isLoadingMoreSkills.value = false
+    }
+  }
+
+  async function loadMoreMcpServers(): Promise<void> {
+    const token = currentToken()
+    if (!token || !mcpNextCursor.value || isLoadingMoreMcp.value) return
+    isLoadingMoreMcp.value = true
+    mcpError.value = ''
+    try {
+      await loadMcpServers(token, mcpNextCursor.value, true)
+    } catch (error) {
+      if (ownsToken(token))
+        mcpError.value = getExtensionErrorMessage(error, '继续读取 MCP 服务失败。')
+    } finally {
+      if (ownsToken(token)) isLoadingMoreMcp.value = false
+    }
+  }
+
+  async function selectSkill(skillId: string): Promise<void> {
+    selectedSkillId.value = skillId
+    selectedSkillDetail.value = null
+    selectedSkillResources.value = []
+    skillResourceNextCursor.value = null
+    selectedSkillResource.value = null
+    if (!skillId) return
+    const token = currentToken()
+    if (!token) return
+    isLoadingDetail.value = true
+    skillError.value = ''
+    try {
+      const [detail] = await Promise.all([
+        readJson<unknown>(`/api/v1/skills/${encodeURIComponent(skillId)}`, token),
+        loadSkillResources(skillId, token)
+      ])
+      if (detail && ownsToken(token) && selectedSkillId.value === skillId) {
+        selectedSkillDetail.value = normalizeSkillDetail(detail)
+      }
+    } catch (error) {
+      if (ownsToken(token) && selectedSkillId.value === skillId)
+        skillError.value = getExtensionErrorMessage(error, '读取 Skill 详情失败。')
+    } finally {
+      if (ownsToken(token) && selectedSkillId.value === skillId) isLoadingDetail.value = false
+    }
+  }
+
+  async function selectMcpServer(serverId: string): Promise<void> {
+    selectedMcpServerId.value = serverId
+    selectedMcpServerDetail.value = null
+    if (!serverId) return
+    const token = currentToken()
+    if (!token) return
+    isLoadingDetail.value = true
+    mcpError.value = ''
+    try {
+      const detail = await readJson<unknown>(
+        `/api/v1/mcp-servers/${encodeURIComponent(serverId)}`,
+        token
+      )
+      if (detail && ownsToken(token) && selectedMcpServerId.value === serverId)
+        selectedMcpServerDetail.value = normalizeMcpServer(detail)
+    } catch (error) {
+      if (ownsToken(token) && selectedMcpServerId.value === serverId)
+        mcpError.value = getExtensionErrorMessage(error, '读取 MCP 服务详情失败。')
+    } finally {
+      if (ownsToken(token) && selectedMcpServerId.value === serverId) isLoadingDetail.value = false
+    }
+  }
+
+  async function createSkill(payload: SkillCreateIn): Promise<SkillOut | null> {
+    const created = await runWrite<unknown>(
+      'skill:create',
+      async (signal) =>
+        requestJson(`/api/v1/skills`, {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(payload),
+          signal
+        }),
+      'skill'
+    )
+    if (!created) return null
+    const normalized = normalizeSkill(created)
+    upsertSkill(normalized)
+    await selectSkill(normalized.id)
+    return normalized
+  }
+
+  async function updateSkill(
+    skillId: string,
+    payload: SkillUpdateFields
+  ): Promise<SkillDetailOut | null> {
+    const current =
+      selectedSkillDetail.value?.id === skillId
+        ? selectedSkillDetail.value
+        : skills.value.find((skill) => skill.id === skillId)
+    if (!current?.revision) {
+      skillError.value = '缺少 Skill 最新版本，请重新加载后再保存。'
+      return null
+    }
+    const requestPayload: SkillUpdateIn = { ...payload, expectedRevision: current.revision }
+    const updated = await runWrite<unknown>(
+      `skill:update:${skillId}`,
+      (signal) =>
+        requestJson(`/api/v1/skills/${encodeURIComponent(skillId)}`, {
+          method: 'PATCH',
+          headers: jsonHeaders(),
+          body: JSON.stringify(requestPayload),
+          signal
+        }),
+      'skill'
+    )
+    if (!updated) return null
+    const detail = normalizeSkillDetail(updated)
+    upsertSkill(detail)
+    if (selectedSkillId.value === skillId) selectedSkillDetail.value = detail
+    return detail
+  }
+
+  async function setSkillEnabled(skill: SkillOut, enabled: boolean): Promise<boolean> {
+    if (enabled && skill.validationStatus === 'invalid') {
+      skillError.value = '无效 Skill 不能启用，请先修复并重新验证。'
+      return false
+    }
+    return Boolean(await updateSkill(skill.id, { enabled }))
+  }
+
+  async function validateSkill(skillId: string): Promise<boolean> {
+    const result = await runWrite<unknown>(
+      `skill:validate:${skillId}`,
+      (signal) =>
+        requestJson(`/api/v1/skills/${encodeURIComponent(skillId)}/validate`, {
+          method: 'POST',
+          signal
+        }),
+      'skill'
+    )
+    if (!result) return false
+    await selectSkill(skillId)
+    const token = currentToken()
+    if (token) await loadSkills(token)
+    return true
+  }
+
+  async function loadSkillResources(
+    skillId: string,
+    token: ExtensionContextToken | null = currentToken(),
+    cursor: string | null = null,
+    append = false
+  ): Promise<void> {
+    if (!token || !ownsToken(token) || selectedSkillId.value !== skillId) return
+    isLoadingSkillResources.value = true
+    try {
+      const query = new URLSearchParams({ limit: '50' })
+      if (cursor) query.set('cursor', cursor)
+      const page = await readJson<PageOut<unknown>>(
+        `/api/v1/skills/${encodeURIComponent(skillId)}/resources?${query}`,
+        token
+      )
+      if (!page || !ownsToken(token) || selectedSkillId.value !== skillId) return
+      const incoming = Array.isArray(page.items) ? page.items.map(normalizeSkillResource) : []
+      selectedSkillResources.value = append
+        ? mergeByRelativePath(selectedSkillResources.value, incoming)
+        : incoming
+      skillResourceNextCursor.value = nullableString(page.nextCursor)
+    } catch (error) {
+      if (ownsToken(token) && selectedSkillId.value === skillId) {
+        skillError.value = getExtensionErrorMessage(error, '读取 Skill 资源失败。')
+      }
+    } finally {
+      if (ownsToken(token) && selectedSkillId.value === skillId) {
+        isLoadingSkillResources.value = false
+      }
+    }
+  }
+
+  async function loadMoreSkillResources(): Promise<void> {
+    if (!selectedSkillId.value || !skillResourceNextCursor.value || isLoadingSkillResources.value)
+      return
+    await loadSkillResources(
+      selectedSkillId.value,
+      currentToken(),
+      skillResourceNextCursor.value,
+      true
+    )
+  }
+
+  async function readSkillResource(relativePath: string): Promise<void> {
+    const skillId = selectedSkillId.value
+    const token = currentToken()
+    if (!skillId || !token) return
+    isLoadingSkillResource.value = true
+    selectedSkillResource.value = null
+    skillError.value = ''
+    try {
+      const resource = await readJson<unknown>(
+        `/api/v1/skills/${encodeURIComponent(skillId)}/resources/${encodeURIComponent(relativePath)}`,
+        token
+      )
+      if (resource && ownsToken(token) && selectedSkillId.value === skillId) {
+        selectedSkillResource.value = normalizeSkillResourceContent(resource)
+      }
+    } catch (error) {
+      if (ownsToken(token) && selectedSkillId.value === skillId) {
+        skillError.value = getExtensionErrorMessage(error, '读取 Skill 资源内容失败。')
+      }
+    } finally {
+      if (ownsToken(token) && selectedSkillId.value === skillId) {
+        isLoadingSkillResource.value = false
+      }
+    }
+  }
+
+  async function deleteSkill(skillId: string): Promise<boolean> {
+    const result = await runWrite<boolean>(
+      `skill:delete:${skillId}`,
+      async (signal) => {
+        await requestJson(`/api/v1/skills/${encodeURIComponent(skillId)}`, {
+          method: 'DELETE',
+          signal
+        })
+        return true
+      },
+      'skill'
+    )
+    if (!result) return false
+    skills.value = skills.value.filter((skill) => skill.id !== skillId)
+    if (selectedSkillId.value === skillId) {
+      selectedSkillId.value = ''
+      selectedSkillDetail.value = null
+      selectedSkillResources.value = []
+      skillResourceNextCursor.value = null
+      selectedSkillResource.value = null
+    }
+    removeSelectedSkillEverywhere(skillId)
+    return true
+  }
+
+  async function createMcpServer(payload: McpServerCreateIn): Promise<McpServerOut | null> {
+    const created = await runWrite<unknown>(
+      'mcp:create',
+      (signal) =>
+        requestJson(`/api/v1/mcp-servers`, {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(payload),
+          signal
+        }),
+      'mcp'
+    )
+    if (!created) return null
+    const normalized = normalizeMcpServer(created)
+    upsertMcpServer(normalized)
+    await selectMcpServer(normalized.id)
+    return normalized
+  }
+
+  async function updateMcpServer(
+    serverId: string,
+    payload: McpServerUpdateIn
+  ): Promise<McpServerOut | null> {
+    const updated = await runWrite<unknown>(
+      `mcp:update:${serverId}`,
+      (signal) =>
+        requestJson(`/api/v1/mcp-servers/${encodeURIComponent(serverId)}`, {
+          method: 'PATCH',
+          headers: jsonHeaders(),
+          body: JSON.stringify(payload),
+          signal
+        }),
+      'mcp'
+    )
+    if (!updated) return null
+    const normalized = normalizeMcpServer(updated)
+    upsertMcpServer(normalized)
+    clearMcpCapabilities(serverId)
+    if (selectedMcpServerId.value === serverId) selectedMcpServerDetail.value = normalized
+    return normalized
+  }
+
+  async function setMcpServerEnabled(server: McpServerOut, enabled: boolean): Promise<boolean> {
+    return Boolean(await updateMcpServer(server.id, { enabled }))
+  }
+
+  async function testMcpServer(
+    serverId: string,
+    runtimeWorkspaceId: string | null = null
+  ): Promise<McpProbeOut | null> {
+    const probe = await runWrite<McpProbeOut>(
+      `mcp:test:${serverId}`,
+      (signal) =>
+        requestJson(`/api/v1/mcp-servers/${encodeURIComponent(serverId)}/test`, {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ workspaceId: runtimeWorkspaceId } satisfies McpRuntimeContextIn),
+          signal
+        }),
+      'mcp'
+    )
+    if (probe) applyMcpProbe(serverId, probe)
+    return probe
+  }
+
+  async function restartMcpServer(
+    serverId: string,
+    runtimeWorkspaceId: string | null = null
+  ): Promise<McpProbeOut | null> {
+    const probe = await runWrite<McpProbeOut>(
+      `mcp:restart:${serverId}`,
+      (signal) =>
+        requestJson(`/api/v1/mcp-servers/${encodeURIComponent(serverId)}/restart`, {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ workspaceId: runtimeWorkspaceId } satisfies McpRuntimeContextIn),
+          signal
+        }),
+      'mcp'
+    )
+    if (probe) {
+      clearMcpCapabilities(serverId)
+      const token = currentToken()
+      if (token) await loadMcpServers(token)
+    }
+    return probe
+  }
+
+  async function deleteMcpServer(serverId: string): Promise<boolean> {
+    const result = await runWrite<boolean>(
+      `mcp:delete:${serverId}`,
+      async (signal) => {
+        await requestJson(`/api/v1/mcp-servers/${encodeURIComponent(serverId)}`, {
+          method: 'DELETE',
+          signal
+        })
+        return true
+      },
+      'mcp'
+    )
+    if (!result) return false
+    mcpServers.value = mcpServers.value.filter((server) => server.id !== serverId)
+    clearMcpCapabilities(serverId)
+    if (selectedMcpServerId.value === serverId) {
+      selectedMcpServerId.value = ''
+      selectedMcpServerDetail.value = null
+    }
+    return true
+  }
+
+  async function loadMcpCapabilities(
+    serverId: string,
+    type: McpCapabilityType,
+    runtimeWorkspaceId: string | null = null,
+    cursor: string | null = null,
+    append = false
+  ): Promise<void> {
+    const token = currentToken()
+    if (!token) return
+    const loadingKey = `${serverId}:${type}`
+    loadingCapabilityKeys.value = [
+      ...loadingCapabilityKeys.value.filter((key) => key !== loadingKey),
+      loadingKey
+    ]
+    capabilityError.value = ''
+    try {
+      const query = new URLSearchParams({ limit: '100', type })
+      if (runtimeWorkspaceId) query.set('workspaceId', runtimeWorkspaceId)
+      if (cursor) query.set('cursor', cursor)
+      const page = await readJson<PageOut<unknown>>(
+        `/api/v1/mcp-servers/${encodeURIComponent(serverId)}/capabilities?${query}`,
+        token
+      )
+      if (!page || !ownsToken(token)) return
+      const current = mcpCapabilities.value[serverId] ?? { tool: [], resource: [], prompt: [] }
+      mcpCapabilities.value = {
+        ...mcpCapabilities.value,
+        [serverId]: {
+          ...current,
+          [type]: append
+            ? mergeById(
+                current[type],
+                Array.isArray(page.items)
+                  ? page.items.map((item, index) => normalizeCapability(item, type, index))
+                  : []
+              )
+            : Array.isArray(page.items)
+              ? page.items.map((item, index) => normalizeCapability(item, type, index))
+              : []
+        }
+      }
+      const currentCursors = mcpCapabilityNextCursors.value[serverId] ?? {
+        tool: null,
+        resource: null,
+        prompt: null
+      }
+      mcpCapabilityNextCursors.value = {
+        ...mcpCapabilityNextCursors.value,
+        [serverId]: { ...currentCursors, [type]: nullableString(page.nextCursor) }
+      }
+    } catch (error) {
+      if (ownsToken(token))
+        capabilityError.value = getExtensionErrorMessage(error, '读取 MCP 能力失败。')
+    } finally {
+      if (ownsToken(token)) {
+        loadingCapabilityKeys.value = loadingCapabilityKeys.value.filter(
+          (key) => key !== loadingKey
+        )
+      }
+    }
+  }
+
+  async function loadMoreMcpCapabilities(
+    serverId: string,
+    type: McpCapabilityType,
+    runtimeWorkspaceId: string | null = null
+  ): Promise<void> {
+    const cursor = mcpCapabilityNextCursors.value[serverId]?.[type] ?? null
+    if (!cursor || loadingCapabilityKeys.value.includes(`${serverId}:${type}`)) return
+    await loadMcpCapabilities(serverId, type, runtimeWorkspaceId, cursor, true)
+  }
+
+  function toggleConversationSkill(conversationId: string, skillId: string): void {
+    const current = selectedSkillIdsByConversation.value[conversationId] ?? []
+    selectedSkillIdsByConversation.value = {
+      ...selectedSkillIdsByConversation.value,
+      [conversationId]: current.includes(skillId)
+        ? current.filter((id) => id !== skillId)
+        : [...current, skillId]
+    }
+  }
+
+  function isSkillDisabled(skillId: string): boolean {
+    return disabledSkillIds.value.includes(skillId)
+  }
+
+  function isMcpServerDisabled(serverId: string): boolean {
+    return disabledMcpServerIds.value.includes(serverId)
+  }
+
+  async function toggleSkillDisabled(skillId: string): Promise<boolean> {
+    if (isLoadingOverrides.value || isSavingOverrides.value || !overridesKnown.value) return false
+    const next = disabledSkillIds.value.includes(skillId)
+      ? disabledSkillIds.value.filter((id) => id !== skillId)
+      : [...disabledSkillIds.value, skillId]
+    return saveConversationOverrides(next, disabledMcpServerIds.value)
+  }
+
+  async function toggleMcpServerDisabled(serverId: string): Promise<boolean> {
+    if (isLoadingOverrides.value || isSavingOverrides.value || !overridesKnown.value) return false
+    const next = disabledMcpServerIds.value.includes(serverId)
+      ? disabledMcpServerIds.value.filter((id) => id !== serverId)
+      : [...disabledMcpServerIds.value, serverId]
+    return saveConversationOverrides(disabledSkillIds.value, next)
+  }
+
+  async function saveConversationOverrides(
+    nextSkillIds: string[],
+    nextMcpIds: string[]
+  ): Promise<boolean> {
+    const conversationId = activeConversationId.value
+    const token = currentOverrideToken()
+    if (!conversationId || !token || !overridesKnown.value) return false
+    if (!servicesStore.canLoadBusinessData) {
+      overridesError.value = servicesStore.businessUnavailableMessage
+      return false
+    }
+    if (overrideWriteOwner) return false
+    const owner: OperationOwner = {
+      generation: token.generation,
+      readyCycle: token.readyCycle,
+      serviceGeneration: token.serviceGeneration,
+      id: ++operationId,
+      key: `conversation:extension-overrides:${conversationId}`,
+      controller: new AbortController()
+    }
+    overrideWriteOwner = owner
+    isSavingOverrides.value = true
+    overridesError.value = ''
+    try {
+      const result = await requestJson<unknown>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/extension-overrides`,
+        {
+          method: 'PUT',
+          headers: jsonHeaders(),
+          body: JSON.stringify({
+            disabledSkillIds: nextSkillIds,
+            disabledMcpServerIds: nextMcpIds,
+            expectedRevision: overridesRevision.value
+          } satisfies ConversationExtensionOverridesIn),
+          signal: owner.controller.signal
+        }
+      )
+      if (!ownsOverrideOperation(owner, token)) return false
+      const normalized = normalizeOverrides(result, conversationId)
+      disabledSkillIds.value = normalized.disabledSkillIds
+      disabledMcpServerIds.value = normalized.disabledMcpServerIds
+      overridesRevision.value = normalized.revision
+      overridesKnown.value = true
+      return true
+    } catch (error) {
+      if (ownsOverrideOperation(owner, token) && !isAbortError(error)) {
+        overridesError.value = getExtensionErrorMessage(error, '保存会话扩展设置失败。')
+        if (
+          error instanceof ExtensionApiError &&
+          error.code === 'extension_overrides_revision_conflict'
+        ) {
+          await activateConversationOverrides(conversationId, true, true)
+          if (activeConversationId.value === conversationId) {
+            overridesError.value = '会话扩展设置已更新，请确认最新状态后重试。'
+          }
+        }
+      }
+      return false
+    } finally {
+      if (overrideWriteOwner?.id === owner.id) {
+        overrideWriteOwner = null
+        isSavingOverrides.value = false
+      }
+    }
+  }
+
+  function selectedSkillIds(conversationId: string): string[] {
+    const availableIds = new Set(enabledSkills.value.map((skill) => skill.id))
+    return (selectedSkillIdsByConversation.value[conversationId] ?? []).filter(
+      (id) => availableIds.has(id) && !disabledSkillIds.value.includes(id)
+    )
+  }
+
+  function consumeSseEvent(data: unknown, conversationId: string): boolean {
+    if (!isRecord(data)) return false
+    const kind = stringValue(data.kind)
+    const runId = stringValue(data.runId)
+    if (kind === 'skill_activated' || kind === 'skill_failed') {
+      const skillId = stringValue(data.skillId)
+      if (!runId || !skillId) return true
+      const eventKey = `${runId}:${skillId}:${kind}`
+      if (eventKeys.has(eventKey)) return true
+      eventKeys.add(eventKey)
+      upsertActivity(conversationId, {
+        id: `${runId}:skill:${skillId}`,
+        conversationId,
+        runId,
+        kind: 'skill',
+        name: sanitizeExtensionText(data.name, 'Skill'),
+        status: kind === 'skill_activated' ? 'completed' : 'failed',
+        detail:
+          kind === 'skill_activated' ? 'Skill 已为本轮启用。' : 'Skill 加载失败，本轮已继续执行。',
+        retryable: false,
+        updatedAt: Date.now()
+      })
+      return true
+    }
+    if (kind === 'mcp_server_degraded') {
+      const serverId = stringValue(data.serverId)
+      if (!runId || !serverId) return true
+      const eventKey = `${runId}:${serverId}:${kind}`
+      if (eventKeys.has(eventKey)) return true
+      eventKeys.add(eventKey)
+      const errorCode = nullableString(data.code)
+      const currentServer = mcpServers.value.find((server) => server.id === serverId)
+      if (currentServer) {
+        upsertMcpServer({
+          ...currentServer,
+          runtimeStatus: 'degraded',
+          lastErrorCode: errorCode,
+          lastCheckedAt: Date.now()
+        })
+      }
+      upsertActivity(conversationId, {
+        id: `${runId}:mcp:${serverId}:degraded`,
+        conversationId,
+        runId,
+        kind: 'mcp_degraded',
+        name: sanitizeExtensionText(data.serverName, 'MCP 服务'),
+        status: 'degraded',
+        detail: 'MCP 服务暂不可用，其他工具仍可继续。',
+        retryable: data.retryable === true,
+        updatedAt: Date.now()
+      })
+      return true
+    }
+    if ((kind === 'tool_call_started' || kind === 'tool_call_done') && data.provider === 'mcp') {
+      const toolCallId = stringValue(data.toolCallId)
+      if (!runId || !toolCallId) return true
+      const eventKey = `${runId}:${toolCallId}:${kind}`
+      if (eventKeys.has(eventKey)) return true
+      eventKeys.add(eventKey)
+      const failed = kind === 'tool_call_done' && Boolean(data.errorCode)
+      upsertActivity(conversationId, {
+        id: `${runId}:mcp-tool:${toolCallId}`,
+        conversationId,
+        runId,
+        kind: 'mcp_tool',
+        name: sanitizeExtensionText(data.mcpOriginalToolName ?? data.toolName, 'MCP 工具'),
+        status: kind === 'tool_call_started' ? 'running' : failed ? 'failed' : 'completed',
+        detail: `${sanitizeExtensionText(data.mcpServerName, 'MCP 服务')} · ${kind === 'tool_call_started' ? '执行中' : failed ? '执行失败' : '已完成'}`,
+        retryable: false,
+        updatedAt: Date.now()
+      })
+      return true
+    }
+    if (
+      (kind === 'approval_requested' || kind === 'approval_resolved') &&
+      data.provider === 'mcp'
+    ) {
+      const approvalId = stringValue(data.approvalId ?? data.id)
+      if (!runId || !approvalId) return false
+      const eventKey = `${runId}:${approvalId}:${kind}`
+      if (eventKeys.has(eventKey)) return false
+      eventKeys.add(eventKey)
+      const denied =
+        kind === 'approval_resolved' && String(data.status ?? data.decision) === 'denied'
+      upsertActivity(conversationId, {
+        id: `${runId}:mcp-approval:${approvalId}`,
+        conversationId,
+        runId,
+        kind: 'mcp_approval',
+        name: sanitizeExtensionText(data.mcpOriginalToolName ?? data.toolName, 'MCP 工具'),
+        status: kind === 'approval_requested' ? 'running' : denied ? 'failed' : 'completed',
+        detail:
+          kind === 'approval_requested'
+            ? `${sanitizeExtensionText(data.mcpServerName, 'MCP 服务')} · 等待审批`
+            : denied
+              ? '审批已拒绝'
+              : '审批已通过',
+        retryable: false,
+        updatedAt: Date.now()
+      })
+      return false
+    }
+    return false
+  }
+
+  function resolveMcpApprovalActivity(
+    conversationId: string,
+    runId: string,
+    approvalId: string,
+    approved: boolean
+  ): void {
+    const current = activitiesByConversation.value[conversationId]?.find(
+      (item) => item.id === `${runId}:mcp-approval:${approvalId}`
+    )
+    if (!current) return
+    upsertActivity(conversationId, {
+      ...current,
+      status: approved ? 'completed' : 'failed',
+      detail: approved ? '审批已通过' : '审批已拒绝',
+      updatedAt: Date.now()
+    })
+  }
+
+  function clearConversationActivities(conversationId: string): void {
+    const next = { ...activitiesByConversation.value }
+    delete next[conversationId]
+    activitiesByConversation.value = next
+  }
+
+  function invalidateContext(): void {
+    generation += 1
+    abortReads()
+    operationOwners.forEach((owner) => owner.controller.abort())
+    operationOwners.clear()
+    pendingActionKeys.value = []
+    isLoading.value = false
+    isLoadingDetail.value = false
+    isLoadingMoreSkills.value = false
+    isLoadingMoreMcp.value = false
+    isLoadingSkillResources.value = false
+    isLoadingSkillResource.value = false
+    loadingCapabilityKeys.value = []
+  }
+
+  async function runWrite<T>(
+    key: string,
+    request: (signal: AbortSignal, token: ExtensionContextToken) => Promise<T>,
+    target: 'skill' | 'mcp'
+  ): Promise<T | null> {
+    const token = currentToken()
+    if (!token) {
+      setTargetError(target, '当前扩展上下文不可用，请稍后重试。')
+      return null
+    }
+    if (!servicesStore.canLoadBusinessData) {
+      integrationUnavailable.value = true
+      setTargetError(target, servicesStore.businessUnavailableMessage)
+      return null
+    }
+    if (operationOwners.has(key)) return null
+    advanceMutationEpoch(target)
+    const owner = beginOperation(key, token)
+    setTargetError(target, '')
+    try {
+      const result = await request(owner.controller.signal, token)
+      if (!ownsOperation(owner) || !ownsToken(token)) return null
+      integrationUnavailable.value = false
+      return result
+    } catch (error) {
+      if (ownsOperation(owner) && ownsToken(token) && !isAbortError(error)) {
+        setTargetError(
+          target,
+          getExtensionErrorMessage(error, '扩展操作失败，未完成的写入不会自动重试。')
+        )
+        integrationUnavailable.value = isIntegrationUnavailable(error)
+        if (target === 'mcp' && integrationUnavailable.value) {
+          markMcpRuntimeUnavailable('unknown', null)
+        }
+      }
+      return null
+    } finally {
+      if (ownsOperation(owner) && ownsToken(token)) advanceMutationEpoch(target)
+      finishOperation(owner)
+    }
+  }
+
+  function beginOperation(key: string, token: ExtensionContextToken): OperationOwner {
+    const owner = { ...token, id: ++operationId, key, controller: new AbortController() }
+    operationOwners.set(key, owner)
+    pendingActionKeys.value = [...pendingActionKeys.value, key]
+    return owner
+  }
+
+  function ownsOperation(owner: OperationOwner): boolean {
+    return operationOwners.get(owner.key)?.id === owner.id
+  }
+
+  function finishOperation(owner: OperationOwner): void {
+    if (!ownsOperation(owner)) return
+    operationOwners.delete(owner.key)
+    pendingActionKeys.value = pendingActionKeys.value.filter((key) => key !== owner.key)
+  }
+
+  function currentToken(): ExtensionContextToken | null {
+    if (!servicesStore.canLoadBusinessData || !serviceOwnerReady) return null
+    return {
+      generation,
+      readyCycle: servicesStore.readyCycle,
+      serviceGeneration: servicesStore.snapshot?.generation ?? 0
+    }
+  }
+
+  function ownsToken(token: ExtensionContextToken): boolean {
+    return (
+      serviceOwnerReady &&
+      servicesStore.canLoadBusinessData &&
+      token.generation === generation &&
+      token.readyCycle === servicesStore.readyCycle &&
+      token.serviceGeneration === (servicesStore.snapshot?.generation ?? 0)
+    )
+  }
+
+  function beginOverrideContext(conversationId: string): OverrideContextToken {
+    overrideGeneration += 1
+    overrideReadController?.abort()
+    overrideReadController = null
+    overrideWriteOwner?.controller.abort()
+    overrideWriteOwner = null
+    isLoadingOverrides.value = false
+    isSavingOverrides.value = false
+    return {
+      generation: overrideGeneration,
+      readyCycle: servicesStore.readyCycle,
+      serviceGeneration: servicesStore.snapshot?.generation ?? 0,
+      conversationId
+    }
+  }
+
+  function currentOverrideToken(): OverrideContextToken | null {
+    const conversationId = activeConversationId.value
+    return conversationId && servicesStore.canLoadBusinessData && serviceOwnerReady
+      ? {
+          generation: overrideGeneration,
+          readyCycle: servicesStore.readyCycle,
+          serviceGeneration: servicesStore.snapshot?.generation ?? 0,
+          conversationId
+        }
+      : null
+  }
+
+  function ownsOverrideToken(token: OverrideContextToken): boolean {
+    return (
+      serviceOwnerReady &&
+      servicesStore.canLoadBusinessData &&
+      token.generation === overrideGeneration &&
+      token.readyCycle === servicesStore.readyCycle &&
+      token.serviceGeneration === (servicesStore.snapshot?.generation ?? 0) &&
+      token.conversationId === activeConversationId.value
+    )
+  }
+
+  function ownsOverrideOperation(owner: OperationOwner, token: OverrideContextToken): boolean {
+    return overrideWriteOwner?.id === owner.id && ownsOverrideToken(token)
+  }
+
+  async function readJson<T>(path: string, token: ExtensionContextToken): Promise<T | null> {
+    if (!ownsToken(token)) return null
+    const target = path.startsWith('/api/v1/skills') ? 'skill' : 'mcp'
+    const mutationEpoch = currentMutationEpoch(target)
+    const controller = new AbortController()
+    const controllers = target === 'skill' ? skillReadControllers : mcpReadControllers
+    controllers.add(controller)
+    try {
+      const data = await requestJson<T>(path, { signal: controller.signal })
+      return ownsToken(token) && mutationEpoch === currentMutationEpoch(target) ? data : null
+    } catch (error) {
+      if (
+        isAbortError(error) ||
+        !ownsToken(token) ||
+        mutationEpoch !== currentMutationEpoch(target)
+      )
+        return null
+      throw error
+    } finally {
+      controllers.delete(controller)
+    }
+  }
+
+  function abortReads(): void {
+    abortTargetReads('skill')
+    abortTargetReads('mcp')
+  }
+
+  function abortTargetReads(target: 'skill' | 'mcp'): void {
+    const controllers = target === 'skill' ? skillReadControllers : mcpReadControllers
+    controllers.forEach((controller) => controller.abort())
+    controllers.clear()
+  }
+
+  function currentMutationEpoch(target: 'skill' | 'mcp'): number {
+    return target === 'skill' ? skillMutationEpoch : mcpMutationEpoch
+  }
+
+  function advanceMutationEpoch(target: 'skill' | 'mcp'): void {
+    if (target === 'skill') skillMutationEpoch += 1
+    else mcpMutationEpoch += 1
+    abortTargetReads(target)
+  }
+
+  function clearErrors(): void {
+    loadError.value = ''
+    skillError.value = ''
+    mcpError.value = ''
+    capabilityError.value = ''
+    integrationUnavailable.value = false
+  }
+
+  function setTargetError(target: 'skill' | 'mcp', message: string): void {
+    if (target === 'skill') skillError.value = message
+    else mcpError.value = message
+  }
+
+  function upsertSkill(skill: SkillOut): void {
+    skills.value = [skill, ...skills.value.filter((item) => item.id !== skill.id)]
+  }
+
+  function upsertMcpServer(server: McpServerOut): void {
+    mcpServers.value = [server, ...mcpServers.value.filter((item) => item.id !== server.id)]
+  }
+
+  function clearMcpCapabilities(serverId: string): void {
+    const nextCapabilities = { ...mcpCapabilities.value }
+    const nextCursors = { ...mcpCapabilityNextCursors.value }
+    delete nextCapabilities[serverId]
+    delete nextCursors[serverId]
+    mcpCapabilities.value = nextCapabilities
+    mcpCapabilityNextCursors.value = nextCursors
+  }
+
+  function markMcpRuntimeUnavailable(
+    runtimeStatus: McpRuntimeStatus,
+    errorCode: string | null
+  ): void {
+    mcpServers.value = mcpServers.value.map((server) => ({
+      ...server,
+      runtimeStatus,
+      lastErrorCode: errorCode,
+      lastCheckedAt: Date.now()
+    }))
+    if (selectedMcpServerDetail.value) {
+      selectedMcpServerDetail.value = {
+        ...selectedMcpServerDetail.value,
+        runtimeStatus,
+        lastErrorCode: errorCode,
+        lastCheckedAt: Date.now()
+      }
+    }
+  }
+
+  function applyMcpProbe(serverId: string, probe: McpProbeOut): void {
+    const current = mcpServers.value.find((server) => server.id === serverId)
+    if (!current) return
+    const updated: McpServerOut = {
+      ...current,
+      runtimeStatus: normalizeRuntimeStatus(probe.runtimeStatus ?? current.runtimeStatus),
+      negotiatedProtocolVersion:
+        probe.negotiatedProtocolVersion === undefined
+          ? current.negotiatedProtocolVersion
+          : probe.negotiatedProtocolVersion,
+      toolCount: probe.toolCount ?? current.toolCount,
+      resourceCount: probe.resourceCount ?? current.resourceCount,
+      promptCount: probe.promptCount ?? current.promptCount,
+      lastErrorCode:
+        probe.errorCode === undefined ? current.lastErrorCode : nullableString(probe.errorCode),
+      lastCheckedAt: Date.now()
+    }
+    upsertMcpServer(updated)
+    if (selectedMcpServerId.value === serverId) selectedMcpServerDetail.value = updated
+  }
+
+  function removeSelectedSkillEverywhere(skillId: string): void {
+    selectedSkillIdsByConversation.value = Object.fromEntries(
+      Object.entries(selectedSkillIdsByConversation.value).map(([conversationId, ids]) => [
+        conversationId,
+        ids.filter((id) => id !== skillId)
+      ])
+    )
+  }
+
+  function upsertActivity(conversationId: string, activity: ExtensionActivity): void {
+    const current = activitiesByConversation.value[conversationId] ?? []
+    activitiesByConversation.value = {
+      ...activitiesByConversation.value,
+      [conversationId]: [activity, ...current.filter((item) => item.id !== activity.id)].slice(
+        0,
+        40
+      )
+    }
+  }
+
+  return {
+    skills,
+    skillNextCursor,
+    selectedSkillId,
+    selectedSkillDetail,
+    selectedSkillResources,
+    skillResourceNextCursor,
+    selectedSkillResource,
+    mcpServers,
+    mcpNextCursor,
+    selectedMcpServerId,
+    selectedMcpServerDetail,
+    mcpCapabilities,
+    mcpCapabilityNextCursors,
+    activeConversationId,
+    disabledSkillIds,
+    disabledMcpServerIds,
+    overridesRevision,
+    overridesKnown,
+    isLoadingOverrides,
+    isSavingOverrides,
+    overridesError,
+    selectedSkillIdsByConversation,
+    activitiesByConversation,
+    enabledSkills,
+    enabledSkillCount,
+    enabledMcpCount,
+    isLoading,
+    isLoadingDetail,
+    isLoadingMoreSkills,
+    isLoadingMoreMcp,
+    isLoadingSkillResources,
+    isLoadingSkillResource,
+    loadingCapabilityKeys,
+    pendingActionKeys,
+    loadError,
+    skillError,
+    mcpError,
+    capabilityError,
+    integrationUnavailable,
+    globalRegistryLoaded,
+    syncServiceState,
+    activateGlobalRegistry,
+    refreshGlobalRegistry,
+    activateConversationOverrides,
+    loadMoreSkills,
+    loadMoreMcpServers,
+    selectSkill,
+    selectMcpServer,
+    createSkill,
+    updateSkill,
+    setSkillEnabled,
+    validateSkill,
+    loadMoreSkillResources,
+    readSkillResource,
+    deleteSkill,
+    createMcpServer,
+    updateMcpServer,
+    setMcpServerEnabled,
+    testMcpServer,
+    restartMcpServer,
+    deleteMcpServer,
+    loadMcpCapabilities,
+    loadMoreMcpCapabilities,
+    isSkillDisabled,
+    isMcpServerDisabled,
+    toggleSkillDisabled,
+    toggleMcpServerDisabled,
+    saveConversationOverrides,
+    toggleConversationSkill,
+    selectedSkillIds,
+    consumeSseEvent,
+    resolveMcpApprovalActivity,
+    clearConversationActivities,
+    invalidateContext
+  }
+})
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  useServicesStore().assertBusinessReady()
+  let response: Response
+  try {
+    response = await fetch(`${businessApiBaseUrl}${path}`, init)
+  } catch (error) {
+    if (isAbortError(error)) throw error
+    throw new ExtensionApiError('本地服务连接失败。', 0, 'network_error')
+  }
+  if (!response.ok) {
+    const body = await readErrorBody(response)
+    const detail = isRecord(body.detail) ? body.detail : {}
+    throw new ExtensionApiError(
+      stringValue(body.message ?? detail.message),
+      response.status,
+      stringValue(body.code ?? detail.code)
+    )
+  }
+  if (response.status === 204) return undefined as T
+  return (await response.json()) as T
+}
+
+async function readErrorBody(response: Response): Promise<ApiErrorBody> {
+  try {
+    return (await response.json()) as ApiErrorBody
+  } catch {
+    return {}
+  }
+}
+
+function getExtensionErrorMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof ExtensionApiError))
+    return error instanceof Error ? error.message || fallback : fallback
+  if (error.status === 0 || error.status === 502 || error.status === 503)
+    return '集成未就绪，请等待服务恢复后手动重试。'
+  const messages: Record<string, string> = {
+    skill_invalid: 'Skill 校验失败，请修复说明或资源后重试。',
+    skill_name_conflict: '全局注册表已有同名 Skill，请修改名称。',
+    skill_revision_conflict: 'Skill 已被其他操作更新，请重新加载或另存为新 Skill。',
+    skill_package_too_large: 'Skill 包超过大小限制，请减少资源后重试。',
+    skill_not_found: 'Skill 不存在或已删除，请刷新列表。',
+    skill_resource_not_found: 'Skill 资源不存在或已删除，请重新加载详情。',
+    invalid_skill_limit: 'Skill 分页参数无效，请刷新列表。',
+    invalid_skill_cursor: 'Skill 分页状态已失效，请重新加载列表。',
+    workspace_not_found: '当前工作区不存在，请重新选择工作区。',
+    mcp_config_invalid: 'MCP 配置无效，请检查 transport 与必填字段。',
+    mcp_transport_unsupported: '当前仅支持 stdio 与 Streamable HTTP。',
+    mcp_target_forbidden: 'MCP 目标被安全策略拒绝，请检查工作区与网络边界。',
+    mcp_server_not_found: 'MCP 服务不存在或已删除，请刷新列表。',
+    mcp_server_disabled: 'MCP 服务尚未启用，无法执行此操作。',
+    mcp_schema_changed: 'MCP 工具结构已变化，需要重新审批。',
+    mcp_secret_missing: 'MCP 缺少必需密钥，请重新填写后保存。',
+    mcp_protocol_error: 'MCP 协议交互失败，请检查服务配置后重试。',
+    mcp_runtime_starting: 'MCP Runtime 正在启动，请稍后手动重试。',
+    mcp_runtime_unavailable: 'MCP Runtime 暂不可用，其他工具仍可继续。',
+    mcp_timeout: 'MCP 服务响应超时，请检查服务状态后重试。',
+    mcp_result_too_large: 'MCP 返回内容超过安全限制，已停止本次操作。'
+  }
+  if (messages[error.code]) return messages[error.code]
+  if (error.status === 404 && !error.code) return '集成未就绪，请等待服务接通后手动重试。'
+  return fallback
+}
+
+function isIntegrationUnavailable(error: unknown): boolean {
+  return (
+    error instanceof ExtensionApiError &&
+    (error.status === 0 ||
+      error.status === 502 ||
+      error.status === 503 ||
+      (error.status === 404 && !error.code))
+  )
+}
+
+function normalizeOverrides(
+  value: unknown,
+  conversationId: string
+): ConversationExtensionOverridesOut {
+  const source = isRecord(value) ? value : {}
+  return {
+    conversationId: stringValue(source.conversationId) || conversationId,
+    disabledSkillIds: stringArray(source.disabledSkillIds),
+    disabledMcpServerIds: stringArray(source.disabledMcpServerIds),
+    revision: Math.max(1, numberValue(source.revision)),
+    updatedAt: numberValue(source.updatedAt)
+  }
+}
+
+function normalizeSkill(value: unknown): SkillOut {
+  const source = isRecord(value) ? value : {}
+  return {
+    id: stringValue(source.id),
+    revision: numberValue(source.revision),
+    name: stringValue(source.name) || '未命名 Skill',
+    description: stringValue(source.description),
+    license: nullableString(source.license),
+    compatibility: nullableString(source.compatibility),
+    metadata: stringRecord(source.metadata),
+    allowedTools: stringArray(source.allowedTools),
+    enabled: source.enabled === true,
+    version: nullableString(source.version),
+    contentSha256: stringValue(source.contentSha256),
+    validationStatus: source.validationStatus === 'invalid' ? 'invalid' : 'valid',
+    validationErrors: Array.isArray(source.validationErrors)
+      ? source.validationErrors.filter(isRecord).map((item) => ({
+          code: nullableString(item.code) ?? undefined,
+          message: nullableString(item.message) ?? undefined,
+          field: nullableString(item.field)
+        }))
+      : [],
+    resourceCount: numberValue(source.resourceCount),
+    totalBytes: numberValue(source.totalBytes),
+    createdAt: numberValue(source.createdAt),
+    updatedAt: numberValue(source.updatedAt)
+  }
+}
+
+function normalizeSkillDetail(value: unknown): SkillDetailOut {
+  const source = isRecord(value) ? value : {}
+  return {
+    ...normalizeSkill(source),
+    instructions: stringValue(source.instructions),
+    resources: Array.isArray(source.resources) ? source.resources.map(normalizeSkillResource) : []
+  }
+}
+
+function normalizeSkillResource(value: unknown): SkillResourceMetadata {
+  const source = isRecord(value) ? value : {}
+  return {
+    relativePath: safeRelativePath(source.relativePath),
+    mediaType: nullableString(source.mediaType),
+    size: numberValue(source.size),
+    binary: source.binary === true
+  }
+}
+
+function normalizeSkillResourceContent(value: unknown): SkillResourceContentOut {
+  const source = isRecord(value) ? value : {}
+  return {
+    ...normalizeSkillResource(source),
+    content: source.binary === true ? null : nullableContent(source.content)
+  }
+}
+
+function normalizeMcpServer(value: unknown): McpServerOut {
+  const source = isRecord(value) ? value : {}
+  return {
+    id: stringValue(source.id),
+    name: stringValue(source.name) || '未命名 MCP',
+    slug: stringValue(source.slug),
+    transport: source.transport === 'streamable_http' ? 'streamable_http' : 'stdio',
+    enabled: source.enabled === true,
+    stdio: isRecord(source.stdio)
+      ? {
+          command: stringValue(source.stdio.command),
+          args: stringArray(source.stdio.args),
+          env: stringRecord(source.stdio.env),
+          secretEnvNames: stringArray(source.stdio.secretEnvNames),
+          networkAccess: source.stdio.networkAccess === true
+        }
+      : null,
+    http: isRecord(source.http)
+      ? {
+          url: stringValue(source.http.url),
+          headers: stringRecord(source.http.headers),
+          secretHeaderNames: stringArray(source.http.secretHeaderNames)
+        }
+      : null,
+    secretStates: Array.isArray(source.secretStates)
+      ? source.secretStates
+          .filter(isRecord)
+          .map((item) => ({ name: stringValue(item.name), configured: item.configured === true }))
+      : [],
+    configRevision: numberValue(source.configRevision),
+    configSha256: stringValue(source.configSha256),
+    runtimeStatus: normalizeRuntimeStatus(source.runtimeStatus),
+    negotiatedProtocolVersion: nullableString(source.negotiatedProtocolVersion),
+    toolCount: numberValue(source.toolCount),
+    resourceCount: numberValue(source.resourceCount),
+    promptCount: numberValue(source.promptCount),
+    lastErrorCode: nullableString(source.lastErrorCode),
+    lastCheckedAt: nullableNumber(source.lastCheckedAt),
+    createdAt: numberValue(source.createdAt),
+    updatedAt: numberValue(source.updatedAt)
+  }
+}
+
+function normalizeCapability(
+  value: unknown,
+  type: McpCapabilityType,
+  index: number
+): McpCapabilityItem {
+  const source = isRecord(value) ? value : {}
+  const schema = isRecord(source.inputSchema)
+    ? source.inputSchema
+    : isRecord(source.schema)
+      ? source.schema
+      : null
+  return {
+    id: stringValue(source.id) || `${type}-${index}`,
+    name: sanitizeExtensionText(source.name ?? source.title, `${type} ${index + 1}`),
+    description: stringValue(source.description),
+    type,
+    inputSchema: schema
+  }
+}
+
+function normalizeRuntimeStatus(value: unknown): McpRuntimeStatus {
+  return ['unknown', 'starting', 'connected', 'degraded', 'stopped'].includes(String(value))
+    ? (value as McpRuntimeStatus)
+    : 'unknown'
+}
+
+function mergeById<T extends { id: string }>(current: T[], incoming: T[]): T[] {
+  const map = new Map(current.map((item) => [item.id, item]))
+  incoming.forEach((item) => map.set(item.id, item))
+  return [...map.values()]
+}
+
+function mergeByRelativePath(
+  current: SkillResourceMetadata[],
+  incoming: SkillResourceMetadata[]
+): SkillResourceMetadata[] {
+  const map = new Map(current.map((item) => [item.relativePath, item]))
+  incoming.forEach((item) => map.set(item.relativePath, item))
+  return [...map.values()]
+}
+
+function safeRelativePath(value: unknown): string {
+  const path = stringValue(value).replace(/\\/g, '/')
+  if (!path || path.startsWith('/') || /^[a-zA-Z]:\//.test(path) || path.split('/').includes('..'))
+    return '受保护资源'
+  return path
+}
+
+export function sanitizeExtensionText(value: unknown, fallback: string): string {
+  const label = stringValue(value)
+    .replace(/[\r\n\t]/g, ' ')
+    .replace(/https?:\/\/[^\s]+/gi, '[受保护地址]')
+    .replace(/(?:[a-zA-Z]:\\|\\\\)[^\s]+/g, '[受保护路径]')
+    .replace(/\/(?:Users|Volumes|home|private|etc|var|tmp|opt)(?:\/[^\s]*)?/g, '[受保护路径]')
+    .replace(/(?:api[_-]?key|authorization|secret|token)\s*[:=]\s*[^\s]+/gi, '[敏感信息]')
+    .trim()
+  return label.slice(0, 120) || fallback
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {}
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+  )
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : []
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function nullableString(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null
+}
+
+function nullableContent(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+function nullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function numberValue(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function jsonHeaders(): HeadersInit {
+  return { 'Content-Type': 'application/json' }
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError'
+}

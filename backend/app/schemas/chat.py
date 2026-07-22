@@ -22,3 +22,4 @@ class ChatStreamIn(BaseModel):
         default="default",
         alias="ragMode",
     )
+    skill_ids: list[str] = Field(default_factory=list, alias="skillIds", max_length=50)

@@ -3,6 +3,7 @@ import {
   Check,
   ChevronsUpDown,
   Database,
+  Puzzle,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal
@@ -13,6 +14,7 @@ import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import PermissionAuditPanel from './PermissionAuditPanel.vue'
 import RagSettingsPanel from '../rag/RagSettingsPanel.vue'
+import ExtensionsPanel from './ExtensionsPanel.vue'
 
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
@@ -35,7 +37,7 @@ const {
 const isModelMenuOpen = ref(false)
 const modelPickerRef = ref<HTMLElement | null>(null)
 const apiKeyInputRef = ref<HTMLInputElement | null>(null)
-const activeTab = ref<'model' | 'permissions' | 'rag'>('model')
+const activeTab = ref<'model' | 'permissions' | 'rag' | 'extensions'>('model')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -135,7 +137,9 @@ function getNumberValue(event: Event): number {
                 ? '配置模型服务。'
                 : activeTab === 'permissions'
                   ? '管理工具权限与安全审计。'
-                  : '配置本地优先知识检索。'
+                  : activeTab === 'rag'
+                    ? '配置本地优先知识检索。'
+                    : '管理全局 Agent 扩展与当前会话例外。'
             }}
           </p>
         </div>
@@ -163,6 +167,14 @@ function getNumberValue(event: Event): number {
         <button type="button" :class="{ active: activeTab === 'rag' }" @click="activeTab = 'rag'">
           <Database :size="15" />
           知识库
+        </button>
+        <button
+          type="button"
+          :class="{ active: activeTab === 'extensions' }"
+          @click="activeTab = 'extensions'"
+        >
+          <Puzzle :size="15" />
+          Agent 扩展
         </button>
       </nav>
 
@@ -291,7 +303,8 @@ function getNumberValue(event: Event): number {
         </p>
       </section>
       <PermissionAuditPanel v-else-if="activeTab === 'permissions'" />
-      <RagSettingsPanel v-else />
+      <RagSettingsPanel v-else-if="activeTab === 'rag'" />
+      <ExtensionsPanel v-else />
 
       <footer v-if="activeTab === 'model'" class="settings-footer">
         <button type="button" class="ghost-button" @click="settingsStore.resetSettings">
@@ -389,7 +402,7 @@ function getNumberValue(event: Event): number {
 
 .settings-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
   border-bottom: 1px solid rgba(187, 153, 85, 0.14);
   padding: 10px 22px;
@@ -707,6 +720,10 @@ function getNumberValue(event: Event): number {
   .settings-footer {
     padding-right: 16px;
     padding-left: 16px;
+  }
+
+  .settings-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

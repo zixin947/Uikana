@@ -9,7 +9,7 @@ from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
-from app.store import LocalStore
+from app.store import LocalStore, StoreTransactionCommitError
 
 pytestmark = pytest.mark.anyio
 
@@ -225,10 +225,11 @@ async def test_workspace_binding_recovers_every_partial_replace(
 
     with monkeypatch.context() as context:
         context.setattr(os, "replace", fail_selected_target)
-        with pytest.raises(OSError, match="目标替换失败"):
+        with pytest.raises(StoreTransactionCommitError) as captured:
             await AgentRuntimeService(local_store).save_workspace(
                 "failure-conv", WorkspaceIn(workspacePath=str(workspace))
             )
+        assert captured.value.committed is True
 
     restarted = LocalStore(local_store.data_dir)
     await restarted.initialize()

@@ -61,6 +61,236 @@ class PermissionRuleInternalIn(BaseModel):
     )
 
 
+class SkillResourceRuntimeInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    relative_path: str = Field(alias="relativePath", min_length=1, max_length=1024)
+    media_type: str | None = Field(default=None, alias="mediaType", max_length=256)
+    size: int = Field(ge=0, le=1_048_576)
+    content: str | None = Field(default=None, repr=False)
+
+    @field_validator("relative_path")
+    @classmethod
+    def validate_relative_path(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if (
+            "\\" in value
+            or path.is_absolute()
+            or any(part in {"", ".", ".."} for part in value.split("/"))
+            or path.as_posix() != value
+            or path.parts[0] not in {"references", "assets", "scripts"}
+        ):
+            raise ValueError("Skill 资源路径必须是受控相对路径。")
+        return value
+
+    @model_validator(mode="after")
+    def validate_text_size(self) -> "SkillResourceRuntimeInternalIn":
+        if self.content is not None:
+            encoded_size = len(self.content.encode("utf-8"))
+            if encoded_size > 1_048_576 or encoded_size != self.size:
+                raise ValueError("Skill 文本资源大小与声明不一致。")
+        return self
+
+
+class SkillRuntimeInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=1024)
+    version: str | None = Field(default=None, max_length=128)
+    revision: int = Field(ge=1)
+    content_sha256: Sha256 = Field(alias="contentSha256")
+    instructions: str = Field(repr=False)
+    allowed_tools: list[str] = Field(
+        default_factory=list,
+        alias="allowedTools",
+        max_length=128,
+    )
+    resources: list[SkillResourceRuntimeInternalIn] = Field(
+        default_factory=list,
+        max_length=2048,
+        repr=False,
+    )
+    explicitly_selected: bool = Field(alias="explicitlySelected")
+
+    @field_validator("instructions")
+    @classmethod
+    def validate_instructions_size(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 256 * 1024:
+            raise ValueError("Skill instructions 超过大小上限。")
+        return value
+
+    @model_validator(mode="after")
+    def validate_unique_resources(self) -> "SkillRuntimeInternalIn":
+        paths = [resource.relative_path for resource in self.resources]
+        if len(paths) != len(set(paths)):
+            raise ValueError("Skill 包含重复资源路径。")
+        if any(not tool or len(tool) > 128 for tool in self.allowed_tools):
+            raise ValueError("Skill allowedTools 无效。")
+        return self
+
+
+class McpStdioRuntimeInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    command: str = Field(min_length=1, max_length=4096, repr=False)
+    args: list[str] = Field(default_factory=list, max_length=256, repr=False)
+    env: dict[str, str] = Field(default_factory=dict, max_length=256, repr=False)
+    network_access: bool = Field(alias="networkAccess")
+
+    @field_validator("env")
+    @classmethod
+    def validate_env(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, item in value.items():
+            if (
+                not name
+                or len(name) > 256
+                or not name.replace("_", "A").isalnum()
+                or len(item.encode("utf-8")) > 64 * 1024
+            ):
+                raise ValueError("MCP stdio 环境变量无效。")
+        return value
+
+
+class McpHttpRuntimeInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    url: str = Field(min_length=1, max_length=8192, repr=False)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=128, repr=False)
+
+
+class McpServerRuntimeInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=256)
+    slug: str = Field(min_length=1, max_length=128)
+    transport: Literal["stdio", "streamable_http"]
+    config_revision: int = Field(alias="configRevision", ge=1)
+    config_sha256: Sha256 = Field(alias="configSha256")
+    stdio: McpStdioRuntimeInternalIn | None = Field(default=None, repr=False)
+    http: McpHttpRuntimeInternalIn | None = Field(default=None, repr=False)
+
+    @model_validator(mode="after")
+    def validate_transport_config(self) -> "McpServerRuntimeInternalIn":
+        if self.transport == "stdio" and (self.stdio is None or self.http is not None):
+            raise ValueError("MCP stdio 配置不完整。")
+        if self.transport == "streamable_http" and (
+            self.http is None or self.stdio is not None
+        ):
+            raise ValueError("MCP HTTP 配置不完整。")
+        return self
+
+
+class McpServerManagementInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    server: McpServerRuntimeInternalIn = Field(repr=False)
+    workspace_id: str | None = Field(
+        default=None,
+        alias="workspaceId",
+        min_length=1,
+        max_length=128,
+    )
+    workspace_path: str | None = Field(
+        default=None,
+        alias="workspacePath",
+        min_length=1,
+        repr=False,
+    )
+
+    @model_validator(mode="after")
+    def validate_runtime_context(self) -> "McpServerManagementInternalIn":
+        has_workspace_id = self.workspace_id is not None
+        has_workspace_path = self.workspace_path is not None
+        if self.server.transport == "stdio" and not (
+            has_workspace_id and has_workspace_path
+        ):
+            raise ValueError("MCP stdio 管理请求缺少工作区上下文。")
+        if self.server.transport == "streamable_http" and (
+            has_workspace_id or has_workspace_path
+        ):
+            raise ValueError("MCP HTTP 管理请求不得携带工作区上下文。")
+        return self
+
+
+class ExtensionDegradedReasonInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    server_id: str = Field(alias="serverId", min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=512)
+
+
+class AgentExtensionsSnapshotInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    schema_version: Literal[2] = Field(default=2, alias="schemaVersion")
+    registry_revision: int = Field(alias="registryRevision", ge=1)
+    snapshot_sha256: Sha256 = Field(alias="snapshotSha256")
+    skills: list[SkillRuntimeInternalIn] = Field(
+        max_length=50,
+        repr=False,
+    )
+    mcp_servers: list[McpServerRuntimeInternalIn] = Field(
+        alias="mcpServers",
+        max_length=50,
+        repr=False,
+    )
+    degraded_reasons: list[ExtensionDegradedReasonInternalIn] = Field(
+        default_factory=list,
+        alias="degradedReasons",
+        max_length=50,
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_extensions(self) -> "AgentExtensionsSnapshotInternalIn":
+        ids = [skill.id for skill in self.skills]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Skill snapshot 包含重复 Skill。")
+        server_ids = [server.id for server in self.mcp_servers]
+        if len(server_ids) != len(set(server_ids)):
+            raise ValueError("MCP snapshot 包含重复 Server。")
+        return self
+
+
+class McpProbeInternalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    server_id: str = Field(alias="serverId")
+    runtime_status: Literal[
+        "unknown", "starting", "connected", "degraded", "stopped"
+    ] = Field(alias="runtimeStatus")
+    negotiated_protocol_version: str | None = Field(
+        default=None, alias="negotiatedProtocolVersion"
+    )
+    tool_count: int = Field(default=0, alias="toolCount")
+    resource_count: int = Field(default=0, alias="resourceCount")
+    prompt_count: int = Field(default=0, alias="promptCount")
+    error_code: str | None = Field(default=None, alias="errorCode")
+    message: str | None = None
+
+
+class McpCapabilityInternalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    name: str
+    description: str
+    type: Literal["tool", "resource", "prompt"]
+    input_schema: dict[str, object] | None = Field(
+        default=None, alias="inputSchema", repr=False
+    )
+
+
+class McpCapabilityPageInternalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    items: list[McpCapabilityInternalOut]
+    next_cursor: str | None = Field(default=None, alias="nextCursor")
+
+
 class ChatStreamInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -84,6 +314,10 @@ class ChatStreamInternalIn(BaseModel):
         default_factory=list,
         alias="permissionRules",
     )
+    extensions: AgentExtensionsSnapshotInternalIn | None = Field(
+        default=None,
+        repr=False,
+    )
     rag: "RagChatInternalIn | None" = None
 
     @property
@@ -93,8 +327,6 @@ class ChatStreamInternalIn(BaseModel):
             for value in (
                 self.conversation_id,
                 self.run_id,
-                self.workspace_path,
-                self.workspace_platform,
                 self.tool_approval_mode,
             )
         )
