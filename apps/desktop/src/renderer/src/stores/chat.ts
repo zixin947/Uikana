@@ -11,6 +11,10 @@ import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
 export type ToolApprovalMode = 'ask' | 'auto' | 'yolo'
+export type CollaborationMode = 'chat' | 'plan' | 'goal'
+export type GoalStatus = 'idle' | 'running' | 'waiting_confirmation' | 'blocked' | 'completed'
+export type PlanStatus = 'pending' | 'accepted' | 'dismissed'
+export type PersistedPlanStatus = 'pending' | 'confirmed' | 'revising' | 'exited'
 export type WorkspaceAccessStatus = 'unknown' | 'ok' | 'missing' | 'denied' | 'partial'
 export type FileToolName = 'read_file' | 'write_file' | 'edit_file'
 export type ApprovalStatus = 'pending' | 'resolved' | 'expired' | 'interrupted'
@@ -18,7 +22,13 @@ export type ApprovalDecision = 'allow_once' | 'allow_conversation' | 'allow_work
 type ApprovalApiDecision = 'approved' | 'denied'
 type ApprovalDecisionScope = 'once' | 'conversation' | 'workspace' | null
 export type AgentRunStatus =
-  'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_confirmation'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
 export type CommandJobStatus = 'running' | 'succeeded' | 'failed' | 'killed' | 'interrupted'
 
 export interface TextFileAttachment {
@@ -54,6 +64,56 @@ export interface ChatMessage {
   attachments?: TextFileAttachment[]
   workspaceReferences?: WorkspaceContextReference[]
   ragCitations?: RagCitation[]
+  planStatus?: PlanStatus
+  planId?: string
+}
+
+export interface PlanOut {
+  id: string
+  conversationId: string
+  sourceMessageId?: string | null
+  assistantMessageId?: string | null
+  status: PersistedPlanStatus
+  revision: number
+  contentMarkdown: string
+  createdAt: number
+  updatedAt: number
+  confirmedAt?: number | null
+  exitedAt?: number | null
+}
+
+export interface GoalTodo {
+  id: string
+  text: string
+  status: 'pending' | 'in_progress' | 'completed' | 'blocked'
+}
+
+export interface GoalEvidence {
+  id: string
+  kind: 'verification' | 'diff' | 'files' | 'manual'
+  summary: string
+  command?: string | null
+  paths: string[]
+  createdAt: number
+}
+
+export interface GoalRuntimeState {
+  summary: string
+  todos: GoalTodo[]
+  evidence: string[]
+  evidenceDetails: GoalEvidence[]
+  verificationStatus: 'unknown' | 'pending' | 'passed' | 'failed'
+  updatedAt: number
+}
+
+export interface GoalOut extends GoalRuntimeState {
+  id: string
+  conversationId: string
+  status: GoalStatus
+  userPrompt: string
+  createdAt: number
+  completedAt?: number | null
+  stoppedAt?: number | null
 }
 
 export interface Conversation {
@@ -68,6 +128,9 @@ export interface Conversation {
   workspacePlatform?: string | null
   toolApprovalMode?: ToolApprovalMode
   ragEnabled?: boolean
+  collaborationMode?: CollaborationMode
+  goalText?: string | null
+  goalStatus?: GoalStatus
 }
 
 export type ConversationFolderKind = 'manual' | 'workspace'
@@ -99,6 +162,12 @@ interface ChatStreamErrorPayload {
 interface ChatStreamDonePayload {
   status?: string
   runId?: string
+  planId?: string
+}
+
+interface SendDraftOptions {
+  collaborationMode?: CollaborationMode
+  planId?: string
 }
 
 interface ConversationsOut {
@@ -294,6 +363,8 @@ export const useChatStore = defineStore('chat', () => {
   const toolSettings = ref<Record<string, ToolSettingsOut>>({})
   const agentRuns = ref<Record<string, AgentRun>>({})
   const approvals = ref<Record<string, AgentApproval>>({})
+  const plans = ref<Record<string, PlanOut | null>>({})
+  const goalStates = ref<Record<string, GoalRuntimeState | null>>({})
   const fileToolActivities = ref<Record<string, FileToolActivity>>({})
   const commandJobs = ref<Record<string, CommandJob>>({})
   const commandJobOrder = ref<Record<string, string[]>>({})
@@ -393,6 +464,17 @@ export const useChatStore = defineStore('chat', () => {
       activeConversation.value?.ragEnabled ?? ragStore.settings?.defaultConversationEnabled ?? true
     )
   })
+  const activeCollaborationMode = computed<CollaborationMode>(
+    () => activeConversation.value?.collaborationMode ?? 'chat'
+  )
+  const activeGoalText = computed(() => activeConversation.value?.goalText ?? '')
+  const activeGoalStatus = computed<GoalStatus>(() => activeConversation.value?.goalStatus ?? 'idle')
+  const activePlan = computed(() =>
+    activeConversationId.value ? (plans.value[activeConversationId.value] ?? null) : null
+  )
+  const activeGoalState = computed(() =>
+    activeConversationId.value ? (goalStates.value[activeConversationId.value] ?? null) : null
+  )
 
   const activeContextDividers = computed(() => {
     return activeConversationId.value
@@ -518,6 +600,8 @@ export const useChatStore = defineStore('chat', () => {
     }, '保存当前会话失败')
     void loadMessagesForConversation(conversationId, true)
     void loadRuntimeStateForConversation(conversationId)
+    void loadActivePlanForConversation(conversationId)
+    void loadActiveGoalForConversation(conversationId)
   }
 
   // 重命名会话标题；如果标题为空，则使用默认标题。
@@ -785,6 +869,8 @@ export const useChatStore = defineStore('chat', () => {
       if (activeConversationId.value) {
         await loadMessagesForConversation(activeConversationId.value, true)
         await loadRuntimeStateForConversation(activeConversationId.value)
+        await loadActivePlanForConversation(activeConversationId.value)
+        await loadActiveGoalForConversation(activeConversationId.value)
       }
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取聊天记录失败')
@@ -808,6 +894,48 @@ export const useChatStore = defineStore('chat', () => {
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
+    }
+  }
+
+  async function loadActivePlanForConversation(conversationId: string): Promise<void> {
+    if (!conversationId || !servicesStore.canLoadBusinessData) {
+      return
+    }
+
+    try {
+      const data = await requestJson<{ plan: PlanOut | null }>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/plans/active`,
+        undefined,
+        '读取计划失败'
+      )
+      const plan = data.plan ? normalizePlan(data.plan) : null
+      plans.value[conversationId] = plan
+      if (plan) {
+        restorePlanCard(conversationId, plan)
+      }
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '读取计划失败')
+    }
+  }
+
+  async function loadActiveGoalForConversation(conversationId: string): Promise<void> {
+    if (!conversationId || !servicesStore.canLoadBusinessData) {
+      return
+    }
+
+    try {
+      const data = await requestJson<{ goal: GoalOut | null }>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/goal`,
+        undefined,
+        '读取目标失败'
+      )
+      const goal = data.goal ? normalizeGoalOut(data.goal) : null
+      goalStates.value[conversationId] = goal ? goalToRuntimeState(goal) : null
+      if (goal) {
+        syncConversationGoal(conversationId, goal)
+      }
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '读取目标失败')
     }
   }
 
@@ -1417,13 +1545,46 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
+  function latestUserContent(
+    sourceMessages: { role: MessageRole; content: string }[]
+  ): string {
+    return [...sourceMessages].reverse().find((message) => message.role === 'user')?.content ?? ''
+  }
+
+  function updateConversationCollaborationLocal(
+    conversationId: string,
+    payload: {
+      collaborationMode: CollaborationMode
+      goalText?: string | null
+      goalStatus?: GoalStatus
+    }
+  ): void {
+    conversations.value = conversations.value.map((conversation) =>
+      conversation.id === conversationId
+        ? {
+            ...conversation,
+            collaborationMode: payload.collaborationMode,
+            goalText: payload.goalText,
+            goalStatus: payload.goalStatus ?? conversation.goalStatus ?? 'idle',
+            updatedAt: Date.now()
+          }
+        : conversation
+    )
+  }
+
+  function markPlanStatus(messageId: string, status: PlanStatus): void {
+    const { message } = findMessage(messageId)
+    if (!message) return
+    message.planStatus = status
+  }
+
   // 模型上下文文件正文由业务 API 根据 attachmentIds 读取，前端不再拼接正文。
   function createRequestMessageContent(message: ChatMessage): string {
     return message.content
   }
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
-  async function generateAssistantReply(): Promise<void> {
+  async function generateAssistantReply(options: SendDraftOptions = {}): Promise<void> {
     if (!canStartGeneration()) {
       return
     }
@@ -1446,6 +1607,16 @@ export const useChatStore = defineStore('chat', () => {
     }))
     const attachmentIds = collectAttachmentIds(activeMessages.value)
     const conversationId = activeConversationId.value
+    const collaborationMode =
+      options.collaborationMode === 'plan'
+        ? 'plan'
+        : options.collaborationMode === 'goal' || activeCollaborationMode.value === 'goal'
+          ? 'goal'
+          : 'chat'
+    const goalText =
+      collaborationMode === 'goal'
+        ? activeGoalText.value || latestUserContent(requestMessages)
+        : undefined
     const ragMode = ragStore.consumeNextRagMode()
     const skillIds = extensionsStore.selectedSkillIds(conversationId)
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
@@ -1459,6 +1630,9 @@ export const useChatStore = defineStore('chat', () => {
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {}),
           ...(ragMode ? { ragMode } : {}),
+          ...(collaborationMode !== 'chat' ? { collaborationMode } : {}),
+          ...(goalText ? { goalText } : {}),
+          ...(options.planId ? { planId: options.planId } : {}),
           ...createSkillIdsRequest(skillIds)
         },
         streamController.signal,
@@ -1476,6 +1650,27 @@ export const useChatStore = defineStore('chat', () => {
           updatedAt: Date.now()
         })
       }
+      if (donePayload.status === 'plan_ready') {
+        assistantMessage.planStatus = 'pending'
+        if (donePayload.planId) {
+          assistantMessage.planId = donePayload.planId
+        }
+      }
+      if (donePayload.status === 'goal_waiting_confirmation') {
+        updateConversationCollaborationLocal(conversationId, {
+          collaborationMode: 'goal',
+          goalText: goalText ?? activeGoalText.value,
+          goalStatus: 'waiting_confirmation'
+        })
+        queueChatHistoryMutation(async () => {
+          await updateConversationRemote(conversationId, {
+            collaborationMode: 'goal',
+            goalText: goalText ?? activeGoalText.value,
+            goalStatus: 'waiting_confirmation',
+            updatedAt: Date.now()
+          })
+        }, '保存目标状态失败')
+      }
 
       if (!assistantMessage.content.trim()) {
         replaceMessageContent(
@@ -1491,7 +1686,13 @@ export const useChatStore = defineStore('chat', () => {
     } catch (error) {
       if (!isStopRequested.value) {
         const message = error instanceof Error ? error.message : '模型调用失败'
-        replaceMessageContent(assistantMessage.id, `模型调用失败：${message}`, { persist: false })
+        replaceMessageContent(
+          assistantMessage.id,
+          message.startsWith('Agent 已停止继续调用工具')
+            ? message
+            : `模型调用失败：${message}`,
+          { persist: false }
+        )
       } else if (!assistantMessage.content.trim()) {
         replaceMessageContent(assistantMessage.id, '已停止生成。', { persist: false })
       }
@@ -1515,7 +1716,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
-  async function sendDraft(): Promise<void> {
+  async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
     if (!servicesStore.canUseAi) {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
@@ -1533,8 +1734,25 @@ export const useChatStore = defineStore('chat', () => {
     const messageContent =
       content ||
       (contextFile ? `请阅读并总结文件“${contextFile.name}”。` : '请结合我选择的工作区上下文回答。')
+    const collaborationMode = options.collaborationMode ?? 'chat'
 
     renameActiveConversationFromFirstMessage(messageContent)
+    if (collaborationMode === 'goal') {
+      const nextGoalText = activeGoalText.value || messageContent
+      updateConversationCollaborationLocal(activeConversationId.value, {
+        collaborationMode: 'goal',
+        goalText: nextGoalText,
+        goalStatus: 'running'
+      })
+      queueChatHistoryMutation(async () => {
+        await updateConversationRemote(activeConversationId.value, {
+          collaborationMode: 'goal',
+          goalText: nextGoalText,
+          goalStatus: 'running',
+          updatedAt: Date.now()
+        })
+      }, '保存目标失败')
+    }
     addMessage('user', messageContent, contextFile ? [contextFile] : undefined, {
       workspaceReferences
     })
@@ -1543,7 +1761,115 @@ export const useChatStore = defineStore('chat', () => {
     pendingWorkspaceReferences.value = []
     contextFileError.value = ''
 
-    await generateAssistantReply()
+    await generateAssistantReply({ collaborationMode })
+  }
+
+  async function executePlan(messageId: string): Promise<void> {
+    const { message } = findMessage(messageId)
+    const planId = message?.planId ?? activePlan.value?.id
+    if (!planId) {
+      runtimeError.value = '计划尚未保存完成，请稍后再试。'
+      return
+    }
+    const plan = await decidePlanRemote(activeConversationId.value, planId, {
+      decision: 'start',
+      assistantMessageId: messageId
+    })
+    plans.value[activeConversationId.value] =
+      normalizePlan(plan).status === 'confirmed' ? null : normalizePlan(plan)
+    markPlanStatus(messageId, 'accepted')
+    draft.value = '我确认这个计划，请按计划开始执行。'
+    await sendDraft({
+      collaborationMode: activeCollaborationMode.value === 'goal' ? 'goal' : 'chat',
+      planId
+    })
+  }
+
+  function revisePlan(messageId: string): void {
+    const planId = findMessage(messageId).message?.planId ?? activePlan.value?.id
+    if (planId) {
+      queueChatHistoryMutation(async () => {
+        const plan = await decidePlanRemote(activeConversationId.value, planId, {
+          decision: 'revise',
+          assistantMessageId: messageId
+        })
+        plans.value[activeConversationId.value] = normalizePlan(plan)
+      }, '修改计划状态失败')
+    }
+    markPlanStatus(messageId, 'dismissed')
+    draft.value = '请基于刚才的计划继续修改：'
+  }
+
+  function dismissPlan(messageId: string): void {
+    const planId = findMessage(messageId).message?.planId ?? activePlan.value?.id
+    if (planId) {
+      queueChatHistoryMutation(async () => {
+        await decidePlanRemote(activeConversationId.value, planId, {
+          decision: 'exit',
+          assistantMessageId: messageId
+        })
+        plans.value[activeConversationId.value] = null
+      }, '退出计划失败')
+    }
+    markPlanStatus(messageId, 'dismissed')
+  }
+
+  async function clearGoal(): Promise<void> {
+    const conversationId = activeConversationId.value
+    if (!conversationId) return
+    updateConversationCollaborationLocal(conversationId, {
+      collaborationMode: 'chat',
+      goalText: null,
+      goalStatus: 'idle'
+    })
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversationId, {
+        collaborationMode: 'chat',
+        goalText: null,
+        goalStatus: 'idle',
+        updatedAt: Date.now()
+      })
+    }, '清除目标失败')
+  }
+
+  async function confirmGoalCompleted(): Promise<void> {
+    const conversationId = activeConversationId.value
+    if (!conversationId) return
+    updateConversationCollaborationLocal(conversationId, {
+      collaborationMode: 'chat',
+      goalText: activeGoalText.value,
+      goalStatus: 'completed'
+    })
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversationId, {
+        collaborationMode: 'chat',
+        goalText: activeGoalText.value,
+        goalStatus: 'completed',
+        updatedAt: Date.now()
+      })
+    }, '确认目标完成失败')
+  }
+
+  async function resumeGoal(): Promise<void> {
+    const conversationId = activeConversationId.value
+    const goalText = activeGoalText.value
+    if (!conversationId || !goalText) return
+    updateConversationCollaborationLocal(conversationId, {
+      collaborationMode: 'goal',
+      goalText,
+      goalStatus: 'running'
+    })
+    queueChatHistoryMutation(async () => {
+      await updateConversationRemote(conversationId, {
+        collaborationMode: 'goal',
+        goalText,
+        goalStatus: 'running',
+        updatedAt: Date.now()
+      })
+    }, '恢复目标失败')
+    draft.value =
+      '继续推进当前目标。请基于上方已持久化的 Todo 和 Evidence，只处理尚未完成或阻塞的步骤；每完成一步必须调用 complete_step 写入证据，全部完成后再请求我确认。'
+    await sendDraft({ collaborationMode: 'goal' })
   }
 
   // 删除最后一条助手回复，并基于剩余上下文重新生成。
@@ -1642,6 +1968,9 @@ export const useChatStore = defineStore('chat', () => {
       attachmentIds?: string[]
       ragMode?: 'disabled'
       skillIds?: string[]
+      collaborationMode?: CollaborationMode
+      goalText?: string
+      planId?: string
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
@@ -1931,6 +2260,30 @@ export const useChatStore = defineStore('chat', () => {
 
     if (kind === 'workspace_access_status') {
       applyWorkspaceAccessEvent(payload, conversationId)
+      return
+    }
+
+    if (kind === 'plan_proposed' && isPlainRecord(payload.plan)) {
+      const plan = normalizePlan(payload.plan as unknown as PlanOut)
+      plans.value[conversationId] = plan
+      if (assistantMessageId) {
+        const { message } = findMessage(assistantMessageId)
+        if (message) {
+          message.planStatus = 'pending'
+          message.planId = plan.id
+        }
+      }
+      return
+    }
+
+    if (kind === 'goal_state') {
+      if (isPlainRecord(payload.goal)) {
+        const goal = normalizeGoalOut(payload.goal as unknown as GoalOut)
+        goalStates.value[conversationId] = goalToRuntimeState(goal)
+        syncConversationGoal(conversationId, goal)
+      } else {
+        goalStates.value[conversationId] = normalizeGoalRuntimeState(payload)
+      }
       return
     }
 
@@ -2230,7 +2583,18 @@ export const useChatStore = defineStore('chat', () => {
 
   async function updateConversationRemote(
     conversationId: string,
-    payload: Partial<Pick<Conversation, 'title' | 'updatedAt' | 'contextLength' | 'folderId'>>
+    payload: Partial<
+      Pick<
+        Conversation,
+        | 'title'
+        | 'updatedAt'
+        | 'contextLength'
+        | 'folderId'
+        | 'collaborationMode'
+        | 'goalText'
+        | 'goalStatus'
+      >
+    >
   ): Promise<Conversation> {
     return requestJson<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
@@ -2240,6 +2604,22 @@ export const useChatStore = defineStore('chat', () => {
         body: JSON.stringify(payload)
       },
       '更新会话失败'
+    )
+  }
+
+  async function decidePlanRemote(
+    conversationId: string,
+    planId: string,
+    payload: { decision: 'revise' | 'start' | 'exit'; assistantMessageId?: string }
+  ): Promise<PlanOut> {
+    return requestJson<PlanOut>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/plans/${encodeURIComponent(planId)}/decision`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify(payload)
+      },
+      '更新计划失败'
     )
   }
 
@@ -2481,8 +2861,165 @@ export const useChatStore = defineStore('chat', () => {
       workspacePlatform:
         typeof conversation.workspacePlatform === 'string' ? conversation.workspacePlatform : null,
       toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode),
-      ragEnabled: typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined
+      ragEnabled: typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined,
+      collaborationMode: normalizeCollaborationMode(conversation.collaborationMode),
+      goalText: typeof conversation.goalText === 'string' ? conversation.goalText : null,
+      goalStatus: normalizeGoalStatus(conversation.goalStatus)
     }
+  }
+
+  function normalizePlan(plan: PlanOut): PlanOut {
+    return {
+      id: String(plan.id),
+      conversationId: String(plan.conversationId),
+      sourceMessageId: typeof plan.sourceMessageId === 'string' ? plan.sourceMessageId : null,
+      assistantMessageId:
+        typeof plan.assistantMessageId === 'string' ? plan.assistantMessageId : null,
+      status: normalizePersistedPlanStatus(plan.status),
+      revision: Number(plan.revision) || 1,
+      contentMarkdown: String(plan.contentMarkdown ?? ''),
+      createdAt: Number(plan.createdAt) || Date.now(),
+      updatedAt: Number(plan.updatedAt) || Date.now(),
+      confirmedAt: plan.confirmedAt === null ? null : numberOrUndefined(plan.confirmedAt),
+      exitedAt: plan.exitedAt === null ? null : numberOrUndefined(plan.exitedAt)
+    }
+  }
+
+  function normalizePersistedPlanStatus(value: unknown): PersistedPlanStatus {
+    return ['confirmed', 'revising', 'exited'].includes(String(value))
+      ? (value as PersistedPlanStatus)
+      : 'pending'
+  }
+
+  function normalizeGoalRuntimeState(source: Record<string, unknown>): GoalRuntimeState {
+    const rawTodos = Array.isArray(source.todos) ? source.todos : []
+    const rawEvidence = Array.isArray(source.evidence) ? source.evidence : []
+    const rawEvidenceDetails = Array.isArray(source.evidenceDetails)
+      ? source.evidenceDetails
+      : rawEvidence
+    return {
+      summary: typeof source.summary === 'string' ? source.summary : '',
+      todos: rawTodos
+        .filter(isPlainRecord)
+        .map((item, index) => ({
+          id: typeof item.id === 'string' ? item.id : `todo-${index + 1}`,
+          text: typeof item.text === 'string' ? item.text : '',
+          status: normalizeGoalTodoStatus(item.status)
+        }))
+        .filter((item) => item.text.trim()),
+      evidence: rawEvidence.filter((item): item is string => typeof item === 'string'),
+      evidenceDetails: normalizeGoalEvidence(rawEvidenceDetails),
+      verificationStatus: normalizeVerificationStatus(source.verificationStatus),
+      updatedAt: numberOrUndefined(source.updatedAt) ?? Date.now()
+    }
+  }
+
+  function normalizeGoalOut(goal: GoalOut): GoalOut {
+    const runtimeState = normalizeGoalRuntimeState(goal as unknown as Record<string, unknown>)
+    return {
+      ...runtimeState,
+      id: String(goal.id),
+      conversationId: String(goal.conversationId),
+      status: normalizeGoalStatus(goal.status),
+      userPrompt: String(goal.userPrompt ?? ''),
+      createdAt: Number(goal.createdAt) || Date.now(),
+      completedAt: goal.completedAt === null ? null : numberOrUndefined(goal.completedAt),
+      stoppedAt: goal.stoppedAt === null ? null : numberOrUndefined(goal.stoppedAt)
+    }
+  }
+
+  function goalToRuntimeState(goal: GoalOut): GoalRuntimeState {
+    return {
+      summary: goal.summary,
+      todos: goal.todos.map((todo) => ({ ...todo })),
+      evidence: [...goal.evidence],
+      evidenceDetails: goal.evidenceDetails.map((item) => ({
+        ...item,
+        paths: [...item.paths]
+      })),
+      verificationStatus: goal.verificationStatus,
+      updatedAt: goal.updatedAt
+    }
+  }
+
+  function normalizeGoalEvidence(rawEvidence: unknown[]): GoalEvidence[] {
+    return rawEvidence
+      .map((item, index): GoalEvidence | null => {
+        if (typeof item === 'string') {
+          const summary = item.trim()
+          if (!summary) return null
+          return {
+            id: `evidence-${index + 1}`,
+            kind: 'manual',
+            summary,
+            command: null,
+            paths: [],
+            createdAt: Date.now()
+          }
+        }
+        if (!isPlainRecord(item)) return null
+        const summary = typeof item.summary === 'string' ? item.summary.trim() : ''
+        if (!summary) return null
+        const rawPaths = Array.isArray(item.paths) ? item.paths : []
+        return {
+          id:
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id
+              : `evidence-${index + 1}`,
+          kind: normalizeGoalEvidenceKind(item.kind),
+          summary,
+          command: typeof item.command === 'string' && item.command.trim() ? item.command : null,
+          paths: rawPaths.filter((path): path is string => typeof path === 'string'),
+          createdAt: numberOrUndefined(item.createdAt) ?? Date.now()
+        }
+      })
+      .filter((item): item is GoalEvidence => Boolean(item))
+  }
+
+  function normalizeGoalEvidenceKind(value: unknown): GoalEvidence['kind'] {
+    return ['verification', 'diff', 'files'].includes(String(value))
+      ? (value as GoalEvidence['kind'])
+      : 'manual'
+  }
+
+  function syncConversationGoal(conversationId: string, goal: GoalOut): void {
+    conversations.value = conversations.value.map((conversation) =>
+      conversation.id === conversationId
+        ? {
+            ...conversation,
+            collaborationMode: goal.status === 'completed' ? 'chat' : 'goal',
+            goalText: goal.userPrompt,
+            goalStatus: goal.status,
+            updatedAt: Math.max(conversation.updatedAt, goal.updatedAt)
+          }
+        : conversation
+    )
+  }
+
+  function normalizeGoalTodoStatus(value: unknown): GoalTodo['status'] {
+    return ['in_progress', 'completed', 'blocked'].includes(String(value))
+      ? (value as GoalTodo['status'])
+      : 'pending'
+  }
+
+  function normalizeVerificationStatus(value: unknown): GoalRuntimeState['verificationStatus'] {
+    return ['pending', 'passed', 'failed'].includes(String(value))
+      ? (value as GoalRuntimeState['verificationStatus'])
+      : 'unknown'
+  }
+
+  function restorePlanCard(conversationId: string, plan: PlanOut): void {
+    const conversationMessages = messages.value[conversationId] ?? []
+    const target =
+      (plan.assistantMessageId
+        ? conversationMessages.find((message) => message.id === plan.assistantMessageId)
+        : undefined) ??
+      [...conversationMessages].reverse().find((message) => message.role === 'assistant')
+    if (!target) {
+      return
+    }
+    target.planId = plan.id
+    target.planStatus = plan.status === 'pending' || plan.status === 'revising' ? 'pending' : undefined
   }
 
   function normalizeWorkspace(workspace: WorkspaceOut): WorkspaceOut {
@@ -2548,6 +3085,16 @@ export const useChatStore = defineStore('chat', () => {
 
   function normalizeToolApprovalMode(value: unknown): ToolApprovalMode {
     return value === 'auto' || value === 'yolo' || value === 'ask' ? value : 'ask'
+  }
+
+  function normalizeCollaborationMode(value: unknown): CollaborationMode {
+    return value === 'plan' || value === 'goal' ? value : 'chat'
+  }
+
+  function normalizeGoalStatus(value: unknown): GoalStatus {
+    return ['running', 'waiting_confirmation', 'blocked', 'completed'].includes(String(value))
+      ? (value as GoalStatus)
+      : 'idle'
   }
 
   function normalizeWorkspaceAccessStatus(value: unknown): WorkspaceAccessStatus {
@@ -2683,6 +3230,7 @@ export const useChatStore = defineStore('chat', () => {
     return [
       'running',
       'waiting_approval',
+      'waiting_confirmation',
       'completed',
       'failed',
       'cancelled',
@@ -2919,6 +3467,8 @@ export const useChatStore = defineStore('chat', () => {
       path_escape_denied: '已阻止访问工作区之外的路径，请改用工作区内的相对路径。',
       sandbox_unavailable:
         '当前系统沙箱不可用，Bash 命令已被禁用；工作区内的直接文件工具仍会遵守路径和权限检查。',
+      agent_iteration_limit:
+        'Agent 已停止继续调用工具：本轮工具调用次数过多。请查看上方已完成步骤，缩小任务范围或修复连续失败的权限/命令问题后再继续。',
       agent_run_interrupted: '本轮 Agent 运行已中断，请重新发送消息。',
       conversation_has_running_jobs: '此会话仍有运行中的后台任务，请确认是否终止任务并删除会话。',
       command_job_kill_failed: '终止后台任务失败，会话已保留。',
@@ -2945,6 +3495,7 @@ export const useChatStore = defineStore('chat', () => {
     folders,
     conversations,
     messages,
+    plans,
     activeConversationId,
     draft,
     selectedContextFile,
@@ -2973,6 +3524,11 @@ export const useChatStore = defineStore('chat', () => {
     activeWorkspace,
     activeToolApprovalMode,
     activeRagEnabled,
+    activeCollaborationMode,
+    activeGoalText,
+    activeGoalStatus,
+    activePlan,
+    activeGoalState,
     activeCommandJobs,
     activeApprovals,
     activeFileToolActivities,
@@ -2987,6 +3543,8 @@ export const useChatStore = defineStore('chat', () => {
     replaceMessageContent,
     deleteMessage,
     loadChatHistory,
+    loadActivePlanForConversation,
+    loadActiveGoalForConversation,
     branchConversationFromMessage,
     createFolder,
     renameFolder,
@@ -3000,6 +3558,12 @@ export const useChatStore = defineStore('chat', () => {
     clearContextAfterLatestMessage,
     removeContextDivider,
     sendDraft,
+    executePlan,
+    revisePlan,
+    dismissPlan,
+    clearGoal,
+    confirmGoalCompleted,
+    resumeGoal,
     sendDraftOnce,
     selectContextFile,
     removeContextFile,

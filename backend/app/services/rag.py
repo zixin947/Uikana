@@ -175,6 +175,9 @@ class RagService:
         return self._settings_out(normalized)
 
     async def status(self) -> RagStatusOut:
+        # 状态页是用户判断索引是否“卡住”的入口；先收敛一次运行时任务，
+        # 避免 /status 长期返回本地 JSON 中的 queued/0 旧快照。
+        await self._converge_tasks_for_list()
         async with self._store.transaction():
             settings = self._settings()
             tasks = list(self._index_items(RAG_TASKS_INDEX).values())

@@ -216,6 +216,21 @@ function handleEditMessage(messageId: string, content: string): void {
   chatStore.resendEditedUserMessage(messageId, content)
 }
 
+function handleExecutePlan(messageId: string): void {
+  if (isSavingConversationSetting.value || isSavingOverrides.value || isGenerating.value) {
+    return
+  }
+  void chatStore.executePlan(messageId)
+}
+
+function handleRevisePlan(messageId: string): void {
+  chatStore.revisePlan(messageId)
+}
+
+function handleDismissPlan(messageId: string): void {
+  chatStore.dismissPlan(messageId)
+}
+
 // 取消指定消息后的上下文分隔线，不删除历史消息。
 function handleRemoveContextDivider(messageId: string): void {
   chatStore.removeContextDivider(messageId)
@@ -357,6 +372,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 @branch="handleBranchMessage"
                 @delete="handleDeleteMessage"
                 @edit="handleEditMessage"
+                @execute-plan="handleExecutePlan"
+                @revise-plan="handleRevisePlan"
+                @dismiss-plan="handleDismissPlan"
                 @retry="handleRetryMessage"
               />
 
@@ -508,6 +526,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   display: grid;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   grid-template-columns: minmax(0, 1fr) auto;
   overflow: hidden;
 }
@@ -516,6 +535,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   display: grid;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   grid-template-rows: minmax(0, 1fr) auto;
   overflow: hidden;
 }

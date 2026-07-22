@@ -182,7 +182,16 @@ async def stream_chat(
                     {"code": "internal_error", "message": "内部错误，请查看服务日志。"},
                 )
                 return
-            yield encode_sse("done", {})
+            yield encode_sse(
+                "done",
+                {
+                    **(
+                        {"status": "plan_ready"}
+                        if chat_request.collaboration_mode == "plan"
+                        else {}
+                    )
+                },
+            )
         except Exception:
             import traceback
 

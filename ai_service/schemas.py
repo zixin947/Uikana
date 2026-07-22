@@ -310,6 +310,19 @@ class ChatStreamInternalIn(BaseModel):
         default=None,
         alias="toolApprovalMode",
     )
+    collaboration_mode: Literal["chat", "plan", "goal"] = Field(
+        default="chat",
+        alias="collaborationMode",
+    )
+    goal_text: str | None = Field(default=None, alias="goalText", repr=False)
+    goal_status: Literal[
+        "idle",
+        "running",
+        "waiting_confirmation",
+        "blocked",
+        "completed",
+    ] = Field(default="idle", alias="goalStatus")
+    goal_state: dict[str, Any] | None = Field(default=None, alias="goalState")
     permission_rules: list[PermissionRuleInternalIn] = Field(
         default_factory=list,
         alias="permissionRules",

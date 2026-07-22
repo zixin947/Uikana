@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import openai
@@ -51,10 +52,72 @@ class OpenAICompatibleGateway:
     ) -> None:
         self._chat_model_factory = chat_model_factory
         self._transport = transport
+        self._resolved_root_base_urls: dict[str, str] = {}
 
     @staticmethod
     def _models_url(base_url: str) -> str:
         return f"{base_url.rstrip('/')}/models"
+
+    @staticmethod
+    def _clean_base_url(base_url: str) -> str:
+        return base_url.strip().rstrip("/")
+
+    @staticmethod
+    def _root_v1_base_url(base_url: str) -> str | None:
+        cleaned = OpenAICompatibleGateway._clean_base_url(base_url)
+        parsed = urlsplit(cleaned)
+        if not parsed.scheme or not parsed.netloc:
+            return None
+        if parsed.path not in ("", "/"):
+            return None
+        return urlunsplit((parsed.scheme, parsed.netloc, "/v1", "", ""))
+
+    @staticmethod
+    def _has_model_items(data: Any) -> bool:
+        if not isinstance(data, dict):
+            return False
+        candidate = data.get("data", data.get("models", []))
+        return isinstance(candidate, list) and len(candidate) > 0
+
+    async def _resolve_chat_base_url(self, *, api_key: str, base_url: str) -> str:
+        """为宽松的第三方网关自动补齐 OpenAI-compatible /v1 根路径。
+
+        一些网关会让根路径 /models 返回模型列表，但真正的聊天接口只挂在
+        /v1/chat/completions。如果用户在设置里填纯域名根地址，先探测同源
+        /v1/models；确认它也是标准模型列表后，聊天和工具调用统一走 /v1。
+        """
+        cleaned = self._clean_base_url(base_url)
+        cached = self._resolved_root_base_urls.get(cleaned)
+        if cached is not None:
+            return cached
+
+        candidate = self._root_v1_base_url(cleaned)
+        if candidate is None:
+            return cleaned
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=8,
+                transport=self._transport,
+            ) as client:
+                response = await client.get(
+                    self._models_url(candidate),
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Accept": "application/json",
+                    },
+                )
+                response.raise_for_status()
+                if self._has_model_items(response.json()):
+                    self._resolved_root_base_urls[cleaned] = candidate
+                    return candidate
+        except (
+            httpx.HTTPError,
+            ValueError,
+        ):
+            return cleaned
+
+        return cleaned
 
     async def list_models(self, *, api_key: str, base_url: str) -> list[str]:
         try:
@@ -110,7 +173,10 @@ class OpenAICompatibleGateway:
     ) -> AsyncIterator[str]:
         chat_model = self._chat_model_factory(
             api_key=SecretStr(api_key),
-            base_url=base_url,
+            base_url=await self._resolve_chat_base_url(
+                api_key=api_key,
+                base_url=base_url,
+            ),
             model=model,
             temperature=temperature,
             streaming=True,
@@ -129,6 +195,10 @@ class OpenAICompatibleGateway:
         except openai.RateLimitError as error:
             raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
         except openai.APIStatusError as error:
+            if error.status_code in (502, 503, 504):
+                raise ModelError(
+                    f"模型网关暂时不可用（{error.status_code}），请换一个可用模型或稍后重试。"
+                ) from error
             raise ModelError(f"模型服务请求失败（{error.status_code}）。") from error
         except openai.APITimeoutError as error:
             raise NetworkError("模型流式请求超时。") from error
@@ -153,7 +223,10 @@ class OpenAICompatibleGateway:
     ) -> AsyncIterator[AgentModelChunk]:
         chat_model = self._chat_model_factory(
             api_key=SecretStr(api_key),
-            base_url=base_url,
+            base_url=await self._resolve_chat_base_url(
+                api_key=api_key,
+                base_url=base_url,
+            ),
             model=model,
             temperature=temperature,
             streaming=True,
@@ -195,6 +268,10 @@ class OpenAICompatibleGateway:
         except openai.RateLimitError as error:
             raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
         except openai.APIStatusError as error:
+            if error.status_code in (502, 503, 504):
+                raise ModelError(
+                    f"模型网关暂时不可用（{error.status_code}），请换一个可用模型或稍后重试。"
+                ) from error
             raise ModelError(f"模型服务请求失败（{error.status_code}）。") from error
         except openai.APITimeoutError as error:
             raise NetworkError("模型流式请求超时。") from error

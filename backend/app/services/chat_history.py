@@ -20,10 +20,13 @@ from app.schemas.conversations import (
     FolderCreateIn,
     FolderOut,
     FolderUpdateIn,
+    GoalOut,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
     MessageUpdateIn,
+    PlanDecisionIn,
+    PlanOut,
 )
 from app.schemas.rag import (
     ConversationRagSettingsOut,
@@ -37,6 +40,10 @@ CONVERSATIONS_INDEX = "conversations/index.json"
 FOLDERS_INDEX = "folders/index.json"
 DESKTOP_STATE = "desktop-state.json"
 COMMAND_JOBS_INDEX = "agent/command-jobs/index.json"
+PLANS_INDEX = "agent/plans/index.json"
+PLANS_EVENTS = "agent/plans/events.jsonl"
+GOALS_INDEX = "agent/goals/index.json"
+GOALS_EVENTS = "agent/goals/events.jsonl"
 
 
 def normalize_id(value: str | None, prefix: str) -> str:
@@ -158,6 +165,9 @@ class ChatHistoryService:
                 "context_length": request.context_length,
                 "tool_approval_mode": "ask",
                 "rag_enabled": self._default_rag_enabled(),
+                "collaboration_mode": "chat",
+                "goal_text": None,
+                "goal_status": "idle",
                 "disabled_skill_ids": [],
                 "disabled_mcp_server_ids": [],
                 "extension_overrides_revision": 1,
@@ -246,6 +256,9 @@ class ChatHistoryService:
                     "rag_enabled",
                     self._default_rag_enabled(),
                 ),
+                "collaboration_mode": source.get("collaboration_mode", "chat"),
+                "goal_text": source.get("goal_text"),
+                "goal_status": source.get("goal_status", "idle"),
                 "disabled_skill_ids": [],
                 "disabled_mcp_server_ids": [],
                 "extension_overrides_revision": 1,
@@ -327,7 +340,43 @@ class ChatHistoryService:
                 record["title"] = normalize_title(request.title)
             if request.context_length is not None:
                 record["context_length"] = request.context_length
-            if request.title is not None or request.context_length is not None:
+            if request.collaboration_mode is not None:
+                record["collaboration_mode"] = request.collaboration_mode
+                if request.collaboration_mode != "goal":
+                    if request.goal_status == "completed":
+                        record["goal_status"] = "completed"
+                    else:
+                        record["goal_text"] = None
+                        record["goal_status"] = "idle"
+                        self._stop_active_goal(conversation_id)
+            if "goal_text" in request.model_fields_set:
+                text = (request.goal_text or "").strip()
+                record["goal_text"] = text or None
+                record["collaboration_mode"] = "goal" if text else "chat"
+                record["goal_status"] = "running" if text else "idle"
+                if text:
+                    self._ensure_goal_record(
+                        conversation_id,
+                        user_prompt=text,
+                        status="running",
+                    )
+                else:
+                    self._stop_active_goal(conversation_id)
+            if request.goal_status is not None:
+                record["goal_status"] = request.goal_status
+                if request.goal_status == "completed":
+                    record["collaboration_mode"] = "chat"
+                self._update_active_goal_status(
+                    conversation_id,
+                    request.goal_status,
+                )
+            if (
+                request.title is not None
+                or request.context_length is not None
+                or request.collaboration_mode is not None
+                or "goal_text" in request.model_fields_set
+                or request.goal_status is not None
+            ):
                 record["updated_at"] = request.updated_at or now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
             return self._conversation_out(record)
@@ -348,6 +397,220 @@ class ChatHistoryService:
                 enabled=enabled,
                 updatedAt=datetime.now(UTC),
             )
+
+    async def get_active_plan(self, conversation_id: str) -> PlanOut | None:
+        async with self._store.transaction():
+            self._require_conversation_record(conversation_id)
+            candidates = [
+                item
+                for item in self._plan_records()
+                if item.get("conversation_id") == conversation_id
+                and item.get("status") in {"pending", "revising"}
+            ]
+            if not candidates:
+                return None
+            candidates.sort(
+                key=lambda item: (
+                    cast(int, item.get("updated_at", 0)),
+                    cast(str, item.get("id", "")),
+                ),
+                reverse=True,
+            )
+            return self._plan_out(candidates[0])
+
+    async def create_plan(
+        self,
+        conversation_id: str,
+        *,
+        source_message_id: str | None,
+        content_markdown: str,
+    ) -> PlanOut:
+        async with self._store.transaction():
+            conversations = self._conversation_records()
+            conversation = self._require_conversation_record(
+                conversation_id,
+                conversations,
+            )
+            now = now_ms()
+            plans = self._plan_records()
+            for plan in plans:
+                if (
+                    plan.get("conversation_id") == conversation_id
+                    and plan.get("status") in {"pending", "revising"}
+                ):
+                    plan["status"] = "exited"
+                    plan["exited_at"] = now
+                    plan["updated_at"] = now
+                    self._append_plan_event("auto_exit", plan)
+            record: JsonObject = {
+                "id": f"plan_{uuid4().hex}",
+                "conversation_id": conversation_id,
+                "source_message_id": source_message_id,
+                "assistant_message_id": None,
+                "status": "pending",
+                "revision": 1,
+                "content_markdown": content_markdown.strip(),
+                "created_at": now,
+                "updated_at": now,
+                "confirmed_at": None,
+                "exited_at": None,
+            }
+            plans.append(record)
+            conversation["collaboration_mode"] = "plan"
+            conversation["updated_at"] = now
+            self._store.write_items(PLANS_INDEX, plans)
+            self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            self._append_plan_event("created", record)
+            return self._plan_out(record)
+
+    async def decide_plan(
+        self,
+        conversation_id: str,
+        plan_id: str,
+        request: PlanDecisionIn,
+    ) -> PlanOut:
+        async with self._store.transaction():
+            self._require_conversation_record(conversation_id)
+            plans = self._plan_records()
+            record = self._require_plan_record(conversation_id, plan_id, plans)
+            now = now_ms()
+            if request.assistant_message_id:
+                record["assistant_message_id"] = request.assistant_message_id
+            if request.decision == "start":
+                record["status"] = "confirmed"
+                record["confirmed_at"] = now
+                record["exited_at"] = None
+            elif request.decision == "revise":
+                record["status"] = "revising"
+                record["revision"] = cast(int, record.get("revision", 1)) + 1
+                record["confirmed_at"] = None
+                record["exited_at"] = None
+            else:
+                record["status"] = "exited"
+                record["exited_at"] = now
+            record["updated_at"] = now
+            self._store.write_items(PLANS_INDEX, plans)
+            self._append_plan_event(request.decision, record)
+            return self._plan_out(record)
+
+    async def confirmed_plan_context(
+        self,
+        conversation_id: str,
+        plan_id: str,
+    ) -> str:
+        async with self._store.transaction():
+            self._require_conversation_record(conversation_id)
+            record = self._require_plan_record(
+                conversation_id,
+                plan_id,
+                self._plan_records(),
+            )
+            if record.get("status") != "confirmed":
+                raise ApiError(409, "plan_not_confirmed", "计划尚未确认，不能执行。")
+            content = cast(str, record.get("content_markdown", "")).strip()
+            if not content:
+                raise ApiError(409, "plan_not_confirmed", "计划内容为空，不能执行。")
+            return content
+
+    async def get_active_goal(self, conversation_id: str) -> GoalOut | None:
+        async with self._store.transaction():
+            conversation = self._require_conversation_record(conversation_id)
+            record = self._active_goal_record(conversation_id)
+            if record is not None:
+                return self._goal_out(record)
+            goal_text = conversation.get("goal_text")
+            goal_status = cast(str, conversation.get("goal_status", "idle"))
+            if (
+                isinstance(goal_text, str)
+                and goal_text.strip()
+                and goal_status not in {"idle", "completed"}
+            ):
+                return self._goal_out(
+                    self._ensure_goal_record(
+                        conversation_id,
+                        user_prompt=goal_text,
+                        status=goal_status,
+                    )
+                )
+            return None
+
+    async def persist_goal_state(
+        self,
+        conversation_id: str,
+        payload: dict[str, object],
+    ) -> GoalOut:
+        async with self._store.transaction():
+            conversation = self._require_conversation_record(conversation_id)
+            goal_text = cast(str | None, conversation.get("goal_text")) or "当前目标"
+            record = self._ensure_goal_record(
+                conversation_id,
+                user_prompt=goal_text,
+                status=cast(str, conversation.get("goal_status", "running")),
+            )
+            now = now_ms()
+            summary = payload.get("summary")
+            if isinstance(summary, str):
+                record["summary"] = summary.strip()[:1000]
+            verification_status = payload.get("verificationStatus")
+            if verification_status in {"unknown", "pending", "passed", "failed"}:
+                record["verification_status"] = verification_status
+            raw_evidence = payload.get("evidence")
+            if isinstance(raw_evidence, list):
+                evidence_details = self._normalize_goal_evidence(raw_evidence)
+                record["evidence_details"] = evidence_details
+                record["evidence"] = [
+                    cast(str, item["summary"]) for item in evidence_details
+                ][:20]
+            raw_evidence_details = payload.get("evidenceDetails")
+            if isinstance(raw_evidence_details, list):
+                evidence_details = self._normalize_goal_evidence(raw_evidence_details)
+                record["evidence_details"] = evidence_details
+                record["evidence"] = [
+                    cast(str, item["summary"]) for item in evidence_details
+                ][:20]
+            raw_todos = payload.get("todos")
+            if isinstance(raw_todos, list):
+                record["todos"] = self._normalize_goal_todos(raw_todos)
+            record["updated_at"] = now
+            self._write_goal_record(record, event="state")
+            return self._goal_out(record)
+
+    async def set_goal_status(self, conversation_id: str, status: str) -> None:
+        async with self._store.transaction():
+            conversations = self._conversation_records()
+            conversation = self._require_conversation_record(
+                conversation_id,
+                conversations,
+            )
+            conversation["goal_status"] = status
+            if status in {"completed", "idle"}:
+                conversation["collaboration_mode"] = "chat"
+                if status == "idle":
+                    conversation["goal_text"] = None
+            else:
+                conversation["collaboration_mode"] = "goal"
+            conversation["updated_at"] = now_ms()
+            self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            if status == "idle":
+                self._stop_active_goal(conversation_id)
+            elif status == "completed":
+                goal_text = cast(str | None, conversation.get("goal_text"))
+                if self._active_goal_record(conversation_id) is None and goal_text:
+                    self._ensure_goal_record(
+                        conversation_id,
+                        user_prompt=goal_text,
+                        status="running",
+                    )
+                self._update_active_goal_status(conversation_id, status)
+            else:
+                goal_text = cast(str | None, conversation.get("goal_text"))
+                if goal_text:
+                    self._ensure_goal_record(
+                        conversation_id,
+                        user_prompt=goal_text,
+                        status=status,
+                    )
+                self._update_active_goal_status(conversation_id, status)
 
     async def delete_conversation(
         self,
@@ -593,6 +856,12 @@ class ChatHistoryService:
                 "toolApprovalMode": cast(
                     str, conversation.get("tool_approval_mode", "ask")
                 ),
+                "collaborationMode": cast(
+                    str,
+                    conversation.get("collaboration_mode", "chat"),
+                ),
+                "goalText": cast(str | None, conversation.get("goal_text")),
+                "goalStatus": cast(str, conversation.get("goal_status", "idle")),
             }
 
     async def save_desktop_state(
@@ -621,6 +890,251 @@ class ChatHistoryService:
             record.setdefault("rag_enabled", default)
         return records
 
+    def _plan_records(self) -> list[JsonObject]:
+        return self._store.read_items(PLANS_INDEX)
+
+    def _goal_records(self) -> list[JsonObject]:
+        return self._store.read_items(GOALS_INDEX)
+
+    def _append_plan_event(self, event: str, record: JsonObject) -> None:
+        self._store.append_jsonl(
+            PLANS_EVENTS,
+            {
+                "event": event,
+                "plan": {
+                    key: value
+                    for key, value in record.items()
+                    if key
+                    in {
+                        "id",
+                        "conversation_id",
+                        "source_message_id",
+                        "assistant_message_id",
+                        "status",
+                        "revision",
+                        "created_at",
+                        "updated_at",
+                        "confirmed_at",
+                        "exited_at",
+                    }
+                },
+                "at": now_ms(),
+            },
+        )
+
+    def _append_goal_event(self, event: str, record: JsonObject) -> None:
+        self._store.append_jsonl(
+            GOALS_EVENTS,
+            {
+                "event": event,
+                "goal": {
+                    key: value
+                    for key, value in record.items()
+                    if key
+                    in {
+                        "id",
+                        "conversation_id",
+                        "status",
+                        "user_prompt",
+                        "summary",
+                        "todos",
+                        "evidence",
+                        "evidence_details",
+                        "verification_status",
+                        "created_at",
+                        "updated_at",
+                        "completed_at",
+                        "stopped_at",
+                    }
+                },
+                "at": now_ms(),
+            },
+        )
+
+    def _active_goal_record(self, conversation_id: str) -> JsonObject | None:
+        candidates = [
+            item
+            for item in self._goal_records()
+            if item.get("conversation_id") == conversation_id
+            and item.get("status") not in {"idle", "completed"}
+            and item.get("stopped_at") is None
+        ]
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda item: (
+                cast(int, item.get("updated_at", 0)),
+                cast(str, item.get("id", "")),
+            ),
+            reverse=True,
+        )
+        return candidates[0]
+
+    def _ensure_goal_record(
+        self,
+        conversation_id: str,
+        *,
+        user_prompt: str,
+        status: str,
+    ) -> JsonObject:
+        records = self._goal_records()
+        active_records = [
+            item
+            for item in records
+            if item.get("conversation_id") == conversation_id
+            and item.get("status") not in {"idle", "completed"}
+            and item.get("stopped_at") is None
+        ]
+        active_records.sort(
+            key=lambda item: (
+                cast(int, item.get("updated_at", 0)),
+                cast(str, item.get("id", "")),
+            ),
+            reverse=True,
+        )
+        existing = active_records[0] if active_records else None
+        now = now_ms()
+        if existing is not None:
+            existing["user_prompt"] = user_prompt
+            existing["status"] = status if status != "idle" else "running"
+            existing["updated_at"] = now
+            self._store.write_items(GOALS_INDEX, records)
+            self._append_goal_event("updated", existing)
+            return existing
+        record: JsonObject = {
+            "id": f"goal_{uuid4().hex}",
+            "conversation_id": conversation_id,
+            "status": status if status != "idle" else "running",
+            "user_prompt": user_prompt,
+            "summary": "",
+            "todos": [],
+            "evidence": [],
+            "evidence_details": [],
+            "verification_status": "unknown",
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+            "stopped_at": None,
+        }
+        records.append(record)
+        self._store.write_items(GOALS_INDEX, records)
+        self._append_goal_event("created", record)
+        return record
+
+    def _write_goal_record(self, record: JsonObject, *, event: str) -> None:
+        records = self._goal_records()
+        for index, item in enumerate(records):
+            if item.get("id") == record.get("id"):
+                records[index] = record
+                break
+        else:
+            records.append(record)
+        self._store.write_items(GOALS_INDEX, records)
+        self._append_goal_event(event, record)
+
+    def _update_active_goal_status(self, conversation_id: str, status: str) -> None:
+        record = self._active_goal_record(conversation_id)
+        if record is None:
+            return
+        now = now_ms()
+        record["status"] = status
+        record["updated_at"] = now
+        if status == "completed":
+            record["completed_at"] = now
+            record["stopped_at"] = None
+        self._write_goal_record(record, event="status")
+
+    def _stop_active_goal(self, conversation_id: str) -> None:
+        record = self._active_goal_record(conversation_id)
+        if record is None:
+            return
+        now = now_ms()
+        record["status"] = "idle"
+        record["updated_at"] = now
+        record["stopped_at"] = now
+        self._write_goal_record(record, event="stopped")
+
+    @staticmethod
+    def _normalize_goal_todos(raw_todos: list[object]) -> list[JsonObject]:
+        todos: list[JsonObject] = []
+        for index, item in enumerate(raw_todos[:50], start=1):
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            status = item.get("status")
+            if status not in {"pending", "in_progress", "completed", "blocked"}:
+                status = "pending"
+            item_id = item.get("id")
+            todos.append(
+                {
+                    "id": (
+                        item_id
+                        if isinstance(item_id, str) and item_id.strip()
+                        else f"todo-{index}"
+                    ),
+                    "text": text.strip()[:500],
+                    "status": status,
+                }
+            )
+        return todos
+
+    @staticmethod
+    def _normalize_goal_evidence(raw_evidence: list[object]) -> list[JsonObject]:
+        evidence: list[JsonObject] = []
+        now = now_ms()
+        for index, item in enumerate(raw_evidence[:50], start=1):
+            if isinstance(item, str):
+                summary = item.strip()
+                if not summary:
+                    continue
+                evidence.append(
+                    {
+                        "id": f"evidence-{index}",
+                        "kind": "manual",
+                        "summary": summary[:1000],
+                        "command": None,
+                        "paths": [],
+                        "created_at": now,
+                    }
+                )
+                continue
+            if not isinstance(item, dict):
+                continue
+            summary = item.get("summary")
+            if not isinstance(summary, str) or not summary.strip():
+                continue
+            kind = item.get("kind")
+            if kind not in {"verification", "diff", "files", "manual"}:
+                kind = "manual"
+            item_id = item.get("id")
+            command = item.get("command")
+            raw_paths = item.get("paths")
+            evidence.append(
+                {
+                    "id": (
+                        item_id
+                        if isinstance(item_id, str) and item_id.strip()
+                        else f"evidence-{index}"
+                    ),
+                    "kind": kind,
+                    "summary": summary.strip()[:1000],
+                    "command": command.strip()[:1000]
+                    if isinstance(command, str) and command.strip()
+                    else None,
+                    "paths": [
+                        path.strip()[:500]
+                        for path in raw_paths
+                        if isinstance(path, str) and path.strip()
+                    ][:20]
+                    if isinstance(raw_paths, list)
+                    else [],
+                    "created_at": cast(int, item.get("created_at", now)),
+                }
+            )
+        return evidence
+
     def _folder_records(self) -> list[JsonObject]:
         return self._store.read_items(FOLDERS_INDEX)
 
@@ -640,6 +1154,25 @@ class ChatHistoryService:
         return self._find_active(
             self._folder_records(), folder_id, "folder_not_found", "文件夹不存在。"
         )
+
+    def _require_plan_record(
+        self,
+        conversation_id: str,
+        plan_id: str,
+        records: list[JsonObject],
+    ) -> JsonObject:
+        record = next(
+            (
+                item
+                for item in records
+                if item.get("id") == plan_id
+                and item.get("conversation_id") == conversation_id
+            ),
+            None,
+        )
+        if record is None:
+            raise ApiError(404, "plan_not_found", "计划不存在。")
+        return record
 
     @staticmethod
     def _find_active(
@@ -745,8 +1278,60 @@ class ChatHistoryService:
             workspacePath=cast(str | None, record.get("workspace_path")),
             contextLength=cast(ContextLength, record.get("context_length", "infinite")),
             ragEnabled=bool(record.get("rag_enabled", self._default_rag_enabled())),
+            collaborationMode=cast(str, record.get("collaboration_mode", "chat")),
+            goalText=cast(str | None, record.get("goal_text")),
+            goalStatus=cast(str, record.get("goal_status", "idle")),
             createdAt=cast(int, record["created_at"]),
             updatedAt=cast(int, record["updated_at"]),
+        )
+
+    def _plan_out(self, record: JsonObject) -> PlanOut:
+        return PlanOut(
+            id=cast(str, record["id"]),
+            conversationId=cast(str, record["conversation_id"]),
+            sourceMessageId=cast(str | None, record.get("source_message_id")),
+            assistantMessageId=cast(str | None, record.get("assistant_message_id")),
+            status=cast(Any, record.get("status", "pending")),
+            revision=cast(int, record.get("revision", 1)),
+            contentMarkdown=cast(str, record.get("content_markdown", "")),
+            createdAt=cast(int, record["created_at"]),
+            updatedAt=cast(int, record["updated_at"]),
+            confirmedAt=cast(int | None, record.get("confirmed_at")),
+            exitedAt=cast(int | None, record.get("exited_at")),
+        )
+
+    def _goal_out(self, record: JsonObject) -> GoalOut:
+        return GoalOut(
+            id=cast(str, record["id"]),
+            conversationId=cast(str, record["conversation_id"]),
+            status=cast(Any, record.get("status", "running")),
+            userPrompt=cast(str, record.get("user_prompt", "")),
+            summary=cast(str, record.get("summary", "")),
+            todos=self._normalize_goal_todos(
+                cast(list[object], record.get("todos", []))
+                if isinstance(record.get("todos"), list)
+                else []
+            ),
+            evidence=[
+                item
+                for item in cast(list[object], record.get("evidence", []))
+                if isinstance(item, str)
+            ],
+            evidenceDetails=self._normalize_goal_evidence(
+                cast(list[object], record.get("evidence_details", []))
+                if isinstance(record.get("evidence_details"), list)
+                else cast(list[object], record.get("evidence", []))
+                if isinstance(record.get("evidence"), list)
+                else []
+            ),
+            verificationStatus=cast(
+                Any,
+                record.get("verification_status", "unknown"),
+            ),
+            createdAt=cast(int, record["created_at"]),
+            updatedAt=cast(int, record["updated_at"]),
+            completedAt=cast(int | None, record.get("completed_at")),
+            stoppedAt=cast(int | None, record.get("stopped_at")),
         )
 
     def _folder_out(self, record: JsonObject) -> FolderOut:

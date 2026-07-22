@@ -27,6 +27,10 @@ from app.schemas.conversations import (
     MessagesOut,
     MessagesTruncateIn,
     MessageUpdateIn,
+    ActivePlanOut,
+    ActiveGoalOut,
+    PlanDecisionIn,
+    PlanOut,
 )
 from app.schemas.extensions import (
     ConversationExtensionOverridesIn,
@@ -148,6 +152,41 @@ async def put_conversation_extension_overrides(
     service: ExtensionRegistryService = Depends(get_extension_registry_service),
 ) -> ConversationExtensionOverridesOut:
     return await service.put_overrides(conversation_id, request)
+
+
+@router.get(
+    "/api/v1/conversations/{conversationId}/plans/active",
+    response_model=ActivePlanOut,
+)
+async def get_active_plan(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ActivePlanOut:
+    return ActivePlanOut(plan=await service.get_active_plan(conversation_id))
+
+
+@router.get(
+    "/api/v1/conversations/{conversationId}/goal",
+    response_model=ActiveGoalOut,
+)
+async def get_active_goal(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ActiveGoalOut:
+    return ActiveGoalOut(goal=await service.get_active_goal(conversation_id))
+
+
+@router.post(
+    "/api/v1/conversations/{conversationId}/plans/{planId}/decision",
+    response_model=PlanOut,
+)
+async def decide_plan(
+    conversation_id: Annotated[str, Path(alias="conversationId")],
+    plan_id: Annotated[str, Path(alias="planId")],
+    request: PlanDecisionIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> PlanOut:
+    return await service.decide_plan(conversation_id, plan_id, request)
 
 
 @router.delete("/api/v1/conversations/{conversation_id}", response_model=DeleteOut)

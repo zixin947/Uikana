@@ -247,6 +247,193 @@ async def collect_events(
     return [event async for event in stream]
 
 
+@pytest.mark.anyio
+async def test_plan_mode_exposes_only_read_only_tools() -> None:
+    runtime, gateway, _ = runtime_with([[AgentModelChunk("计划如下", ())]])
+
+    events = await collect_events(
+        runtime.stream(agent_request(collaborationMode="plan"))
+    )
+
+    assert events[-1] == ("done", {"status": "plan_ready", "runId": "run-1"})
+    exposed = {
+        tool["function"]["name"]
+        for tool in gateway.tools[0]
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    assert "read_file" in exposed
+    assert "write_file" not in exposed
+    assert "edit_file" not in exposed
+    assert "bash" not in exposed
+
+
+@pytest.mark.anyio
+async def test_plan_mode_blocks_fabricated_write_tool_call(tmp_path: Path) -> None:
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "write_file",
+                {"path": "blocked.txt", "content": "nope"},
+                call_id="write-call",
+            ),
+            [AgentModelChunk("计划已更新", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(
+                collaborationMode="plan",
+                workspacePath=str(tmp_path),
+            )
+        )
+    )
+
+    assert not (tmp_path / "blocked.txt").exists()
+    blocked = [
+        payload
+        for event, payload in events
+        if event == "message"
+        and payload.get("kind") == "tool_call_done"
+        and payload.get("toolName") == "write_file"
+    ]
+    assert blocked
+    assert blocked[0]["result"]["code"] == "plan_mode_side_effect_blocked"
+
+
+@pytest.mark.anyio
+async def test_goal_mode_intercepts_completion_without_evidence() -> None:
+    runtime, _, _ = runtime_with([[AgentModelChunk("目标已完成。", ())]])
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(
+                collaborationMode="goal",
+                goalText="实现一个功能并验证。",
+                goalStatus="running",
+            )
+        )
+    )
+
+    assert events[-1] == (
+        "done",
+        {"status": "goal_waiting_confirmation", "runId": "run-1"},
+    )
+    assert any(
+        payload.get("status") == "waiting_confirmation"
+        for event, payload in events
+        if event == "message" and payload.get("kind") == "run_status"
+    )
+
+
+@pytest.mark.anyio
+async def test_goal_mode_todo_write_emits_goal_state_and_gates_completion() -> None:
+    runtime, gateway, _ = runtime_with(
+        [
+            file_tool_round(
+                "todo_write",
+                {
+                    "summary": "正在推进目标",
+                    "todos": [
+                        {"id": "a", "text": "实现功能", "status": "completed"},
+                        {"id": "b", "text": "补验证", "status": "pending"},
+                    ],
+                    "evidence": ["已完成实现"],
+                    "verificationStatus": "pending",
+                },
+                call_id="todo-call",
+            ),
+            [AgentModelChunk("目标已完成。", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(
+                collaborationMode="goal",
+                goalText="实现并验证。",
+                goalStatus="running",
+            )
+        )
+    )
+
+    exposed = {
+        tool["function"]["name"]
+        for tool in gateway.tools[0]
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    assert "todo_write" in exposed
+    assert "complete_step" in exposed
+    goal_state = next(
+        payload
+        for event, payload in events
+        if event == "message" and payload.get("kind") == "goal_state"
+    )
+    assert goal_state["summary"] == "正在推进目标"
+    assert goal_state["todos"][1]["status"] == "pending"
+    assert events[-1] == (
+        "done",
+        {"status": "goal_waiting_confirmation", "runId": "run-1"},
+    )
+
+
+@pytest.mark.anyio
+async def test_goal_mode_complete_step_requires_evidence_and_advances_todos() -> None:
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "todo_write",
+                {
+                    "summary": "目标已拆解",
+                    "todos": [
+                        {"id": "a", "text": "实现功能", "status": "in_progress"},
+                        {"id": "b", "text": "补验证", "status": "pending"},
+                    ],
+                    "verificationStatus": "pending",
+                },
+                call_id="todo-call",
+            ),
+            file_tool_round(
+                "complete_step",
+                {
+                    "step": "实现功能",
+                    "result": "功能代码已经写入",
+                    "evidence": [
+                        {
+                            "kind": "files",
+                            "summary": "修改了实现文件",
+                            "paths": ["src/feature.ts"],
+                        }
+                    ],
+                },
+                call_id="complete-call",
+            ),
+            [AgentModelChunk("继续验证。", ())],
+        ]
+    )
+
+    events = await collect_events(
+        runtime.stream(
+            agent_request(
+                collaborationMode="goal",
+                goalText="实现并验证。",
+                goalStatus="running",
+            )
+        )
+    )
+
+    goal_states = [
+        payload
+        for event, payload in events
+        if event == "message" and payload.get("kind") == "goal_state"
+    ]
+    final_goal_state = goal_states[-1]
+    assert final_goal_state["todos"][0]["status"] == "completed"
+    assert final_goal_state["todos"][1]["status"] == "in_progress"
+    assert final_goal_state["evidenceDetails"][0]["kind"] == "files"
+    assert final_goal_state["evidenceDetails"][0]["paths"] == ["src/feature.ts"]
+
+
 async def acknowledge_private_snapshot(
     spool: SnapshotSpool,
     event: dict[str, Any],
@@ -308,6 +495,32 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
     }
     serialized = json.dumps(events, ensure_ascii=False)
     assert "secret-test-key" not in serialized
+
+
+@pytest.mark.anyio
+async def test_agent_loop_forces_summary_before_iteration_limit() -> None:
+    rounds = [
+        file_tool_round(
+            "bash",
+            {"command": f"echo {index}"},
+            call_id=f"tool-call-{index}",
+        )
+        for index in range(runtime_module.MAX_AGENT_ITERATIONS - 1)
+    ]
+    rounds.append([AgentModelChunk("我已经停止继续调用工具，并总结当前进展。", ())])
+    runtime, gateway, commands = runtime_with(rounds)
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    assert events[-2][1]["status"] == "completed"
+    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert len(commands.bash_calls) == runtime_module.MAX_AGENT_ITERATIONS - 1
+    assert gateway.tools[-1] == ()
+    assert any(
+        isinstance(message, SystemMessage)
+        and "接近本轮 Agent 的工具调用上限" in str(message.content)
+        for message in gateway.messages[-1]
+    )
 
 
 @pytest.mark.anyio

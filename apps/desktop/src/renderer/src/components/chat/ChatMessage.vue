@@ -29,6 +29,9 @@ const emit = defineEmits<{
   edit: [messageId: string, content: string]
   retry: [messageId: string]
   branch: [messageId: string]
+  executePlan: [messageId: string]
+  revisePlan: [messageId: string]
+  dismissPlan: [messageId: string]
 }>()
 
 const isDeleteDialogOpen = ref(false)
@@ -97,6 +100,18 @@ function handleBranch(): void {
   emit('branch', props.message.id)
 }
 
+function executePlan(): void {
+  emit('executePlan', props.message.id)
+}
+
+function revisePlan(): void {
+  emit('revisePlan', props.message.id)
+}
+
+function dismissPlan(): void {
+  emit('dismissPlan', props.message.id)
+}
+
 // 在消息附件中使用紧凑格式展示文件大小。
 function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
@@ -134,6 +149,27 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
     <MarkdownRenderer v-else-if="message.content" :content="message.content" />
     <p v-else class="message-placeholder">Thinking...</p>
+
+    <div v-if="message.planStatus === 'pending'" class="plan-confirm-card">
+      <div>
+        <strong>计划已生成</strong>
+        <small>确认前 Uikana 不会执行写文件、命令、提交或发布等副作用操作。</small>
+      </div>
+      <div class="plan-confirm-actions">
+        <button type="button" class="edit-button primary" @click="executePlan">
+          <Check :size="14" />
+          开始执行
+        </button>
+        <button type="button" class="edit-button ghost" @click="revisePlan">
+          <Pencil :size="14" />
+          修改计划
+        </button>
+        <button type="button" class="edit-button ghost" @click="dismissPlan">
+          <X :size="14" />
+          退出计划
+        </button>
+      </div>
+    </div>
 
     <div v-if="message.attachments?.length" class="message-attachments" aria-label="上下文文件">
       <div
@@ -537,6 +573,36 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .edit-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+.plan-confirm-card {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+  border: 1px solid rgba(103, 152, 255, 0.24);
+  border-radius: 12px;
+  background: rgba(103, 152, 255, 0.08);
+  padding: 12px;
+}
+
+.plan-confirm-card strong {
+  display: block;
+  color: #dce7ff;
+  font-size: 13px;
+}
+
+.plan-confirm-card small {
+  display: block;
+  margin-top: 4px;
+  color: #aeb8cb;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.plan-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

@@ -23,6 +23,15 @@ class FailingStreamingChatModel:
         yield
 
 
+class EchoStreamingChatModel:
+    async def astream(
+        self,
+        input: Sequence[BaseMessage],
+    ) -> AsyncIterator[BaseMessageChunk]:
+        del input
+        yield AIMessageChunk(content="OK")
+
+
 class ToolStreamingChatModel:
     def __init__(self) -> None:
         self.tools: Sequence[dict[str, Any]] = []
@@ -82,6 +91,76 @@ async def consume_stream(gateway: OpenAICompatibleGateway) -> list[str]:
             messages=[],
         )
     ]
+
+
+@pytest.mark.anyio
+async def test_stream_chat_auto_resolves_root_base_url_to_v1() -> None:
+    seen_model_urls: list[str] = []
+
+    def handle_models(request: httpx.Request) -> httpx.Response:
+        seen_model_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "test-model"}]},
+            request=request,
+        )
+
+    captured_parameters: dict[str, Any] = {}
+
+    def create_model(**parameters: Any) -> StreamingChatModel:
+        captured_parameters.update(parameters)
+        return EchoStreamingChatModel()
+
+    gateway = OpenAICompatibleGateway(
+        chat_model_factory=create_model,
+        transport=httpx.MockTransport(handle_models),
+    )
+
+    chunks = [
+        delta
+        async for delta in gateway.stream_chat(
+            api_key="test-key",
+            base_url="https://models.example",
+            model="test-model",
+            temperature=0,
+            messages=[],
+        )
+    ]
+
+    assert chunks == ["OK"]
+    assert seen_model_urls == ["https://models.example/v1/models"]
+    assert captured_parameters["base_url"] == "https://models.example/v1"
+
+
+@pytest.mark.anyio
+async def test_stream_chat_keeps_root_base_url_when_v1_probe_is_not_models() -> None:
+    def handle_models(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "not found"}, request=request)
+
+    captured_parameters: dict[str, Any] = {}
+
+    def create_model(**parameters: Any) -> StreamingChatModel:
+        captured_parameters.update(parameters)
+        return EchoStreamingChatModel()
+
+    gateway = OpenAICompatibleGateway(
+        chat_model_factory=create_model,
+        transport=httpx.MockTransport(handle_models),
+    )
+
+    chunks = [
+        delta
+        async for delta in gateway.stream_chat(
+            api_key="test-key",
+            base_url="https://models.example",
+            model="test-model",
+            temperature=0,
+            messages=[],
+        )
+    ]
+
+    assert chunks == ["OK"]
+    assert captured_parameters["base_url"] == "https://models.example"
 
 
 @pytest.mark.anyio

@@ -190,7 +190,14 @@ export class AppUpdaterController {
 
   private readableError(error: unknown, fallback: string): string {
     if (error instanceof Error && error.message.trim()) {
-      return `${fallback}${error.message}`
+      const message = error.message.trim()
+      if (message.includes('404') && message.includes('github.com/balixin/Uikana')) {
+        return `${fallback}GitHub Release 更新元数据当前不可访问。请确认仓库和 Release 对未登录用户可见，或稍后重试。`
+      }
+      if (message.includes('releases.atom')) {
+        return `${fallback}GitHub Releases 订阅源不可访问，请确认发布源配置和网络访问。`
+      }
+      return `${fallback}${message.split('\n')[0]}`
     }
     return fallback
   }
