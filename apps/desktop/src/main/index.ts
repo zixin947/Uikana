@@ -4,6 +4,7 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
 import { registerKnowledgeIpc } from './knowledge'
 import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './services'
+import { AppUpdaterController, updaterStatusChannel } from './updater'
 import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
 
@@ -85,6 +86,22 @@ if (hasSingleInstanceLock) {
     registerFileContextIpc()
     registerKnowledgeIpc()
     registerWorkspaceIpc()
+    const updater = new AppUpdaterController({
+      isPackaged: app.isPackaged,
+      broadcast: (snapshot) => {
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) {
+            window.webContents.send(updaterStatusChannel, snapshot)
+          }
+        }
+      },
+      beforeInstall: async () => {
+        if (!supervisor || shutdownComplete) return
+        await supervisor.shutdown()
+        shutdownComplete = true
+      }
+    })
+    updater.register(ipcMain)
 
     supervisor = new ServiceSupervisor({
       isPackaged: app.isPackaged,

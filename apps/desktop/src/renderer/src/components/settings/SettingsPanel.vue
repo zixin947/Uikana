@@ -15,6 +15,7 @@ import { useSettingsStore } from '../../stores/settings'
 import PermissionAuditPanel from './PermissionAuditPanel.vue'
 import RagSettingsPanel from '../rag/RagSettingsPanel.vue'
 import ExtensionsPanel from './ExtensionsPanel.vue'
+import UpdatePanel from './UpdatePanel.vue'
 
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
@@ -37,7 +38,7 @@ const {
 const isModelMenuOpen = ref(false)
 const modelPickerRef = ref<HTMLElement | null>(null)
 const apiKeyInputRef = ref<HTMLInputElement | null>(null)
-const activeTab = ref<'model' | 'permissions' | 'rag' | 'extensions'>('model')
+const activeTab = ref<'model' | 'permissions' | 'rag' | 'extensions' | 'updates'>('model')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -139,7 +140,9 @@ function getNumberValue(event: Event): number {
                   ? '管理工具权限与安全审计。'
                   : activeTab === 'rag'
                     ? '配置本地优先知识检索。'
-                    : '管理全局 Agent 扩展与当前会话例外。'
+                    : activeTab === 'extensions'
+                      ? '管理全局 Agent 扩展与当前会话例外。'
+                      : '检查并安装 Uikana 新版本。'
             }}
           </p>
         </div>
@@ -175,6 +178,14 @@ function getNumberValue(event: Event): number {
         >
           <Puzzle :size="15" />
           Agent 扩展
+        </button>
+        <button
+          type="button"
+          :class="{ active: activeTab === 'updates' }"
+          @click="activeTab = 'updates'"
+        >
+          <RefreshCw :size="15" />
+          软件更新
         </button>
       </nav>
 
@@ -304,7 +315,8 @@ function getNumberValue(event: Event): number {
       </section>
       <PermissionAuditPanel v-else-if="activeTab === 'permissions'" />
       <RagSettingsPanel v-else-if="activeTab === 'rag'" />
-      <ExtensionsPanel v-else />
+      <ExtensionsPanel v-else-if="activeTab === 'extensions'" />
+      <UpdatePanel v-else />
 
       <footer v-if="activeTab === 'model'" class="settings-footer">
         <button type="button" class="ghost-button" @click="settingsStore.resetSettings">
@@ -402,7 +414,7 @@ function getNumberValue(event: Event): number {
 
 .settings-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
   border-bottom: 1px solid rgba(187, 153, 85, 0.14);
   padding: 10px 22px;
@@ -421,6 +433,7 @@ function getNumberValue(event: Event): number {
   color: #9d9483;
   cursor: pointer;
   font-weight: 700;
+  font-size: 12px;
 }
 
 .settings-tabs button.active {
