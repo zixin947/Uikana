@@ -64,6 +64,45 @@ export interface ServiceActionOut {
   error: ServiceActionError | null
 }
 
+export type UpdaterPhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not_available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+  | 'unsupported'
+
+export interface UikanaUpdateInfo {
+  version: string
+  releaseName: string | null
+  releaseDate: string | null
+  releaseNotes: string | null
+}
+
+export interface UikanaUpdateProgress {
+  percent: number
+  bytesPerSecond: number
+  transferred: number
+  total: number
+}
+
+export interface UikanaUpdaterSnapshot {
+  phase: UpdaterPhase
+  currentVersion: string
+  updateInfo: UikanaUpdateInfo | null
+  progress: UikanaUpdateProgress | null
+  error: string | null
+  updatedAt: number
+}
+
+export interface UikanaUpdaterActionOut {
+  ok: boolean
+  snapshot: UikanaUpdaterSnapshot
+  error: string | null
+}
+
 export interface UikanaAPI {
   fileContext: {
     selectTextFile: () => Promise<SelectedTextFile | null>
@@ -79,6 +118,13 @@ export interface UikanaAPI {
     restart: (target: ServiceRestartTarget) => Promise<ServiceActionOut>
     openLogs: (target: ServiceRestartTarget) => Promise<ServiceActionOut>
     onStatusChanged: (listener: (snapshot: ServiceSupervisorSnapshot) => void) => () => void
+  }
+  updater: {
+    getStatus: () => Promise<UikanaUpdaterSnapshot>
+    check: () => Promise<UikanaUpdaterActionOut>
+    download: () => Promise<UikanaUpdaterActionOut>
+    install: () => Promise<UikanaUpdaterActionOut>
+    onStatusChanged: (listener: (snapshot: UikanaUpdaterSnapshot) => void) => () => void
   }
 }
 

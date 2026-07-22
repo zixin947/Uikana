@@ -5,6 +5,7 @@ import type {
   ServiceRestartTarget,
   ServiceSupervisorSnapshot
 } from '../main/services'
+import type { UikanaUpdaterActionOut, UikanaUpdaterSnapshot } from '../main/updater'
 import type { KnowledgeSourceSelection } from '../main/knowledgeSelection'
 
 // Custom APIs for renderer
@@ -34,6 +35,19 @@ const api = {
       }
       ipcRenderer.on('services:status-changed', wrapped)
       return () => ipcRenderer.removeListener('services:status-changed', wrapped)
+    }
+  },
+  updater: {
+    getStatus: (): Promise<UikanaUpdaterSnapshot> => ipcRenderer.invoke('updater:get-status'),
+    check: (): Promise<UikanaUpdaterActionOut> => ipcRenderer.invoke('updater:check'),
+    download: (): Promise<UikanaUpdaterActionOut> => ipcRenderer.invoke('updater:download'),
+    install: (): Promise<UikanaUpdaterActionOut> => ipcRenderer.invoke('updater:install'),
+    onStatusChanged: (listener: (snapshot: UikanaUpdaterSnapshot) => void): (() => void) => {
+      const wrapped = (_event: IpcRendererEvent, snapshot: UikanaUpdaterSnapshot): void => {
+        listener(snapshot)
+      }
+      ipcRenderer.on('updater:status-changed', wrapped)
+      return () => ipcRenderer.removeListener('updater:status-changed', wrapped)
     }
   }
 }
