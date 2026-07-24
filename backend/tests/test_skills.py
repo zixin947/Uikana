@@ -55,6 +55,18 @@ class CapturingAiClient(AiServiceClient):
         yield b'event: done\ndata: {"status":"completed"}\n\n'
 
 
+class ExtensionRequestAiClient(AiServiceClient):
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        self.payloads: list[dict[str, Any]] = []
+
+    async def stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[bytes]:
+        self.payloads.append(payload)
+        body = json.dumps(self.payload, ensure_ascii=False)
+        yield f"event: message\ndata: {body}\n\n".encode()
+        yield b'event: done\ndata: {"status":"completed"}\n\n'
+
+
 class UnavailableAiClient(AiServiceClient):
     def __init__(self) -> None:
         self.payloads: list[dict[str, Any]] = []
@@ -142,6 +154,100 @@ async def test_global_skill_crud_cursor_uniqueness_and_revision(
     assert deleted.status_code == 204
 
 
+async def test_import_local_skill_package_copies_validated_directory(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "local-skill"
+    (package / "references").mkdir(parents=True)
+    (package / "SKILL.md").write_text(
+        "---\n"
+        "name: local-import\n"
+        "description: 从本地导入的 Skill\n"
+        "license: Proprietary\n"
+        "metadata:\n"
+        "  version: 1.2.3\n"
+        "allowed-tools:\n"
+        "  - read_file\n"
+        "---\n"
+        "请优先读取 references/guide.md。\n",
+        encoding="utf-8",
+    )
+    (package / "references" / "guide.md").write_text("本地资源正文", encoding="utf-8")
+
+    async with api_client as client:
+        imported = await client.post(
+            "/api/v1/skills/import-local",
+            json={"path": str(package), "enabled": True},
+        )
+        duplicate = await client.post(
+            "/api/v1/skills/import-local",
+            json={"path": str(package), "enabled": True},
+        )
+
+        assert imported.status_code == 201
+        body = imported.json()
+        assert body["name"] == "local-import"
+        assert body["enabled"] is True
+        assert body["resourceCount"] == 1
+        assert body["validationStatus"] == "valid"
+        assert duplicate.status_code == 400
+        assert duplicate.json()["code"] == "skill_name_conflict"
+
+        skill_id = body["id"]
+        detail = await client.get(f"/api/v1/skills/{skill_id}")
+        resource = await client.get(
+            f"/api/v1/skills/{skill_id}/resources/references/guide.md"
+        )
+
+    assert detail.status_code == 200
+    assert "请优先读取" in detail.json()["instructions"]
+    assert resource.status_code == 200
+    assert resource.json()["content"] == "本地资源正文"
+
+
+async def test_import_local_skill_rejects_missing_skill_md(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "bad-skill"
+    package.mkdir()
+
+    async with api_client as client:
+        response = await client.post(
+            "/api/v1/skills/import-local",
+            json={"path": str(package), "enabled": True},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["code"] == "skill_import_invalid_source"
+
+
+async def test_import_local_skill_accepts_skill_md_file(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    skill_file = tmp_path / "SKILL.md"
+    skill_file.write_text(
+        "---\n"
+        "name: file-import\n"
+        "description: 从单个 SKILL.md 导入\n"
+        "---\n"
+        "只包含说明正文。\n",
+        encoding="utf-8",
+    )
+
+    async with api_client as client:
+        response = await client.post(
+            "/api/v1/skills/import-local",
+            json={"path": str(skill_file), "enabled": True},
+        )
+
+    assert response.status_code == 201
+    assert response.json()["name"] == "file-import"
+    assert response.json()["resourceCount"] == 0
+
+
 async def test_skill_openapi_is_global_and_old_routes_are_removed(
     api_client: AsyncClient,
 ) -> None:
@@ -152,6 +258,7 @@ async def test_skill_openapi_is_global_and_old_routes_are_removed(
             "/api/v1/workspaces/ws-old/skills/import", json={}
         )
     assert "/api/v1/skills" in document["paths"]
+    assert "/api/v1/skills/import-local" in document["paths"]
     assert "/api/v1/workspaces/{workspaceId}/skills" not in document["paths"]
     assert "/api/v1/workspaces/{workspaceId}/skills/import" not in document["paths"]
     skill_properties = document["components"]["schemas"]["SkillOut"]["properties"]
@@ -382,6 +489,145 @@ async def test_g3_chat_sends_v2_extensions_snapshot(
     assert [item["id"] for item in extensions["skills"]] == [skill_id]
     assert extensions["skills"][0]["explicitlySelected"] is True
     assert extensions["mcpServers"] == []
+
+
+async def test_chat_extension_request_imports_local_skill(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    history = ChatHistoryService(local_store)
+    conversation_id = "agent-install-skill"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Agent install skill")
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    package = tmp_path / "agent-skill"
+    package.mkdir()
+    (package / "SKILL.md").write_text(
+        "---\n"
+        "name: agent-imported-skill\n"
+        "description: Agent 注册的测试 Skill\n"
+        "allowed-tools:\n"
+        "  - read_file\n"
+        "---\n"
+        "按测试流程处理任务。\n",
+        encoding="utf-8",
+    )
+    ai = ExtensionRequestAiClient(
+        {
+            "kind": "extension_install_requested",
+            "schemaVersion": 1,
+            "extensionType": "skill",
+            "toolCallId": "tool-install-skill",
+            "path": str(package),
+            "enabled": True,
+        }
+    )
+    settings = SettingsService(
+        tmp_path / "settings.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [{"id": "user-1", "role": "user", "content": "安装 Skill"}],
+                },
+            )
+            listed = await client.get("/api/v1/skills")
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert "extension_install_started" in response.text
+    assert "extension_install_succeeded" in response.text
+    assert "extension_install_requested" not in response.text
+    assert "agent-imported-skill" in response.text
+    assert listed.status_code == 200
+    assert [item["name"] for item in listed.json()["items"]] == ["agent-imported-skill"]
+
+
+async def test_chat_extension_request_registers_disabled_mcp_server(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    history = ChatHistoryService(local_store)
+    conversation_id = "agent-register-mcp"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Agent register MCP")
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    ai = ExtensionRequestAiClient(
+        {
+            "kind": "extension_install_requested",
+            "schemaVersion": 1,
+            "extensionType": "mcp",
+            "toolCallId": "tool-register-mcp",
+            "registration": {
+                "name": "Agent Local MCP",
+                "slug": "agent-local-mcp",
+                "transport": "stdio",
+                "enabled": True,
+                "stdio": {
+                    "command": "/usr/bin/env",
+                    "args": [],
+                    "env": {"PUBLIC_MODE": "safe"},
+                    "secretEnvNames": ["ACCESS_TOKEN"],
+                    "networkAccess": False,
+                },
+                "http": None,
+                "secretValues": [{"name": "ACCESS_TOKEN", "value": "must-not-use"}],
+            },
+        }
+    )
+    settings = SettingsService(
+        tmp_path / "settings.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [{"id": "user-1", "role": "user", "content": "注册 MCP"}],
+                },
+            )
+            listed = await client.get("/api/v1/mcp-servers")
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert "extension_install_succeeded" in response.text
+    assert "must-not-use" not in response.text
+    assert listed.status_code == 200
+    items = listed.json()["items"]
+    assert len(items) == 1
+    assert items[0]["name"] == "Agent Local MCP"
+    assert items[0]["enabled"] is False
+    assert items[0]["secretStates"] == [{"name": "ACCESS_TOKEN", "configured": False}]
 
 
 async def test_g3_chat_snapshot_applies_conversation_disabled_skill_ids(

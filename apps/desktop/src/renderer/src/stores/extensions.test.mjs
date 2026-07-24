@@ -661,6 +661,94 @@ assert(store.activitiesByConversation['conversation-1'].length === 1, '重复 Sk
 
 store.consumeSseEvent(
   {
+    kind: 'extension_install_started',
+    runId: 'run-1',
+    toolCallId: 'install-skill-1',
+    extensionType: 'skill',
+    message: '正在校验并导入 Skill。'
+  },
+  'conversation-1'
+)
+store.consumeSseEvent(
+  {
+    kind: 'extension_install_succeeded',
+    runId: 'run-1',
+    toolCallId: 'install-skill-1',
+    extensionType: 'skill',
+    skill: {
+      id: 'skill-agent',
+      revision: 1,
+      name: 'Agent Skill',
+      description: '由 Agent 安装',
+      enabled: true,
+      allowedTools: ['read_file'],
+      contentSha256: 'sha256',
+      validationStatus: 'valid',
+      validationErrors: [],
+      resourceCount: 0,
+      totalBytes: 100,
+      createdAt: 1,
+      updatedAt: 1
+    },
+    message: 'Skill 已安装到全局扩展库。'
+  },
+  'conversation-1'
+)
+assert(
+  store.skills.some((item) => item.id === 'skill-agent'),
+  'Skill 安装成功 SSE 必须更新全局 Skill 列表'
+)
+assert(
+  store.activitiesByConversation['conversation-1'].find(
+    (item) => item.id === 'run-1:extension-install:install-skill-1'
+  )?.status === 'completed',
+  'Skill 安装活动必须从 running 合并更新为 completed'
+)
+
+store.consumeSseEvent(
+  {
+    kind: 'extension_install_succeeded',
+    runId: 'run-1',
+    toolCallId: 'install-mcp-1',
+    extensionType: 'mcp',
+    mcpServer: {
+      id: 'server-agent',
+      name: 'Agent MCP',
+      slug: 'agent-mcp',
+      transport: 'stdio',
+      enabled: false,
+      stdio: {
+        command: '/usr/bin/env',
+        args: [],
+        env: {},
+        secretEnvNames: [],
+        networkAccess: false
+      },
+      http: null,
+      secretStates: [],
+      configRevision: 1,
+      configSha256: 'sha256',
+      runtimeStatus: 'unknown',
+      negotiatedProtocolVersion: null,
+      toolCount: 0,
+      resourceCount: 0,
+      promptCount: 0,
+      lastErrorCode: null,
+      lastCheckedAt: null,
+      createdAt: 1,
+      updatedAt: 1
+    },
+    message: 'MCP 服务已注册为停用状态，请确认配置后手动启用。'
+  },
+  'conversation-1'
+)
+assert(
+  store.mcpServers.some((item) => item.id === 'server-agent' && item.enabled === false),
+  'MCP 注册成功 SSE 必须写入全局 MCP 列表且保持停用'
+)
+
+store.consumeSseEvent(
+  {
     kind: 'tool_call_started',
     runId: 'run-1',
     toolCallId: 'tool-call-1',
