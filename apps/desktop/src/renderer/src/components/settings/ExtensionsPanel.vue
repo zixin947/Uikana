@@ -180,6 +180,16 @@ async function saveSkill(asNew = false): Promise<void> {
   if (result) skillEditorMode.value = null
 }
 
+async function importSkillFromLocal(): Promise<void> {
+  if (!canCreate.value || isPending('skill:import-local')) return
+  const selection = await window.api.extensions.selectSkillPackage()
+  if (!selection) return
+  await extensionsStore.importLocalSkill({
+    path: selection.path,
+    enabled: true
+  })
+}
+
 async function validateSelectedSkill(): Promise<void> {
   if (selectedSkillId.value) await extensionsStore.validateSkill(selectedSkillId.value)
 }
@@ -547,6 +557,17 @@ function createEmptyMcpDraft(): McpDraft {
                 @click="openCreateSkill"
               >
                 <Plus :size="15" />
+              </button>
+              <button
+                type="button"
+                class="icon-button"
+                :disabled="!canCreate || isPending('skill:import-local')"
+                aria-label="从本地导入 Skill"
+                title="从本地导入 SKILL.md 或 Skill 文件夹"
+                @click="importSkillFromLocal"
+              >
+                <LoaderCircle v-if="isPending('skill:import-local')" class="spinning" :size="15" />
+                <FileCode2 v-else :size="15" />
               </button>
             </div>
           </header>

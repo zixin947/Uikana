@@ -23,6 +23,7 @@ from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
 from app.services.extension_snapshot import ExtensionSnapshotService
+from app.services.extension_installer import ExtensionInstallService
 from app.services.keychain import KeychainError
 from app.services.mcp import McpService
 from app.services.rag import RagService
@@ -250,6 +251,22 @@ async def stream_chat(
                 ai_client.stream_chat(payload)
             ):
                 rag_kind = ai_payload.get("kind") if event == "message" else None
+                if (
+                    event == "message"
+                    and ai_payload.get("kind") == "extension_install_requested"
+                    and run_id is not None
+                ):
+                    forwarded = await ExtensionInstallService(
+                        store,
+                        mcp_service,
+                    ).handle_ai_request(
+                        ai_payload,
+                        default_run_id=run_id,
+                        default_conversation_id=request.conversation_id,
+                    )
+                    for forwarded_event, forwarded_payload in forwarded:
+                        yield encode_sse(forwarded_event, forwarded_payload)
+                    continue
                 if (
                     event == "message"
                     and ai_payload.get("kind") == "goal_state"

@@ -279,6 +279,8 @@ async def test_old_payload_keeps_original_tools_and_behavior() -> None:
         "bash_output",
         "wait",
         "kill_shell",
+        "skill_install_local",
+        "mcp_register",
     }
     assert events[-1] == ("done", {"status": "completed", "runId": "run-skill"})
 
@@ -459,7 +461,13 @@ async def test_allowed_tools_hides_and_blocks_unlisted_builtins() -> None:
 
     events = await collect_events(runtime.stream(request))
 
-    expected_tools = {"read_file", "load_skill", "read_skill_resource"}
+    expected_tools = {
+        "read_file",
+        "load_skill",
+        "read_skill_resource",
+        "skill_install_local",
+        "mcp_register",
+    }
     assert all(
         {tool["function"]["name"] for tool in round_tools} == expected_tools
         for round_tools in gateway.tools
@@ -512,8 +520,16 @@ async def test_dynamic_load_applies_allowed_tools_on_next_model_round() -> None:
         "kill_shell",
         "load_skill",
         "read_skill_resource",
+        "skill_install_local",
+        "mcp_register",
     }
-    assert second_tools == {"read_file", "load_skill", "read_skill_resource"}
+    assert second_tools == {
+        "read_file",
+        "load_skill",
+        "read_skill_resource",
+        "skill_install_local",
+        "mcp_register",
+    }
     assert commands.bash_calls == []
     denied = [
         payload
@@ -548,6 +564,8 @@ async def test_multiple_skill_limits_use_conservative_intersection() -> None:
         "read_file",
         "load_skill",
         "read_skill_resource",
+        "skill_install_local",
+        "mcp_register",
     }
     assert [
         payload["skillId"]
@@ -582,6 +600,8 @@ async def test_empty_allowed_tools_keeps_existing_builtin_set() -> None:
         "kill_shell",
         "load_skill",
         "read_skill_resource",
+        "skill_install_local",
+        "mcp_register",
     }
 
 

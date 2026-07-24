@@ -16,6 +16,12 @@ export interface KnowledgeSourceSelection {
   mediaType: string
 }
 
+export interface SkillPackageSelection {
+  path: string
+  name: string
+  kind: 'file' | 'directory'
+}
+
 export type ServiceId = 'business_api' | 'ai_service'
 export type ServiceRestartTarget = 'all' | ServiceId
 export type ServicePhase = 'stopped' | 'starting' | 'ready' | 'restarting' | 'failed'
@@ -112,6 +118,9 @@ export interface UikanaAPI {
   }
   knowledge: {
     selectFiles: () => Promise<KnowledgeSourceSelection[]>
+  }
+  extensions: {
+    selectSkillPackage: () => Promise<SkillPackageSelection | null>
   }
   services: {
     getStatus: () => Promise<ServiceSupervisorSnapshot>

@@ -23,6 +23,10 @@ const api = {
     selectFiles: (): Promise<KnowledgeSourceSelection[]> =>
       ipcRenderer.invoke('knowledge:select-files')
   },
+  extensions: {
+    // 通过系统选择器选择本地 Skill 包：SKILL.md 或包含 SKILL.md 的目录。
+    selectSkillPackage: () => ipcRenderer.invoke('extensions:select-skill-package')
+  },
   services: {
     getStatus: (): Promise<ServiceSupervisorSnapshot> => ipcRenderer.invoke('services:get-status'),
     restart: (target: ServiceRestartTarget): Promise<ServiceActionOut> =>

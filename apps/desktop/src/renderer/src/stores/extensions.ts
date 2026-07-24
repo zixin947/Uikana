@@ -61,6 +61,11 @@ export interface SkillCreateIn {
   enabled: boolean
 }
 
+export interface SkillImportLocalIn {
+  path: string
+  enabled: boolean
+}
+
 export type SkillUpdateFields = Partial<SkillCreateIn>
 export type SkillUpdateIn = SkillUpdateFields & { expectedRevision: number }
 
@@ -201,7 +206,7 @@ export interface ExtensionActivity {
   id: string
   conversationId: string
   runId: string
-  kind: 'skill' | 'mcp_tool' | 'mcp_approval' | 'mcp_degraded'
+  kind: 'skill' | 'mcp_tool' | 'mcp_approval' | 'mcp_degraded' | 'extension_install'
   name: string
   status: 'running' | 'completed' | 'failed' | 'degraded'
   detail: string
@@ -687,6 +692,25 @@ export const useExtensionsStore = defineStore('extensions', () => {
     return normalized
   }
 
+  async function importLocalSkill(payload: SkillImportLocalIn): Promise<SkillOut | null> {
+    const imported = await runWrite<unknown>(
+      'skill:import-local',
+      async (signal) =>
+        requestJson(`/api/v1/skills/import-local`, {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(payload),
+          signal
+        }),
+      'skill'
+    )
+    if (!imported) return null
+    const normalized = normalizeSkill(imported)
+    upsertSkill(normalized)
+    await selectSkill(normalized.id)
+    return normalized
+  }
+
   async function updateSkill(
     skillId: string,
     payload: SkillUpdateFields
@@ -1130,6 +1154,48 @@ export const useExtensionsStore = defineStore('extensions', () => {
     if (!isRecord(data)) return false
     const kind = stringValue(data.kind)
     const runId = stringValue(data.runId)
+    if (
+      kind === 'extension_install_started' ||
+      kind === 'extension_install_succeeded' ||
+      kind === 'extension_install_failed'
+    ) {
+      const extensionType = stringValue(data.extensionType)
+      const toolCallId = stringValue(data.toolCallId) || extensionType || 'unknown'
+      if (!runId || !toolCallId) return true
+      const eventKey = `${runId}:${toolCallId}:${kind}`
+      if (eventKeys.has(eventKey)) return true
+      eventKeys.add(eventKey)
+      const normalizedSkill = isRecord(data.skill) ? normalizeSkill(data.skill) : null
+      const normalizedServer = isRecord(data.mcpServer) ? normalizeMcpServer(data.mcpServer) : null
+      if (normalizedSkill?.id) upsertSkill(normalizedSkill)
+      if (normalizedServer?.id) upsertMcpServer(normalizedServer)
+      const isMcp = extensionType === 'mcp' || Boolean(normalizedServer)
+      const name = normalizedSkill?.name || normalizedServer?.name || (isMcp ? 'MCP 服务' : 'Skill')
+      const failed = kind === 'extension_install_failed'
+      const completed = kind === 'extension_install_succeeded'
+      upsertActivity(conversationId, {
+        id: `${runId}:extension-install:${toolCallId}`,
+        conversationId,
+        runId,
+        kind: 'extension_install',
+        name: sanitizeExtensionText(name, isMcp ? 'MCP 服务' : 'Skill'),
+        status: failed ? 'failed' : completed ? 'completed' : 'running',
+        detail:
+          stringValue(data.message) ||
+          (failed
+            ? '扩展注册失败，请检查配置后重试。'
+            : completed
+              ? isMcp
+                ? 'MCP 服务已注册为停用状态，请确认配置后手动启用。'
+                : 'Skill 已安装到全局扩展库。'
+              : isMcp
+                ? '正在校验并注册 MCP 服务。'
+                : '正在校验并导入 Skill。'),
+        retryable: data.retryable === true,
+        updatedAt: Date.now()
+      })
+      return true
+    }
     if (kind === 'skill_activated' || kind === 'skill_failed') {
       const skillId = stringValue(data.skillId)
       if (!runId || !skillId) return true
@@ -1576,6 +1642,7 @@ export const useExtensionsStore = defineStore('extensions', () => {
     selectSkill,
     selectMcpServer,
     createSkill,
+    importLocalSkill,
     updateSkill,
     setSkillEnabled,
     validateSkill,

@@ -25,7 +25,10 @@ const activities = computed(() => activitiesByConversation.value[activeConversat
         :key="activity.id"
         :class="`status-${activity.status}`"
       >
-        <Sparkles v-if="activity.kind === 'skill'" :size="15" />
+        <Sparkles
+          v-if="activity.kind === 'skill' || activity.kind === 'extension_install'"
+          :size="15"
+        />
         <Plug v-else :size="15" />
         <div>
           <strong :title="activity.name">{{ activity.name }}</strong>

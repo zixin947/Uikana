@@ -295,6 +295,103 @@ MCP_INTERNAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+EXTENSION_INSTALL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_install_local",
+            "description": (
+                "请求宿主从本机路径导入并注册一个 Uikana Skill。"
+                "宿主会重新校验包结构与大小限制；不要用它读取普通文件内容。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "用户明确提供或已选择的 SKILL.md 文件或包含 SKILL.md 的目录路径。",
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "导入后是否默认启用该 Skill。",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_register",
+            "description": (
+                "请求宿主注册一个 MCP Server。注册后始终默认停用，"
+                "需要用户在设置页确认、补充 secret 并手动启用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "transport": {
+                        "type": "string",
+                        "enum": ["stdio", "streamable_http"],
+                    },
+                    "stdio": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "args": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "default": [],
+                            },
+                            "env": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"},
+                                "default": {},
+                            },
+                            "secretEnvNames": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "default": [],
+                            },
+                            "networkAccess": {
+                                "type": "boolean",
+                                "default": False,
+                            },
+                        },
+                        "required": ["command"],
+                        "additionalProperties": False,
+                    },
+                    "http": {
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"},
+                            "headers": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"},
+                                "default": {},
+                            },
+                            "secretHeaderNames": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "default": [],
+                            },
+                        },
+                        "required": ["url"],
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["name", "slug", "transport"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+
 GOAL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
@@ -411,6 +508,7 @@ BUILTIN_TOOL_NAMES = frozenset(
 )
 SKILL_INTERNAL_TOOL_NAMES = frozenset({"load_skill", "read_skill_resource"})
 MCP_INTERNAL_TOOL_NAMES = frozenset({"mcp_read_resource", "mcp_get_prompt"})
+EXTENSION_INSTALL_TOOL_NAMES = frozenset({"skill_install_local", "mcp_register"})
 GOAL_INTERNAL_TOOL_NAMES = frozenset({"todo_write", "complete_step"})
 
 
@@ -1414,6 +1512,97 @@ class AgentRuntime:
                     }
                 )
                 return
+        if call.name in EXTENSION_INSTALL_TOOL_NAMES:
+            run_id = self._required(request.run_id)
+            conversation_id = self._required(request.conversation_id)
+            if call.name == "skill_install_local":
+                path = self._required_string_arg(call.args, "path")
+                enabled = call.args.get("enabled", True)
+                if not isinstance(enabled, bool):
+                    raise CommandRuntimeError("enabled 必须是布尔值。")
+                yield ToolExecutionPart(
+                    event={
+                        "kind": "extension_install_requested",
+                        "schemaVersion": 1,
+                        "extensionType": "skill",
+                        "runId": run_id,
+                        "conversationId": conversation_id,
+                        "toolCallId": call.id,
+                        "path": path,
+                        "enabled": enabled,
+                    }
+                )
+                yield ToolExecutionPart(
+                    result={
+                        "ok": True,
+                        "status": "requested",
+                        "extensionType": "skill",
+                        "message": "已提交 Skill 安装请求，宿主会校验并注册。",
+                    }
+                )
+                return
+
+            name = self._required_string_arg(call.args, "name")
+            slug = self._required_string_arg(call.args, "slug")
+            transport = self._required_string_arg(call.args, "transport")
+            if transport not in {"stdio", "streamable_http"}:
+                raise CommandRuntimeError("transport 必须是 stdio 或 streamable_http。")
+            registration: dict[str, Any] = {
+                "name": name,
+                "slug": slug,
+                "transport": transport,
+                "enabled": False,
+                "secretValues": [],
+            }
+            if transport == "stdio":
+                stdio = call.args.get("stdio")
+                if not isinstance(stdio, dict):
+                    raise CommandRuntimeError("stdio 配置不完整。")
+                registration["stdio"] = {
+                    "command": self._required_string_arg(stdio, "command"),
+                    "args": self._string_list_arg(stdio, "args"),
+                    "env": self._string_dict_arg(stdio, "env"),
+                    "secretEnvNames": self._string_list_arg(stdio, "secretEnvNames"),
+                    "networkAccess": self._bool_arg(
+                        stdio,
+                        "networkAccess",
+                        default=False,
+                    ),
+                }
+                registration["http"] = None
+            else:
+                http = call.args.get("http")
+                if not isinstance(http, dict):
+                    raise CommandRuntimeError("HTTP 配置不完整。")
+                registration["stdio"] = None
+                registration["http"] = {
+                    "url": self._required_string_arg(http, "url"),
+                    "headers": self._string_dict_arg(http, "headers"),
+                    "secretHeaderNames": self._string_list_arg(
+                        http, "secretHeaderNames"
+                    ),
+                }
+            yield ToolExecutionPart(
+                event={
+                    "kind": "extension_install_requested",
+                    "schemaVersion": 1,
+                    "extensionType": "mcp",
+                    "runId": run_id,
+                    "conversationId": conversation_id,
+                    "toolCallId": call.id,
+                    "registration": registration,
+                }
+            )
+            yield ToolExecutionPart(
+                result={
+                    "ok": True,
+                    "status": "requested",
+                    "extensionType": "mcp",
+                    "enabled": False,
+                    "message": "已提交 MCP 注册请求；注册后默认停用，需用户确认后启用。",
+                }
+            )
+            return
         if call.name in {"read_file", "write_file", "edit_file"}:
             workspace_path = self._required(request.workspace_path)
             relative_path = self._required_string_arg(call.args, "path")
@@ -1808,6 +1997,43 @@ class AgentRuntime:
                 except SkillRuntimeError:
                     pass
             return resource_result
+        if call.name == "skill_install_local":
+            enabled = call.args.get("enabled", True)
+            return {"enabled": enabled} if isinstance(enabled, bool) else {}
+        if call.name == "mcp_register":
+            result: dict[str, Any] = {}
+            for key in ("name", "slug", "transport"):
+                value = call.args.get(key)
+                if isinstance(value, str):
+                    result[key] = value
+            stdio = call.args.get("stdio")
+            if isinstance(stdio, dict):
+                result["stdio"] = {
+                    "commandConfigured": isinstance(stdio.get("command"), str)
+                    and bool(str(stdio.get("command")).strip()),
+                    "argCount": len(stdio.get("args"))
+                    if isinstance(stdio.get("args"), list)
+                    else 0,
+                    "envCount": len(stdio.get("env"))
+                    if isinstance(stdio.get("env"), dict)
+                    else 0,
+                    "secretEnvCount": len(stdio.get("secretEnvNames"))
+                    if isinstance(stdio.get("secretEnvNames"), list)
+                    else 0,
+                    "networkAccess": stdio.get("networkAccess") is True,
+                }
+            http = call.args.get("http")
+            if isinstance(http, dict):
+                result["http"] = {
+                    "urlHost": AgentRuntime._safe_url_host(http.get("url")),
+                    "headerCount": len(http.get("headers"))
+                    if isinstance(http.get("headers"), dict)
+                    else 0,
+                    "secretHeaderCount": len(http.get("secretHeaderNames"))
+                    if isinstance(http.get("secretHeaderNames"), list)
+                    else 0,
+                }
+            return result
         if call.name in {"read_file", "write_file", "edit_file"}:
             relative_path = call.args.get("path")
             return (
@@ -1839,6 +2065,12 @@ class AgentRuntime:
                 "size",
             }
             return {key: value for key, value in result.items() if key in allowed}
+        if call.name in EXTENSION_INSTALL_TOOL_NAMES:
+            return {
+                key: value
+                for key, value in result.items()
+                if key in {"ok", "code", "status", "extensionType", "enabled"}
+            }
         if call.name not in {"read_file", "write_file", "edit_file"}:
             return result
         allowed = {
@@ -1864,6 +2096,18 @@ class AgentRuntime:
     @staticmethod
     def _string_value(value: Any) -> str | None:
         return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _safe_url_host(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        try:
+            from urllib.parse import urlsplit
+
+            parsed = urlsplit(value)
+        except ValueError:
+            return ""
+        return parsed.hostname or ""
 
     @staticmethod
     def _now_ms() -> int:
@@ -1897,6 +2141,10 @@ class AgentRuntime:
             value = call.args.get("path")
         elif call.name in {"load_skill", "read_skill_resource"}:
             value = call.args.get("skillId")
+        elif call.name == "skill_install_local":
+            value = "Skill 本地导入"
+        elif call.name == "mcp_register":
+            value = call.args.get("name") or call.args.get("slug")
         else:
             value = call.args.get("jobId")
         return value if isinstance(value, str) else ""
@@ -1938,6 +2186,12 @@ class AgentRuntime:
             extension_tools = (*extension_tools, *SKILL_TOOL_SCHEMAS)
         if session.extensions is not None and session.extensions.mcp_servers:
             extension_tools = (*extension_tools, *MCP_INTERNAL_TOOL_SCHEMAS)
+        if (
+            session.request.collaboration_mode != "plan"
+            and session.request.run_id is not None
+            and session.request.conversation_id is not None
+        ):
+            extension_tools = (*extension_tools, *EXTENSION_INSTALL_TOOL_SCHEMAS)
         if session.request.collaboration_mode == "goal":
             extension_tools = (*extension_tools, *GOAL_TOOL_SCHEMAS)
         mcp_tools = tuple(
@@ -2285,6 +2539,7 @@ class AgentRuntime:
         if (
             tool_name in SKILL_INTERNAL_TOOL_NAMES
             or tool_name in MCP_INTERNAL_TOOL_NAMES
+            or tool_name in EXTENSION_INSTALL_TOOL_NAMES
         ):
             return True
         if session.request.workspace_path is None and tool_name in BUILTIN_TOOL_NAMES:
@@ -2423,6 +2678,32 @@ class AgentRuntime:
         value = args.get(name)
         if not isinstance(value, str):
             raise CommandRuntimeError(f"{name} 必须是字符串。")
+        return value
+
+    @staticmethod
+    def _string_list_arg(args: dict[str, Any], name: str) -> list[str]:
+        value = args.get(name, [])
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) for item in value
+        ):
+            raise CommandRuntimeError(f"{name} 必须是字符串数组。")
+        return list(value)
+
+    @staticmethod
+    def _string_dict_arg(args: dict[str, Any], name: str) -> dict[str, str]:
+        value = args.get(name, {})
+        if not isinstance(value, dict) or not all(
+            isinstance(key, str) and isinstance(item, str)
+            for key, item in value.items()
+        ):
+            raise CommandRuntimeError(f"{name} 必须是字符串字典。")
+        return dict(value)
+
+    @staticmethod
+    def _bool_arg(args: dict[str, Any], name: str, *, default: bool) -> bool:
+        value = args.get(name, default)
+        if not isinstance(value, bool):
+            raise CommandRuntimeError(f"{name} 必须是布尔值。")
         return value
 
     @staticmethod

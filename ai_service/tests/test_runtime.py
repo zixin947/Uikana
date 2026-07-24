@@ -262,6 +262,8 @@ async def test_plan_mode_exposes_only_read_only_tools() -> None:
         if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
     }
     assert "read_file" in exposed
+    assert "skill_install_local" not in exposed
+    assert "mcp_register" not in exposed
     assert "write_file" not in exposed
     assert "edit_file" not in exposed
     assert "bash" not in exposed
@@ -483,7 +485,7 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
     assert commands.bash_calls[0]["command"] == "echo ok"
     assert len(gateway.messages) == 2
     assert any(isinstance(message, ToolMessage) for message in gateway.messages[1])
-    assert all(len(tools) == 7 for tools in gateway.tools)
+    assert all(len(tools) == 9 for tools in gateway.tools)
     assert {tool["function"]["name"] for tool in gateway.tools[0]} == {
         "read_file",
         "write_file",
@@ -492,7 +494,113 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
         "bash_output",
         "wait",
         "kill_shell",
+        "skill_install_local",
+        "mcp_register",
     }
+
+
+@pytest.mark.anyio
+async def test_skill_install_local_emits_host_registration_request() -> None:
+    runtime, gateway, _ = runtime_with(
+        [
+            file_tool_round(
+                "skill_install_local",
+                {"path": "/Users/alice/Skills/demo/SKILL.md", "enabled": True},
+                call_id="install-skill-1",
+            ),
+            [AgentModelChunk("已提交", ())],
+        ]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    tool_names = {tool["function"]["name"] for tool in gateway.tools[0]}
+    assert {"skill_install_local", "mcp_register"} <= tool_names
+    request_event = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "extension_install_requested"
+    )
+    assert request_event["extensionType"] == "skill"
+    assert request_event["path"] == "/Users/alice/Skills/demo/SKILL.md"
+    done = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "tool_call_done"
+        and payload.get("toolName") == "skill_install_local"
+    )
+    encoded = json.dumps(done, ensure_ascii=False)
+    assert "/Users/alice" not in encoded
+    assert done["result"] == {
+        "ok": True,
+        "status": "requested",
+        "extensionType": "skill",
+    }
+
+
+@pytest.mark.anyio
+async def test_mcp_register_emits_disabled_host_registration_request() -> None:
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "mcp_register",
+                {
+                    "name": "Local Tools",
+                    "slug": "local-tools",
+                    "transport": "stdio",
+                    "stdio": {
+                        "command": "/Users/alice/private/bin/mcp-server",
+                        "args": ["--safe"],
+                        "env": {"PUBLIC_MODE": "safe"},
+                        "secretEnvNames": ["ACCESS_TOKEN"],
+                        "networkAccess": False,
+                    },
+                },
+                call_id="register-mcp-1",
+            ),
+            [AgentModelChunk("已提交", ())],
+        ]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    request_event = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "extension_install_requested"
+    )
+    assert request_event["extensionType"] == "mcp"
+    registration = request_event["registration"]
+    assert registration["enabled"] is False
+    assert registration["secretValues"] == []
+    assert registration["stdio"]["secretEnvNames"] == ["ACCESS_TOKEN"]
+    done = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "tool_call_done"
+        and payload.get("toolName") == "mcp_register"
+    )
+    encoded = json.dumps(done, ensure_ascii=False)
+    assert "safe" not in encoded
+    assert "ACCESS_TOKEN" not in encoded
+    assert "/Users/alice" not in encoded
+    assert "private/bin" not in encoded
+    assert done["result"] == {
+        "ok": True,
+        "status": "requested",
+        "extensionType": "mcp",
+        "enabled": False,
+    }
+    public_frames = [
+        payload
+        for _, payload in events
+        if payload.get("kind") in {"tool_call_started", "tool_call_done"}
+    ]
+    public_encoded = json.dumps(public_frames, ensure_ascii=False)
+    assert "/Users/alice" not in public_encoded
+    assert "private/bin" not in public_encoded
+    assert "ACCESS_TOKEN" not in public_encoded
+    assert "PUBLIC_MODE" not in public_encoded
     serialized = json.dumps(events, ensure_ascii=False)
     assert "secret-test-key" not in serialized
 
@@ -584,7 +692,7 @@ async def test_agent_loop_executes_file_tools_and_keeps_sse_shape(
     ]
     assert [payload["sequence"] for payload in prepare_events] == [1, 2]
     assert all("content" not in json.dumps(payload) for payload in prepare_events)
-    assert all(len(tools) == 7 for tools in gateway.tools)
+    assert all(len(tools) == 9 for tools in gateway.tools)
     assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
 
 

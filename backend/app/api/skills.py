@@ -6,6 +6,7 @@ from app.dependencies import get_skill_service
 from app.schemas.skills import (
     SkillCreateIn,
     SkillDetailOut,
+    SkillImportLocalIn,
     SkillOut,
     SkillPageOut,
     SkillResourceContentOut,
@@ -45,6 +46,18 @@ async def create_skill(
     service: SkillService = Depends(get_skill_service),
 ) -> SkillOut:
     return await service.create_skill(request)
+
+
+@router.post(
+    "/api/v1/skills/import-local",
+    response_model=SkillOut,
+    status_code=201,
+)
+async def import_local_skill(
+    request: SkillImportLocalIn,
+    service: SkillService = Depends(get_skill_service),
+) -> SkillOut:
+    return await service.import_local_skill(request)
 
 
 @router.get("/api/v1/skills/{skillId}", response_model=SkillDetailOut)

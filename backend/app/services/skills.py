@@ -20,6 +20,7 @@ from app.schemas.skills import (
     AgentExtensionsSnapshotInternalIn,
     SkillCreateIn,
     SkillDetailOut,
+    SkillImportLocalIn,
     SkillOut,
     SkillPageOut,
     SkillResourceContentOut,
@@ -135,6 +136,37 @@ class SkillService:
             )
             await self._commit_record(
                 operation="created",
+                record=record,
+                stage=stage,
+                precondition=lambda records: self._validate_create(
+                    records, validation.name
+                ),
+            )
+            return self._out(record)
+        except Exception:
+            await asyncio.to_thread(self._cleanup_unreferenced_stage_sync, stage)
+            raise
+
+    async def import_local_skill(self, request: SkillImportLocalIn) -> SkillOut:
+        skill_id = f"skill_{uuid4().hex}"
+        stage = await asyncio.to_thread(
+            self._stage_from_local_path_sync,
+            skill_id,
+            request.path,
+        )
+        try:
+            validation = await asyncio.to_thread(self._validate_package_sync, stage)
+            timestamp = now_ms()
+            record = self._record_from_validation(
+                skill_id=skill_id,
+                validation=validation,
+                enabled=request.enabled and not validation.errors,
+                revision=1,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            await self._commit_record(
+                operation="imported",
                 record=record,
                 stage=stage,
                 precondition=lambda records: self._validate_create(
@@ -698,6 +730,46 @@ class SkillService:
         stage = self._new_stage(skill_id)
         self._write_skill_md_sync(stage, request.model_dump(by_alias=False))
         return stage
+
+    def _stage_from_local_path_sync(self, skill_id: str, raw_path: str) -> Path:
+        source = Path(raw_path).expanduser()
+        try:
+            source = source.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise ApiError(404, "skill_import_source_not_found", "Skill 导入路径不存在。") from error
+        stage = self._new_stage(skill_id)
+        try:
+            if source.is_file():
+                if source.name != "SKILL.md":
+                    raise ApiError(
+                        400,
+                        "skill_import_invalid_source",
+                        "请选择 SKILL.md，或选择包含 SKILL.md 的文件夹。",
+                    )
+                shutil.copy2(source, stage / "SKILL.md", follow_symlinks=False)
+            elif source.is_dir():
+                if source.is_symlink():
+                    raise ApiError(400, "skill_invalid", "Skill 不允许包含符号链接。")
+                if not (source / "SKILL.md").is_file():
+                    raise ApiError(
+                        400,
+                        "skill_import_invalid_source",
+                        "所选文件夹必须包含 SKILL.md。",
+                    )
+                shutil.rmtree(stage)
+                shutil.copytree(source, stage, symlinks=True)
+            else:
+                raise ApiError(
+                    400,
+                    "skill_import_invalid_source",
+                    "Skill 导入路径必须是 SKILL.md 或文件夹。",
+                )
+            self._validate_package_sync(stage)
+            self._fsync_tree(stage)
+            return stage
+        except Exception:
+            shutil.rmtree(stage.parent, ignore_errors=True)
+            raise
 
     def _stage_existing_sync(self, skill_id: str) -> Path:
         source = self._content_path(skill_id)
