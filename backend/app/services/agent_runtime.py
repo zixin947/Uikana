@@ -8,11 +8,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import weakref
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -77,6 +79,9 @@ JOB_EVENT_MAX_COUNT = 10_000
 JOB_EVENT_MAX_BYTES = 4 * 1024 * 1024
 JOB_SUBSCRIBER_QUEUE_SIZE = 256
 JOB_HEARTBEAT_SECONDS = 15.0
+COMMAND_PREVIEW_VERSION = 1
+COMMAND_PREVIEW_MAX_LENGTH = 512
+PROTECTED_COMMAND_PREVIEW = "受保护的命令"
 ACTIVE_RUN_STATUSES = ("running", "waiting_approval")
 TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted")
 TERMINAL_JOB_STATUSES = ("succeeded", "failed", "killed", "interrupted")
@@ -987,13 +992,13 @@ class AgentRuntimeService:
         conversation_id: str,
         event_cursor: int,
     ) -> JsonObject:
+        all_jobs = self._store.read_items(JOBS_INDEX)
         jobs = [
-            item
-            for item in self._store.read_items(JOBS_INDEX)
-            if item.get("conversation_id") == conversation_id
+            item for item in all_jobs if item.get("conversation_id") == conversation_id
         ]
         for item in jobs:
             self._refresh_job_projection(item)
+        self._store.write_items(JOBS_INDEX, all_jobs)
         jobs.sort(
             key=lambda item: (
                 -cast(int, item.get("updated_at", 0)),
@@ -2490,6 +2495,8 @@ class AgentRuntimeService:
             "runtime_epoch": None,
             "interrupted_reason": None,
             "display_command": AgentRuntimeService._safe_display_command(command),
+            "command_preview": AgentRuntimeService._safe_command_preview(command),
+            "command_preview_version": COMMAND_PREVIEW_VERSION,
             "cwd_relative": None,
             "can_rerun": False,
             "rerun_block_reason": "任务运行中。",
@@ -2877,6 +2884,7 @@ class AgentRuntimeService:
             runId=UUID(row["run_id"]) if row.get("run_id") else None,
             conversationId=row["conversation_id"],
             displayCommand=row.get("display_command", "命令任务"),
+            commandPreview=row.get("command_preview", PROTECTED_COMMAND_PREVIEW),
             cwdRelative=row.get("cwd_relative"),
             status=row["status"],
             exitCode=row.get("exit_code"),
@@ -2901,6 +2909,17 @@ class AgentRuntimeService:
         row["display_command"] = self._safe_display_command(
             command if isinstance(command, str) else ""
         )
+        preview = row.get("command_preview")
+        if (
+            row.get("command_preview_version") != COMMAND_PREVIEW_VERSION
+            or not isinstance(preview, str)
+            or not preview
+            or len(preview) > COMMAND_PREVIEW_MAX_LENGTH
+        ):
+            row["command_preview"] = self._safe_command_preview(
+                command if isinstance(command, str) else ""
+            )
+            row["command_preview_version"] = COMMAND_PREVIEW_VERSION
         conversation = self._find(
             self._store.read_items(CONVERSATIONS_INDEX),
             cast(str, row.get("conversation_id", "")),
@@ -3026,6 +3045,239 @@ class AgentRuntimeService:
         if len(tokens) > 1 and (len(tokens) > 2 or tokens[1] not in safe_subcommands):
             safe = f"{safe} …"
         return safe
+
+    @classmethod
+    def _safe_command_preview(cls, command: str) -> str:
+        if (
+            not command
+            or len(command) > 64 * 1024
+            or "\x00" in command
+            or "$(`" in command
+            or "$(" in command
+            or "`" in command
+            or "<<" in command
+            or re.search(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]", command) is not None
+            or re.search(r"(?<!\\)\\\\", command) is not None
+            or any(ord(char) < 32 and char not in "\t\r\n" for char in command)
+        ):
+            return PROTECTED_COMMAND_PREVIEW
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()<>")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
+        except ValueError:
+            return PROTECTED_COMMAND_PREVIEW
+        if not tokens:
+            return PROTECTED_COMMAND_PREVIEW
+
+        sanitized: list[str] = []
+        redact_next = False
+        header_next = False
+        url_next = False
+        for token in tokens:
+            if redact_next:
+                if token == "=":
+                    sanitized.append(token)
+                    continue
+                sanitized.append("***")
+                redact_next = False
+                continue
+            if header_next:
+                sanitized.append(cls._safe_header_preview(token))
+                header_next = False
+                continue
+            if url_next:
+                if cls._absolute_path(token):
+                    return PROTECTED_COMMAND_PREVIEW
+                try:
+                    parsed_url = urlsplit(token)
+                except ValueError:
+                    parsed_url = None
+                if (
+                    parsed_url is None
+                    or parsed_url.scheme.lower() not in {"http", "https"}
+                    or not parsed_url.netloc
+                ):
+                    return PROTECTED_COMMAND_PREVIEW
+                sanitized.append(cls._safe_url_preview(token))
+                url_next = False
+                continue
+
+            try:
+                parsed_token = urlsplit(token)
+            except ValueError:
+                parsed_token = None
+            if parsed_token is not None and parsed_token.scheme:
+                if parsed_token.scheme.lower() not in {"http", "https"}:
+                    return PROTECTED_COMMAND_PREVIEW
+                if not parsed_token.netloc:
+                    return PROTECTED_COMMAND_PREVIEW
+                sanitized.append(cls._safe_url_preview(token))
+                continue
+
+            option, separator, value = token.partition("=")
+            if separator and cls._absolute_path(value):
+                return PROTECTED_COMMAND_PREVIEW
+            if separator and option in {
+                "-u",
+                "--user",
+                "--proxy-user",
+                "--user-password",
+            }:
+                sanitized.append(f"{option}=***")
+                continue
+            if separator and cls._sensitive_name(option):
+                sanitized.append(f"{option}=***")
+                continue
+            assignment = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", token)
+            if assignment is not None and cls._sensitive_name(assignment.group(1)):
+                sanitized.append(f"{assignment.group(1)}=***")
+                continue
+            if token in {"-H", "--header"}:
+                sanitized.append(token)
+                header_next = True
+                continue
+            if token in {"-u", "--user", "--user-agent-password"}:
+                sanitized.append(token)
+                redact_next = True
+                continue
+            if token.startswith("-u") and len(token) > 2:
+                sanitized.append("-u***")
+                continue
+            if token in {"--url", "--endpoint", "--base-url", "--baseUrl"}:
+                sanitized.append(token)
+                url_next = True
+                continue
+            if cls._sensitive_name(token):
+                sanitized.append(token)
+                redact_next = True
+                continue
+            if cls._absolute_path(token):
+                return PROTECTED_COMMAND_PREVIEW
+            if cls._looks_like_header(token):
+                sanitized.append(cls._safe_header_preview(token))
+                continue
+            if cls._contains_sensitive_assignment(token) or cls._credential_value(
+                token
+            ):
+                sanitized.append("***")
+                continue
+            sanitized.append(cls._safe_url_preview(token))
+
+        if redact_next or header_next or url_next:
+            return PROTECTED_COMMAND_PREVIEW
+        preview = shlex.join(sanitized)
+        if not preview:
+            return PROTECTED_COMMAND_PREVIEW
+        if len(preview) > COMMAND_PREVIEW_MAX_LENGTH:
+            preview = preview[: COMMAND_PREVIEW_MAX_LENGTH - 1] + "…"
+        return preview
+
+    @staticmethod
+    def _sensitive_name(value: str) -> bool:
+        normalized = re.sub(r"[^a-z0-9]", "", value.lower().lstrip("-"))
+        sensitive_names = {
+            "apikey",
+            "accesstoken",
+            "authtoken",
+            "authorization",
+            "bearer",
+            "clientsecret",
+            "cookie",
+            "credential",
+            "credentials",
+            "password",
+            "passwd",
+            "privatekey",
+            "secret",
+            "secretkey",
+            "sessiontoken",
+            "token",
+        }
+        return normalized in sensitive_names or any(
+            normalized.endswith(name)
+            for name in {
+                "apikey",
+                "accesstoken",
+                "authtoken",
+                "clientsecret",
+                "cookie",
+                "password",
+                "passwd",
+                "privatekey",
+                "secret",
+                "secretkey",
+                "sessiontoken",
+                "token",
+            }
+        )
+
+    @classmethod
+    def _contains_sensitive_assignment(cls, value: str) -> bool:
+        return bool(
+            re.search(
+                r"(?i)[\"']?(api[-_ ]?key|access[-_ ]?token|authorization|cookie|"
+                r"password|passwd|private[-_ ]?key|secret|token)[\"']?\s*[:=]",
+                value,
+            )
+        )
+
+    @staticmethod
+    def _credential_value(value: str) -> bool:
+        return bool(
+            re.fullmatch(r"(?i)(?:sk|pk)-[A-Za-z0-9_-]{12,}", value)
+            or re.fullmatch(r"gh[pousr]_[A-Za-z0-9_]{12,}", value)
+            or re.fullmatch(r"github_pat_[A-Za-z0-9_]{12,}", value)
+            or re.fullmatch(r"AKIA[A-Z0-9]{16}", value)
+            or re.fullmatch(
+                r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+                value,
+            )
+        )
+
+    @staticmethod
+    def _absolute_path(value: str) -> bool:
+        return bool(
+            value.startswith(("/", "~/", "\\\\", "//"))
+            or re.match(r"^[A-Za-z]:[\\/]", value) is not None
+        )
+
+    @staticmethod
+    def _looks_like_header(value: str) -> bool:
+        name, separator, _content = value.partition(":")
+        return bool(separator and re.fullmatch(r"[A-Za-z0-9-]+", name))
+
+    @staticmethod
+    def _safe_header_preview(value: str) -> str:
+        name, separator, _content = value.partition(":")
+        if not separator or not re.fullmatch(r"[A-Za-z0-9-]+", name):
+            return "***"
+        return f"{name}: ***"
+
+    @staticmethod
+    def _safe_url_preview(value: str) -> str:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return "***" if "://" in value else value
+        if not parsed.scheme or not parsed.netloc:
+            return value
+        try:
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return "***"
+        if host is None:
+            return "***"
+        display_host = f"[{host}]" if ":" in host else host
+        if port is not None:
+            display_host = f"{display_host}:{port}"
+        if parsed.username is not None or parsed.password is not None:
+            display_host = f"***@{display_host}"
+        query = "…" if parsed.query else ""
+        fragment = "…" if parsed.fragment else ""
+        return urlunsplit((parsed.scheme, display_host, parsed.path, query, fragment))
 
     @staticmethod
     def _relative_cwd(cwd: Any, workspace_path: Any) -> str | None:

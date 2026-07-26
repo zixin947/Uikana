@@ -167,7 +167,7 @@ async def test_rerun_rechecks_deny_and_confirmation_with_same_request_id() -> No
             request(
                 requestId=request_id,
                 command="rm local.txt",
-                toolApprovalMode="yolo",
+                toolApprovalMode="ask",
                 confirmed=False,
             )
         )
@@ -177,7 +177,7 @@ async def test_rerun_rechecks_deny_and_confirmation_with_same_request_id() -> No
         request(
             requestId=request_id,
             command="rm local.txt",
-            toolApprovalMode="yolo",
+            toolApprovalMode="ask",
             confirmed=True,
         )
     )

@@ -14,7 +14,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
-import { useTerminalJobsStore } from '../../stores/terminalJobs'
+import { formatTerminalTranscript, useTerminalJobsStore } from '../../stores/terminalJobs'
 import type { TerminalJob, TerminalJobStatus } from '../../stores/terminalJobs'
 
 const chatStore = useChatStore()
@@ -103,9 +103,9 @@ function handleJumpToBottom(): void {
 }
 
 async function copyOutput(): Promise<void> {
-  if (!selectedJob.value?.output) return
+  if (!selectedJob.value) return
   try {
-    await navigator.clipboard.writeText(selectedJob.value.output)
+    await navigator.clipboard.writeText(formatTerminalTranscript(selectedJob.value))
     showCopyState('已复制')
   } catch {
     showCopyState('复制失败')
@@ -288,7 +288,7 @@ function formatUpdatedAt(value: number): string {
           <p v-if="streamError" class="stream-hint" role="status">{{ streamError }}</p>
 
           <pre ref="outputRef" class="terminal-output" tabindex="0">{{
-            selectedJob.output || '暂无输出'
+            formatTerminalTranscript(selectedJob)
           }}</pre>
 
           <footer class="output-footer">
@@ -297,12 +297,7 @@ function formatUpdatedAt(value: number): string {
               自动跟随
             </label>
             <span class="copy-state" role="status">{{ copyState }}</span>
-            <button
-              type="button"
-              title="复制输出"
-              :disabled="!selectedJob.output"
-              @click="copyOutput"
-            >
+            <button type="button" title="复制输出" @click="copyOutput">
               <Copy :size="14" />
               复制
             </button>

@@ -21,8 +21,9 @@ def collaboration_system_context(request: ChatStreamInternalIn) -> str:
             "当前开启 Uikana 目标模式。会话目标如下：\n"
             f"{request.goal_text}\n\n"
             "你必须持续围绕该目标推进，明确当前状态、已完成事项、剩余事项和验证证据。"
-            "复杂目标必须先调用 todo_write 建立完整 Todo；每完成一个步骤必须调用 complete_step "
-            "并提供 evidence。除非所有 Todo 已完成且已经给出可检查的验收证据或必要验证结果，"
+            "复杂目标必须先调用 todo_write 建立完整 Todo；"
+            "每完成一个步骤必须调用 complete_step 并提供 evidence。"
+            "除非所有 Todo 已完成且已经给出可检查的验收证据或必要验证结果，"
             "否则不要宣布目标已经完成。"
         )
         if isinstance(request.goal_state, dict):
@@ -81,15 +82,29 @@ class ChatGraph:
         self._gateway = gateway
 
     async def stream(self, request: ChatStreamInternalIn) -> AsyncIterator[str]:
+        async for event, payload in self.stream_events(request):
+            if event == "delta":
+                yield str(payload.get("delta", ""))
+
+    async def stream_events(
+        self,
+        request: ChatStreamInternalIn,
+    ) -> AsyncIterator[tuple[str, dict[str, str]]]:
         messages = to_langchain_messages(request)
         collaboration_context = collaboration_system_context(request)
         if collaboration_context:
             messages = [SystemMessage(content=collaboration_context), *messages]
-        async for delta in self._gateway.stream_chat(
+        async for chunk in self._gateway.stream_chat_with_reasoning(
             api_key=request.api_key.get_secret_value(),
             base_url=request.base_url,
             model=request.model,
             temperature=request.temperature,
             messages=messages,
         ):
-            yield delta
+            if chunk.thinking:
+                yield "message", {
+                    "kind": "thinking_delta",
+                    "delta": chunk.thinking,
+                }
+            if chunk.content:
+                yield "delta", {"delta": chunk.content}

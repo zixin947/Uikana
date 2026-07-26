@@ -19,13 +19,9 @@ const dialogOptions: OpenDialogOptions = {
 }
 
 const skillPackageDialogOptions: OpenDialogOptions = {
-  title: '选择 Skill 包',
+  title: '选择 Skill 包（文件夹或 .md 文件）',
   buttonLabel: '导入 Skill',
-  properties: ['openFile', 'openDirectory'],
-  filters: [
-    { name: 'Skill 文件', extensions: ['md'] },
-    { name: '所有文件', extensions: ['*'] }
-  ]
+  properties: ['openFile', 'openDirectory']
 }
 
 async function selectDirectory(

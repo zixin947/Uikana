@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -7,7 +8,11 @@ import pytest
 from langchain_core.messages import AIMessageChunk, BaseMessage, BaseMessageChunk
 
 from errors import ModelError, NetworkError
-from llm.openai_compatible import OpenAICompatibleGateway, StreamingChatModel
+from llm.openai_compatible import (
+    OpenAICompatibleChatOpenAI,
+    OpenAICompatibleGateway,
+    StreamingChatModel,
+)
 
 
 class FailingStreamingChatModel:
@@ -30,6 +35,24 @@ class EchoStreamingChatModel:
     ) -> AsyncIterator[BaseMessageChunk]:
         del input
         yield AIMessageChunk(content="OK")
+
+
+class ReasoningStreamingChatModel:
+    async def astream(
+        self,
+        input: Sequence[BaseMessage],
+    ) -> AsyncIterator[BaseMessageChunk]:
+        del input
+        yield AIMessageChunk(
+            content="",
+            additional_kwargs={"reasoning_content": "先检查约束。"},
+        )
+        yield AIMessageChunk(
+            content="完成",
+            additional_kwargs={
+                "reasoning_details": [{"type": "reasoning.text", "text": "再给结论。"}]
+            },
+        )
 
 
 class ToolStreamingChatModel:
@@ -69,6 +92,56 @@ class ToolStreamingChatModel:
                     "args": 'ok"}',
                 }
             ],
+        )
+
+
+class DsmlToolStreamingChatModel:
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any]],
+    ) -> "DsmlToolStreamingChatModel":
+        del tools
+        return self
+
+    async def astream(
+        self,
+        input: Sequence[BaseMessage],
+    ) -> AsyncIterator[BaseMessageChunk]:
+        del input
+        yield AIMessageChunk(
+            content="macOS 限制直接 pip 安装。创建虚拟环境：\n\n<｜｜DS"
+        )
+        yield AIMessageChunk(
+            content=(
+                'ML｜｜tool_calls><｜｜DSML｜｜invoke name="bash">'
+                '<｜｜DSML｜｜parameter name="command" string="true">'
+                "python3 -m venv venv &amp;&amp; pip install plotly"
+                "</｜｜DSML｜｜parameter>"
+                '<｜｜DSML｜｜parameter name="timeoutSeconds" string="false">'
+                "120</｜｜DSML｜｜parameter>"
+                "</｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>"
+            )
+        )
+
+
+class MalformedDsmlToolStreamingChatModel:
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any]],
+    ) -> "MalformedDsmlToolStreamingChatModel":
+        del tools
+        return self
+
+    async def astream(
+        self,
+        input: Sequence[BaseMessage],
+    ) -> AsyncIterator[BaseMessageChunk]:
+        del input
+        yield AIMessageChunk(
+            content=(
+                "准备执行：<||DSML||tool_calls>"
+                '<||DSML||invoke name="bash">协议在这里意外中断'
+            )
         )
 
 
@@ -250,3 +323,121 @@ async def test_stream_agent_binds_tools_and_preserves_tool_call_fragments() -> N
     ]
     assert chunks[0].tool_calls[0].id == "call-1"
     assert chunks[1].tool_calls[0].id is None
+
+
+@pytest.mark.anyio
+async def test_stream_chat_with_reasoning_extracts_provider_thinking() -> None:
+    gateway = OpenAICompatibleGateway(
+        chat_model_factory=lambda **_parameters: ReasoningStreamingChatModel()
+    )
+
+    chunks = [
+        chunk
+        async for chunk in gateway.stream_chat_with_reasoning(
+            api_key="test-key",
+            base_url="https://models.example/v1",
+            model="test-model",
+            temperature=0,
+            messages=[],
+        )
+    ]
+
+    assert [(chunk.content, chunk.thinking) for chunk in chunks] == [
+        ("", "先检查约束。"),
+        ("完成", "再给结论。"),
+    ]
+
+
+def test_deepseek_model_enables_thinking_without_affecting_other_models() -> None:
+    assert OpenAICompatibleGateway._model_options("deepseek-v4-pro") == {
+        "extra_body": {"thinking": {"type": "enabled"}}
+    }
+    assert OpenAICompatibleGateway._model_options("gpt-test") == {}
+
+
+def test_custom_chat_openai_preserves_raw_reasoning_delta() -> None:
+    model = OpenAICompatibleChatOpenAI(
+        api_key="test-key",
+        model="test-model",
+    )
+
+    generation = model._convert_chunk_to_generation_chunk(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "真实思考分片",
+                    },
+                    "finish_reason": None,
+                    "logprobs": None,
+                }
+            ]
+        },
+        AIMessageChunk,
+        None,
+    )
+
+    assert generation is not None
+    assert generation.message.additional_kwargs["reasoning_content"] == "真实思考分片"
+
+
+@pytest.mark.anyio
+async def test_stream_agent_converts_dsml_text_without_leaking_protocol() -> None:
+    gateway = OpenAICompatibleGateway(
+        chat_model_factory=lambda **_parameters: DsmlToolStreamingChatModel()
+    )
+
+    chunks = [
+        chunk
+        async for chunk in gateway.stream_agent(
+            api_key="test-key",
+            base_url="https://models.example/v1",
+            model="test-model",
+            temperature=0,
+            messages=[],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "bash", "parameters": {"type": "object"}},
+                }
+            ],
+        )
+    ]
+
+    visible = "".join(chunk.content for chunk in chunks)
+    calls = [call for chunk in chunks for call in chunk.tool_calls]
+    assert visible == "macOS 限制直接 pip 安装。创建虚拟环境：\n\n"
+    assert "DSML" not in visible
+    assert len(calls) == 1
+    assert calls[0].name == "bash"
+    assert json.loads(calls[0].arguments) == {
+        "command": "python3 -m venv venv && pip install plotly",
+        "timeoutSeconds": 120,
+    }
+
+
+@pytest.mark.anyio
+async def test_stream_agent_replaces_malformed_dsml_with_complete_error() -> None:
+    gateway = OpenAICompatibleGateway(
+        chat_model_factory=lambda **_parameters: MalformedDsmlToolStreamingChatModel()
+    )
+
+    chunks = [
+        chunk
+        async for chunk in gateway.stream_agent(
+            api_key="test-key",
+            base_url="https://models.example/v1",
+            model="test-model",
+            temperature=0,
+            messages=[],
+            tools=[],
+        )
+    ]
+
+    visible = "".join(chunk.content for chunk in chunks)
+    assert visible.startswith("准备执行：")
+    assert "工具调用未执行" in visible
+    assert "DSML" not in visible
+    assert not [call for chunk in chunks for call in chunk.tool_calls]

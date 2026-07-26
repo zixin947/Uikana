@@ -15,6 +15,7 @@ import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useFileChangesStore } from '../../stores/fileChanges'
+import { useTerminalJobsStore } from '../../stores/terminalJobs'
 import type {
   AgentFileChange,
   FileChangeDecision,
@@ -23,7 +24,9 @@ import type {
 
 const chatStore = useChatStore()
 const fileChangesStore = useFileChangesStore()
-const { activeApprovals, activeCommandJobs, activeConversationId } = storeToRefs(chatStore)
+const terminalJobsStore = useTerminalJobsStore()
+const { activeApprovals, activeConversationId } = storeToRefs(chatStore)
+const { jobs: activeCommandJobs } = storeToRefs(terminalJobsStore)
 const {
   activeChanges,
   activeToolSteps,

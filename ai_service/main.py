@@ -162,8 +162,13 @@ async def stream_chat(
 
             yield encode_sse("message", {"role": "assistant"})
             try:
-                async for delta in graph.stream(chat_request):
-                    yield encode_sse("delta", {"delta": delta})
+                stream_events = getattr(graph, "stream_events", None)
+                if callable(stream_events):
+                    async for event, payload in stream_events(chat_request):
+                        yield encode_sse(event, payload)
+                else:
+                    async for delta in graph.stream(chat_request):
+                        yield encode_sse("delta", {"delta": delta})
             except asyncio.CancelledError:
                 yield encode_sse("abort", {})
                 return

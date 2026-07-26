@@ -49,6 +49,7 @@ function makeJob(id, conversationId, overrides = {}) {
     conversationId,
     status: 'running',
     displayCommand: `任务 ${id}`,
+    commandPreview: `npm test -- ${id}`,
     cwdRelative: 'src',
     exitCode: null,
     durationMs: 100,
@@ -67,7 +68,8 @@ function makeJob(id, conversationId, overrides = {}) {
 globalThis.window = { setTimeout, clearTimeout, setInterval, clearInterval }
 setActivePinia(createPinia())
 const { useServicesStore } = await import('./services.ts')
-const { parseTerminalSseBlock, useTerminalJobsStore } = await import('./terminalJobs.ts')
+const { formatTerminalTranscript, parseTerminalSseBlock, useTerminalJobsStore } =
+  await import('./terminalJobs.ts')
 const servicesStore = useServicesStore()
 const store = useTerminalJobsStore()
 let requestCount = 0
@@ -128,6 +130,41 @@ assert(
   'raw command、绝对 cwd 与进程字段不得进入 Renderer 状态'
 )
 assert(store.jobs[0].rerunBlockReason === '任务仍在运行。', '应显示后端提供的安全不可重跑原因')
+assert(
+  formatTerminalTranscript({ commandPreview: 'npm test', output: 'ok\n' }) === '$ npm test\nok\n',
+  'Terminal 展示应在 UI 层合成命令回显，不能改变原始输出'
+)
+
+store.consumeChatCommandEvent(
+  {
+    kind: 'command_job_started',
+    job: makeJob('job-chat', 'conversation-b', { updatedAt: 2 })
+  },
+  'conversation-b'
+)
+assert(store.selectedJob?.id === 'job-chat', '聊天命令开始事件应自动聚焦新任务')
+store.consumeChatCommandEvent(
+  {
+    kind: 'command_job_output',
+    jobId: 'job-chat',
+    output: 'chat-output',
+    outputCursor: 11
+  },
+  'conversation-b'
+)
+store.consumeChatCommandEvent(
+  {
+    kind: 'command_job_output',
+    jobId: 'job-chat',
+    output: 'duplicate',
+    outputCursor: 11
+  },
+  'conversation-b'
+)
+assert(
+  store.jobs.find((job) => job.id === 'job-chat')?.output === 'chat-output',
+  '聊天 SSE 的重复 outputCursor 不得重复追加输出'
+)
 
 globalThis.fetch = async () =>
   jsonResponse({ jobId: 'job-stream', cursor: 20, output: 'retained-buffer', truncated: true })
@@ -149,7 +186,10 @@ store.consumeStreamPayload({
   outputCursor: 14,
   truncated: false
 })
-assert(store.jobs[0].output === 'first', '重复 eventCursor 不得重复输出')
+assert(
+  store.jobs.find((job) => job.id === 'job-stream')?.output === 'first',
+  '重复 eventCursor 不得重复输出'
+)
 
 store.consumeStreamPayload({
   kind: 'command_job_output',
@@ -160,7 +200,10 @@ store.consumeStreamPayload({
   outputCursor: 5,
   truncated: false
 })
-assert(store.jobs[0].output === 'first', '重复 outputCursor 不得追加')
+assert(
+  store.jobs.find((job) => job.id === 'job-stream')?.output === 'first',
+  '重复 outputCursor 不得追加'
+)
 assert(store.eventCursor === 12, '已消费事件仍应推进 eventCursor')
 
 store.consumeStreamPayload({
@@ -174,7 +217,8 @@ store.consumeStreamPayload({
 })
 await new Promise((resolve) => setTimeout(resolve, 0))
 assert(
-  store.jobs[0].output === 'retained-buffer' && store.jobs[0].truncated,
+  store.jobs.find((job) => job.id === 'job-stream')?.output === 'retained-buffer' &&
+    store.jobs.find((job) => job.id === 'job-stream')?.truncated,
   'truncated SSE chunk 必须通过 cursor=0 GET 重建保留区'
 )
 

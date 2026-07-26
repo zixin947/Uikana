@@ -13,6 +13,7 @@ export interface TerminalJob {
   conversationId: string
   status: TerminalJobStatus
   displayCommand: string
+  commandPreview: string
   cwdRelative: string | null
   exitCode: number | null
   durationMs: number | null
@@ -63,6 +64,13 @@ export interface TerminalRerunConfirmation {
   jobId: string
   conversationId: string
   requestId: string
+}
+
+export function formatTerminalTranscript(
+  job: Pick<TerminalJob, 'commandPreview' | 'output'>
+): string {
+  const commandLine = `$ ${job.commandPreview}`
+  return job.output ? `${commandLine}\n${job.output}` : commandLine
 }
 
 interface ContextToken {
@@ -138,9 +146,9 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
 
     const token = currentToken()
     const listLoaded = await loadJobs(token)
-    if (!listLoaded || !isCurrentToken(token) || !isPanelOpen.value) return
-    await hydrateVisibleOutputs(token)
-    if (isCurrentToken(token)) void connectStream(token)
+    if (!listLoaded || !isCurrentToken(token)) return
+    await hydrateChatOutputs(token)
+    if (isCurrentToken(token) && isPanelOpen.value) void connectStream(token)
   }
 
   function suspend(message = '集成未就绪，请等待本地业务服务恢复。'): void {
@@ -187,6 +195,14 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
     if (!jobsById.value[jobId]) return
     selectedJobId.value = jobId
     void loadOutput(jobId, jobsById.value[jobId].outputCursor)
+  }
+
+  function openJob(jobId: string): void {
+    if (!jobsById.value[jobId]) return
+    isPanelOpen.value = true
+    selectJob(jobId)
+    const token = currentToken()
+    if (isCurrentToken(token)) void connectStream(token)
   }
 
   function beginRerunConfirmation(jobId: string): void {
@@ -397,6 +413,7 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
       const job = normalizeJob(event.job)
       if (!job || job.conversationId !== token.conversationId) return
       upsertJob(job)
+      if (event.kind === 'command_job_started') selectedJobId.value = job.id
       eventCursor.value = event.eventCursor
       return
     }
@@ -419,6 +436,46 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
       )
       eventCursor.value = event.eventCursor
     }
+  }
+
+  function consumeChatCommandEvent(payload: unknown, conversationId: string): boolean {
+    if (!isRecord(payload)) return false
+    const kind = String(payload.kind ?? '')
+    if (!['command_job_started', 'command_job_output', 'command_job_status'].includes(kind)) {
+      return false
+    }
+    if (!conversationId || conversationId !== activeConversationId.value) return true
+
+    if (kind === 'command_job_started' || kind === 'command_job_status') {
+      const source = isRecord(payload.job) ? payload.job : payload
+      const job = normalizeJob({ ...source, conversationId })
+      if (!job) return true
+      upsertJob(job)
+      if (kind === 'command_job_started') selectedJobId.value = job.id
+      return true
+    }
+
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId : String(payload.id ?? '')
+    if (!jobId) return true
+    ensurePlaceholderJob(jobId, conversationId)
+    if (payload.truncated === true) {
+      const job = jobsById.value[jobId]
+      if (job) jobsById.value[jobId] = { ...job, truncated: true }
+      void loadOutput(jobId, 0)
+      return true
+    }
+    mergeOutput(
+      jobId,
+      typeof payload.output === 'string'
+        ? payload.output
+        : typeof payload.delta === 'string'
+          ? payload.delta
+          : '',
+      numberOrZero(payload.outputCursor ?? payload.cursor),
+      false,
+      false
+    )
+    return true
   }
 
   async function connectStream(token = currentToken()): Promise<void> {
@@ -525,10 +582,8 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
     }
   }
 
-  async function hydrateVisibleOutputs(token: ContextToken): Promise<void> {
-    const ids = new Set(runningJobs.value.map((job) => job.id))
-    if (selectedJobId.value) ids.add(selectedJobId.value)
-    for (const id of ids) {
+  async function hydrateChatOutputs(token: ContextToken): Promise<void> {
+    for (const id of jobOrder.value) {
       if (!isCurrentToken(token)) return
       await loadOutput(id, 0)
     }
@@ -598,6 +653,7 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
       conversationId,
       status: 'running',
       displayCommand: '后台任务',
+      commandPreview: '后台任务',
       cwdRelative: null,
       exitCode: null,
       durationMs: null,
@@ -731,13 +787,15 @@ export const useTerminalJobsStore = defineStore('terminalJobs', () => {
     togglePanel,
     refresh,
     selectJob,
+    openJob,
     beginRerunConfirmation,
     cancelRerunConfirmation,
     confirmRerun,
     loadOutput,
     stopJob,
     rerunJob,
-    consumeStreamPayload
+    consumeStreamPayload,
+    consumeChatCommandEvent
   }
 })
 
@@ -756,6 +814,12 @@ function normalizeJob(source: unknown): TerminalJob | null {
       typeof source.displayCommand === 'string' && source.displayCommand.trim()
         ? source.displayCommand
         : '任务命令不可显示',
+    commandPreview:
+      typeof source.commandPreview === 'string' && source.commandPreview.trim()
+        ? source.commandPreview
+        : typeof source.displayCommand === 'string' && source.displayCommand.trim()
+          ? source.displayCommand
+          : '任务命令不可显示',
     cwdRelative:
       typeof source.cwdRelative === 'string' && isSafeRelativePath(source.cwdRelative)
         ? source.cwdRelative

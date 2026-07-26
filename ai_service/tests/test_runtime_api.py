@@ -217,7 +217,7 @@ async def test_approval_api_and_denied_resume_return_structured_error() -> None:
     ) as client:
         chat = await client.post(
             "/internal/v1/chat/stream",
-            json=agent_payload(),
+            json=agent_payload(toolApprovalMode="ask"),
         )
         approval_id = next(
             payload["approvalId"]

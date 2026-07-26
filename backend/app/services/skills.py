@@ -4,16 +4,23 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import io
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import shutil
+import socket
 import stat
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
+
+import httpx
 
 from app.errors import ApiError
 from app.schemas.skills import (
@@ -21,6 +28,7 @@ from app.schemas.skills import (
     SkillCreateIn,
     SkillDetailOut,
     SkillImportLocalIn,
+    SkillImportUrlIn,
     SkillOut,
     SkillPageOut,
     SkillResourceContentOut,
@@ -43,11 +51,16 @@ from app.store import JsonObject, LocalStore, now_ms
 SKILL_MD_LIMIT = 256 * 1024
 RESOURCE_LIMIT = 1024 * 1024
 PACKAGE_LIMIT = 5 * 1024 * 1024
+REMOTE_SKILL_MAX_REDIRECTS = 3
+REMOTE_SKILL_TIMEOUT_SECONDS = 20.0
+REMOTE_SKILL_MAX_FILES = 256
 MAX_GLOBAL_SKILLS = 50
-MAX_CONTEXT_LINES = 500
+MAX_CONTEXT_LINES = 1000
 MAX_CONTEXT_TOKENS = 5000
-NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-ALLOWED_RESOURCE_ROOTS = {"references", "assets", "scripts"}
+ALLOWED_RESOURCE_ROOTS = {"references", "assets", "scripts", "modules"}
+ALLOWED_ROOT_RESOURCE_FILES = {"README.md", "requirements.txt"}
+IGNORED_PACKAGE_FILENAMES = {".DS_Store", "_meta.json"}
+IGNORED_PACKAGE_DIRECTORIES = {"__MACOSX"}
 
 
 @dataclass(frozen=True)
@@ -167,6 +180,39 @@ class SkillService:
             )
             await self._commit_record(
                 operation="imported",
+                record=record,
+                stage=stage,
+                precondition=lambda records: self._validate_create(
+                    records, validation.name
+                ),
+            )
+            return self._out(record)
+        except Exception:
+            await asyncio.to_thread(self._cleanup_unreferenced_stage_sync, stage)
+            raise
+
+    async def import_url_skill(self, request: SkillImportUrlIn) -> SkillOut:
+        skill_id = f"skill_{uuid4().hex}"
+        body, final_url = await self._download_remote_skill(request.url)
+        stage = await asyncio.to_thread(
+            self._stage_from_remote_bytes_sync,
+            skill_id,
+            body,
+            final_url,
+        )
+        try:
+            validation = await asyncio.to_thread(self._validate_package_sync, stage)
+            timestamp = now_ms()
+            record = self._record_from_validation(
+                skill_id=skill_id,
+                validation=validation,
+                enabled=request.enabled and not validation.errors,
+                revision=1,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            await self._commit_record(
+                operation="imported_remote",
                 record=record,
                 stage=stage,
                 precondition=lambda records: self._validate_create(
@@ -736,7 +782,11 @@ class SkillService:
         try:
             source = source.resolve(strict=True)
         except (OSError, RuntimeError) as error:
-            raise ApiError(404, "skill_import_source_not_found", "Skill 导入路径不存在。") from error
+            raise ApiError(
+                404,
+                "skill_import_source_not_found",
+                "Skill 导入路径不存在。",
+            ) from error
         stage = self._new_stage(skill_id)
         try:
             if source.is_file():
@@ -765,6 +815,213 @@ class SkillService:
                     "Skill 导入路径必须是 SKILL.md 或文件夹。",
                 )
             self._validate_package_sync(stage)
+            self._fsync_tree(stage)
+            return stage
+        except Exception:
+            shutil.rmtree(stage.parent, ignore_errors=True)
+            raise
+
+    async def _download_remote_skill(self, raw_url: str) -> tuple[bytes, str]:
+        current_url = self._validate_remote_url(raw_url)
+        headers = {"Accept": "application/zip, text/markdown, text/plain, */*"}
+        try:
+            async with httpx.AsyncClient(
+                timeout=REMOTE_SKILL_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                trust_env=False,
+                headers=headers,
+            ) as client:
+                for _ in range(REMOTE_SKILL_MAX_REDIRECTS + 1):
+                    response = await client.get(current_url)
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ApiError(
+                                502,
+                                "skill_remote_redirect_invalid",
+                                "Skill 下载重定向缺少目标地址。",
+                            )
+                        current_url = self._validate_remote_url(
+                            urljoin(current_url, location)
+                        )
+                        continue
+                    if response.status_code >= 400:
+                        raise ApiError(
+                            502,
+                            "skill_remote_download_failed",
+                            "Skill 下载地址返回了错误响应。",
+                        )
+                    content_length = response.headers.get("content-length")
+                    if content_length is not None:
+                        try:
+                            if int(content_length) > PACKAGE_LIMIT:
+                                raise ApiError(
+                                    413,
+                                    "skill_remote_package_too_large",
+                                    "远程 Skill 包超过 5 MiB 大小限制。",
+                                )
+                        except ValueError:
+                            pass
+                    body = response.content
+                    if len(body) > PACKAGE_LIMIT:
+                        raise ApiError(
+                            413,
+                            "skill_remote_package_too_large",
+                            "远程 Skill 包超过 5 MiB 大小限制。",
+                        )
+                    return body, current_url
+        except ApiError:
+            raise
+        except (httpx.HTTPError, OSError) as error:
+            raise ApiError(
+                502,
+                "skill_remote_download_failed",
+                "Skill 下载失败，请检查 HTTPS 地址后重试。",
+            ) from error
+        raise ApiError(
+            502,
+            "skill_remote_redirect_invalid",
+            "Skill 下载重定向次数超过限制。",
+        )
+
+    @classmethod
+    def _validate_remote_url(cls, raw_url: str) -> str:
+        parsed = urlsplit(raw_url.strip())
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
+            raise ApiError(
+                400,
+                "skill_remote_url_invalid",
+                "Skill 下载地址必须是无凭据的 HTTPS URL。",
+            )
+        host = parsed.hostname.rstrip(".").lower()
+        try:
+            port = parsed.port or 443
+        except ValueError as error:
+            raise ApiError(
+                400,
+                "skill_remote_url_invalid",
+                "Skill 下载地址端口无效。",
+            ) from error
+        try:
+            addresses = socket.getaddrinfo(
+                host,
+                port,
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as error:
+            raise ApiError(
+                502,
+                "skill_remote_target_unavailable",
+                "Skill 下载地址无法解析。",
+            ) from error
+        if not addresses:
+            raise ApiError(
+                502,
+                "skill_remote_target_unavailable",
+                "Skill 下载地址无法解析。",
+            )
+        for address in addresses:
+            try:
+                ip = ipaddress.ip_address(address[4][0])
+            except ValueError as error:
+                raise ApiError(
+                    502,
+                    "skill_remote_target_unavailable",
+                    "Skill 下载地址解析结果无效。",
+                ) from error
+            if not ip.is_global:
+                raise ApiError(
+                    403,
+                    "skill_remote_target_forbidden",
+                    "为保护本机安全，Skill 下载不允许访问内网或本机地址。",
+                )
+        return urlunsplit(
+            (
+                "https",
+                parsed.netloc,
+                parsed.path or "/",
+                parsed.query,
+                "",
+            )
+        )
+
+    def _stage_from_remote_bytes_sync(
+        self,
+        skill_id: str,
+        body: bytes,
+        source_url: str,
+    ) -> Path:
+        stage = self._new_stage(skill_id)
+        try:
+            archive_stream = io.BytesIO(body)
+            if zipfile.is_zipfile(archive_stream):
+                unpack = stage.parent / f"{skill_id}-unpack"
+                unpack.mkdir(parents=True, exist_ok=False)
+                try:
+                    with zipfile.ZipFile(archive_stream) as archive:
+                        infos = archive.infolist()
+                        if len(infos) > REMOTE_SKILL_MAX_FILES:
+                            raise ApiError(
+                                413,
+                                "skill_remote_archive_too_many_files",
+                                "远程 Skill 压缩包文件数量超过限制。",
+                            )
+                        total_size = sum(max(0, info.file_size) for info in infos)
+                        if total_size > PACKAGE_LIMIT:
+                            raise ApiError(
+                                413,
+                                "skill_remote_package_too_large",
+                                "远程 Skill 解压后超过 5 MiB 大小限制。",
+                            )
+                        for info in infos:
+                            relative = PurePosixPath(info.filename)
+                            if (
+                                relative.is_absolute()
+                                or not relative.parts
+                                or ".." in relative.parts
+                            ):
+                                raise ApiError(
+                                    400,
+                                    "skill_remote_archive_unsafe",
+                                    "远程 Skill 压缩包包含不安全路径。",
+                                )
+                            mode = (info.external_attr >> 16) & 0o170000
+                            if mode == stat.S_IFLNK:
+                                raise ApiError(
+                                    400,
+                                    "skill_remote_archive_unsafe",
+                                    "远程 Skill 压缩包不允许包含符号链接。",
+                                )
+                            target = unpack.joinpath(*relative.parts)
+                            if info.is_dir():
+                                target.mkdir(parents=True, exist_ok=True)
+                                continue
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with (
+                                archive.open(info) as source,
+                                target.open("wb") as dest,
+                            ):
+                                shutil.copyfileobj(source, dest)
+                    candidates = list(unpack.rglob("SKILL.md"))
+                    if len(candidates) != 1:
+                        raise ApiError(
+                            400,
+                            "skill_remote_archive_invalid",
+                            "远程 Skill 压缩包必须包含唯一的 SKILL.md。",
+                        )
+                    source_root = candidates[0].parent
+                    shutil.rmtree(stage)
+                    shutil.copytree(source_root, stage, symlinks=False)
+                finally:
+                    shutil.rmtree(unpack, ignore_errors=True)
+            else:
+                stage.joinpath("SKILL.md").write_bytes(body)
             self._fsync_tree(stage)
             return stage
         except Exception:
@@ -830,6 +1087,9 @@ class SkillService:
             current_path = Path(current)
             for directory in list(directories):
                 path = current_path / directory
+                if directory in IGNORED_PACKAGE_DIRECTORIES:
+                    directories.remove(directory)
+                    continue
                 info = path.lstat()
                 if stat.S_ISLNK(info.st_mode):
                     raise ApiError(400, "skill_invalid", "Skill 不允许包含符号链接。")
@@ -838,6 +1098,8 @@ class SkillService:
                     raise ApiError(400, "skill_invalid", "Skill 包含不支持的资源目录。")
             for filename in filenames:
                 path = current_path / filename
+                if filename in IGNORED_PACKAGE_FILENAMES:
+                    continue
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ApiError(
@@ -845,9 +1107,8 @@ class SkillService:
                     )
                 relative = path.relative_to(root).as_posix()
                 normalized = self._normalize_package_path(relative)
-                if (
-                    normalized != "SKILL.md"
-                    and normalized.split("/", 1)[0] not in ALLOWED_RESOURCE_ROOTS
+                if normalized != "SKILL.md" and not self._resource_path_allowed(
+                    normalized
                 ):
                     raise ApiError(400, "skill_invalid", "Skill 资源路径无效。")
                 limit = SKILL_MD_LIMIT if normalized == "SKILL.md" else RESOURCE_LIMIT
@@ -893,6 +1154,9 @@ class SkillService:
             if isinstance(metadata_raw, dict)
             else {}
         )
+        author = parsed.get("author")
+        if isinstance(author, str) and author:
+            metadata.setdefault("author", author)
         tools_raw = parsed.get("allowed-tools", [])
         allowed_tools = (
             [str(item) for item in tools_raw]
@@ -941,6 +1205,7 @@ class SkillService:
         allowed = {
             "name",
             "description",
+            "author",
             "license",
             "compatibility",
             "metadata",
@@ -1021,8 +1286,8 @@ class SkillService:
         name = parsed.get("name")
         if (
             not isinstance(name, str)
-            or len(name) > 64
-            or not NAME_PATTERN.fullmatch(name)
+            or not 1 <= len(name.strip()) <= 128
+            or any(ord(character) < 32 for character in name)
         ):
             errors.append(
                 self._validation_error(
@@ -1045,6 +1310,15 @@ class SkillService:
                     "skill_compatibility_invalid",
                     "Skill compatibility 长度无效。",
                     "compatibility",
+                )
+            )
+        author = parsed.get("author")
+        if author is not None and (not isinstance(author, str) or len(author) > 200):
+            errors.append(
+                self._validation_error(
+                    "skill_author_invalid",
+                    "Skill author 长度无效。",
+                    "author",
                 )
             )
         metadata = parsed.get("metadata", {})
@@ -1182,12 +1456,14 @@ class SkillService:
 
     def _normalize_resource_path(self, value: str) -> str:
         normalized = self._normalize_package_path(value)
-        if (
-            normalized == "SKILL.md"
-            or normalized.split("/", 1)[0] not in ALLOWED_RESOURCE_ROOTS
-        ):
+        if normalized == "SKILL.md" or not self._resource_path_allowed(normalized):
             raise ApiError(400, "skill_invalid", "Skill 资源路径无效。")
         return normalized
+
+    @staticmethod
+    def _resource_path_allowed(normalized: str) -> bool:
+        root = normalized.split("/", 1)[0]
+        return root in ALLOWED_RESOURCE_ROOTS or root in ALLOWED_ROOT_RESOURCE_FILES
 
     @staticmethod
     def _package_sha256(files: list[tuple[str, bytes, bool]]) -> str:
