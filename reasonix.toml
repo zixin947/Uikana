@@ -1,0 +1,2 @@
+[permissions]
+allow = ["Bash(lsof -ti :8000 :8001 :5173 2>/dev/null | xargs kill -9 2>/dev/null; pkill -9 Electron 2>/dev/null; sleep 2; lsof -i :8000 -i :8001 -i :5173 2>&1 | grep LISTEN || echo \"端口已释放\")"]
