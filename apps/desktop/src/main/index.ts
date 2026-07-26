@@ -9,6 +9,14 @@ import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
 
 const APP_ID = 'com.uikana.desktop'
+
+// 开发环境下使用临时目录绕过 macOS TCC 保护
+if (!app.isPackaged) {
+  const tempDir = app.getPath('temp')
+  app.setPath('userData', join(tempDir, 'uikana-desktop-dev'))
+  app.setPath('logs', join(tempDir, 'uikana-desktop-dev-logs'))
+}
+
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 let supervisor: ServiceSupervisor | null = null
 let shutdownComplete = false

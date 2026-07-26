@@ -78,7 +78,15 @@ class SkillResourceRuntimeInternalIn(BaseModel):
             or path.is_absolute()
             or any(part in {"", ".", ".."} for part in value.split("/"))
             or path.as_posix() != value
-            or path.parts[0] not in {"references", "assets", "scripts"}
+            or path.parts[0]
+            not in {
+                "references",
+                "assets",
+                "scripts",
+                "modules",
+                "README.md",
+                "requirements.txt",
+            }
         ):
             raise ValueError("Skill 资源路径必须是受控相对路径。")
         return value

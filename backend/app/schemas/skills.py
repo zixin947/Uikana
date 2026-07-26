@@ -76,6 +76,13 @@ class SkillImportLocalIn(BaseModel):
     enabled: bool = True
 
 
+class SkillImportUrlIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    url: str = Field(min_length=1, max_length=8192)
+    enabled: bool = True
+
+
 class SkillUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 

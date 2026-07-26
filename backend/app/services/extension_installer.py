@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.errors import ApiError
 from app.schemas.mcp import McpServerCreateIn
-from app.schemas.skills import SkillImportLocalIn
+from app.schemas.skills import SkillImportLocalIn, SkillImportUrlIn
 from app.services.mcp import McpService
 from app.services.skills import SkillService
 from app.store import LocalStore
@@ -54,14 +54,25 @@ class ExtensionInstallService:
         )
         try:
             if extension_type == "skill":
-                result = await SkillService(self._store).import_local_skill(
-                    SkillImportLocalIn.model_validate(
-                        {
-                            "path": payload.get("path"),
-                            "enabled": payload.get("enabled", True),
-                        }
+                skill_service = SkillService(self._store)
+                if payload.get("sourceType") == "url" or payload.get("url") is not None:
+                    skill = await skill_service.import_url_skill(
+                        SkillImportUrlIn.model_validate(
+                            {
+                                "url": payload.get("url"),
+                                "enabled": payload.get("enabled", True),
+                            }
+                        )
                     )
-                )
+                else:
+                    skill = await skill_service.import_local_skill(
+                        SkillImportLocalIn.model_validate(
+                            {
+                                "path": payload.get("path"),
+                                "enabled": payload.get("enabled", True),
+                            }
+                        )
+                    )
                 return [
                     started,
                     (
@@ -69,7 +80,7 @@ class ExtensionInstallService:
                         {
                             "kind": "extension_install_succeeded",
                             **base,
-                            "skill": result.model_dump(mode="json", by_alias=True),
+                            "skill": skill.model_dump(mode="json", by_alias=True),
                             "message": "Skill 已安装到全局扩展库。",
                         },
                     ),
@@ -77,11 +88,15 @@ class ExtensionInstallService:
             if extension_type == "mcp":
                 registration = payload.get("registration")
                 if not isinstance(registration, dict):
-                    raise ApiError(400, "extension_install_invalid", "MCP 注册信息无效。")
+                    raise ApiError(
+                        400,
+                        "extension_install_invalid",
+                        "MCP 注册信息无效。",
+                    )
                 create_payload = dict(registration)
                 create_payload["enabled"] = False
                 create_payload["secretValues"] = []
-                result = await self._mcp_service.create_server(
+                server = await self._mcp_service.create_server(
                     McpServerCreateIn.model_validate(create_payload)
                 )
                 return [
@@ -91,11 +106,13 @@ class ExtensionInstallService:
                         {
                             "kind": "extension_install_succeeded",
                             **base,
-                            "mcpServer": result.model_dump(
+                            "mcpServer": server.model_dump(
                                 mode="json",
                                 by_alias=True,
                             ),
-                            "message": "MCP 服务已注册为停用状态，请确认配置后手动启用。",
+                            "message": (
+                                "MCP 服务已注册为停用状态，请确认配置后手动启用。"
+                            ),
                         },
                     ),
                 ]

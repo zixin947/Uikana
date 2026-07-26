@@ -150,6 +150,19 @@ function getRoleLabel(role: ChatMessage['role']): string {
     <MarkdownRenderer v-else-if="message.content" :content="message.content" />
     <p v-else class="message-placeholder">Thinking...</p>
 
+    <details
+      v-if="message.thinking"
+      class="message-thinking"
+      :open="!message.content.trim()"
+      aria-label="思考过程"
+    >
+      <summary>
+        <span class="thinking-dot" aria-hidden="true" />
+        Thinking
+      </summary>
+      <MarkdownRenderer :content="message.thinking" />
+    </details>
+
     <div v-if="message.planStatus === 'pending'" class="plan-confirm-card">
       <div>
         <strong>计划已生成</strong>
@@ -388,6 +401,42 @@ function getRoleLabel(role: ChatMessage['role']): string {
   margin: 0;
   line-height: 1.65;
   white-space: pre-wrap;
+}
+
+.message-thinking {
+  margin-top: 10px;
+  border-top: 1px solid rgba(139, 136, 127, 0.2);
+  color: #a9a39a;
+  padding-top: 8px;
+}
+
+.message-thinking summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #b8b0a0;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  list-style: none;
+}
+
+.message-thinking summary::-webkit-details-marker {
+  display: none;
+}
+
+.thinking-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #bb9955;
+  box-shadow: 0 0 0 3px rgba(187, 153, 85, 0.12);
+}
+
+.message-thinking :deep(.markdown-body) {
+  margin-top: 8px;
+  color: #aaa49b;
+  font-size: 12px;
 }
 
 .message.empty .message-placeholder {

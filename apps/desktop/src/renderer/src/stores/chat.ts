@@ -7,6 +7,8 @@ import { canStartChatGeneration, useRagStore } from './rag'
 import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 import { createSkillIdsRequest, useExtensionsStore } from './extensions'
+import { formatChatStreamError } from './chatErrors'
+import { useTerminalJobsStore } from './terminalJobs'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -60,6 +62,7 @@ export interface ChatMessage {
   id: string
   role: MessageRole
   content: string
+  thinking?: string
   createdAt: number
   attachments?: TextFileAttachment[]
   workspaceReferences?: WorkspaceContextReference[]
@@ -195,6 +198,7 @@ interface MessagePayload {
   id: string
   role: MessageRole
   content: string
+  thinking?: string
   createdAt: number
   attachments?: TextFileAttachment[]
 }
@@ -347,6 +351,7 @@ export const useChatStore = defineStore('chat', () => {
   const servicesStore = useServicesStore()
   const ragStore = useRagStore()
   const extensionsStore = useExtensionsStore()
+  const terminalJobsStore = useTerminalJobsStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -468,7 +473,9 @@ export const useChatStore = defineStore('chat', () => {
     () => activeConversation.value?.collaborationMode ?? 'chat'
   )
   const activeGoalText = computed(() => activeConversation.value?.goalText ?? '')
-  const activeGoalStatus = computed<GoalStatus>(() => activeConversation.value?.goalStatus ?? 'idle')
+  const activeGoalStatus = computed<GoalStatus>(
+    () => activeConversation.value?.goalStatus ?? 'idle'
+  )
   const activePlan = computed(() =>
     activeConversationId.value ? (plans.value[activeConversationId.value] ?? null) : null
   )
@@ -745,6 +752,18 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     message.content += delta
+    touchConversation(conversationId)
+  }
+
+  // 追加更新助手消息的 Thinking 内容；Thinking 与最终回答分开保存。
+  function appendMessageThinking(messageId: string, delta: string): void {
+    const { conversationId, message } = findMessage(messageId)
+
+    if (!message || !conversationId || !delta) {
+      return
+    }
+
+    message.thinking = `${message.thinking ?? ''}${delta}`
     touchConversation(conversationId)
   }
 
@@ -1545,9 +1564,7 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  function latestUserContent(
-    sourceMessages: { role: MessageRole; content: string }[]
-  ): string {
+  function latestUserContent(sourceMessages: { role: MessageRole; content: string }[]): string {
     return [...sourceMessages].reverse().find((message) => message.role === 'user')?.content ?? ''
   }
 
@@ -1688,9 +1705,7 @@ export const useChatStore = defineStore('chat', () => {
         const message = error instanceof Error ? error.message : '模型调用失败'
         replaceMessageContent(
           assistantMessage.id,
-          message.startsWith('Agent 已停止继续调用工具')
-            ? message
-            : `模型调用失败：${message}`,
+          message.startsWith('Agent 已停止继续调用工具') ? message : `模型调用失败：${message}`,
           { persist: false }
         )
       } else if (!assistantMessage.content.trim()) {
@@ -2091,11 +2106,9 @@ export const useChatStore = defineStore('chat', () => {
       const errorPayload = payload.data as ChatStreamErrorPayload
       const detail = isPlainRecord(errorPayload.detail) ? errorPayload.detail : {}
       const code = errorPayload.code || String(detail.code ?? '')
+      const remoteMessage = errorPayload.message || String(detail.message ?? '')
       throw new Error(
-        translateApiErrorCode(code) ||
-          errorPayload.message ||
-          String(detail.message ?? '') ||
-          '模型调用失败'
+        formatChatStreamError(code, remoteMessage, translateApiErrorCode(code), '模型调用失败')
       )
     }
 
@@ -2276,6 +2289,11 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    if (kind === 'thinking_delta' && assistantMessageId) {
+      appendMessageThinking(assistantMessageId, String(payload.delta ?? ''))
+      return
+    }
+
     if (kind === 'goal_state') {
       if (isPlainRecord(payload.goal)) {
         const goal = normalizeGoalOut(payload.goal as unknown as GoalOut)
@@ -2334,6 +2352,8 @@ export const useChatStore = defineStore('chat', () => {
       approvals.value[approval.id] = approval
       return
     }
+
+    terminalJobsStore.consumeChatCommandEvent(payload, conversationId)
 
     if (kind === 'command_job_started' || kind === 'command_job_status') {
       upsertCommandJob(normalizeCommandJob({ ...payload, conversationId }))
@@ -2843,6 +2863,7 @@ export const useChatStore = defineStore('chat', () => {
       role: message.role,
       content: message.content,
       createdAt: message.createdAt,
+      ...(message.thinking ? { thinking: message.thinking } : {}),
       ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
     }
   }
@@ -2861,7 +2882,8 @@ export const useChatStore = defineStore('chat', () => {
       workspacePlatform:
         typeof conversation.workspacePlatform === 'string' ? conversation.workspacePlatform : null,
       toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode),
-      ragEnabled: typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined,
+      ragEnabled:
+        typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined,
       collaborationMode: normalizeCollaborationMode(conversation.collaborationMode),
       goalText: typeof conversation.goalText === 'string' ? conversation.goalText : null,
       goalStatus: normalizeGoalStatus(conversation.goalStatus)
@@ -2962,10 +2984,7 @@ export const useChatStore = defineStore('chat', () => {
         if (!summary) return null
         const rawPaths = Array.isArray(item.paths) ? item.paths : []
         return {
-          id:
-            typeof item.id === 'string' && item.id.trim()
-              ? item.id
-              : `evidence-${index + 1}`,
+          id: typeof item.id === 'string' && item.id.trim() ? item.id : `evidence-${index + 1}`,
           kind: normalizeGoalEvidenceKind(item.kind),
           summary,
           command: typeof item.command === 'string' && item.command.trim() ? item.command : null,
@@ -3019,7 +3038,8 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     target.planId = plan.id
-    target.planStatus = plan.status === 'pending' || plan.status === 'revising' ? 'pending' : undefined
+    target.planStatus =
+      plan.status === 'pending' || plan.status === 'revising' ? 'pending' : undefined
   }
 
   function normalizeWorkspace(workspace: WorkspaceOut): WorkspaceOut {
@@ -3292,6 +3312,9 @@ export const useChatStore = defineStore('chat', () => {
       role: isMessageRole(message.role) ? message.role : 'assistant',
       content: message.content ?? '',
       createdAt: Number(message.createdAt) || Date.now(),
+      ...(typeof message.thinking === 'string' && message.thinking
+        ? { thinking: message.thinking }
+        : {}),
       ...(message.attachments?.length
         ? { attachments: cloneAttachments(message.attachments) }
         : {}),
@@ -3351,13 +3374,13 @@ export const useChatStore = defineStore('chat', () => {
       if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
       const translatedMessage = translateApiErrorCode(code)
       const message =
+        data.message ||
+        String(detailRecord.message ?? '') ||
         translatedMessage ||
+        detail ||
         (response.status === 502
           ? '服务请求失败，请稍后重试。'
-          : data.message ||
-            String(detailRecord.message ?? '') ||
-            detail ||
-            `${fallback}：请求失败（${response.status}）。`)
+          : `${fallback}：请求失败（${response.status}）。`)
 
       return { message, code }
     } catch {
@@ -3378,11 +3401,11 @@ export const useChatStore = defineStore('chat', () => {
       const code = data.code || String(detail.code ?? '')
       if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
       const translatedMessage = translateApiErrorCode(code)
-      return (
-        translatedMessage ||
-        (response.status === 502
-          ? '服务请求失败，请稍后重试。'
-          : data.message || String(detail.message ?? '') || '模型调用失败，请稍后重试。')
+      return formatChatStreamError(
+        code,
+        data.message || String(detail.message ?? ''),
+        translatedMessage,
+        response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
       )
     } catch {
       return response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
@@ -3401,6 +3424,7 @@ export const useChatStore = defineStore('chat', () => {
     return [
       'ai_service_unavailable',
       'ai_service_timeout',
+      'ai_service_invalid_request',
       'ai_service_invalid_response',
       'ai_service_error'
     ].includes(code)
@@ -3474,9 +3498,15 @@ export const useChatStore = defineStore('chat', () => {
       command_job_kill_failed: '终止后台任务失败，会话已保留。',
       ai_service_unavailable: 'AI 编排服务暂不可用，请稍后重试。',
       ai_service_timeout: 'AI 编排服务响应超时，请稍后重试。',
+      ai_service_invalid_request: 'AI 编排服务请求参数无效，请检查当前会话和工作区状态。',
       ai_service_invalid_response: 'AI 编排服务返回异常，请使用恢复入口处理。',
       ai_service_error: 'AI 编排服务返回异常，请使用恢复入口处理。',
-      network_error: '本地服务暂不可用，请稍后重试。'
+      model_error: '模型服务拒绝了当前请求，请检查模型名称、余额或接口兼容性。',
+      network_error: '模型服务网络连接异常，请稍后重试。',
+      orchestration_error: 'AI 编排过程失败，请稍后重试。',
+      internal_error: 'AI 编排服务发生内部错误，请使用恢复入口处理。',
+      fatal_error: 'AI 编排服务已停止本轮执行，请使用恢复入口处理。',
+      chat_stream_failed: '模型流式响应失败，请稍后重试。'
     }
 
     return messages[code] ?? ''

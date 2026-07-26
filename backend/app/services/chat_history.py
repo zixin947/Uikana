@@ -434,10 +434,9 @@ class ChatHistoryService:
             now = now_ms()
             plans = self._plan_records()
             for plan in plans:
-                if (
-                    plan.get("conversation_id") == conversation_id
-                    and plan.get("status") in {"pending", "revising"}
-                ):
+                if plan.get("conversation_id") == conversation_id and plan.get(
+                    "status"
+                ) in {"pending", "revising"}:
                     plan["status"] = "exited"
                     plan["exited_at"] = now
                     plan["updated_at"] = now
@@ -706,6 +705,8 @@ class ChatHistoryService:
                     conversation,
                 ),
             }
+            if request.thinking is not None:
+                record["thinking"] = request.thinking
             self._append_message(conversation_id, "upsert", record)
             conversation["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
@@ -725,6 +726,8 @@ class ChatHistoryService:
             record = self._require_message_record(conversation_id, message_id)
             if request.content is not None:
                 record["content"] = request.content
+            if request.thinking is not None:
+                record["thinking"] = request.thinking
             if request.attachments is not None:
                 record["attachments"] = [
                     item.model_dump() for item in request.attachments
@@ -1120,16 +1123,20 @@ class ChatHistoryService:
                     ),
                     "kind": kind,
                     "summary": summary.strip()[:1000],
-                    "command": command.strip()[:1000]
-                    if isinstance(command, str) and command.strip()
-                    else None,
-                    "paths": [
-                        path.strip()[:500]
-                        for path in raw_paths
-                        if isinstance(path, str) and path.strip()
-                    ][:20]
-                    if isinstance(raw_paths, list)
-                    else [],
+                    "command": (
+                        command.strip()[:1000]
+                        if isinstance(command, str) and command.strip()
+                        else None
+                    ),
+                    "paths": (
+                        [
+                            path.strip()[:500]
+                            for path in raw_paths
+                            if isinstance(path, str) and path.strip()
+                        ][:20]
+                        if isinstance(raw_paths, list)
+                        else []
+                    ),
                     "created_at": cast(int, item.get("created_at", now)),
                 }
             )
@@ -1320,9 +1327,11 @@ class ChatHistoryService:
             evidenceDetails=self._normalize_goal_evidence(
                 cast(list[object], record.get("evidence_details", []))
                 if isinstance(record.get("evidence_details"), list)
-                else cast(list[object], record.get("evidence", []))
-                if isinstance(record.get("evidence"), list)
-                else []
+                else (
+                    cast(list[object], record.get("evidence", []))
+                    if isinstance(record.get("evidence"), list)
+                    else []
+                )
             ),
             verificationStatus=cast(
                 Any,
@@ -1356,6 +1365,7 @@ class ChatHistoryService:
             id=cast(str, record["id"]),
             role=cast(Any, record["role"]),
             content=cast(str, record.get("content", "")),
+            thinking=cast(str | None, record.get("thinking")) or None,
             createdAt=cast(int, record["created_at"]),
             attachments=parsed_attachments,
             ragCitations=[

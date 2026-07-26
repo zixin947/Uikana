@@ -98,7 +98,9 @@ class ConversationOut(BaseModel):
     workspace_path: str | None = Field(default=None, alias="workspacePath")
     context_length: ContextLength = Field(alias="contextLength")
     rag_enabled: bool = Field(alias="ragEnabled")
-    collaboration_mode: CollaborationMode = Field(default="chat", alias="collaborationMode")
+    collaboration_mode: CollaborationMode = Field(
+        default="chat", alias="collaborationMode"
+    )
     goal_text: str | None = Field(default=None, alias="goalText")
     goal_status: GoalStatus = Field(default="idle", alias="goalStatus")
     created_at: int = Field(alias="createdAt")
@@ -142,6 +144,7 @@ class MessageCreateIn(BaseModel):
     id: str | None = None
     role: Literal["system", "user", "assistant"]
     content: str
+    thinking: str | None = None
     created_at: int | None = Field(default=None, alias="createdAt")
     attachments: list[AttachmentIn] | None = None
 
@@ -150,6 +153,7 @@ class MessageUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     content: str | None = None
+    thinking: str | None = None
     attachments: list[AttachmentIn] | None = None
 
 
@@ -159,6 +163,7 @@ class MessageOut(BaseModel):
     id: str
     role: Literal["system", "user", "assistant"]
     content: str
+    thinking: str | None = None
     created_at: int = Field(alias="createdAt")
     attachments: list[AttachmentOut] | None = None
     rag_citations: list[RagCitationOut] = Field(

@@ -75,10 +75,18 @@ def decide_tool_permission(
     if "deny" in matching_decisions:
         return PermissionResult("deny", "user_deny")
 
-    builtin_ask = tool_name == "bash" and _matches_any(_BUILTIN_ASK_PATTERNS, subject)
-    if tool_name in FILE_WRITE_TOOLS:
-        builtin_ask = builtin_ask or _matches_any(_SENSITIVE_FILE_PATTERNS, subject)
-    if builtin_ask:
+    sensitive_file_ask = tool_name in FILE_WRITE_TOOLS and _matches_any(
+        _SENSITIVE_FILE_PATTERNS,
+        subject,
+    )
+    if sensitive_file_ask:
+        return PermissionResult("ask", "builtin_ask")
+
+    builtin_command_ask = tool_name == "bash" and _matches_any(
+        _BUILTIN_ASK_PATTERNS,
+        subject,
+    )
+    if builtin_command_ask and mode != "yolo":
         return PermissionResult("ask", "builtin_ask")
 
     for decision in ("ask", "allow"):

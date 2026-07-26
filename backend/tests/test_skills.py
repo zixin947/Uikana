@@ -1,11 +1,14 @@
 import asyncio
+import io
 import json
 import os
 import socket
+import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 
@@ -17,6 +20,7 @@ from app.schemas.chat import ChatStreamIn
 from app.schemas.conversations import ConversationCreateIn
 from app.schemas.extensions import ConversationExtensionOverridesIn
 from app.schemas.skills import SkillCreateIn, SkillUpdateIn
+from app.services import skills as skills_module
 from app.services.agent_runtime import RUNS_INDEX, AgentRuntimeService
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.chat_history import ChatHistoryService
@@ -67,6 +71,24 @@ class ExtensionRequestAiClient(AiServiceClient):
         yield b'event: done\ndata: {"status":"completed"}\n\n'
 
 
+class FakeRemoteSkillClient:
+    def __init__(self, responses: list[httpx.Response]) -> None:
+        self.responses = responses
+        self.urls: list[str] = []
+
+    async def __aenter__(self) -> "FakeRemoteSkillClient":
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+    async def get(self, url: str) -> httpx.Response:
+        self.urls.append(url)
+        if not self.responses:
+            raise AssertionError("缺少远程 Skill 响应。")
+        return self.responses.pop(0)
+
+
 class UnavailableAiClient(AiServiceClient):
     def __init__(self) -> None:
         self.payloads: list[dict[str, Any]] = []
@@ -85,6 +107,30 @@ def unused_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def public_getaddrinfo(
+    host: str,
+    port: int,
+    *_args: object,
+    **_kwargs: object,
+) -> list[tuple[Any, ...]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+def zip_skill_package(name: str = "remote-zip-skill") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "package/SKILL.md",
+            "---\n"
+            f"name: {name}\n"
+            "description: 从 zip 下载的 Skill\n"
+            "---\n"
+            "zip skill instructions\n",
+        )
+        archive.writestr("package/references/guide.md", "zip resource")
+    return buffer.getvalue()
 
 
 def skill_payload(
@@ -248,6 +294,131 @@ async def test_import_local_skill_accepts_skill_md_file(
     assert response.json()["resourceCount"] == 0
 
 
+async def test_import_local_skill_accepts_document_style_package(
+    api_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "valuation-analysis-1.0.0"
+    (package / "modules").mkdir(parents=True)
+    (package / "references").mkdir()
+    (package / "scripts").mkdir()
+    body = "\n".join(f"第 {index} 行：分析框架说明。" for index in range(650))
+    (package / "SKILL.md").write_text(
+        "---\n"
+        "name: 股票价值投资分析 (valuation-analysis)\n"
+        "description: A股和港股价值投资分析系统。\n"
+        "author: 弗兰克小斯基（Frankski）\n"
+        "license: Copyright (c) 2026. All rights reserved.\n"
+        "---\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    (package / "README.md").write_text("说明文档", encoding="utf-8")
+    (package / "requirements.txt").write_text("akshare\n", encoding="utf-8")
+    (package / ".DS_Store").write_bytes(b"ignored")
+    (package / "modules" / "financial_analysis.md").write_text(
+        "财务分析模块",
+        encoding="utf-8",
+    )
+    (package / "references" / "usage_guide.md").write_text(
+        "使用指南",
+        encoding="utf-8",
+    )
+    (package / "scripts" / "dcf_calculator.py").write_text(
+        "print('dcf')\n",
+        encoding="utf-8",
+    )
+
+    async with api_client as client:
+        imported = await client.post(
+            "/api/v1/skills/import-local",
+            json={"path": str(package), "enabled": True},
+        )
+        detail = await client.get(f"/api/v1/skills/{imported.json()['id']}")
+
+    assert imported.status_code == 201
+    body_json = imported.json()
+    assert body_json["name"] == "股票价值投资分析 (valuation-analysis)"
+    assert body_json["enabled"] is True
+    assert body_json["validationStatus"] == "valid"
+    assert body_json["metadata"]["author"] == "弗兰克小斯基（Frankski）"
+    resources = {item["relativePath"] for item in detail.json()["resources"]}
+    assert {
+        "README.md",
+        "requirements.txt",
+        "modules/financial_analysis.md",
+        "references/usage_guide.md",
+        "scripts/dcf_calculator.py",
+    } <= resources
+    assert ".DS_Store" not in resources
+
+
+async def test_import_url_skill_accepts_https_skill_md(
+    api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = FakeRemoteSkillClient(
+        [
+            httpx.Response(
+                200,
+                content=(
+                    "---\n"
+                    "name: remote-md-skill\n"
+                    "description: 从 HTTPS 下载的 Skill\n"
+                    "---\n"
+                    "remote instructions\n"
+                ).encode(),
+            )
+        ]
+    )
+    monkeypatch.setattr(skills_module.socket, "getaddrinfo", public_getaddrinfo)
+    monkeypatch.setattr(skills_module.httpx, "AsyncClient", lambda **_kwargs: remote)
+
+    async with api_client as client:
+        response = await client.post(
+            "/api/v1/skills/import-url",
+            json={"url": "https://example.test/SKILL.md?token=secret", "enabled": True},
+        )
+
+    assert response.status_code == 201
+    assert response.json()["name"] == "remote-md-skill"
+    assert response.json()["enabled"] is True
+    assert remote.urls == ["https://example.test/SKILL.md?token=secret"]
+
+
+async def test_import_url_skill_accepts_zip_and_rejects_private_target(
+    api_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = FakeRemoteSkillClient([httpx.Response(200, content=zip_skill_package())])
+    monkeypatch.setattr(skills_module.socket, "getaddrinfo", public_getaddrinfo)
+    monkeypatch.setattr(skills_module.httpx, "AsyncClient", lambda **_kwargs: remote)
+
+    async with api_client as client:
+        imported = await client.post(
+            "/api/v1/skills/import-url",
+            json={"url": "https://example.test/skill.zip", "enabled": True},
+        )
+        detail = await client.get(f"/api/v1/skills/{imported.json()['id']}")
+        monkeypatch.setattr(
+            skills_module.socket,
+            "getaddrinfo",
+            lambda *_args, **_kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+            ],
+        )
+        rejected = await client.post(
+            "/api/v1/skills/import-url",
+            json={"url": "https://localhost/skill.zip", "enabled": True},
+        )
+
+    assert imported.status_code == 201
+    assert imported.json()["name"] == "remote-zip-skill"
+    assert detail.json()["resources"][0]["relativePath"] == "references/guide.md"
+    assert rejected.status_code == 403
+    assert rejected.json()["code"] == "skill_remote_target_forbidden"
+
+
 async def test_skill_openapi_is_global_and_old_routes_are_removed(
     api_client: AsyncClient,
 ) -> None:
@@ -259,6 +430,7 @@ async def test_skill_openapi_is_global_and_old_routes_are_removed(
         )
     assert "/api/v1/skills" in document["paths"]
     assert "/api/v1/skills/import-local" in document["paths"]
+    assert "/api/v1/skills/import-url" in document["paths"]
     assert "/api/v1/workspaces/{workspaceId}/skills" not in document["paths"]
     assert "/api/v1/workspaces/{workspaceId}/skills/import" not in document["paths"]
     skill_properties = document["components"]["schemas"]["SkillOut"]["properties"]
@@ -326,7 +498,7 @@ async def test_invalid_context_remains_editable_but_never_enters_snapshot(
     local_store: LocalStore,
 ) -> None:
     service = SkillService(local_store)
-    oversized = "x\n" * 501
+    oversized = "x\n" * 1001
     skill_id = await create_skill(service, "too-long", oversized)
     created = await service.get_skill(skill_id)
     assert created.validation_status == "invalid"
@@ -542,7 +714,9 @@ async def test_chat_extension_request_imports_local_skill(
                 "/api/v1/chat/stream",
                 json={
                     "conversationId": conversation_id,
-                    "messages": [{"id": "user-1", "role": "user", "content": "安装 Skill"}],
+                    "messages": [
+                        {"id": "user-1", "role": "user", "content": "安装 Skill"}
+                    ],
                 },
             )
             listed = await client.get("/api/v1/skills")
@@ -557,6 +731,80 @@ async def test_chat_extension_request_imports_local_skill(
     assert "agent-imported-skill" in response.text
     assert listed.status_code == 200
     assert [item["name"] for item in listed.json()["items"]] == ["agent-imported-skill"]
+
+
+async def test_chat_extension_request_imports_remote_skill_url(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = FakeRemoteSkillClient(
+        [
+            httpx.Response(
+                200,
+                content=(
+                    "---\n"
+                    "name: agent-remote-skill\n"
+                    "description: Agent 下载的测试 Skill\n"
+                    "---\n"
+                    "remote agent instructions\n"
+                ).encode(),
+            )
+        ]
+    )
+    monkeypatch.setattr(skills_module.socket, "getaddrinfo", public_getaddrinfo)
+    monkeypatch.setattr(skills_module.httpx, "AsyncClient", lambda **_kwargs: remote)
+    history = ChatHistoryService(local_store)
+    conversation_id = "agent-install-remote-skill"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Agent install remote skill")
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    ai = ExtensionRequestAiClient(
+        {
+            "kind": "extension_install_requested",
+            "schemaVersion": 1,
+            "extensionType": "skill",
+            "sourceType": "url",
+            "toolCallId": "tool-install-skill-url",
+            "url": "https://example.test/SKILL.md?token=must-not-leak",
+            "enabled": True,
+        }
+    )
+    settings = SettingsService(
+        tmp_path / "settings.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [
+                        {"id": "user-1", "role": "user", "content": "下载 Skill"}
+                    ],
+                },
+            )
+            listed = await client.get("/api/v1/skills")
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert "extension_install_succeeded" in response.text
+    assert "extension_install_requested" not in response.text
+    assert "must-not-leak" not in response.text
+    assert listed.json()["items"][0]["name"] == "agent-remote-skill"
 
 
 async def test_chat_extension_request_registers_disabled_mcp_server(
@@ -611,7 +859,9 @@ async def test_chat_extension_request_registers_disabled_mcp_server(
                 "/api/v1/chat/stream",
                 json={
                     "conversationId": conversation_id,
-                    "messages": [{"id": "user-1", "role": "user", "content": "注册 MCP"}],
+                    "messages": [
+                        {"id": "user-1", "role": "user", "content": "注册 MCP"}
+                    ],
                 },
             )
             listed = await client.get("/api/v1/mcp-servers")
@@ -727,8 +977,8 @@ async def test_g3_chat_ai_unavailable_returns_safe_sse_after_snapshot_build(
     assert ai.payloads[0]["extensions"]["schemaVersion"] == 2
     assert [item["id"] for item in ai.payloads[0]["extensions"]["skills"]] == [skill_id]
     assert "event: error" in response.text
-    assert "ai_service_error" in response.text
-    assert "AI 编排服务暂不可用，请稍后重试。" in response.text
+    assert "ai_service_unavailable" in response.text
+    assert "AI 编排服务不可用。" in response.text
     assert "私密 instructions" not in response.text
     assert "secret-token" not in response.text
     assert "snapshotSha256" not in response.text
@@ -781,6 +1031,7 @@ async def test_g3_real_ai_client_unavailable_does_not_leak_internal_url(
 
     assert response.status_code == 200
     assert "event: error" in response.text
+    assert "ai_service_unavailable" in response.text
     assert "AI 编排服务暂不可用，请稍后重试。" in response.text
     forbidden_fragments = [
         "127.0.0.1",

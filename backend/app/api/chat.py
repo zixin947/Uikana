@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from uuid import UUID, uuid4
 
@@ -22,8 +23,8 @@ from app.services.agent_runtime import (
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
-from app.services.extension_snapshot import ExtensionSnapshotService
 from app.services.extension_installer import ExtensionInstallService
+from app.services.extension_snapshot import ExtensionSnapshotService
 from app.services.keychain import KeychainError
 from app.services.mcp import McpService
 from app.services.rag import RagService
@@ -32,7 +33,7 @@ from app.sse import encode_sse, iter_sse_events
 from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
-SAFE_AI_STREAM_UNAVAILABLE_MESSAGE = "AI 编排服务暂不可用，请稍后重试。"
+logger = logging.getLogger(__name__)
 
 
 @router.post("/stream", response_class=StreamingResponse)
@@ -182,7 +183,10 @@ async def stream_chat(
                     payload.pop("collaborationMode", None)
                 if goal_text:
                     payload["goalText"] = goal_text
-                if payload.get("collaborationMode") == "goal":
+                if (
+                    payload.get("collaborationMode") == "goal"
+                    and request.conversation_id is not None
+                ):
                     active_goal = await ChatHistoryService(store).get_active_goal(
                         request.conversation_id,
                     )
@@ -242,7 +246,12 @@ async def stream_chat(
                         await runtime_service.runtime_permission_rules(conversation_id)
                     )
                     if extensions_payload is not None:
-                        payload["extensions"] = extensions_payload
+                        if (
+                            bool(extensions_payload.get("skills"))
+                            or bool(extensions_payload.get("mcpServers"))
+                            or bool(extensions_payload.get("degradedReasons"))
+                        ):
+                            payload["extensions"] = extensions_payload
 
             if rag_preflight_degraded is not None:
                 yield encode_sse("message", rag_preflight_degraded)
@@ -379,18 +388,18 @@ async def stream_chat(
                 "error",
                 {"code": "settings_storage_error", "message": str(error)},
             )
-        except AiServiceError:
+        except AiServiceError as error:
             if run_id is not None:
                 await AgentRuntimeService(store).mark_run_failed(
                     run_id,
-                    SAFE_AI_STREAM_UNAVAILABLE_MESSAGE,
+                    str(error),
                 )
             yield encode_sse("message", {"role": "assistant"})
             yield encode_sse(
                 "error",
                 {
-                    "code": "ai_service_error",
-                    "message": SAFE_AI_STREAM_UNAVAILABLE_MESSAGE,
+                    "code": error.code,
+                    "message": str(error),
                 },
             )
         except ValueError as error:
@@ -430,7 +439,8 @@ async def stream_chat(
                         "detail": error.detail,
                     },
                 )
-        except Exception:
+        except Exception as error:
+            logger.exception("聊天流处理失败（类型=%s）", type(error).__name__)
             if run_id is not None:
                 await asyncio.shield(
                     mark_run_terminal_in_store(

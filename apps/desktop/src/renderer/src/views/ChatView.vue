@@ -15,6 +15,7 @@ import type {
 } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
+import CommandActivityCard from '../components/chat/CommandActivityCard.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
 import FileChangeReview from '../components/chat/FileChangeReview.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
@@ -32,6 +33,7 @@ const extensionsStore = useExtensionsStore()
 const { businessReady, canUseAi } = storeToRefs(servicesStore)
 const { isSavingConversationSetting } = storeToRefs(ragStore)
 const { isSavingOverrides } = storeToRefs(extensionsStore)
+const { jobs: terminalJobs } = storeToRefs(terminalJobsStore)
 
 const {
   activeApprovals,
@@ -384,6 +386,19 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 @remove="handleRemoveContextDivider"
               />
             </template>
+
+            <section
+              v-if="isGenerating && terminalJobs.length"
+              class="command-activity-section"
+              aria-label="命令活动"
+            >
+              <CommandActivityCard
+                v-for="job in terminalJobs"
+                :key="job.id"
+                :job="job"
+                @open="terminalJobsStore.openJob"
+              />
+            </section>
           </main>
 
           <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />

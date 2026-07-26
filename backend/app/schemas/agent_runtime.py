@@ -221,6 +221,7 @@ class CommandJobOut(BaseModel):
     run_id: UUID | None = Field(alias="runId")
     conversation_id: str = Field(alias="conversationId")
     display_command: str = Field(alias="displayCommand")
+    command_preview: str = Field(alias="commandPreview", max_length=512)
     cwd_relative: str | None = Field(alias="cwdRelative")
     status: CommandJobStatus
     exit_code: int | None = Field(alias="exitCode")

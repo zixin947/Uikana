@@ -113,6 +113,7 @@ def request_payload(
     user_content: str = "请处理当前请求",
     permission_rules: list[dict[str, Any]] | None = None,
     with_workspace: bool = True,
+    tool_approval_mode: str = "yolo",
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "apiKey": "skill-api-key",
@@ -122,7 +123,7 @@ def request_payload(
         "messages": [{"role": "user", "content": user_content}],
         "conversationId": "conversation-skill",
         "runId": "run-skill",
-        "toolApprovalMode": "yolo",
+        "toolApprovalMode": tool_approval_mode,
         "permissionRules": permission_rules or [],
     }
     if with_workspace:
@@ -280,6 +281,7 @@ async def test_old_payload_keeps_original_tools_and_behavior() -> None:
         "wait",
         "kill_shell",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
     assert events[-1] == ("done", {"status": "completed", "runId": "run-skill"})
@@ -466,6 +468,7 @@ async def test_allowed_tools_hides_and_blocks_unlisted_builtins() -> None:
         "load_skill",
         "read_skill_resource",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
     assert all(
@@ -521,6 +524,7 @@ async def test_dynamic_load_applies_allowed_tools_on_next_model_round() -> None:
         "load_skill",
         "read_skill_resource",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
     assert second_tools == {
@@ -528,6 +532,7 @@ async def test_dynamic_load_applies_allowed_tools_on_next_model_round() -> None:
         "load_skill",
         "read_skill_resource",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
     assert commands.bash_calls == []
@@ -565,6 +570,7 @@ async def test_multiple_skill_limits_use_conservative_intersection() -> None:
         "load_skill",
         "read_skill_resource",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
     assert [
@@ -601,6 +607,7 @@ async def test_empty_allowed_tools_keeps_existing_builtin_set() -> None:
         "load_skill",
         "read_skill_resource",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
 
@@ -786,12 +793,13 @@ async def test_expired_approval_releases_skill_snapshot_and_body() -> None:
     )
     request = ChatStreamInternalIn.model_validate(
         request_payload(
+            tool_approval_mode="ask",
             skills=[
                 skill_payload(
                     explicitly_selected=True,
                     allowed_tools=["bash"],
                 )
-            ]
+            ],
         )
     )
 
@@ -854,12 +862,13 @@ async def test_aclose_at_waiting_boundary_does_not_preserve_partial_session(
     )
     request = ChatStreamInternalIn.model_validate(
         request_payload(
+            tool_approval_mode="ask",
             skills=[
                 skill_payload(
                     explicitly_selected=True,
                     allowed_tools=["bash"],
                 )
-            ]
+            ],
         )
     )
     stream = cast(
@@ -897,12 +906,13 @@ async def test_resume_aclose_releases_snapshot_and_run_id() -> None:
     )
     request = ChatStreamInternalIn.model_validate(
         request_payload(
+            tool_approval_mode="ask",
             skills=[
                 skill_payload(
                     explicitly_selected=True,
                     allowed_tools=["bash"],
                 )
-            ]
+            ],
         )
     )
     waiting_events = await collect_events(runtime.stream(request))
@@ -939,12 +949,13 @@ async def test_resume_naturally_waiting_again_preserves_session() -> None:
     runtime, _, commands = make_runtime([two_tool_round()])
     request = ChatStreamInternalIn.model_validate(
         request_payload(
+            tool_approval_mode="ask",
             skills=[
                 skill_payload(
                     explicitly_selected=True,
                     allowed_tools=["bash"],
                 )
-            ]
+            ],
         )
     )
     waiting_events = await collect_events(runtime.stream(request))

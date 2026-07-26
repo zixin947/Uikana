@@ -1,3 +1,6 @@
+import html
+import json
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -35,13 +38,187 @@ class ToolCallChunk:
 class AgentModelChunk:
     content: str
     tool_calls: tuple[ToolCallChunk, ...]
+    thinking: str = ""
+
+
+@dataclass(frozen=True)
+class ChatModelChunk:
+    content: str
+    thinking: str = ""
+
+
+_DSML_OPENINGS = (
+    "<||DSML||tool_calls>",
+    "<｜｜DSML｜｜tool_calls>",
+)
+_DSML_TOOL_BLOCK = re.compile(
+    r"<\|\|DSML\|\|tool_calls\s*>(?P<body>.*?)" r"</\|\|DSML\|\|tool_calls\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_INVOKE = re.compile(
+    r"<\|\|DSML\|\|invoke\b(?P<attrs>[^>]*)>(?P<body>.*?)" r"</\|\|DSML\|\|invoke\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_PARAMETER = re.compile(
+    r"<\|\|DSML\|\|parameter\b(?P<attrs>[^>]*)>(?P<body>.*?)"
+    r"</\|\|DSML\|\|parameter\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_ATTRIBUTE = re.compile(r"([A-Za-z][\w-]*)\s*=\s*([\"'])(.*?)\2", re.DOTALL)
+
+
+class _DsmlToolCallDecoder:
+    """兼容把工具调用错误地放进文本 content 的第三方模型网关。"""
+
+    def __init__(self) -> None:
+        self._visible_buffer = ""
+        self._dsml_buffer: str | None = None
+
+    def feed(self, content: str) -> str:
+        if self._dsml_buffer is not None:
+            self._dsml_buffer += content
+            return ""
+
+        self._visible_buffer += content
+        marker_index = self._marker_index(self._visible_buffer)
+        if marker_index is not None:
+            visible = self._visible_buffer[:marker_index]
+            self._dsml_buffer = self._visible_buffer[marker_index:]
+            self._visible_buffer = ""
+            return visible
+
+        retained = self._partial_marker_length(self._visible_buffer)
+        if retained == 0:
+            visible = self._visible_buffer
+            self._visible_buffer = ""
+            return visible
+        visible = self._visible_buffer[:-retained]
+        self._visible_buffer = self._visible_buffer[-retained:]
+        return visible
+
+    def finish(self) -> tuple[str, tuple[ToolCallChunk, ...]]:
+        if self._dsml_buffer is None:
+            visible = self._visible_buffer
+            self._visible_buffer = ""
+            return visible, ()
+
+        normalized = self._dsml_buffer.replace("｜", "|")
+        blocks = list(_DSML_TOOL_BLOCK.finditer(normalized))
+        if not blocks:
+            return (
+                "\n\n工具调用未执行：模型返回的工具调用协议不完整，请重试。",
+                (),
+            )
+
+        calls: list[ToolCallChunk] = []
+        for block in blocks:
+            for invoke in _DSML_INVOKE.finditer(block.group("body")):
+                attributes = self._attributes(invoke.group("attrs"))
+                name = attributes.get("name", "").strip()
+                if not name:
+                    continue
+                arguments: dict[str, Any] = {}
+                for parameter in _DSML_PARAMETER.finditer(invoke.group("body")):
+                    parameter_attributes = self._attributes(parameter.group("attrs"))
+                    parameter_name = parameter_attributes.get("name", "").strip()
+                    if not parameter_name:
+                        continue
+                    value = html.unescape(parameter.group("body")).strip()
+                    if parameter_attributes.get("string", "true").casefold() == "true":
+                        arguments[parameter_name] = value
+                    else:
+                        arguments[parameter_name] = self._json_scalar(value)
+                calls.append(
+                    ToolCallChunk(
+                        index=len(calls),
+                        id=attributes.get("id") or f"dsml-call-{len(calls) + 1}",
+                        name=name,
+                        arguments=json.dumps(arguments, ensure_ascii=False),
+                    )
+                )
+
+        if not calls:
+            return (
+                "\n\n工具调用未执行：模型没有提供可识别的工具名称或参数，请重试。",
+                (),
+            )
+
+        trailing = normalized[blocks[-1].end() :]
+        return trailing, tuple(calls)
+
+    @staticmethod
+    def _attributes(source: str) -> dict[str, str]:
+        return {
+            name: html.unescape(value)
+            for name, _quote, value in _DSML_ATTRIBUTE.findall(source)
+        }
+
+    @staticmethod
+    def _json_scalar(value: str) -> Any:
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+
+    @staticmethod
+    def _marker_index(content: str) -> int | None:
+        folded = content.casefold()
+        positions = [
+            folded.find(marker.casefold())
+            for marker in _DSML_OPENINGS
+            if folded.find(marker.casefold()) >= 0
+        ]
+        return min(positions) if positions else None
+
+    @staticmethod
+    def _partial_marker_length(content: str) -> int:
+        folded = content.casefold()
+        maximum = min(len(content), max(len(marker) for marker in _DSML_OPENINGS) - 1)
+        for length in range(maximum, 0, -1):
+            suffix = folded[-length:]
+            if any(marker.casefold().startswith(suffix) for marker in _DSML_OPENINGS):
+                return length
+        return 0
 
 
 ChatModelFactory = Callable[..., StreamingChatModel]
 
 
+class OpenAICompatibleChatOpenAI(ChatOpenAI):
+    """保留 OpenAI-compatible 第三方网关返回的非标准 Thinking 字段。"""
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict[str, Any],
+        default_chunk_class: type,
+        base_generation_info: dict[str, Any] | None,
+    ) -> Any:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk,
+            default_chunk_class,
+            base_generation_info,
+        )
+        if generation is None or not isinstance(generation.message, AIMessageChunk):
+            return generation
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return generation
+        delta = choices[0].get("delta")
+        if not isinstance(delta, dict):
+            return generation
+        for key in (
+            "reasoning_content",
+            "reasoning_details",
+            "reasoning",
+            "thinking",
+        ):
+            if key in delta and delta[key] is not None:
+                generation.message.additional_kwargs[key] = delta[key]
+        return generation
+
+
 def create_chat_model(**parameters: Any) -> StreamingChatModel:
-    return ChatOpenAI(**parameters)
+    return OpenAICompatibleChatOpenAI(**parameters)
 
 
 class OpenAICompatibleGateway:
@@ -71,6 +248,12 @@ class OpenAICompatibleGateway:
         if parsed.path not in ("", "/"):
             return None
         return urlunsplit((parsed.scheme, parsed.netloc, "/v1", "", ""))
+
+    @staticmethod
+    def _model_options(model: str) -> dict[str, Any]:
+        if "deepseek" not in model.casefold():
+            return {}
+        return {"extra_body": {"thinking": {"type": "enabled"}}}
 
     @staticmethod
     def _has_model_items(data: Any) -> bool:
@@ -171,6 +354,25 @@ class OpenAICompatibleGateway:
         temperature: float,
         messages: Sequence[BaseMessage],
     ) -> AsyncIterator[str]:
+        async for chunk in self.stream_chat_with_reasoning(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            temperature=temperature,
+            messages=messages,
+        ):
+            if chunk.content:
+                yield chunk.content
+
+    async def stream_chat_with_reasoning(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        temperature: float,
+        messages: Sequence[BaseMessage],
+    ) -> AsyncIterator[ChatModelChunk]:
         chat_model = self._chat_model_factory(
             api_key=SecretStr(api_key),
             base_url=await self._resolve_chat_base_url(
@@ -182,12 +384,13 @@ class OpenAICompatibleGateway:
             streaming=True,
             timeout=30,
             max_retries=5,
+            **self._model_options(model),
         )
         try:
             async for chunk in chat_model.astream(messages):
-                content = chunk.content
-                if isinstance(content, str) and content:
-                    yield content
+                content, thinking = self._extract_content_and_thinking(chunk)
+                if content or thinking:
+                    yield ChatModelChunk(content=content, thinking=thinking)
         except openai.UnprocessableEntityError as error:
             raise ModelError(
                 "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"
@@ -211,6 +414,33 @@ class OpenAICompatibleGateway:
         except Exception as error:
             raise ModelError("模型流式请求失败。") from error
 
+    @staticmethod
+    def _extract_content_and_thinking(chunk: BaseMessageChunk) -> tuple[str, str]:
+        content = chunk.content
+        visible = content if isinstance(content, str) else ""
+        additional_kwargs = getattr(chunk, "additional_kwargs", {})
+        if not isinstance(additional_kwargs, dict):
+            additional_kwargs = {}
+        response_metadata = getattr(chunk, "response_metadata", {})
+        if not isinstance(response_metadata, dict):
+            response_metadata = {}
+        thinking = additional_kwargs.get("reasoning_content")
+        if not isinstance(thinking, str):
+            thinking = additional_kwargs.get("thinking")
+        if not isinstance(thinking, str):
+            thinking = response_metadata.get("reasoning_content")
+        if not isinstance(thinking, str):
+            thinking = ""
+        if not thinking:
+            details = additional_kwargs.get("reasoning_details")
+            if isinstance(details, list):
+                thinking = "".join(
+                    item.get("text", "")
+                    for item in details
+                    if isinstance(item, dict) and isinstance(item.get("text"), str)
+                )
+        return visible, thinking
+
     async def stream_agent(
         self,
         *,
@@ -232,14 +462,19 @@ class OpenAICompatibleGateway:
             streaming=True,
             timeout=30,
             max_retries=5,
+            **self._model_options(model),
         )
         bind_tools = getattr(chat_model, "bind_tools", None)
         if not callable(bind_tools):
             raise ModelError("当前模型网关不支持工具调用。")
         bound_model: StreamingChatModel = bind_tools(tools)
+        dsml_decoder = _DsmlToolCallDecoder()
+        saw_structured_tool_calls = False
         try:
             async for chunk in bound_model.astream(messages):
                 content = chunk.content if isinstance(chunk.content, str) else ""
+                _visible_content, thinking = self._extract_content_and_thinking(chunk)
+                visible_content = dsml_decoder.feed(content) if content else ""
                 tool_calls: list[ToolCallChunk] = []
                 if isinstance(chunk, AIMessageChunk):
                     for item in chunk.tool_call_chunks:
@@ -259,8 +494,19 @@ class OpenAICompatibleGateway:
                                 ),
                             )
                         )
-                if content or tool_calls:
-                    yield AgentModelChunk(content, tuple(tool_calls))
+                if tool_calls:
+                    saw_structured_tool_calls = True
+                if visible_content or tool_calls or thinking:
+                    yield AgentModelChunk(
+                        visible_content,
+                        tuple(tool_calls),
+                        thinking,
+                    )
+            trailing_content, dsml_tool_calls = dsml_decoder.finish()
+            if saw_structured_tool_calls:
+                dsml_tool_calls = ()
+            if trailing_content or dsml_tool_calls:
+                yield AgentModelChunk(trailing_content, dsml_tool_calls)
         except openai.UnprocessableEntityError as error:
             raise ModelError(
                 "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"

@@ -43,7 +43,7 @@ class AiServiceClient:
         self._base_url = base_url.rstrip("/")
 
     def _unavailable_message(self) -> str:
-        return f"AI 编排服务不可用，请确认已启动 {self._base_url}。"
+        return "AI 编排服务暂不可用，请稍后重试。"
 
     async def probe_mcp_server(
         self, server_id: str, payload: dict[str, Any]
@@ -322,29 +322,71 @@ class AiServiceClient:
         return models
 
     async def stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[bytes]:
-        try:
-            async with httpx.AsyncClient(
-                timeout=None, trust_env=self._TRUST_ENV
-            ) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}/internal/v1/chat/stream",
-                    json=payload,
-                ) as response:
-                    response.raise_for_status()
-                    async for chunk in response.aiter_bytes():
-                        yield chunk
-        except httpx.ConnectError as error:
-            raise AiServiceError(self._unavailable_message()) from error
-        except httpx.HTTPError as error:
-            status_code = (
-                error.response.status_code
-                if isinstance(error, httpx.HTTPStatusError)
-                else 502
-            )
-            raise AiServiceError(
-                f"AI 编排服务流式调用失败（{status_code}）。"
-            ) from error
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=None, trust_env=self._TRUST_ENV
+                ) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{self._base_url}/internal/v1/chat/stream",
+                        json=payload,
+                    ) as response:
+                        try:
+                            response.raise_for_status()
+                        except httpx.HTTPStatusError as error:
+                            status_code = response.status_code
+                            fallback_code = {
+                                503: "ai_service_unavailable",
+                                504: "ai_service_timeout",
+                            }.get(status_code, "ai_service_error")
+                            fallback_message = {
+                                422: "AI 编排服务请求参数无效。",
+                                503: "AI 编排服务暂不可用，请稍后重试。",
+                                504: "AI 编排服务响应超时，请稍后重试。",
+                            }.get(
+                                status_code,
+                                f"AI 编排服务流式调用失败（{status_code}）。",
+                            )
+                            try:
+                                await response.aread()
+                            except httpx.HTTPError:
+                                raise AiServiceError(
+                                    fallback_message,
+                                    code=fallback_code,
+                                    status_code=status_code,
+                                ) from error
+                            code, message = self._structured_error(
+                                response,
+                                fallback_code,
+                                fallback_message,
+                            )
+                            raise AiServiceError(
+                                message,
+                                code=code,
+                                status_code=status_code,
+                            ) from error
+                        async for chunk in response.aiter_bytes():
+                            yield chunk
+                return
+            except httpx.ConnectError as error:
+                if attempt == 0:
+                    import asyncio as _asyncio
+
+                    await _asyncio.sleep(1.0)
+                    continue
+                raise AiServiceError(
+                    "AI 编排服务暂不可用，请稍后重试。",
+                    code="ai_service_unavailable",
+                    status_code=503,
+                    request_not_sent=True,
+                ) from error
+            except httpx.HTTPError as error:
+                raise AiServiceError(
+                    "AI 编排服务流式调用失败，请稍后重试。",
+                    code="ai_service_error",
+                    status_code=502,
+                ) from error
 
     async def get_runtime_health(self) -> dict[str, Any]:
         try:
@@ -710,6 +752,24 @@ class AiServiceClient:
         except ValueError:
             return fallback_code, fallback_message
         detail = payload.get("detail") if isinstance(payload, dict) else None
+        if isinstance(detail, list):
+            messages: list[str] = []
+            for item in detail[:3]:
+                if not isinstance(item, dict):
+                    continue
+                message = item.get("msg")
+                location = item.get("loc")
+                if not isinstance(message, str) or not message:
+                    continue
+                if isinstance(location, list) and location:
+                    location_text = ".".join(str(part) for part in location)
+                    messages.append(f"{location_text}: {message}")
+                else:
+                    messages.append(message)
+            if messages:
+                return "ai_service_invalid_request", (
+                    "AI 编排服务请求参数无效：" + "；".join(messages)
+                )
         if not isinstance(detail, dict):
             return fallback_code, fallback_message
         code = detail.get("code")

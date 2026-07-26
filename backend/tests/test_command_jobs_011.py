@@ -143,7 +143,59 @@ def assert_safe_job(payload: dict[str, Any]) -> None:
     }
     assert forbidden.isdisjoint(payload)
     assert payload["displayCommand"] == "npm test …"
+    assert payload["commandPreview"] == "npm test -- --watch"
     assert payload["cwdRelative"] == "."
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            "OPENAI_API_KEY=sk-123456789012 npm test",
+            "'OPENAI_API_KEY=***' npm test",
+        ),
+        (
+            "curl --api-key sk-123456789012 https://example.com/v1",
+            "curl --api-key '***' https://example.com/v1",
+        ),
+        (
+            "curl --user=user:pass https://example.com",
+            "curl '--user=***' https://example.com",
+        ),
+        ("curl -uuser:pass https://example.com", "curl '-u***' https://example.com"),
+        (
+            "curl -H 'Authorization: Bearer private-token' https://example.com",
+            "curl -H 'Authorization: ***' https://example.com",
+        ),
+        (
+            "curl 'https://user:pass@example.com/path?token=private'",
+            "curl 'https://***@example.com/path?…'",
+        ),
+        (
+            'curl --data \'{"api_key":"sk-123456789012"}\' https://example.com',
+            "curl --data '***' https://example.com",
+        ),
+        ("cat /Users/alice/secret.txt", "受保护的命令"),
+        (r"type C:\Users\alice\secret.txt", "受保护的命令"),
+        (r"cat \\\\server\share\secret.txt", "受保护的命令"),
+        ("open file:///Users/alice/secret.txt", "受保护的命令"),
+        ("curl --url file:///Users/alice/secret.txt", "受保护的命令"),
+        ("curl --endpoint /Users/alice/secret.txt", "受保护的命令"),
+        ("curl --url http:///Users/alice/secret.txt", "受保护的命令"),
+        ("curl --url https:/Users/alice/secret.txt", "受保护的命令"),
+        ("curl --url example.com/path?token=private-secret", "受保护的命令"),
+        ("curl --endpoint example.com/path?api_key=private-secret", "受保护的命令"),
+        ("open git+file:/Users/alice/secret.txt", "受保护的命令"),
+        ("curl https:/Users/alice/secret.txt", "受保护的命令"),
+        ("python -c 'print(1)'", "python -c 'print(1)'"),
+        ("echo $(security find-generic-password -w)", "受保护的命令"),
+        ("printf 'unterminated", "受保护的命令"),
+    ],
+)
+def test_safe_command_preview_redacts_secrets_and_fails_closed(
+    command: str, expected: str
+) -> None:
+    assert AgentRuntimeService._safe_command_preview(command) == expected
 
 
 async def test_public_projection_and_delivery_ledger_never_expose_private_fields(
@@ -184,14 +236,39 @@ async def test_public_projection_and_delivery_ledger_never_expose_private_fields
         private = local_store.read_items(JOBS_INDEX)[0]
         deliveries = local_store.read_jsonl(JOB_EVENTS)
     assert private["command"] == "npm test -- --watch"
+    assert private["command_preview"] == "npm test -- --watch"
+    assert private["command_preview_version"] == 1
     assert private["cwd"] == str(workspace)
     serialized = json.dumps(deliveries, ensure_ascii=False)
-    assert "npm test -- --watch" not in serialized
     assert str(workspace) not in serialized
     assert "runtime-private" not in serialized
     for delivery in deliveries:
         if isinstance(delivery.get("job"), dict):
+            assert "command" not in delivery["job"]
             assert_safe_job(delivery["job"])
+
+
+async def test_legacy_command_job_lazily_persists_safe_preview(
+    local_store: LocalStore, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "workspace-legacy-preview"
+    workspace.mkdir()
+    service, _ = await seed_terminal_job(local_store, workspace)
+    async with local_store.transaction():
+        jobs = local_store.read_items(JOBS_INDEX)
+        jobs[0].pop("command_preview", None)
+        jobs[0].pop("command_preview_version", None)
+        jobs[0]["command"] = "OPENAI_API_KEY=sk-123456789012 npm test"
+        local_store.write_items(JOBS_INDEX, jobs)
+
+    restarted = LocalStore(local_store.data_dir)
+    await restarted.initialize()
+    public = (await AgentRuntimeService(restarted).list_command_jobs("conv"))[0]
+    assert public.command_preview == "'OPENAI_API_KEY=***' npm test"
+    async with restarted.transaction():
+        persisted = restarted.read_items(JOBS_INDEX)[0]
+    assert persisted["command_preview"] == "'OPENAI_API_KEY=***' npm test"
+    assert persisted["command_preview_version"] == 1
 
 
 async def test_delivery_is_committed_before_broadcast(

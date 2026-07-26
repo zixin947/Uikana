@@ -16,7 +16,7 @@ from llm.openai_compatible import (
     OpenAICompatibleGateway,
     ToolCallChunk,
 )
-from runtime import AgentRuntime, RuntimeStateError
+from runtime import AgentRuntime, AgentSession, RuntimeStateError
 from schemas import ApprovalDecisionInternalIn, ChatStreamInternalIn
 from snapshot_spool import SnapshotSpool, SnapshotSpoolError
 
@@ -263,6 +263,7 @@ async def test_plan_mode_exposes_only_read_only_tools() -> None:
     }
     assert "read_file" in exposed
     assert "skill_install_local" not in exposed
+    assert "skill_install_url" not in exposed
     assert "mcp_register" not in exposed
     assert "write_file" not in exposed
     assert "edit_file" not in exposed
@@ -485,7 +486,7 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
     assert commands.bash_calls[0]["command"] == "echo ok"
     assert len(gateway.messages) == 2
     assert any(isinstance(message, ToolMessage) for message in gateway.messages[1])
-    assert all(len(tools) == 9 for tools in gateway.tools)
+    assert all(len(tools) == 10 for tools in gateway.tools)
     assert {tool["function"]["name"] for tool in gateway.tools[0]} == {
         "read_file",
         "write_file",
@@ -495,8 +496,157 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
         "wait",
         "kill_shell",
         "skill_install_local",
+        "skill_install_url",
         "mcp_register",
     }
+
+
+@pytest.mark.anyio
+async def test_agent_loop_emits_thinking_delta_without_adding_it_to_model_content() -> (
+    None
+):
+    runtime, gateway, _ = runtime_with(
+        [[AgentModelChunk("完成", (), "正在检查工具结果。")]]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    thinking = [
+        payload
+        for event, payload in events
+        if event == "message" and payload.get("kind") == "thinking_delta"
+    ]
+    assert thinking == [
+        {
+            "kind": "thinking_delta",
+            "delta": "正在检查工具结果。",
+            "runId": "run-1",
+        }
+    ]
+    assert all(
+        "正在检查工具结果" not in str(message.content)
+        for messages in gateway.messages
+        for message in messages
+    )
+
+
+@pytest.mark.anyio
+async def test_agent_loop_generates_complete_fallback_when_model_ends_empty() -> None:
+    runtime, _, _ = runtime_with([tool_round("echo ok"), [AgentModelChunk("", ())]])
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    deltas = [payload["delta"] for event, payload in events if event == "delta"]
+    final_text = "".join(deltas)
+    assert "操作已执行完成" in final_text
+    assert "状态：成功" in final_text
+    assert "ok" in final_text
+    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+
+
+@pytest.mark.anyio
+async def test_agent_loop_passes_controlled_bash_timeout() -> None:
+    runtime, _, commands = runtime_with(
+        [
+            file_tool_round(
+                "bash",
+                {"command": "python3 -m venv venv", "timeoutSeconds": 120},
+                call_id="bash-timeout-1",
+            ),
+            [AgentModelChunk("虚拟环境已创建。", ())],
+        ]
+    )
+
+    await collect_events(runtime.stream(agent_request()))
+
+    assert commands.bash_calls[0]["timeout_seconds"] == 120.0
+
+
+@pytest.mark.anyio
+async def test_agent_loop_continues_after_incomplete_transition_sentences() -> None:
+    runtime, gateway, commands = runtime_with(
+        [
+            tool_round("python -m pip install plotly pandas"),
+            [AgentModelChunk("依赖安装成功。现在测试脚本：", ())],
+            tool_round("python test_skill.py"),
+            [
+                AgentModelChunk(
+                    "脚本运行成功！现在用真实测试数据生成图表，证明 Skill 可用：",
+                    (),
+                )
+            ],
+            tool_round("python generate_chart.py"),
+            [AgentModelChunk("图表生成成功，已完成真实数据验证。", ())],
+        ]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    assert [call["command"] for call in commands.bash_calls] == [
+        "python -m pip install plotly pandas",
+        "python test_skill.py",
+        "python generate_chart.py",
+    ]
+    assert len(gateway.messages) == 6
+    assert (
+        sum(
+            isinstance(message, SystemMessage)
+            and "上一条回复以未完成的过渡语结束" in str(message.content)
+            for messages in gateway.messages
+            for message in messages
+        )
+        >= 2
+    )
+    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+
+
+@pytest.mark.anyio
+async def test_agent_loop_closes_incomplete_response_after_retry_limit() -> None:
+    runtime, _, _ = runtime_with(
+        [
+            tool_round("echo dependency-ready"),
+            [AgentModelChunk("依赖安装成功。现在测试脚本：", ())],
+            [AgentModelChunk("继续测试：", ())],
+        ]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    final_text = "".join(
+        payload["delta"] for event, payload in events if event == "delta"
+    )
+    assert "本轮未能完成刚才承诺的后续操作" in final_text
+    assert "尚未确认" in final_text
+    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+
+
+def test_agent_loop_fallback_explains_failed_tool_and_next_step() -> None:
+    session = AgentSession(
+        request=agent_request(),
+        messages=[
+            ToolMessage(
+                content=json.dumps(
+                    {
+                        "ok": False,
+                        "code": "command_failed",
+                        "message": "pip 安装被系统限制。",
+                        "status": "failed",
+                        "exitCode": 1,
+                        "output": "externally-managed-environment\n",
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_call_id="bash-1",
+            )
+        ],
+    )
+
+    text = AgentRuntime._fallback_completion_text(session)
+
+    assert "操作未完成" in text
+    assert "pip 安装被系统限制" in text
+    assert "externally-managed-environment" in text
+    assert "下一步" in text
 
 
 @pytest.mark.anyio
@@ -515,7 +665,7 @@ async def test_skill_install_local_emits_host_registration_request() -> None:
     events = await collect_events(runtime.stream(agent_request()))
 
     tool_names = {tool["function"]["name"] for tool in gateway.tools[0]}
-    assert {"skill_install_local", "mcp_register"} <= tool_names
+    assert {"skill_install_local", "skill_install_url", "mcp_register"} <= tool_names
     request_event = next(
         payload
         for _, payload in events
@@ -536,6 +686,47 @@ async def test_skill_install_local_emits_host_registration_request() -> None:
         "status": "requested",
         "extensionType": "skill",
     }
+
+
+@pytest.mark.anyio
+async def test_skill_install_url_emits_host_registration_request_without_raw_url() -> (
+    None
+):
+    runtime, _, _ = runtime_with(
+        [
+            file_tool_round(
+                "skill_install_url",
+                {
+                    "url": "https://example.test/private/SKILL.md?token=raw-secret",
+                    "enabled": True,
+                },
+                call_id="install-url-1",
+            ),
+            [AgentModelChunk("已提交", ())],
+        ]
+    )
+
+    events = await collect_events(runtime.stream(agent_request()))
+
+    request_event = next(
+        payload
+        for _, payload in events
+        if payload.get("kind") == "extension_install_requested"
+    )
+    assert request_event["extensionType"] == "skill"
+    assert request_event["sourceType"] == "url"
+    assert (
+        request_event["url"] == "https://example.test/private/SKILL.md?token=raw-secret"
+    )
+    public_frames = [
+        payload
+        for _, payload in events
+        if payload.get("kind") in {"tool_call_started", "tool_call_done"}
+    ]
+    encoded = json.dumps(public_frames, ensure_ascii=False)
+    assert "example.test" in encoded
+    assert "raw-secret" not in encoded
+    assert "/private/SKILL.md" not in encoded
 
 
 @pytest.mark.anyio
@@ -692,7 +883,7 @@ async def test_agent_loop_executes_file_tools_and_keeps_sse_shape(
     ]
     assert [payload["sequence"] for payload in prepare_events] == [1, 2]
     assert all("content" not in json.dumps(payload) for payload in prepare_events)
-    assert all(len(tools) == 9 for tools in gateway.tools)
+    assert all(len(tools) == 10 for tools in gateway.tools)
     assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
 
 
@@ -1266,7 +1457,9 @@ async def test_builtin_ask_pauses_then_approved_resume_continues() -> None:
         [tool_round("rm local.txt"), [AgentModelChunk("已处理", ())]]
     )
 
-    paused_events = await collect_events(runtime.stream(agent_request()))
+    paused_events = await collect_events(
+        runtime.stream(agent_request(toolApprovalMode="ask"))
+    )
     approval = next(
         payload
         for event, payload in paused_events
@@ -1310,7 +1503,9 @@ async def test_builtin_ask_pauses_then_approved_resume_continues() -> None:
 @pytest.mark.anyio
 async def test_denied_and_expired_approvals_cannot_resume() -> None:
     denied_runtime, _, denied_commands = runtime_with([tool_round("rm denied.txt")])
-    denied_events = await collect_events(denied_runtime.stream(agent_request()))
+    denied_events = await collect_events(
+        denied_runtime.stream(agent_request(toolApprovalMode="ask"))
+    )
     denied_id = denied_events[-2][1]["approvalId"]
     denied_state = denied_runtime.resolve_approval(
         "run-1",
@@ -1347,7 +1542,9 @@ async def test_denied_and_expired_approvals_cannot_resume() -> None:
         [tool_round("rm expired.txt")],
         approval_ttl_seconds=0,
     )
-    expired_events = await collect_events(expired_runtime.stream(agent_request()))
+    expired_events = await collect_events(
+        expired_runtime.stream(agent_request(toolApprovalMode="ask"))
+    )
     expired_id = expired_events[-2][1]["approvalId"]
     assert expired_runtime.health()["activeRunIds"] == []
     assert "run-1" not in expired_runtime._sessions
@@ -1375,7 +1572,7 @@ async def test_expired_tombstones_are_cleaned_after_retention_window() -> None:
         approval_ttl_seconds=0,
         tombstone_ttl_seconds=0,
     )
-    await collect_events(runtime.stream(agent_request()))
+    await collect_events(runtime.stream(agent_request(toolApprovalMode="ask")))
 
     runtime.health()
     assert "run-1" in runtime._approval_tombstones
@@ -1389,7 +1586,7 @@ async def test_approved_but_not_resumed_session_expires_and_releases_secret() ->
         [tool_round("rm approved-expiry.txt")],
         approval_ttl_seconds=0.01,
     )
-    events = await collect_events(runtime.stream(agent_request()))
+    events = await collect_events(runtime.stream(agent_request(toolApprovalMode="ask")))
     approval_id = events[-2][1]["approvalId"]
     runtime.resolve_approval(
         "run-1",
@@ -1426,7 +1623,9 @@ async def test_approval_tombstones_have_a_hard_size_limit(
     )
     for index in range(3):
         run_id = f"run-{index}"
-        events = await collect_events(runtime.stream(agent_request(runId=run_id)))
+        events = await collect_events(
+            runtime.stream(agent_request(runId=run_id, toolApprovalMode="ask"))
+        )
         approval_id = events[-2][1]["approvalId"]
         runtime.resolve_approval(
             run_id,
