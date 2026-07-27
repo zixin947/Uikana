@@ -14,6 +14,7 @@ RuleDecision = Literal["allow", "ask", "deny"]
 RuleCreatedFrom = Literal["user", "approval"]
 RunStatus = Literal[
     "running",
+    "waiting_host",
     "waiting_approval",
     "completed",
     "failed",

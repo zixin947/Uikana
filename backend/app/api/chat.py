@@ -25,11 +25,12 @@ from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
 from app.services.extension_installer import ExtensionInstallService
 from app.services.extension_snapshot import ExtensionSnapshotService
+from app.services.host_operations import iter_ai_events_with_host_operations
 from app.services.keychain import KeychainError
 from app.services.mcp import McpService
 from app.services.rag import RagService
 from app.services.settings import SettingsService
-from app.sse import encode_sse, iter_sse_events
+from app.sse import encode_sse
 from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
@@ -256,8 +257,12 @@ async def stream_chat(
             if rag_preflight_degraded is not None:
                 yield encode_sse("message", rag_preflight_degraded)
 
-            async for event, ai_payload in iter_sse_events(
-                ai_client.stream_chat(payload)
+            async for event, ai_payload in iter_ai_events_with_host_operations(
+                ai_client.stream_chat(payload),
+                ai_client=ai_client,
+                store=store,
+                mcp_service=mcp_service,
+                selected_skill_ids=request.skill_ids,
             ):
                 rag_kind = ai_payload.get("kind") if event == "message" else None
                 if (

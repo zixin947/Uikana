@@ -82,7 +82,7 @@ JOB_HEARTBEAT_SECONDS = 15.0
 COMMAND_PREVIEW_VERSION = 1
 COMMAND_PREVIEW_MAX_LENGTH = 512
 PROTECTED_COMMAND_PREVIEW = "受保护的命令"
-ACTIVE_RUN_STATUSES = ("running", "waiting_approval")
+ACTIVE_RUN_STATUSES = ("running", "waiting_host", "waiting_approval")
 TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted")
 TERMINAL_JOB_STATUSES = ("succeeded", "failed", "killed", "interrupted")
 
@@ -845,15 +845,13 @@ class AgentRuntimeService:
                     self._upsert_rule_from_approval(
                         approval, run, request.decision_scope
                     )
-                    run.update({"status": "running", "updated_at": timestamp})
-                else:
-                    run.update(
-                        {
-                            "status": "cancelled",
-                            "updated_at": timestamp,
-                            "finished_at": timestamp,
-                        }
-                    )
+                run.update(
+                    {
+                        "status": "running",
+                        "updated_at": timestamp,
+                        "finished_at": None,
+                    }
+                )
                 self._store.write_items(APPROVALS_INDEX, approvals)
                 self._store.write_items(RUNS_INDEX, runs)
                 self._append_approval_event(approval)

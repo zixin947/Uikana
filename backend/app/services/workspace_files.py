@@ -5,6 +5,7 @@ import codecs
 import errno
 import hashlib
 import os
+import stat as stat_module
 import tempfile
 from collections import deque
 from collections.abc import Callable
@@ -21,6 +22,14 @@ from app.schemas.workspace_files import (
     WorkspaceSearchKind,
     WorkspaceSearchOut,
     WorkspaceTreeOut,
+)
+from app.services.workspace_preview import (
+    OfficeRenderResult,
+    PreviewMetadata,
+    inspect_supported_file,
+    preview_payload_limit,
+    read_media,
+    render_office,
 )
 from app.store import LocalStore
 
@@ -73,6 +82,22 @@ class WorkspaceFileService:
         return await self._run_io(
             lambda: self._preview_for_workspace(
                 self._workspace_path(conversation_id), path
+            )
+        )
+
+    async def media(self, conversation_id: str, path: str) -> tuple[bytes, str]:
+        return await self._run_io(
+            lambda: self._media_for_workspace(
+                self._workspace_path(conversation_id), path
+            )
+        )
+
+    async def render(
+        self, conversation_id: str, path: str, slide: int | None = None
+    ) -> OfficeRenderResult:
+        return await self._run_io(
+            lambda: self._render_for_workspace(
+                self._workspace_path(conversation_id), path, slide
             )
         )
 
@@ -154,6 +179,28 @@ class WorkspaceFileService:
         root = self._canonical_workspace_root(workspace_path)
         relative, target = self._resolve_path(root, path)
         return self._preview_sync(root, relative, target)
+
+    def _media_for_workspace(self, workspace_path: str, path: str) -> tuple[bytes, str]:
+        root = self._canonical_workspace_root(workspace_path)
+        relative, target = self._resolve_path(root, path)
+        stat, payload = self._read_file_snapshot(
+            root,
+            relative,
+            self._payload_read_limit(target.name),
+        )
+        return read_media(target.name, payload, stat.st_size)
+
+    def _render_for_workspace(
+        self, workspace_path: str, path: str, slide: int | None
+    ) -> OfficeRenderResult:
+        root = self._canonical_workspace_root(workspace_path)
+        relative, target = self._resolve_path(root, path)
+        stat, payload = self._read_file_snapshot(
+            root,
+            relative,
+            self._payload_read_limit(target.name),
+        )
+        return render_office(target.name, payload, stat.st_size, slide)
 
     def _create_for_workspace(
         self, workspace_path: str, request: WorkspaceFileCreateIn
@@ -337,11 +384,16 @@ class WorkspaceFileService:
     def _preview_sync(
         self, root: Path, relative: str, target: Path
     ) -> WorkspaceFilePreviewOut:
-        if not target.is_file():
-            raise ApiError(400, "workspace_not_file", "只能预览普通文件。")
-        stat = target.stat()
-        with target.open("rb") as handle:
-            payload = handle.read(PREVIEW_LIMIT + 1)
+        supported_limit = preview_payload_limit(target.name)
+        read_limit = (
+            PREVIEW_LIMIT + 1
+            if supported_limit is None
+            else max(16, supported_limit + 1)
+        )
+        stat, payload = self._read_file_snapshot(root, relative, read_limit)
+        metadata = inspect_supported_file(target.name, payload, stat.st_size)
+        if metadata is not None:
+            return self._binary_preview(relative, target, stat, metadata)
         truncated = len(payload) > PREVIEW_LIMIT or stat.st_size > PREVIEW_LIMIT
         preview = payload[:PREVIEW_LIMIT]
         binary = b"\x00" in preview
@@ -363,6 +415,38 @@ class WorkspaceFileService:
             content=content,
             binary=binary,
             truncated=truncated,
+            previewKind="binary" if binary else "text",
+            mimeType="text/plain;charset=utf-8" if not binary else None,
+            mediaAvailable=False,
+            renderAvailable=False,
+            editable=not binary and not truncated,
+            itemCount=None,
+            itemCountKind=None,
+        )
+
+    @staticmethod
+    def _binary_preview(
+        relative: str,
+        target: Path,
+        stat: os.stat_result,
+        metadata: PreviewMetadata,
+    ) -> WorkspaceFilePreviewOut:
+        return WorkspaceFilePreviewOut(
+            path=relative,
+            name=target.name,
+            size=stat.st_size,
+            updatedAt=stat.st_mtime_ns // 1_000_000,
+            encoding=None,
+            content=None,
+            binary=True,
+            truncated=False,
+            previewKind=metadata.kind,
+            mimeType=metadata.mime_type,
+            mediaAvailable=metadata.media_available,
+            renderAvailable=metadata.render_available,
+            editable=False,
+            itemCount=metadata.item_count,
+            itemCountKind=metadata.item_count_kind,
         )
 
     def _create_sync(
@@ -509,6 +593,65 @@ class WorkspaceFileService:
                 "workspace_file_too_large",
                 "文件内容超过 1 MiB 限制。",
             )
+
+    @staticmethod
+    def _assert_regular_file(target: Path) -> None:
+        if not target.is_file():
+            raise ApiError(400, "workspace_not_file", "只能预览普通文件。")
+
+    @staticmethod
+    def _payload_read_limit(name: str) -> int:
+        limit = preview_payload_limit(name)
+        return 16 if limit is None or limit == 0 else limit + 1
+
+    def _read_file_snapshot(
+        self,
+        root: Path,
+        relative: str,
+        read_limit: int,
+    ) -> tuple[os.stat_result, bytes]:
+        parts = relative.split("/")
+        descriptor_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+        directory_flags = (
+            descriptor_flags
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        file_flags = descriptor_flags | getattr(os, "O_NOFOLLOW", 0)
+        opened: list[int] = []
+        try:
+            current = os.open(root, directory_flags)
+            opened.append(current)
+            for part in parts[:-1]:
+                current = os.open(part, directory_flags, dir_fd=current)
+                opened.append(current)
+            file_descriptor = os.open(parts[-1], file_flags, dir_fd=current)
+            opened.append(file_descriptor)
+            file_stat = os.fstat(file_descriptor)
+            if not stat_module.S_ISREG(file_stat.st_mode):
+                raise ApiError(400, "workspace_not_file", "只能预览普通文件。")
+            payload = bytearray()
+            while len(payload) < read_limit:
+                chunk = os.read(
+                    file_descriptor, min(64 * 1024, read_limit - len(payload))
+                )
+                if not chunk:
+                    break
+                payload.extend(chunk)
+            return file_stat, bytes(payload)
+        except ApiError:
+            raise
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.EMLINK}:
+                raise ApiError(
+                    403,
+                    "path_symlink_denied",
+                    "不允许通过符号链接访问工作区文件。",
+                ) from error
+            self._raise_os_error(error)
+        finally:
+            for descriptor in reversed(opened):
+                os.close(descriptor)
 
     @staticmethod
     def _sha256(target: Path) -> str:

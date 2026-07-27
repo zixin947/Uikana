@@ -142,6 +142,10 @@ def test_sandbox_profile_and_cwd_stay_inside_workspace(
     subdir.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
+    data_dir = tmp_path / "uikana-data"
+    skills_root = data_dir / "extensions" / "skills"
+    skills_root.mkdir(parents=True)
+    monkeypatch.setenv("UIKANA_DATA_DIR", str(data_dir))
     runtime_temp = tmp_path / "runtime-temp"
     manager, _ = command_manager(tmp_path, monkeypatch)
 
@@ -152,6 +156,7 @@ def test_sandbox_profile_and_cwd_stay_inside_workspace(
     assert "(allow file-read*" in profile
     assert f'(subpath "{workspace.resolve()}")' in profile
     assert f'(subpath "{runtime_temp.resolve()}")' in profile
+    assert f'(subpath "{skills_root.resolve()}")' in profile
     assert '(subpath "/Users")' not in profile
     assert f'(subpath "{Path.home()}")' not in profile
     assert '(subpath "/Volumes")' not in profile
@@ -160,6 +165,7 @@ def test_sandbox_profile_and_cwd_stay_inside_workspace(
     write_rule = profile[profile.index("(allow file-write*") :]
     assert '(subpath "/usr/local")' not in write_rule
     assert '(subpath "/opt/homebrew")' not in write_rule
+    assert f'(subpath "{skills_root.resolve()}")' not in write_rule
     command_path = manager._command_path(str(workspace.resolve())).split(os.pathsep)
     assert "node_modules/.bin" in command_path[0]
     assert ".venv/bin" in command_path[1]
@@ -516,6 +522,14 @@ async def test_real_sandbox_allows_workspace_and_denies_outside_read(
 
     inside_result = await run("/bin/cat inside.txt")
     outside_result = await run(f"/bin/cat {shlex.quote(str(outside))}")
+    inside_artifact = workspace / "inside-result.pptx"
+    outside_artifact = tmp_path / "outside-result.pptx"
+    inside_write_result = await run(
+        f"printf workspace-result > {shlex.quote(str(inside_artifact))}"
+    )
+    outside_write_result = await run(
+        f"printf blocked-result > {shlex.quote(str(outside_artifact))}"
+    )
     shell_result = await run("printf normal-shell")
     tool_results: dict[str, dict[str, Any]] = {}
     tool_paths = {
@@ -533,6 +547,10 @@ async def test_real_sandbox_allows_workspace_and_denies_outside_read(
     assert inside_result["output"] == "workspace-visible"
     assert outside_result["status"] == "failed"
     assert "outside-must-stay-secret" not in outside_result["output"]
+    assert inside_write_result["status"] == "succeeded"
+    assert inside_artifact.read_text(encoding="utf-8") == "workspace-result"
+    assert outside_write_result["status"] == "failed"
+    assert not outside_artifact.exists()
     assert shell_result["status"] == "succeeded"
     assert shell_result["output"] == "normal-shell"
     assert tool_results

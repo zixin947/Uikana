@@ -22,6 +22,7 @@ import ContextDivider from '../components/chat/ContextDivider.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
+import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
 import ExtensionActivityFeed from '../components/chat/ExtensionActivityFeed.vue'
 import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
 
@@ -40,6 +41,7 @@ const {
   activeConversationId,
   activeFileToolActivities,
   activeMessages,
+  activeThinkingCommandId,
   activeToolApprovalMode,
   activeWorkspace,
   chatHistoryError,
@@ -47,6 +49,14 @@ const {
   isGenerating,
   runtimeError
 } = storeToRefs(chatStore)
+
+// 聊天区只展示本轮当前运行的命令；历史任务统一留在 Terminal 面板。
+const activeThinkingCommand = computed(() => {
+  if (!isGenerating.value || !activeThinkingCommandId.value) return null
+
+  const job = terminalJobs.value.find((item) => item.id === activeThinkingCommandId.value)
+  return job?.status === 'running' ? job : null
+})
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 
@@ -388,14 +398,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </template>
 
             <section
-              v-if="isGenerating && terminalJobs.length"
+              v-if="activeThinkingCommand"
               class="command-activity-section"
-              aria-label="命令活动"
+              aria-label="当前执行命令"
             >
               <CommandActivityCard
-                v-for="job in terminalJobs"
-                :key="job.id"
-                :job="job"
+                :key="activeThinkingCommand.id"
+                :job="activeThinkingCommand"
                 @open="terminalJobsStore.openJob"
               />
             </section>
@@ -407,6 +416,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
         <ChatComposer />
       </div>
 
+      <WorkspacePreviewPanel />
       <WorkspaceExplorer />
     </div>
 
@@ -542,7 +552,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   overflow: hidden;
 }
 

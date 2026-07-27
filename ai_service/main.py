@@ -40,6 +40,7 @@ from schemas import (
     FileChangeSnapshotAckInternalIn,
     FileChangeSnapshotAckInternalOut,
     FileChangeSnapshotInternalOut,
+    HostOperationResolutionInternalIn,
     McpCapabilityPageInternalOut,
     McpProbeInternalOut,
     McpServerManagementInternalIn,
@@ -491,6 +492,23 @@ async def resolve_approval(
 
 
 @app.post(
+    "/internal/v1/agent-runs/{run_id}/operations/{operation_id}/resolve",
+    response_model=RuntimeActionInternalOut,
+    response_model_by_alias=True,
+)
+async def resolve_host_operation(
+    run_id: str,
+    operation_id: str,
+    request: HostOperationResolutionInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, Any]:
+    try:
+        return runtime.resolve_host_operation(run_id, operation_id, request)
+    except RuntimeStateError as error:
+        raise _runtime_http_error(error) from error
+
+
+@app.post(
     "/internal/v1/agent-runs/{run_id}/resume/stream",
     response_class=StreamingResponse,
 )
@@ -499,7 +517,7 @@ async def resume_agent_run(
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> StreamingResponse:
     try:
-        runtime.validate_resume(run_id)
+        runtime.validate_resume_request(run_id)
     except RuntimeStateError as error:
         raise _runtime_http_error(error) from error
 

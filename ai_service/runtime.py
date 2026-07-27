@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import os
+import re
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
@@ -41,6 +43,7 @@ from schemas import (
     ApprovalDecisionInternalIn,
     ChatStreamInternalIn,
     CommandJobRerunInternalIn,
+    HostOperationResolutionInternalIn,
     ToolStepInternalEvent,
     WorkspacePreflightInternalIn,
     validate_file_change_relative_path,
@@ -51,6 +54,7 @@ from skills import (
     SkillRuntimeError,
     activation_user_context,
     automatic_skill_ids,
+    catalog_system_context,
     freeze_extensions,
     normalize_resource_path,
     read_snapshot_resource,
@@ -60,8 +64,20 @@ from snapshot_spool import SNAPSHOT_TTL_SECONDS, SnapshotSpool, SnapshotSpoolErr
 APPROVAL_TTL_SECONDS = 1800.0
 APPROVAL_TOMBSTONE_TTL_SECONDS = 300.0
 MAX_APPROVAL_TOMBSTONES = 1024
-MAX_AGENT_ITERATIONS = 8
+MAX_AGENT_ITERATIONS = 24
+MAX_AUTOMATIC_BACKGROUND_WAITS = 10
+MAX_EMPTY_COMPLETION_RETRIES = 1
 JOB_EVENT_BUFFER_SIZE = 1024
+
+_ARTIFACT_PATH_PATTERN = re.compile(
+    r"(?<![:/])(/[^\r\n]*?\.(?:pptx|docx|xlsx|pdf|html|svg|png|jpe?g|webp|gif|md|cw))"
+    r"(?=$|[\s`\"'\)\],;])",
+    re.IGNORECASE,
+)
+_ARTIFACT_COMPLETION_PATTERN = re.compile(
+    r"(?:\bok\b|已生成|生成成功|已保存|保存成功|created|generated|saved|verified|文件大小)",
+    re.IGNORECASE,
+)
 
 AGENT_ITERATION_SUMMARY_PROMPT = (
     "你已经接近本轮 Agent 的工具调用上限。现在必须停止调用任何工具，直接用中文给用户"
@@ -76,6 +92,11 @@ AGENT_INCOMPLETE_CONTINUATION_PROMPT = (
     "你上一条回复以未完成的过渡语结束。不要重复该句，也不要宣布完成。"
     "如果你刚才承诺要测试、生成、验证或继续操作，现在必须立即调用相应工具；"
     "如果确实无法调用，必须完整说明未完成事项、真实原因、已有输出和下一步。"
+)
+AGENT_EMPTY_COMPLETION_PROMPT = (
+    "你刚才没有返回任何最终内容。现在禁止调用工具，必须直接依据已有的真实工具结果，"
+    "用中文完整回答用户：说明实际完成了什么、最终产物或失败原因、验证证据和下一步。"
+    "不要输出内部工具协议，不要只说任务仍在运行，也不要省略最终结论。"
 )
 
 INCOMPLETE_RESPONSE_SUFFIXES = (
@@ -594,6 +615,16 @@ class PendingApproval:
 
 
 @dataclass
+class PendingHostOperation:
+    id: str
+    tool_call: ToolCall
+    remaining_calls: list[ToolCall]
+    operation_type: str
+    idempotency_key: str
+    resolution: HostOperationResolutionInternalIn | None = None
+
+
+@dataclass
 class GoalTodo:
     id: str
     text: str
@@ -629,8 +660,12 @@ class AgentSession:
     failed_mcp_server_ids: set[str] = field(default_factory=set)
     status: str = "running"
     pending: PendingApproval | None = None
+    pending_operation: PendingHostOperation | None = None
     agent_iterations: int = 0
     incomplete_continuations: int = 0
+    empty_completion_retries: int = 0
+    automatic_background_waits: dict[str, int] = field(default_factory=dict)
+    forced_completion_prompt: str | None = None
     mutation_sequence: int = 0
     mutations: dict[str, "FileMutationIdentity"] = field(default_factory=dict)
     goal_state: GoalState = field(default_factory=GoalState)
@@ -710,7 +745,7 @@ class AgentRuntime:
             "activeRunIds": sorted(
                 run_id
                 for run_id, session in self._sessions.items()
-                if session.status in {"running", "waiting_approval"}
+                if session.status in {"running", "waiting_approval", "waiting_host"}
             ),
             "activeJobIds": self.commands.active_job_ids,
         }
@@ -733,7 +768,7 @@ class AgentRuntime:
             goal_state=self._goal_state_from_payload(request.goal_state),
         )
         self._sessions[run_id] = session
-        preserve_waiting_approval = False
+        preserve_waiting = False
         try:
             yield "message", self._assistant_start_event(run_id, "running")
             yield "message", self._run_status_event(run_id, "running")
@@ -756,7 +791,7 @@ class AgentRuntime:
                 session.messages.append(SystemMessage(content=mcp_catalog))
             async for runtime_event in self._continue_session(session):
                 yield runtime_event
-            preserve_waiting_approval = session.status == "waiting_approval"
+            preserve_waiting = session.status in {"waiting_approval", "waiting_host"}
         except asyncio.CancelledError:
             session.status = "cancelled"
             raise
@@ -767,7 +802,7 @@ class AgentRuntime:
             self._finalize_stream_session(
                 run_id,
                 session,
-                preserve_waiting_approval=preserve_waiting_approval,
+                preserve_waiting=preserve_waiting,
             )
 
     def resolve_approval(
@@ -792,16 +827,62 @@ class AgentRuntime:
         pending.status = decision.decision
         pending.decision_scope = decision.decision_scope or "once"
         pending.reason = decision.reason
-        state = self._approval_state(run_id, pending)
-        if decision.decision == "denied":
-            self._archive_approval(run_id, pending, "denied")
-        return state
+        return self._approval_state(run_id, pending)
+
+    def resolve_host_operation(
+        self,
+        run_id: str,
+        operation_id: str,
+        resolution: HostOperationResolutionInternalIn,
+    ) -> dict[str, Any]:
+        session = self._require_session(run_id)
+        pending = session.pending_operation
+        if pending is None or pending.id != operation_id:
+            raise RuntimeStateError(
+                "host_operation_not_found",
+                "宿主事务不存在或已经结束。",
+                404,
+            )
+        if pending.tool_call.id != resolution.tool_call_id:
+            raise RuntimeStateError(
+                "host_operation_tool_call_mismatch",
+                "宿主事务与工具调用不匹配。",
+            )
+        computed_sha256 = self._host_resolution_sha256(resolution)
+        if computed_sha256 != resolution.result_sha256:
+            raise RuntimeStateError(
+                "host_operation_resolution_invalid",
+                "宿主事务结果摘要校验失败。",
+                400,
+            )
+        if pending.resolution is not None:
+            if self._host_resolution_sha256(pending.resolution) == computed_sha256:
+                return {
+                    "ok": True,
+                    "status": "resolved",
+                    "detail": {"runId": run_id, "operationId": operation_id},
+                }
+            raise RuntimeStateError(
+                "operation_resolution_conflict",
+                "宿主事务已经使用不同结果完成。",
+            )
+        pending.resolution = resolution
+        return {
+            "ok": True,
+            "status": "resolved",
+            "detail": {"runId": run_id, "operationId": operation_id},
+        }
 
     async def resume(self, run_id: str) -> AsyncIterator[SseEvent]:
+        session = self._require_session(run_id)
+        if session.pending_operation is not None:
+            async for event in self._resume_host_operation(session):
+                yield event
+            return
         session, pending = self.validate_resume(run_id)
 
         session.status = "running"
-        preserve_waiting_approval = False
+        preserve_waiting = False
         try:
             yield "message", self._run_status_event(run_id, "running")
             approval_event = {
@@ -811,8 +892,8 @@ class AgentRuntime:
                 "toolName": pending.tool_call.name,
                 "subject": pending.subject,
                 "args": self._public_tool_args(pending.tool_call),
-                "status": "approved",
-                "decision": "approved",
+                "status": pending.status,
+                "decision": pending.status,
                 "decisionScope": pending.decision_scope,
                 "reason": pending.reason,
             }
@@ -822,23 +903,36 @@ class AgentRuntime:
             yield "message", approval_event
             session.pending = None
             result: dict[str, Any] | None = None
-            try:
-                async for part in self._execute_tool_safely(
+            if pending.status == "denied":
+                result = {
+                    "ok": False,
+                    "code": "approval_denied",
+                    "message": "用户拒绝了该工具调用。",
+                }
+                yield "message", self._tool_step_event(
                     session,
                     pending.tool_call,
-                ):
-                    if part.event is not None:
-                        yield "message", part.event
-                    if part.result is not None:
-                        result = part.result
-            except SnapshotSpoolError as error:
-                yield "message", self._tool_done_event(
-                    run_id,
-                    pending.tool_call,
-                    self._snapshot_failure_result(error),
-                    session.mcp_tools.get(pending.tool_call.name),
+                    "tool_step_failed",
+                    error_code="approval_denied",
                 )
-                raise
+            else:
+                try:
+                    async for part in self._execute_tool_safely(
+                        session,
+                        pending.tool_call,
+                    ):
+                        if part.event is not None:
+                            yield "message", part.event
+                        if part.result is not None:
+                            result = part.result
+                except SnapshotSpoolError as error:
+                    yield "message", self._tool_done_event(
+                        run_id,
+                        pending.tool_call,
+                        self._snapshot_failure_result(error),
+                        session.mcp_tools.get(pending.tool_call.name),
+                    )
+                    raise
             if result is None:
                 result = self._missing_tool_result()
             yield "message", self._tool_done_event(
@@ -853,16 +947,58 @@ class AgentRuntime:
                     tool_call_id=pending.tool_call.id,
                 )
             )
-            async for remaining_event in self._process_calls(
-                session, pending.remaining_calls
-            ):
-                yield remaining_event
-            if session.status == "waiting_approval":
-                preserve_waiting_approval = True
+            if pending.status == "denied":
+                for remaining_call in pending.remaining_calls:
+                    cancelled_result = {
+                        "ok": False,
+                        "code": "approval_cancelled",
+                        "message": "前序工具调用被用户拒绝，本次同轮调用已取消。",
+                    }
+                    cancelled_started = {
+                        "kind": "tool_call_started",
+                        "runId": run_id,
+                        "toolCallId": remaining_call.id,
+                        "toolName": remaining_call.name,
+                        "args": self._public_tool_args(remaining_call),
+                    }
+                    cancelled_started.update(
+                        self._mcp_event_metadata(
+                            session.mcp_tools.get(remaining_call.name)
+                        )
+                    )
+                    yield "message", cancelled_started
+                    yield "message", self._tool_step_event(
+                        session,
+                        remaining_call,
+                        "tool_step_failed",
+                        error_code="approval_cancelled",
+                    )
+                    yield "message", self._tool_done_event(
+                        run_id,
+                        remaining_call,
+                        cancelled_result,
+                        session.mcp_tools.get(remaining_call.name),
+                    )
+                    session.messages.append(
+                        ToolMessage(
+                            content=json.dumps(
+                                cancelled_result,
+                                ensure_ascii=False,
+                            ),
+                            tool_call_id=remaining_call.id,
+                        )
+                    )
+            else:
+                async for remaining_event in self._process_calls(
+                    session, pending.remaining_calls
+                ):
+                    yield remaining_event
+            if session.status in {"waiting_approval", "waiting_host"}:
+                preserve_waiting = True
                 return
             async for continuation_event in self._continue_session(session):
                 yield continuation_event
-            preserve_waiting_approval = session.status == "waiting_approval"
+            preserve_waiting = session.status in {"waiting_approval", "waiting_host"}
         except asyncio.CancelledError:
             session.status = "cancelled"
             raise
@@ -873,7 +1009,107 @@ class AgentRuntime:
             self._finalize_stream_session(
                 run_id,
                 session,
-                preserve_waiting_approval=preserve_waiting_approval,
+                preserve_waiting=preserve_waiting,
+            )
+
+    async def _resume_host_operation(
+        self,
+        session: AgentSession,
+    ) -> AsyncIterator[SseEvent]:
+        run_id = self._required(session.request.run_id)
+        pending = session.pending_operation
+        if pending is None:
+            raise RuntimeStateError(
+                "host_operation_not_found",
+                "没有可恢复的宿主事务。",
+                404,
+            )
+        resolution = pending.resolution
+        if resolution is None:
+            raise RuntimeStateError(
+                "host_operation_pending",
+                "宿主事务尚未完成。",
+            )
+        session.status = "running"
+        preserve_waiting = False
+        try:
+            yield "message", self._run_status_event(run_id, "running")
+            result = dict(resolution.result)
+            result.setdefault("ok", resolution.status == "succeeded")
+            result.setdefault("status", resolution.status)
+            if resolution.error_code:
+                result.setdefault("code", resolution.error_code)
+            refreshed_catalog = ""
+            if resolution.extensions is not None:
+                session.extensions = freeze_extensions(resolution.extensions)
+                refreshed_catalog = catalog_system_context(session.extensions)
+                installed_skill = result.get("skill")
+                installed_skill_id = (
+                    installed_skill.get("id")
+                    if isinstance(installed_skill, dict)
+                    else None
+                )
+                if isinstance(installed_skill_id, str):
+                    try:
+                        activation = self._activate_skill(
+                            session,
+                            installed_skill_id,
+                            "host_install",
+                            preload_context=True,
+                        )
+                    except SkillRuntimeError as error:
+                        activation = self._skill_failed_event(
+                            session,
+                            error.skill_id or installed_skill_id,
+                        )
+                    if activation is not None:
+                        yield "message", activation
+            session.pending_operation = None
+            yield "message", self._tool_done_event(
+                run_id,
+                pending.tool_call,
+                result,
+                session.mcp_tools.get(pending.tool_call.name),
+            )
+            session.messages.append(
+                ToolMessage(
+                    content=json.dumps(result, ensure_ascii=False),
+                    tool_call_id=pending.tool_call.id,
+                )
+            )
+            # OpenAI 兼容接口要求 ToolMessage 紧跟声明该 tool_call 的
+            # AIMessage；扩展目录只能在工具结果完成配对后刷新。
+            if refreshed_catalog:
+                session.messages.append(SystemMessage(content=refreshed_catalog))
+            if resolution.status != "succeeded" and result.get("retryable") is False:
+                failure_message = str(result.get("message") or "宿主事务执行失败。")
+                session.forced_completion_prompt = (
+                    "宿主事务已经以不可重试失败结束。不要再调用任何工具，"
+                    "不要尝试用 Bash、文件工具或其它方式绕过校验；"
+                    f"请直接用中文向用户完整说明真实失败原因：{failure_message}"
+                )
+            async for remaining_event in self._process_calls(
+                session,
+                pending.remaining_calls,
+            ):
+                yield remaining_event
+            if session.status in {"waiting_approval", "waiting_host"}:
+                preserve_waiting = True
+                return
+            async for continuation_event in self._continue_session(session):
+                yield continuation_event
+            preserve_waiting = session.status in {"waiting_approval", "waiting_host"}
+        except asyncio.CancelledError:
+            session.status = "cancelled"
+            raise
+        except Exception:
+            session.status = "failed"
+            raise
+        finally:
+            self._finalize_stream_session(
+                run_id,
+                session,
+                preserve_waiting=preserve_waiting,
             )
 
     def validate_resume(self, run_id: str) -> tuple[AgentSession, PendingApproval]:
@@ -882,11 +1118,43 @@ class AgentRuntime:
         if pending is None:
             raise RuntimeStateError("approval_not_found", "没有可恢复的审批。", 404)
         self._ensure_not_expired(run_id, pending)
-        if pending.status == "denied":
-            raise RuntimeStateError("approval_denied", "审批已拒绝，不能恢复运行。")
-        if pending.status != "approved":
+        if pending.status not in {"approved", "denied"}:
             raise RuntimeStateError("approval_pending", "审批尚未完成。")
         return session, pending
+
+    def validate_resume_request(self, run_id: str) -> None:
+        session = self._require_session(run_id)
+        pending_operation = session.pending_operation
+        if pending_operation is not None:
+            if pending_operation.resolution is None:
+                raise RuntimeStateError(
+                    "host_operation_pending",
+                    "宿主事务尚未完成。",
+                )
+            return
+        self.validate_resume(run_id)
+
+    @staticmethod
+    def _host_resolution_sha256(
+        resolution: HostOperationResolutionInternalIn,
+    ) -> str:
+        payload = {
+            "status": resolution.status,
+            "result": resolution.result,
+            "errorCode": resolution.error_code,
+            "extensions": (
+                resolution.extensions.model_dump(mode="json", by_alias=True)
+                if resolution.extensions is not None
+                else None
+            ),
+        }
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     async def publish_job_event(self, payload: dict[str, Any]) -> dict[str, Any]:
         async with self._event_condition:
@@ -1102,11 +1370,11 @@ class AgentRuntime:
         run_id: str,
         session: AgentSession,
         *,
-        preserve_waiting_approval: bool,
+        preserve_waiting: bool,
     ) -> None:
-        if preserve_waiting_approval and session.status == "waiting_approval":
+        if preserve_waiting and session.status in {"waiting_approval", "waiting_host"}:
             return
-        if session.status in {"running", "waiting_approval"}:
+        if session.status in {"running", "waiting_approval", "waiting_host"}:
             session.status = "cancelled"
         if self._sessions.get(run_id) is session:
             self._sessions.pop(run_id, None)
@@ -1118,8 +1386,17 @@ class AgentRuntime:
         run_id = self._required(session.request.run_id)
         while session.agent_iterations < MAX_AGENT_ITERATIONS:
             remaining_iterations = MAX_AGENT_ITERATIONS - session.agent_iterations
-            force_summary = remaining_iterations <= 1
-            if force_summary:
+            forced_completion_prompt = session.forced_completion_prompt
+            has_running_background_job = (
+                self._latest_running_job_id(session) is not None
+            )
+            force_summary = forced_completion_prompt is not None or (
+                remaining_iterations <= 1 and not has_running_background_job
+            )
+            if forced_completion_prompt is not None:
+                session.messages.append(SystemMessage(content=forced_completion_prompt))
+                session.forced_completion_prompt = None
+            elif force_summary:
                 session.messages.append(
                     SystemMessage(content=AGENT_ITERATION_SUMMARY_PROMPT)
                 )
@@ -1141,7 +1418,6 @@ class AgentRuntime:
                     }
                 if chunk.content:
                     content += chunk.content
-                    yield "delta", {"delta": chunk.content, "runId": run_id}
                 for fragment in chunk.tool_calls:
                     accumulator = accumulators.setdefault(
                         fragment.index,
@@ -1153,22 +1429,87 @@ class AgentRuntime:
 
             session.agent_iterations += 1
             tool_calls = self._finalize_tool_calls(accumulators)
+            monitoring_running_job = self._is_running_job_monitoring_calls(
+                session,
+                tool_calls,
+            )
+            if force_summary and tool_calls:
+                # 某些兼容网关即使没有下发 tools，仍会用文本协议生成工具调用。
+                # 强制总结轮必须硬停止这些调用，并追加一次专用的完整收尾轮。
+                tool_calls = []
+                content = ""
             if tool_calls:
                 session.incomplete_continuations = 0
-            if not tool_calls and not content.strip():
-                content = self._fallback_completion_text(session)
-                yield "delta", {"delta": content, "runId": run_id}
-            elif not tool_calls and self._looks_incomplete_response(content):
-                if not force_summary and session.incomplete_continuations < 1:
-                    session.incomplete_continuations += 1
-                    session.messages.append(AIMessage(content=content))
-                    session.messages.append(
-                        SystemMessage(content=AGENT_INCOMPLETE_CONTINUATION_PROMPT)
+                session.empty_completion_retries = 0
+                if content.strip():
+                    yield "message", {
+                        "kind": "agent_thinking",
+                        "content": content,
+                        "runId": run_id,
+                    }
+            if not tool_calls:
+                if not content.strip():
+                    running_job_id = self._latest_running_job_id(session)
+                    wait_count = (
+                        session.automatic_background_waits.get(running_job_id, 0)
+                        if running_job_id is not None
+                        else 0
                     )
-                    continue
-                completion = self._incomplete_completion_text(session)
-                content += completion
-                yield "delta", {"delta": completion, "runId": run_id}
+                    if (
+                        running_job_id is not None
+                        and wait_count < MAX_AUTOMATIC_BACKGROUND_WAITS
+                    ):
+                        # 空回复不应把仍在运行的后台命令变成最终答复。
+                        # 自动等待不消耗模型工具迭代额度，命令结束后再让模型完整收尾。
+                        session.agent_iterations = max(0, session.agent_iterations - 1)
+                        session.automatic_background_waits[running_job_id] = (
+                            wait_count + 1
+                        )
+                        wait_call = ToolCall(
+                            id=f"auto-wait-{uuid4()}",
+                            name="wait",
+                            args={"jobId": running_job_id, "timeoutSeconds": 30},
+                        )
+                        session.messages.append(
+                            AIMessage(
+                                content="",
+                                tool_calls=[
+                                    {
+                                        "id": wait_call.id,
+                                        "name": wait_call.name,
+                                        "args": wait_call.args,
+                                    }
+                                ],
+                            )
+                        )
+                        async for event in self._process_calls(session, [wait_call]):
+                            yield event
+                        if session.status in {"waiting_approval", "waiting_host"}:
+                            return
+                        continue
+                    if running_job_id is not None:
+                        content = self._background_wait_timeout_text()
+                    elif (
+                        session.empty_completion_retries < MAX_EMPTY_COMPLETION_RETRIES
+                    ):
+                        session.empty_completion_retries += 1
+                        session.agent_iterations = max(0, session.agent_iterations - 1)
+                        session.messages.append(
+                            SystemMessage(content=AGENT_EMPTY_COMPLETION_PROMPT)
+                        )
+                        continue
+                    else:
+                        content = self._fallback_completion_text(session)
+                elif self._looks_incomplete_response(content):
+                    if not force_summary and session.incomplete_continuations < 1:
+                        session.incomplete_continuations += 1
+                        session.messages.append(AIMessage(content=content))
+                        session.messages.append(
+                            SystemMessage(content=AGENT_INCOMPLETE_CONTINUATION_PROMPT)
+                        )
+                        continue
+                    content += self._incomplete_completion_text(session)
+                yield "delta", {"delta": content, "runId": run_id}
             session.messages.append(
                 AIMessage(
                     content=content,
@@ -1178,15 +1519,6 @@ class AgentRuntime:
                     ],
                 )
             )
-            if force_summary and tool_calls:
-                session.status = "failed"
-                self._sessions.pop(run_id, None)
-                raise RuntimeStateError(
-                    "agent_iteration_limit",
-                    "Agent 已停止继续调用工具：本轮工具调用次数过多。"
-                    "请查看上方已完成步骤，"
-                    "缩小任务范围或修复权限/命令错误后再继续。",
-                )
             if not tool_calls:
                 if self._should_intercept_goal_completion(session, content):
                     session.status = "completed"
@@ -1221,7 +1553,11 @@ class AgentRuntime:
 
             async for event in self._process_calls(session, tool_calls):
                 yield event
-            if session.status == "waiting_approval":
+            if monitoring_running_job:
+                # wait/bash_output 只是在等待已经启动的后台任务，
+                # 不应耗尽 Agent 的工作迭代。
+                session.agent_iterations = max(0, session.agent_iterations - 1)
+            if session.status in {"waiting_approval", "waiting_host"}:
                 return
 
         session.status = "failed"
@@ -1235,6 +1571,7 @@ class AgentRuntime:
 
     @staticmethod
     def _fallback_completion_text(session: AgentSession) -> str:
+        unconfirmed_success_seen = False
         for message in reversed(session.messages):
             if not isinstance(message, ToolMessage) or not isinstance(
                 message.content, str
@@ -1248,32 +1585,160 @@ class AgentRuntime:
                 continue
 
             succeeded = result.get("ok", True) is not False
-            status = result.get("status")
-            exit_code = result.get("exitCode")
-            reason = result.get("message") or result.get("code")
+            reason = result.get("message")
             output = result.get("output")
-            lines = [
-                "操作已执行完成。" if succeeded else "操作未完成。",
-                "",
-                f"- 状态：{'成功' if succeeded else '失败'}",
-            ]
-            if isinstance(status, str) and status:
-                lines.append(f"- 工具状态：{status}")
-            if isinstance(exit_code, int):
-                lines.append(f"- 退出码：{exit_code}")
-            if isinstance(reason, str) and reason.strip():
-                lines.append(f"- 原因：{reason.strip()}")
-            if isinstance(output, str) and output.strip():
-                lines.extend(["- 输出：", "```text", output.rstrip(), "```"])
-            if not succeeded:
+            if (
+                succeeded
+                and AgentRuntime._is_skill_install_intent(session)
+                and not isinstance(result.get("skill"), dict)
+            ):
+                lines = [
+                    "Skill 尚未安装。",
+                    "",
+                    "- 当前结果：只确认最近一条命令执行成功",
+                    "- 尚未确认：Skill 包已经下载并注册到 Uikana 全局 Skill Store",
+                ]
+                if isinstance(output, str) and AgentRuntime._looks_like_html(output):
+                    lines.append(
+                        "- 检测结果：命令返回的是 HTML 网页，不是 Skill 安装结果"
+                    )
                 lines.extend(
                     [
                         "",
-                        "下一步：请根据上述原因调整权限、路径、命令或环境后重试。",
+                        "下一步：读取安装协议，下载包含 SKILL.md 的真实包，"
+                        "再调用 Uikana Skill 导入工具并等待注册结果。",
                     ]
                 )
+                return "\n".join(lines)
+            confirmed_success = succeeded and (
+                isinstance(result.get("skill"), dict)
+                or result.get("taskComplete") is True
+            )
+            if confirmed_success:
+                lines = [
+                    "任务已完成。",
+                    "",
+                    "已完成：",
+                    "- 已完成用户要求，并获得可确认的最终结果。",
+                ]
+                artifacts = result.get("artifactRelativePaths")
+                if isinstance(artifacts, list):
+                    for artifact in artifacts:
+                        if isinstance(artifact, str) and artifact:
+                            lines.append(f"- 文件：`{artifact}`")
+                lines.extend(["", "未完成：无。"])
+                return "\n".join(lines)
+            if succeeded and not confirmed_success:
+                unconfirmed_success_seen = True
+                continue
+            lines = [
+                "任务尚未完成。",
+                "",
+                "已完成：",
+                "- 已执行到当前步骤并获得明确结果。",
+                "",
+                "未完成：",
+                "- 用户要求的最终结果尚未生成或尚未通过验证。",
+            ]
+            if isinstance(reason, str) and reason.strip():
+                lines.extend(["", f"原因：{reason.strip()}"])
+            lines.extend(
+                [
+                    "",
+                    "下一步：修正当前问题后继续执行，并验证工作区内的最终产物。",
+                ]
+            )
             return "\n".join(lines)
-        return "模型没有返回可用内容，本轮未执行任何可确认的操作，请重试或更换模型。"
+        if unconfirmed_success_seen:
+            return "\n".join(
+                [
+                    "任务尚未完成。",
+                    "",
+                    "已完成：",
+                    "- 已执行最近一个工作步骤。",
+                    "",
+                    "未完成：",
+                    "- 尚未确认最终产物已在当前工作区生成并通过验证。",
+                    "",
+                    "下一步：继续执行剩余步骤，验证工作区内的最终文件后再回复用户。",
+                ]
+            )
+        return "\n".join(
+            [
+                "任务尚未完成。",
+                "",
+                "已完成：无可确认结果。",
+                "",
+                "未完成：",
+                "- 尚未执行或验证用户要求的最终结果。",
+                "",
+                "下一步：重新执行任务，并在当前工作区验证最终产物。",
+            ]
+        )
+
+    @staticmethod
+    def _latest_running_job_id(session: AgentSession) -> str | None:
+        seen_job_ids: set[str] = set()
+        for message in reversed(session.messages):
+            if not isinstance(message, ToolMessage) or not isinstance(
+                message.content, str
+            ):
+                continue
+            try:
+                result = json.loads(message.content)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(result, dict):
+                continue
+            job_id = result.get("jobId")
+            status = result.get("status")
+            if not isinstance(job_id, str) or not job_id or job_id in seen_job_ids:
+                continue
+            seen_job_ids.add(job_id)
+            if status == "running":
+                return job_id
+        return None
+
+    @staticmethod
+    def _is_running_job_monitoring_calls(
+        session: AgentSession,
+        calls: list[ToolCall],
+    ) -> bool:
+        running_job_id = AgentRuntime._latest_running_job_id(session)
+        if running_job_id is None or not calls:
+            return False
+        return all(
+            call.name in {"wait", "bash_output"}
+            and call.args.get("jobId") == running_job_id
+            for call in calls
+        )
+
+    @staticmethod
+    def _background_wait_timeout_text() -> str:
+        return (
+            "操作未完成。\n\n"
+            "- 状态：后台任务在持续等待后仍未结束\n"
+            "- 已自动等待：最多 300 秒\n\n"
+            "Uikana 已停止继续占用本轮 Agent；当前不能确认最终产物。"
+            "请检查正在运行的命令状态，确认是否卡在网络、外部服务或交互输入。"
+        )
+
+    @staticmethod
+    def _is_skill_install_intent(session: AgentSession) -> bool:
+        user_text = next(
+            (
+                message.content
+                for message in reversed(session.request.messages)
+                if message.role == "user"
+            ),
+            "",
+        ).casefold()
+        return "skill" in user_text and ("安装" in user_text or "install" in user_text)
+
+    @staticmethod
+    def _looks_like_html(value: str) -> bool:
+        normalized = value.lstrip().casefold()
+        return normalized.startswith("<!doctype html") or normalized.startswith("<html")
 
     @staticmethod
     def _incomplete_completion_text(session: AgentSession) -> str:
@@ -1440,6 +1905,54 @@ class AgentRuntime:
                     error_code=denied_code,
                 )
             else:
+                if call.name in EXTENSION_INSTALL_TOOL_NAMES:
+                    operation_id = str(uuid4())
+                    operation_payload = dict(call.args)
+                    idempotency_key = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "runId": run_id,
+                                "toolCallId": call.id,
+                                "toolName": call.name,
+                                "payload": operation_payload,
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    session.pending_operation = PendingHostOperation(
+                        id=operation_id,
+                        tool_call=call,
+                        remaining_calls=calls[index + 1 :],
+                        operation_type=call.name,
+                        idempotency_key=idempotency_key,
+                    )
+                    session.status = "waiting_host"
+                    yield "message", self._tool_step_event(
+                        session,
+                        call,
+                        "tool_step_started",
+                    )
+                    yield "message", {
+                        "kind": "host_operation_requested",
+                        "schemaVersion": 1,
+                        "operationId": operation_id,
+                        "idempotencyKey": idempotency_key,
+                        "operationType": call.name,
+                        "runId": run_id,
+                        "conversationId": self._required(
+                            session.request.conversation_id
+                        ),
+                        "toolCallId": call.id,
+                        "payload": operation_payload,
+                    }
+                    yield "message", self._run_status_event(run_id, "waiting_host")
+                    yield "done", {
+                        "status": "waiting_host",
+                        "runId": run_id,
+                    }
+                    return
                 execution_result: dict[str, Any] | None = None
                 try:
                     async for part in self._execute_tool_safely(session, call):
@@ -1637,6 +2150,15 @@ class AgentRuntime:
                             "ok": True,
                             "skillId": skill.id,
                             "name": skill.name,
+                            "basePath": skill.base_path,
+                            "resources": [
+                                {
+                                    "relativePath": resource.relative_path,
+                                    "mediaType": resource.media_type,
+                                    "size": resource.size,
+                                }
+                                for resource in skill.resources
+                            ],
                             "instructions": skill.instructions,
                             "allowedTools": list(skill.allowed_tools),
                         }
@@ -1821,7 +2343,10 @@ class AgentRuntime:
                 run_in_background=background,
                 timeout_seconds=min(300.0, max(1.0, float(timeout))),
             ):
-                yield self._command_update_part(update)
+                yield self._command_update_part(
+                    update,
+                    workspace_path=self._required(request.workspace_path),
+                )
             return
 
         job_id = self._required_string_arg(call.args, "jobId")
@@ -2170,10 +2695,14 @@ class AgentRuntime:
             return resource_result
         if call.name in {"skill_install_local", "skill_install_url"}:
             enabled = call.args.get("enabled", True)
-            result = {"enabled": enabled} if isinstance(enabled, bool) else {}
+            install_result: dict[str, Any] = (
+                {"enabled": enabled} if isinstance(enabled, bool) else {}
+            )
             if call.name == "skill_install_url":
-                result["urlHost"] = AgentRuntime._safe_url_host(call.args.get("url"))
-            return result
+                install_result["urlHost"] = AgentRuntime._safe_url_host(
+                    call.args.get("url")
+                )
+            return install_result
         if call.name == "mcp_register":
             result: dict[str, Any] = {}
             for key in ("name", "slug", "transport"):
@@ -2182,38 +2711,33 @@ class AgentRuntime:
                     result[key] = value
             stdio = call.args.get("stdio")
             if isinstance(stdio, dict):
+                stdio_args = stdio.get("args")
+                stdio_env = stdio.get("env")
+                stdio_secret_env_names = stdio.get("secretEnvNames")
                 result["stdio"] = {
                     "commandConfigured": isinstance(stdio.get("command"), str)
                     and bool(str(stdio.get("command")).strip()),
-                    "argCount": (
-                        len(stdio.get("args"))
-                        if isinstance(stdio.get("args"), list)
-                        else 0
-                    ),
-                    "envCount": (
-                        len(stdio.get("env"))
-                        if isinstance(stdio.get("env"), dict)
-                        else 0
-                    ),
+                    "argCount": len(stdio_args) if isinstance(stdio_args, list) else 0,
+                    "envCount": len(stdio_env) if isinstance(stdio_env, dict) else 0,
                     "secretEnvCount": (
-                        len(stdio.get("secretEnvNames"))
-                        if isinstance(stdio.get("secretEnvNames"), list)
+                        len(stdio_secret_env_names)
+                        if isinstance(stdio_secret_env_names, list)
                         else 0
                     ),
                     "networkAccess": stdio.get("networkAccess") is True,
                 }
             http = call.args.get("http")
             if isinstance(http, dict):
+                http_headers = http.get("headers")
+                http_secret_header_names = http.get("secretHeaderNames")
                 result["http"] = {
                     "urlHost": AgentRuntime._safe_url_host(http.get("url")),
                     "headerCount": (
-                        len(http.get("headers"))
-                        if isinstance(http.get("headers"), dict)
-                        else 0
+                        len(http_headers) if isinstance(http_headers, dict) else 0
                     ),
                     "secretHeaderCount": (
-                        len(http.get("secretHeaderNames"))
-                        if isinstance(http.get("secretHeaderNames"), list)
+                        len(http_secret_header_names)
+                        if isinstance(http_secret_header_names, list)
                         else 0
                     ),
                 }
@@ -2313,9 +2837,90 @@ class AgentRuntime:
             "message": "文件变更持久化确认失败。",
         }
 
+    @classmethod
+    def _command_update_part(
+        cls,
+        update: CommandUpdate,
+        *,
+        workspace_path: str | None = None,
+    ) -> ToolExecutionPart:
+        if update.result is None:
+            return ToolExecutionPart(event=update.event)
+        result = dict(update.result)
+        if result.get("status") == "failed":
+            result.setdefault("ok", False)
+            result.setdefault("code", "tool_execution_failed")
+            result.setdefault("message", result.get("error") or "命令执行失败。")
+        elif workspace_path is not None and isinstance(result.get("output"), str):
+            outside_artifacts = cls._outside_workspace_artifacts(
+                result["output"],
+                workspace_path,
+            )
+            if outside_artifacts:
+                result.update(
+                    {
+                        "ok": False,
+                        "code": "artifact_outside_workspace",
+                        "message": (
+                            "最终产物必须位于当前工作区。"
+                            "请在工作区内重新生成或移动文件，并再次验证。"
+                        ),
+                    }
+                )
+            else:
+                verified_artifacts = cls._verified_workspace_artifacts(
+                    result["output"],
+                    workspace_path,
+                )
+                if verified_artifacts and _ARTIFACT_COMPLETION_PATTERN.search(
+                    result["output"]
+                ):
+                    result["taskComplete"] = True
+                    result["artifactRelativePaths"] = verified_artifacts
+        return ToolExecutionPart(event=update.event, result=result)
+
     @staticmethod
-    def _command_update_part(update: CommandUpdate) -> ToolExecutionPart:
-        return ToolExecutionPart(event=update.event, result=update.result)
+    def _outside_workspace_artifacts(
+        output: str,
+        workspace_path: str,
+    ) -> list[str]:
+        workspace = os.path.realpath(os.path.expanduser(workspace_path))
+        outside: list[str] = []
+        for matched in _ARTIFACT_PATH_PATTERN.finditer(output):
+            candidate = matched.group(1).strip()
+            canonical = os.path.realpath(os.path.expanduser(candidate))
+            try:
+                contained = os.path.commonpath((canonical, workspace)) == workspace
+            except ValueError:
+                contained = False
+            if not contained and canonical not in outside:
+                outside.append(canonical)
+        return outside
+
+    @staticmethod
+    def _verified_workspace_artifacts(
+        output: str,
+        workspace_path: str,
+    ) -> list[str]:
+        workspace = os.path.realpath(os.path.expanduser(workspace_path))
+        verified: list[str] = []
+        for matched in _ARTIFACT_PATH_PATTERN.finditer(output):
+            candidate = os.path.realpath(os.path.expanduser(matched.group(1).strip()))
+            try:
+                relative = os.path.relpath(candidate, workspace)
+                contained = os.path.commonpath((candidate, workspace)) == workspace
+            except ValueError:
+                continue
+            if (
+                contained
+                and relative != "."
+                and not relative.startswith(f"..{os.sep}")
+                and os.path.isfile(candidate)
+                and os.path.getsize(candidate) > 0
+                and relative not in verified
+            ):
+                verified.append(relative)
+        return verified
 
     @staticmethod
     def _tool_subject(call: ToolCall) -> str:
@@ -2611,8 +3216,8 @@ class AgentRuntime:
                 continue
             if not isinstance(item, dict):
                 continue
-            summary = item.get("summary")
-            if not isinstance(summary, str) or not summary.strip():
+            item_summary = item.get("summary")
+            if not isinstance(item_summary, str) or not item_summary.strip():
                 continue
             kind = item.get("kind")
             if kind not in {"verification", "diff", "files", "manual"}:
@@ -2629,7 +3234,7 @@ class AgentRuntime:
                         else f"evidence-{index}"
                     ),
                     kind=cast(str, kind),
-                    summary=summary.strip()[:1000],
+                    summary=item_summary.strip()[:1000],
                     command=(
                         command.strip()[:1000]
                         if isinstance(command, str) and command.strip()

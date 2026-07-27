@@ -4,6 +4,17 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 WorkspaceEntryKind = Literal["file", "directory"]
 WorkspaceSearchKind = Literal["file", "directory", "all"]
+WorkspacePreviewKind = Literal[
+    "text",
+    "binary",
+    "image",
+    "pdf",
+    "docx",
+    "xlsx",
+    "pptx",
+    "unsupported",
+]
+WorkspacePreviewItemCountKind = Literal["pages", "sheets", "slides"]
 
 
 class WorkspaceEntryOut(BaseModel):
@@ -38,6 +49,15 @@ class WorkspaceFilePreviewOut(WorkspaceEntryOut):
     content: str | None = None
     binary: bool
     truncated: bool
+    preview_kind: WorkspacePreviewKind = Field(alias="previewKind")
+    mime_type: str | None = Field(default=None, alias="mimeType")
+    media_available: bool = Field(alias="mediaAvailable")
+    render_available: bool = Field(alias="renderAvailable")
+    editable: bool
+    item_count: int | None = Field(default=None, alias="itemCount", ge=0)
+    item_count_kind: WorkspacePreviewItemCountKind | None = Field(
+        default=None, alias="itemCountKind"
+    )
 
 
 class WorkspaceFileCreateIn(BaseModel):

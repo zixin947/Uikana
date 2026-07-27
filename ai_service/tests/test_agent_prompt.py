@@ -31,6 +31,13 @@ def test_prompt_is_layered_for_workspace_agent() -> None:
     assert "绝对不要向用户输出内部工具协议" in prompt
     assert "不要用 head、tail、sed 等方式截断命令输出" in prompt
     assert "一旦说出“现在测试”" in prompt
+    assert "安装说明 URL" in prompt
+    assert "命令退出码为 0 只表示命令执行成功" in prompt
+    assert "write_file、edit_file 的 path 参数必须是相对当前工作区的路径" in prompt
+    assert "仅在 bash 的脚本参数中使用工作区绝对路径" in prompt
+    assert "最终文件必须位于当前工作区" in prompt
+    assert "未完成：无" in prompt
+    assert "最终回复不得展示工具状态" in prompt
 
 
 def test_prompt_for_unbound_session_forbids_local_claims() -> None:

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
-  ArrowLeft,
   AtSign,
   ChevronDown,
   ChevronLeft,
@@ -17,7 +16,6 @@ import {
   Pencil,
   Plus,
   RefreshCcw,
-  Save,
   Search,
   Trash2,
   X
@@ -37,16 +35,10 @@ const workspaceFilesStore = useWorkspaceFilesStore()
 const { activeConversationId, activeWorkspace } = storeToRefs(chatStore)
 const {
   includeHidden,
-  isPreviewDirty,
-  isPreviewEditable,
-  isPreviewLoading,
   isSearching,
   isTreeLoading,
   mutationError,
   pendingOperation,
-  preview,
-  previewDraft,
-  previewError,
   searchError,
   searchKind,
   searchQuery,
@@ -59,7 +51,6 @@ const {
 } = storeToRefs(workspaceFilesStore)
 
 const isOpen = ref(true)
-const viewMode = ref<'browse' | 'preview'>('browse')
 const createKind = ref<WorkspaceEntryKind>('file')
 const isCreateFormOpen = ref(false)
 const isRenameFormOpen = ref(false)
@@ -89,7 +80,6 @@ watch(
       conversationId,
       conversationId !== previousConversationId || workspacePath !== previousWorkspacePath
     )
-    viewMode.value = 'browse'
     closeForms()
 
     if (conversationId && workspacePath && status !== 'missing' && status !== 'denied') {
@@ -120,9 +110,6 @@ function togglePanel(): void {
 
 async function handleTreeEntry(entry: WorkspaceEntry): Promise<void> {
   await workspaceFilesStore.selectWorkspaceEntry(entry)
-  if (entry.kind === 'file') {
-    viewMode.value = 'preview'
-  }
 }
 
 function handleInsertReference(entry: WorkspaceEntry): void {
@@ -194,10 +181,6 @@ function closeForms(): void {
   renameDraft.value = ''
 }
 
-async function savePreview(): Promise<void> {
-  await workspaceFilesStore.savePreview()
-}
-
 function requestDelete(entry: WorkspaceEntry): void {
   pendingDeleteEntry.value = entry
 }
@@ -210,7 +193,6 @@ async function confirmDelete(): Promise<void> {
   const deleted = await workspaceFilesStore.deleteEntry(entry)
   if (deleted) {
     pendingDeleteEntry.value = null
-    viewMode.value = 'browse'
   }
 }
 
@@ -219,22 +201,8 @@ function clearSearch(): void {
   workspaceFilesStore.searchWorkspace()
 }
 
-function backToBrowser(): void {
-  viewMode.value = 'browse'
-}
-
 function rowPadding(row: WorkspaceTreeRow): string {
   return `${8 + Math.min(row.depth, 12) * 14}px`
-}
-
-function formatFileSize(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function formatUpdatedAt(value?: number): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '未知'
 }
 
 function parentPath(path: string): string {
@@ -393,77 +361,7 @@ function parentPath(path: string): string {
           {{ treeError || searchError || mutationError }}
         </p>
 
-        <section v-if="viewMode === 'preview' && selectedEntry" class="preview-panel">
-          <header>
-            <button type="button" aria-label="返回文件树" @click="backToBrowser">
-              <ArrowLeft :size="15" />
-            </button>
-            <div>
-              <strong :title="selectedEntry.path">{{ selectedEntry.name }}</strong>
-              <span :title="selectedEntry.path">{{ selectedEntry.path }}</span>
-            </div>
-          </header>
-
-          <div v-if="isPreviewLoading" class="explorer-state compact">
-            <LoaderCircle class="spin" :size="22" />
-            <p>正在安全读取预览...</p>
-          </div>
-          <p v-else-if="previewError" class="explorer-error" role="alert">{{ previewError }}</p>
-          <template v-else-if="preview">
-            <dl class="preview-meta">
-              <div>
-                <dt>大小</dt>
-                <dd>{{ formatFileSize(preview.size) }}</dd>
-              </div>
-              <div>
-                <dt>编码</dt>
-                <dd>{{ preview.encoding || '未知' }}</dd>
-              </div>
-              <div>
-                <dt>更新</dt>
-                <dd>{{ formatUpdatedAt(preview.updatedAt) }}</dd>
-              </div>
-            </dl>
-
-            <div v-if="preview.binary" class="safe-placeholder">
-              <AlertTriangle :size="22" />
-              <strong>二进制文件不可预览</strong>
-              <p>为避免损坏内容，此处只显示文件元数据。</p>
-            </div>
-            <div v-else-if="preview.truncated" class="safe-placeholder">
-              <AlertTriangle :size="22" />
-              <strong>文件内容已截断</strong>
-              <p>文件过大，只展示后端返回的安全片段，不能在此保存。</p>
-              <pre v-if="preview.content">{{ preview.content }}</pre>
-            </div>
-            <textarea
-              v-else
-              v-model="previewDraft"
-              class="preview-editor"
-              aria-label="文件内容"
-              spellcheck="false"
-            />
-
-            <div class="preview-actions">
-              <button type="button" @click="handleInsertReference(selectedEntry)">
-                <AtSign :size="14" />引用
-              </button>
-              <button type="button" @click="openRenameForm"><Pencil :size="14" />重命名</button>
-              <button
-                type="button"
-                :disabled="!isPreviewEditable || !isPreviewDirty || Boolean(pendingOperation)"
-                @click="savePreview"
-              >
-                <Save :size="14" />保存
-              </button>
-              <button class="danger" type="button" @click="requestDelete(selectedEntry)">
-                <Trash2 :size="14" />删除
-              </button>
-            </div>
-          </template>
-        </section>
-
-        <section v-else class="browser-panel" aria-label="工作区文件列表">
+        <section class="browser-panel" aria-label="工作区文件列表">
           <div v-if="isSearching" class="explorer-state compact">
             <LoaderCircle class="spin" :size="22" />
             <p>正在搜索...</p>
@@ -546,7 +444,7 @@ function parentPath(path: string): string {
           </template>
         </section>
 
-        <footer v-if="viewMode === 'browse' && selectedEntry" class="selection-actions">
+        <footer v-if="selectedEntry" class="selection-actions">
           <span :title="selectedEntry.path">{{ selectedEntry.name }}</span>
           <button
             type="button"
@@ -607,7 +505,7 @@ function parentPath(path: string): string {
 <style scoped>
 .workspace-explorer {
   display: grid;
-  width: 340px;
+  width: 300px;
   min-width: 0;
   min-height: 0;
   grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
@@ -657,7 +555,6 @@ button {
 .explorer-toolbar button,
 .search-row button,
 .entry-row > button,
-.preview-panel header > button,
 .selection-actions button {
   display: grid;
   width: 30px;
@@ -675,7 +572,6 @@ button {
 .explorer-toolbar button:hover,
 .search-row button:hover,
 .entry-row > button:hover,
-.preview-panel header > button:hover,
 .selection-actions button:hover {
   border-color: rgba(187, 153, 85, 0.28);
   background: rgba(187, 153, 85, 0.1);
@@ -746,8 +642,7 @@ button {
   place-items: center;
   padding: 0;
 }
-.browser-panel,
-.preview-panel {
+.browser-panel {
   min-height: 0;
   overflow: auto;
   padding: 0 8px 8px;
@@ -851,142 +746,6 @@ button {
   background: rgba(230, 118, 101, 0.1);
   color: #ffb4a8;
 }
-.preview-panel {
-  display: grid;
-  align-content: start;
-  gap: 10px;
-}
-.preview-panel header {
-  display: grid;
-  grid-template-columns: 30px minmax(0, 1fr);
-  align-items: center;
-  gap: 7px;
-  padding: 4px 0;
-}
-.preview-panel header div {
-  display: grid;
-  min-width: 0;
-  gap: 2px;
-}
-.preview-panel header strong,
-.preview-panel header span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.preview-panel header strong {
-  color: #eee4d2;
-  font-size: 13px;
-}
-.preview-panel header span {
-  color: #81796b;
-  font-size: 10px;
-}
-.preview-meta {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-  margin: 0;
-}
-.preview-meta div {
-  min-width: 0;
-  border: 1px solid rgba(187, 153, 85, 0.14);
-  border-radius: 7px;
-  padding: 6px;
-}
-.preview-meta dt,
-.preview-meta dd {
-  overflow: hidden;
-  margin: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.preview-meta dt {
-  color: #81796b;
-  font-size: 9px;
-}
-.preview-meta dd {
-  margin-top: 2px;
-  color: #cfc5b4;
-  font-size: 10px;
-}
-.preview-editor {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 280px;
-  resize: vertical;
-  border: 1px solid rgba(187, 153, 85, 0.18);
-  border-radius: 8px;
-  background: #101217;
-  color: #e8decc;
-  outline: none;
-  padding: 10px;
-  font:
-    12px/1.55 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    Monaco,
-    Consolas,
-    monospace;
-  user-select: text;
-}
-.preview-editor:focus {
-  border-color: rgba(187, 153, 85, 0.5);
-}
-.safe-placeholder {
-  display: grid;
-  justify-items: center;
-  gap: 7px;
-  border: 1px dashed rgba(187, 153, 85, 0.24);
-  border-radius: 8px;
-  color: #a79d8d;
-  padding: 20px 12px;
-  text-align: center;
-}
-.safe-placeholder strong {
-  color: #ddd1bd;
-  font-size: 13px;
-}
-.safe-placeholder p {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.5;
-}
-.safe-placeholder pre {
-  overflow: auto;
-  width: 100%;
-  max-height: 220px;
-  margin: 6px 0 0;
-  background: #101217;
-  color: #cfc5b4;
-  padding: 8px;
-  text-align: left;
-  white-space: pre-wrap;
-  user-select: text;
-}
-.preview-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.preview-actions button {
-  display: inline-flex;
-  min-height: 30px;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.03);
-  color: #d7cdbc;
-  cursor: pointer;
-  padding: 0 8px;
-  font-size: 11px;
-}
-.preview-actions button:disabled {
-  cursor: not-allowed;
-  opacity: 0.42;
-}
-.preview-actions .danger,
 .selection-actions .danger {
   color: #ffaaa0;
 }

@@ -599,13 +599,16 @@ class CommandManager:
     def _sandbox_profile(self, workspace_path: str) -> str:
         workspace = self._sandbox_string_literal(workspace_path)
         runtime_temp = self._sandbox_string_literal(self._runtime_temp_dir)
+        read_only_roots = self._configured_read_only_roots()
         return "\n".join(
             (
                 "(version 1)",
                 "(deny default)",
                 "(allow process*)",
                 "(allow sysctl-read)",
-                self._file_read_rule((workspace_path, self._runtime_temp_dir)),
+                self._file_read_rule(
+                    (workspace_path, self._runtime_temp_dir, *read_only_roots)
+                ),
                 "(allow network*)",
                 "(allow file-write*",
                 '  (literal "/dev/null")',
@@ -614,6 +617,16 @@ class CommandManager:
                 ")",
             )
         )
+
+    @staticmethod
+    def _configured_read_only_roots() -> tuple[str, ...]:
+        configured = os.environ.get("UIKANA_DATA_DIR")
+        if not configured:
+            return ()
+        skills_root = os.path.realpath(
+            os.path.join(os.path.expanduser(configured), "extensions", "skills")
+        )
+        return (skills_root,)
 
     @staticmethod
     async def _probe_sandbox() -> bool:

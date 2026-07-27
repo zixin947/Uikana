@@ -9,8 +9,12 @@ LOG_DIR="$STATE_DIR/logs"
 
 BACKEND_PID_FILE="$RUN_DIR/backend.pid"
 DESKTOP_PID_FILE="$RUN_DIR/desktop.pid"
-BACKEND_LOG="$LOG_DIR/backend.log"
 DESKTOP_LOG="$LOG_DIR/desktop.log"
+DEV_TEMP_DIR="${TMPDIR:-/tmp}"
+SERVICE_LOG_DIR="${DEV_TEMP_DIR%/}/uikana-desktop-dev-logs/services"
+BUSINESS_API_LOG="$SERVICE_LOG_DIR/business-api.log"
+AI_SERVICE_LOG="$SERVICE_LOG_DIR/ai-service.log"
+SUPERVISOR_LOG="$SERVICE_LOG_DIR/supervisor.log"
 
 BACKEND_DIR="$ROOT_DIR/backend"
 DESKTOP_DIR="$ROOT_DIR/apps/desktop"
@@ -27,7 +31,7 @@ error() {
 }
 
 ensure_state_dirs() {
-  mkdir -p "$RUN_DIR" "$LOG_DIR"
+  mkdir -p "$RUN_DIR" "$LOG_DIR" "$SERVICE_LOG_DIR"
 }
 
 require_command() {
@@ -59,6 +63,11 @@ group_is_running() {
   pid="$(read_pid "$pid_file")" || return 1
 
   if kill -0 -- "-$pid" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # setsid 与父脚本并行时，进程可能已经存在但尚未建立同号进程组。
+  if kill -0 -- "$pid" >/dev/null 2>&1; then
     return 0
   fi
 
@@ -97,13 +106,19 @@ start_group() {
 
   local pid=$!
   print -r -- "$pid" > "$pid_file"
-  sleep 0.4
 
-  if ! group_is_running "$pid_file"; then
-    error "$name启动失败。"
-    tail -n 30 "$log_file" >&2 2>/dev/null
-    return 1
-  fi
+  local waited=0
+  while (( waited < 20 )); do
+    if group_is_running "$pid_file"; then
+      return 0
+    fi
+    sleep 0.1
+    (( waited += 1 ))
+  done
+
+  error "$name启动失败。"
+  tail -n 30 "$log_file" >&2 2>/dev/null
+  return 1
 }
 
 stop_group() {
@@ -115,20 +130,28 @@ stop_group() {
     return 0
   }
 
-  if ! kill -0 -- "-$pid" >/dev/null 2>&1; then
+  if ! kill -0 -- "-$pid" >/dev/null 2>&1 && ! kill -0 -- "$pid" >/dev/null 2>&1; then
     rm -f "$pid_file"
     info "$name未运行。"
     return 0
   fi
 
   info "停止$name（进程组 $pid）..."
-  kill -TERM -- "-$pid" >/dev/null 2>&1 || true
+  if kill -0 -- "-$pid" >/dev/null 2>&1; then
+    kill -TERM -- "-$pid" >/dev/null 2>&1 || true
+  else
+    kill -TERM -- "$pid" >/dev/null 2>&1 || true
+  fi
 
   local waited=0
-  while kill -0 -- "-$pid" >/dev/null 2>&1; do
+  while kill -0 -- "-$pid" >/dev/null 2>&1 || kill -0 -- "$pid" >/dev/null 2>&1; do
     if (( waited >= STOP_TIMEOUT * 10 )); then
       info "$name未及时退出，执行强制停止。"
-      kill -KILL -- "-$pid" >/dev/null 2>&1 || true
+      if kill -0 -- "-$pid" >/dev/null 2>&1; then
+        kill -KILL -- "-$pid" >/dev/null 2>&1 || true
+      else
+        kill -KILL -- "$pid" >/dev/null 2>&1 || true
+      fi
       break
     fi
     sleep 0.1
@@ -171,8 +194,7 @@ desktop_healthy() {
 }
 
 all_running() {
-  group_is_running "$BACKEND_PID_FILE" &&
-    group_is_running "$DESKTOP_PID_FILE" &&
+  group_is_running "$DESKTOP_PID_FILE" &&
     backend_healthy &&
     desktop_healthy
 }
@@ -185,51 +207,34 @@ start_project() {
   require_command curl || return 1
   require_command lsof || return 1
 
-  local started_backend=0
   local started_desktop=0
-
-  if group_is_running "$BACKEND_PID_FILE"; then
-    info "后端服务已经运行。"
-  else
-    require_free_port 8000 || return 1
-    require_free_port 8001 || return 1
-    start_group \
-      "后端服务" \
-      "$BACKEND_DIR" \
-      "$BACKEND_PID_FILE" \
-      "$BACKEND_LOG" \
-      env -u VIRTUAL_ENV uv run uikana-dev-services || return 1
-    started_backend=1
-  fi
-
-  if ! wait_for_url "Business API" "http://127.0.0.1:8000/api/v1/system/health" "$BACKEND_PID_FILE" ||
-    ! wait_for_url "AI Service" "http://127.0.0.1:8001/openapi.json" "$BACKEND_PID_FILE"; then
-    (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
-    return 1
-  fi
 
   if group_is_running "$DESKTOP_PID_FILE"; then
     info "Electron 开发端已经运行。"
   else
-    require_free_port 5173 || {
-      (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
-      return 1
-    }
+    require_free_port 5173 || return 1
+    require_free_port 8000 || return 1
+    require_free_port 8001 || return 1
     start_group \
       "Electron 开发端" \
       "$DESKTOP_DIR" \
       "$DESKTOP_PID_FILE" \
       "$DESKTOP_LOG" \
-      npm run dev || {
-      (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
-      return 1
-    }
+      env -u VIRTUAL_ENV \
+        UIKANA_MANAGE_SERVICES=1 \
+        UIKANA_DATA_DIR="$BACKEND_DIR/.data" \
+        npm run dev || return 1
     started_desktop=1
   fi
 
   if ! wait_for_url "Electron Renderer" "http://localhost:5173/" "$DESKTOP_PID_FILE"; then
     (( started_desktop )) && stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
-    (( started_backend )) && stop_group "后端服务" "$BACKEND_PID_FILE"
+    return 1
+  fi
+
+  if ! wait_for_url "AI Service" "http://127.0.0.1:8001/internal/v1/runtime/health" "$DESKTOP_PID_FILE" ||
+    ! wait_for_url "Business API" "http://127.0.0.1:8000/api/v1/system/health" "$DESKTOP_PID_FILE"; then
+    (( started_desktop )) && stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
     return 1
   fi
 
@@ -239,8 +244,19 @@ start_project() {
 stop_project() {
   ensure_state_dirs
   stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
+  # 兼容旧版启动器留下的外部后端进程组；没有旧 PID 文件时不会触碰其他进程。
   stop_group "后端服务" "$BACKEND_PID_FILE"
   info "项目已停止。"
+}
+
+service_status_line() {
+  local name="$1"
+  local url="$2"
+  if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then
+    printf '%-18s 健康：正常\n' "$name"
+  else
+    printf '%-18s 健康：不可用\n' "$name"
+  fi
 }
 
 status_line() {
@@ -266,8 +282,9 @@ status_line() {
 
 show_status() {
   ensure_state_dirs
-  status_line "Backend + AI" "$BACKEND_PID_FILE" "backend_healthy"
   status_line "Electron Desktop" "$DESKTOP_PID_FILE" "desktop_healthy"
+  service_status_line "Business API" "http://127.0.0.1:8000/api/v1/system/health"
+  service_status_line "AI Service" "http://127.0.0.1:8001/internal/v1/runtime/health"
   if all_running; then
     info "整体状态：运行正常"
     return 0
@@ -281,16 +298,16 @@ show_logs() {
   local target="${1:-all}"
   case "$target" in
     backend)
-      touch "$BACKEND_LOG"
-      tail -n 80 -f "$BACKEND_LOG"
+      touch "$SUPERVISOR_LOG" "$BUSINESS_API_LOG" "$AI_SERVICE_LOG"
+      tail -n 80 -f "$SUPERVISOR_LOG" "$BUSINESS_API_LOG" "$AI_SERVICE_LOG"
       ;;
     desktop)
       touch "$DESKTOP_LOG"
       tail -n 80 -f "$DESKTOP_LOG"
       ;;
     all)
-      touch "$BACKEND_LOG" "$DESKTOP_LOG"
-      tail -n 80 -f "$BACKEND_LOG" "$DESKTOP_LOG"
+      touch "$DESKTOP_LOG" "$SUPERVISOR_LOG" "$BUSINESS_API_LOG" "$AI_SERVICE_LOG"
+      tail -n 80 -f "$DESKTOP_LOG" "$SUPERVISOR_LOG" "$BUSINESS_API_LOG" "$AI_SERVICE_LOG"
       ;;
     *)
       error "logs 只支持 backend、desktop 或 all。"

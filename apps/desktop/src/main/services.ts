@@ -672,9 +672,9 @@ export class ServiceSupervisor {
 
   private resolveLaunch(id: ServiceId): ServiceLaunch {
     const environment = { ...this.environment }
+    environment['UIKANA_DATA_DIR'] ||= this.options.userDataPath
     if (id === 'business_api') {
       environment['UIKANA_AI_SERVICE_URL'] = 'http://127.0.0.1:8001'
-      environment['UIKANA_DATA_DIR'] = this.options.userDataPath
     }
     if (!this.options.isPackaged) {
       const repositoryRoot = findRepositoryRoot(this.options.appPath)

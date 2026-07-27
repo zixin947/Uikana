@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -575,6 +577,60 @@ class AiServiceClient:
             raise AiServiceError(self._unavailable_message()) from error
         except httpx.HTTPError as error:
             raise AiServiceError("AI 运行时审批失败。") from error
+
+    async def resolve_host_operation(
+        self,
+        *,
+        run_id: str,
+        operation_id: str,
+        tool_call_id: str,
+        status: str,
+        result: dict[str, Any],
+        error_code: str | None,
+        extensions: dict[str, Any] | None,
+    ) -> None:
+        resolution_payload = {
+            "status": status,
+            "result": result,
+            "errorCode": error_code,
+            "extensions": extensions,
+        }
+        encoded = json.dumps(
+            resolution_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            async with httpx.AsyncClient(
+                timeout=30,
+                trust_env=self._TRUST_ENV,
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/agent-runs/{run_id}/"
+                    f"operations/{operation_id}/resolve",
+                    json={
+                        "toolCallId": tool_call_id,
+                        "status": status,
+                        "result": result,
+                        "errorCode": error_code,
+                        "resultSha256": hashlib.sha256(encoded).hexdigest(),
+                        "extensions": extensions,
+                    },
+                )
+                if response.is_error:
+                    raise AiServiceError(
+                        get_ai_service_error_message(
+                            response,
+                            "AI 宿主事务结果回灌失败。",
+                        )
+                    )
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(self._unavailable_message()) from error
+        except httpx.HTTPError as error:
+            raise AiServiceError("AI 宿主事务结果回灌失败。") from error
 
     @staticmethod
     def _snapshot_error(response: httpx.Response) -> AiServiceError:

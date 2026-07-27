@@ -109,6 +109,7 @@ class SkillRuntimeInternalIn(BaseModel):
     version: str | None = Field(default=None, max_length=128)
     revision: int = Field(ge=1)
     content_sha256: Sha256 = Field(alias="contentSha256")
+    base_path: str = Field(alias="basePath", min_length=1, max_length=8192, repr=False)
     instructions: str = Field(repr=False)
     allowed_tools: list[str] = Field(
         default_factory=list,
@@ -362,6 +363,24 @@ class ApprovalDecisionInternalIn(BaseModel):
         alias="decisionScope",
     )
     reason: str | None = None
+
+
+class HostOperationResolutionInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    tool_call_id: str = Field(alias="toolCallId", min_length=1, max_length=256)
+    status: Literal["succeeded", "failed", "cancelled", "interrupted"]
+    result: dict[str, Any] = Field(default_factory=dict, repr=False)
+    error_code: str | None = Field(
+        default=None,
+        alias="errorCode",
+        max_length=128,
+    )
+    result_sha256: Sha256 = Field(alias="resultSha256")
+    extensions: AgentExtensionsSnapshotInternalIn | None = Field(
+        default=None,
+        repr=False,
+    )
 
 
 class RuntimeHealthInternalOut(BaseModel):
