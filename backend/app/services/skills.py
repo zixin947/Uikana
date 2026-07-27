@@ -90,6 +90,7 @@ class SkillService:
     async def initialize(self) -> None:
         async with self._store.skill_lock:
             await self._recover_journals_unlocked()
+            await asyncio.to_thread(self._migrate_legacy_content_sync)
             async with self._store.transaction():
                 events = self._store.read_jsonl(SKILLS_EVENTS)
                 if events:
@@ -487,6 +488,9 @@ class SkillService:
                     description=validation.description,
                     version=validation.version,
                     contentSha256=validation.content_sha256,
+                    basePath=str(
+                        self._content_path(str(record["id"])).resolve(strict=True)
+                    ),
                     instructions=validation.instructions,
                     allowedTools=validation.allowed_tools,
                     resources=resources,
@@ -555,8 +559,8 @@ class SkillService:
     ) -> None:
         operation_id = uuid4().hex
         journal_relative = f"extensions/skills/journal/{operation_id}.json"
-        target_relative = f"extensions/skills/content/{record['id']}"
-        backup_relative = f"extensions/skills/archive/{operation_id}"
+        target_data_relative = f"skills/{record['id']}"
+        backup_data_relative = f"archive/{operation_id}"
         event = {
             "eventId": f"skillevt_{uuid4().hex}",
             "operation": operation,
@@ -569,11 +573,11 @@ class SkillService:
             "operation": operation,
             "record": record,
             "event": event,
-            "targetRelative": target_relative,
+            "targetDataRelative": target_data_relative,
             "stageRelative": (
                 self._store_relative(stage) if stage is not None else None
             ),
-            "backupRelative": backup_relative,
+            "backupDataRelative": backup_data_relative,
             "replaceContent": replace_content,
         }
         async with self._store.transaction():
@@ -610,19 +614,22 @@ class SkillService:
     async def _finish_journal(self, relative: str, journal: JsonObject) -> None:
         async with self._store.transaction():
             self._store.delete(relative)
-        backup = journal.get("backupRelative")
-        if isinstance(backup, str):
-            await asyncio.to_thread(shutil.rmtree, self._store.path(backup), True)
+        backup = self._journal_content_path(journal, "backup")
+        if backup is not None:
+            await asyncio.to_thread(shutil.rmtree, backup, True)
         stage = journal.get("stageRelative")
         if isinstance(stage, str):
             await asyncio.to_thread(shutil.rmtree, self._store.path(stage).parent, True)
 
     def _apply_content_operation_sync(self, journal: JsonObject) -> None:
-        target = self._store.path(str(journal["targetRelative"]))
-        backup = self._store.path(str(journal["backupRelative"]))
+        target = self._journal_content_path(journal, "target")
+        backup = self._journal_content_path(journal, "backup")
+        if target is None or backup is None:
+            raise RuntimeError("Skill 恢复路径缺失。")
         stage_raw = journal.get("stageRelative")
         operation = str(journal["operation"])
         record = cast(JsonObject, journal["record"])
+        backup.parent.mkdir(parents=True, exist_ok=True)
         if operation == "deleted":
             if target.exists() and not backup.exists():
                 os.replace(target, backup)
@@ -1046,7 +1053,50 @@ class SkillService:
     def _content_path(self, skill_id: str) -> Path:
         if not re.fullmatch(r"skill_[0-9a-f]{32}", skill_id):
             raise ApiError(404, "skill_not_found", "Skill 不存在。")
-        return self._store.path(f"extensions/skills/content/{skill_id}")
+        return self._extensions_path(f"skills/{skill_id}")
+
+    def _extensions_path(self, relative: str) -> Path:
+        root = (self._store.data_dir / "extensions").resolve()
+        candidate = (root / relative).resolve()
+        if os.path.commonpath((str(root), str(candidate))) != str(root):
+            raise RuntimeError("Skill 扩展目录路径越界。")
+        return candidate
+
+    def _journal_content_path(self, journal: JsonObject, prefix: str) -> Path | None:
+        data_relative = journal.get(f"{prefix}DataRelative")
+        if isinstance(data_relative, str):
+            return self._extensions_path(data_relative)
+        legacy_relative = journal.get(f"{prefix}Relative")
+        if isinstance(legacy_relative, str):
+            return self._store.path(legacy_relative)
+        return None
+
+    def _migrate_legacy_content_sync(self) -> None:
+        """把旧版内部 Skill 内容原子迁移到应用级 extensions 目录。"""
+        legacy_root = self._store.path("extensions/skills/content")
+        if not legacy_root.is_dir():
+            return
+        target_root = self._extensions_path("skills")
+        target_root.mkdir(parents=True, exist_ok=True)
+        for source in sorted(legacy_root.iterdir()):
+            if not source.is_dir() or not re.fullmatch(
+                r"skill_[0-9a-f]{32}", source.name
+            ):
+                continue
+            target = target_root / source.name
+            if target.exists():
+                if self._package_sha256_sync(source) == self._package_sha256_sync(
+                    target
+                ):
+                    shutil.rmtree(source)
+                continue
+            try:
+                os.replace(source, target)
+            except OSError:
+                shutil.copytree(source, target, symlinks=False)
+                self._fsync_tree(target)
+                shutil.rmtree(source)
+        self._store._fsync_directory(target_root)
 
     def _write_skill_md_sync(self, root: Path, values: dict[str, Any]) -> None:
         name = str(values.get("name", "")).strip()
@@ -1388,7 +1438,7 @@ class SkillService:
             "metadata": validation.metadata,
             "allowedTools": validation.allowed_tools,
             "version": validation.version,
-            "contentRelativePath": f"extensions/skills/content/{skill_id}",
+            "contentRelativePath": f"extensions/skills/{skill_id}",
             "contentSha256": validation.content_sha256,
             "validationStatus": validation.status,
             "validationErrors": [item.model_dump() for item in validation.errors],

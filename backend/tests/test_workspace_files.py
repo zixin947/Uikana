@@ -5,7 +5,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from docx import Document
 from httpx import AsyncClient
+from openpyxl import Workbook
+from PIL import Image
+from pptx import Presentation
+from pypdf import PdfWriter
 
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
@@ -117,6 +122,13 @@ async def test_preview_text_binary_and_truncated_content(
         "content": "你好，Uikana",
         "binary": False,
         "truncated": False,
+        "previewKind": "text",
+        "mimeType": "text/plain;charset=utf-8",
+        "mediaAvailable": False,
+        "renderAvailable": False,
+        "editable": True,
+        "itemCount": None,
+        "itemCountKind": None,
     }
     assert binary_response.status_code == 200
     assert binary_response.json()["binary"] is True
@@ -126,6 +138,131 @@ async def test_preview_text_binary_and_truncated_content(
     assert large_response.json()["binary"] is False
     assert large_response.json()["truncated"] is True
     assert len(large_response.json()["content"]) == PREVIEW_LIMIT
+
+
+async def test_media_and_office_preview_contract(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "rich-preview"
+    workspace.mkdir()
+    Image.new("RGB", (32, 24), "#d5b468").save(workspace / "sample.png")
+
+    pdf_writer = PdfWriter()
+    pdf_writer.add_blank_page(width=120, height=80)
+    with (workspace / "sample.pdf").open("wb") as handle:
+        pdf_writer.write(handle)
+
+    document = Document()
+    document.add_heading("文档标题", level=1)
+    document.add_paragraph("<script>alert('x')</script>")
+    document.save(workspace / "sample.docx")
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "数据"
+    sheet.append(["名称", "数值"])
+    sheet.append(["Uikana", 7])
+    workbook.save(workspace / "sample.xlsx")
+
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide.shapes.title.text = "演示标题"
+    presentation.save(workspace / "sample.pptx")
+    await bind_workspace(local_store, workspace)
+
+    async with api_client as client:
+        image_preview = await client.get(
+            "/api/v1/conversations/conv/workspace/files/preview",
+            params={"path": "sample.png"},
+        )
+        image_media = await client.get(
+            "/api/v1/conversations/conv/workspace/files/media",
+            params={"path": "sample.png"},
+        )
+        image_range = await client.get(
+            "/api/v1/conversations/conv/workspace/files/media",
+            params={"path": "sample.png"},
+            headers={"Range": "bytes=0-7"},
+        )
+        pdf_preview = await client.get(
+            "/api/v1/conversations/conv/workspace/files/preview",
+            params={"path": "sample.pdf"},
+        )
+        docx_render = await client.get(
+            "/api/v1/conversations/conv/workspace/files/render",
+            params={"path": "sample.docx"},
+        )
+        xlsx_render = await client.get(
+            "/api/v1/conversations/conv/workspace/files/render",
+            params={"path": "sample.xlsx"},
+        )
+        pptx_render = await client.get(
+            "/api/v1/conversations/conv/workspace/files/render",
+            params={"path": "sample.pptx"},
+        )
+
+    assert image_preview.status_code == 200
+    assert image_preview.json()["previewKind"] == "image"
+    assert image_preview.json()["mediaAvailable"] is True
+    assert image_preview.json()["editable"] is False
+    assert image_media.status_code == 200
+    assert image_media.headers["content-type"] == "image/png"
+    assert image_media.headers["cache-control"] == "no-store"
+    assert image_range.status_code == 206
+    assert image_range.content == image_media.content[:8]
+    assert image_range.headers["content-range"].startswith("bytes 0-7/")
+    assert pdf_preview.json()["previewKind"] == "pdf"
+    assert pdf_preview.json()["itemCount"] == 1
+    assert pdf_preview.json()["itemCountKind"] == "pages"
+
+    for response, marker in (
+        (docx_render, "文档标题"),
+        (xlsx_render, "Uikana"),
+        (pptx_render, "演示标题"),
+    ):
+        assert response.status_code == 200
+        assert marker in response.text
+        assert "<script" not in response.text.casefold()
+        assert "&lt;script&gt;" in docx_render.text or response is not docx_render
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"].startswith(
+            "default-src 'none'"
+        )
+
+
+async def test_preview_rejects_spoofed_and_unsupported_files(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "invalid-preview"
+    workspace.mkdir()
+    (workspace / "fake.png").write_text("not an image", encoding="utf-8")
+    (workspace / "vector.svg").write_text("<svg/>", encoding="utf-8")
+    await bind_workspace(local_store, workspace)
+
+    async with api_client as client:
+        spoofed = await client.get(
+            "/api/v1/conversations/conv/workspace/files/preview",
+            params={"path": "fake.png"},
+        )
+        unsupported = await client.get(
+            "/api/v1/conversations/conv/workspace/files/preview",
+            params={"path": "vector.svg"},
+        )
+        unsupported_media = await client.get(
+            "/api/v1/conversations/conv/workspace/files/media",
+            params={"path": "vector.svg"},
+        )
+
+    assert spoofed.status_code == 422
+    assert spoofed.json()["code"] == "workspace_preview_invalid"
+    assert unsupported.status_code == 200
+    assert unsupported.json()["previewKind"] == "unsupported"
+    assert unsupported_media.status_code == 415
+    assert unsupported_media.json()["code"] == "workspace_preview_unsupported"
 
 
 async def test_create_update_rename_delete_and_no_store_body(
@@ -440,6 +577,8 @@ async def test_openapi_workspace_file_contract(api_client: AsyncClient) -> None:
     assert set(paths[f"{base}/tree"]) == {"get"}
     assert set(paths[f"{base}/search"]) == {"get"}
     assert set(paths[f"{base}/files/preview"]) == {"get"}
+    assert set(paths[f"{base}/files/media"]) == {"get"}
+    assert set(paths[f"{base}/files/render"]) == {"get"}
     assert set(paths[f"{base}/files"]) == {"post", "patch", "delete"}
     tree_parameters = paths[f"{base}/tree"]["get"]["parameters"]
     assert {parameter["name"] for parameter in tree_parameters} == {

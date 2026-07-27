@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import logging
@@ -206,7 +207,8 @@ async def test_approval_api_and_denied_resume_return_structured_error() -> None:
                         ),
                     ),
                 )
-            ]
+            ],
+            [AgentModelChunk("用户拒绝了该操作，本轮没有执行删除命令。", ())],
         ]
     )
     app.dependency_overrides[get_agent_runtime] = lambda: runtime
@@ -232,11 +234,11 @@ async def test_approval_api_and_denied_resume_return_structured_error() -> None:
                 "reason": "用户拒绝",
             },
         )
-        resume = await client.post("/internal/v1/agent-runs/run-api/resume/stream")
         repeated = await client.post(
             f"/internal/v1/agent-runs/run-api/approvals/{approval_id}",
             json={"decision": "denied", "decisionScope": "once"},
         )
+        resume = await client.post("/internal/v1/agent-runs/run-api/resume/stream")
         health = await client.get("/internal/v1/runtime/health")
 
     assert decision.status_code == 200
@@ -245,10 +247,79 @@ async def test_approval_api_and_denied_resume_return_structured_error() -> None:
     assert repeated.status_code == 200
     assert repeated.json()["status"] == "denied"
     assert health.json()["activeRunIds"] == []
-    assert resume.status_code == 409
-    assert resume.json() == {
-        "detail": {"code": "approval_denied", "message": "审批已拒绝，不能恢复运行。"}
+    assert resume.status_code == 200
+    assert "用户拒绝了该操作" in resume.text
+    assert '"status":"completed"' in resume.text
+
+
+@pytest.mark.anyio
+async def test_host_operation_resolve_then_http_resume_continues_same_run() -> None:
+    arguments = json.dumps({"path": "/tmp/demo/SKILL.md", "enabled": True})
+    runtime = runtime_for(
+        [
+            [
+                AgentModelChunk(
+                    "正在安装 Skill。",
+                    (
+                        ToolCallChunk(
+                            0,
+                            "install-api",
+                            "skill_install_local",
+                            arguments,
+                        ),
+                    ),
+                )
+            ],
+            [AgentModelChunk("Skill 已安装并完成原始任务。", ())],
+        ]
+    )
+    app.dependency_overrides[get_agent_runtime] = lambda: runtime
+    result = {
+        "ok": True,
+        "status": "succeeded",
+        "message": "Skill 已安装到全局扩展库。",
     }
+    encoded = json.dumps(
+        {
+            "status": "succeeded",
+            "result": result,
+            "errorCode": None,
+            "extensions": None,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        initial = await client.post(
+            "/internal/v1/chat/stream",
+            json=agent_payload(),
+        )
+        request_event = next(
+            payload
+            for event, payload in parse_sse(initial.text)
+            if event == "message" and payload.get("kind") == "host_operation_requested"
+        )
+        resolved = await client.post(
+            f'/internal/v1/agent-runs/run-api/operations/{request_event["operationId"]}/resolve',
+            json={
+                "toolCallId": "install-api",
+                "status": "succeeded",
+                "result": result,
+                "resultSha256": hashlib.sha256(encoded).hexdigest(),
+                "extensions": None,
+            },
+        )
+        resumed = await client.post("/internal/v1/agent-runs/run-api/resume/stream")
+
+    assert resolved.status_code == 200
+    assert resumed.status_code == 200
+    assert "Skill 已安装并完成原始任务。" in resumed.text
+    assert '"status":"completed"' in resumed.text
 
 
 @pytest.mark.anyio

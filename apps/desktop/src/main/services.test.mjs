@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -116,6 +116,24 @@ test('开发态只连接身份合法的外部服务且不发送终止信号', as
   assert.deepEqual(harness.signals, [])
 })
 
+test('托管状态下可以从应用内重启全部服务', async (t) => {
+  const harness = createHarness()
+  t.after(() => rmSync(harness.root, { recursive: true, force: true }))
+  await harness.supervisor.start()
+
+  const result = await harness.supervisor.restart('all')
+
+  assert.equal(result.ok, true)
+  assert.equal(result.snapshot.overall, 'ready')
+  assert.equal(result.snapshot.aiService.managed, true)
+  assert.equal(result.snapshot.businessApi.managed, true)
+  assert.equal(harness.launches.length, 4)
+  assert.deepEqual(harness.signals, [
+    [101, 'SIGTERM'],
+    [100, 'SIGTERM']
+  ])
+})
+
 test('生产端口冲突只返回结构化失败，不 attach 或误杀进程', async (t) => {
   const harness = createHarness({ isPackaged: true, portOpen: async () => true })
   t.after(() => rmSync(harness.root, { recursive: true, force: true }))
@@ -175,6 +193,39 @@ test('托管开关关闭时不启动服务', async (t) => {
   const snapshot = await harness.supervisor.start()
   assert.equal(snapshot.overall, 'stopped')
   assert.equal(harness.launches.length, 0)
+})
+
+test('开发态两个服务共用启动器传入的数据目录', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'uikana-launch-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'backend'), { recursive: true })
+  mkdirSync(join(root, 'ai_service'), { recursive: true })
+  mkdirSync(join(root, 'apps', 'desktop'), { recursive: true })
+  mkdirSync(join(root, 'bin'), { recursive: true })
+  writeFileSync(join(root, 'backend', 'pyproject.toml'), '')
+  writeFileSync(join(root, 'ai_service', 'pyproject.toml'), '')
+  writeFileSync(join(root, 'bin', 'uv'), '#!/bin/sh\n')
+  chmodSync(join(root, 'bin', 'uv'), 0o755)
+  const dataDirectory = join(root, 'shared-data')
+  const supervisor = new ServiceSupervisor({
+    isPackaged: false,
+    appPath: join(root, 'apps', 'desktop'),
+    resourcesPath: root,
+    userDataPath: join(root, 'electron-data'),
+    logsPath: join(root, 'logs'),
+    arch: 'arm64',
+    environment: {
+      PATH: join(root, 'bin'),
+      UIKANA_DATA_DIR: dataDirectory
+    },
+    enableMonitoring: false
+  })
+
+  const aiLaunch = supervisor.resolveLaunch('ai_service')
+  const businessLaunch = supervisor.resolveLaunch('business_api')
+  assert.equal(aiLaunch.env.UIKANA_DATA_DIR, dataDirectory)
+  assert.equal(businessLaunch.env.UIKANA_DATA_DIR, dataDirectory)
+  assert.equal(businessLaunch.env.UIKANA_AI_SERVICE_URL, 'http://127.0.0.1:8001')
 })
 
 test('首次启动失败按 1/2/5 三档退避且最多重试三次', async (t) => {

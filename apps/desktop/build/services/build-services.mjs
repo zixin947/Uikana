@@ -75,10 +75,10 @@ function buildService(projectRoot, specPath, workPath) {
     ],
     {
       cwd: repositoryRoot,
-      env: {
-        ...process.env,
-        UV_CACHE_DIR: process.env['UV_CACHE_DIR'] ?? '/tmp/uikana-uv-cache'
-      },
+      // 使用 uv 自身的默认缓存；外部构建环境仍可显式传入 UV_CACHE_DIR。
+      // 固定到 /tmp 的旧缓存可能只保留包内容而缺失 console script，
+      // 导致已缓存 PyInstaller 时仍报“Failed to spawn: pyinstaller”。
+      env: process.env,
       stdio: 'inherit'
     }
   )

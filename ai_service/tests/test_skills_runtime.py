@@ -81,6 +81,7 @@ def skill_payload(
         "version": "1.0.0",
         "revision": 3,
         "contentSha256": "a" * 64,
+        "basePath": "/tmp/uikana/extensions/skills/review-skill",
         "instructions": instructions,
         "allowedTools": (allowed_tools if allowed_tools is not None else ["read_file"]),
         "resources": [
@@ -639,6 +640,18 @@ async def test_load_and_read_resource_use_only_snapshot_and_redact_public_sse() 
     events = await collect_events(runtime.stream(request))
 
     assert commands.bash_calls == []
+    load_message = next(
+        message
+        for message in gateway.messages[1]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "load-1"
+    )
+    load_result = json.loads(str(load_message.content))
+    assert load_result["basePath"] == "/tmp/uikana/extensions/skills/review-skill"
+    assert [item["relativePath"] for item in load_result["resources"]] == [
+        "references/checklist.txt",
+        "scripts/check.sh",
+        "assets/logo.bin",
+    ]
     assert any(
         isinstance(message, ToolMessage) and "echo snapshot-only" in message.content
         for message in gateway.messages[2]
@@ -946,7 +959,12 @@ async def test_resume_aclose_releases_snapshot_and_run_id() -> None:
 
 @pytest.mark.anyio
 async def test_resume_naturally_waiting_again_preserves_session() -> None:
-    runtime, _, commands = make_runtime([two_tool_round()])
+    runtime, _, commands = make_runtime(
+        [
+            two_tool_round(),
+            [AgentModelChunk("第二个命令已被用户拒绝，本轮已完整结束。", ())],
+        ]
+    )
     request = ChatStreamInternalIn.model_validate(
         request_payload(
             tool_approval_mode="ask",
@@ -987,5 +1005,10 @@ async def test_resume_naturally_waiting_again_preserves_session() -> None:
         "run-skill",
         session.pending.id,
         ApprovalDecisionInternalIn(decision="denied"),
+    )
+    final_events = await collect_events(runtime.resume("run-skill"))
+    assert final_events[-1] == (
+        "done",
+        {"status": "completed", "runId": "run-skill"},
     )
     assert "run-skill" not in runtime._sessions

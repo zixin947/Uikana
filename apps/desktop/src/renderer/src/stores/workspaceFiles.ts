@@ -5,6 +5,9 @@ import { useChatStore } from './chat'
 
 export type WorkspaceEntryKind = 'file' | 'directory'
 export type WorkspaceSearchKind = WorkspaceEntryKind | 'all'
+export type WorkspacePreviewKind =
+  'text' | 'binary' | 'image' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'unsupported'
+export type WorkspacePreviewItemCountKind = 'pages' | 'sheets' | 'slides'
 
 export interface WorkspaceEntry {
   path: string
@@ -33,6 +36,13 @@ export interface WorkspaceFilePreview {
   truncated: boolean
   updatedAt: number
   sha256?: string | null
+  previewKind: WorkspacePreviewKind
+  mimeType: string | null
+  mediaAvailable: boolean
+  renderAvailable: boolean
+  editable: boolean
+  itemCount: number | null
+  itemCountKind: WorkspacePreviewItemCountKind | null
 }
 
 interface WorkspaceTreeOut {
@@ -78,9 +88,20 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   const truncatedPaths = ref<string[]>([])
   const includeHidden = ref(false)
   const selectedEntry = ref<WorkspaceEntry | null>(null)
+  const previewEntry = ref<WorkspaceEntry | null>(null)
+  const isPreviewOpen = ref(false)
   const preview = ref<WorkspaceFilePreview | null>(null)
   const previewDraft = ref('')
   const isPreviewLoading = ref(false)
+  const mediaObjectUrl = ref('')
+  const renderHtml = ref('')
+  const renderSlideIndex = ref(1)
+  const renderSlideCount = ref(0)
+  const renderWarnings = ref<string[]>([])
+  const isMediaLoading = ref(false)
+  const isRenderLoading = ref(false)
+  const mediaError = ref('')
+  const renderError = ref('')
   const treeError = ref('')
   const previewError = ref('')
   const mutationError = ref('')
@@ -138,14 +159,25 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     activeControllers.clear()
     controllersByScope.clear()
     latestRequestIds.clear()
+    revokeMediaObjectUrl()
     loadedConversationId.value = conversationId
     entriesByDirectory.value = {}
     expandedPaths.value = []
     loadingPaths.value = []
     truncatedPaths.value = []
     selectedEntry.value = null
+    previewEntry.value = null
+    isPreviewOpen.value = false
     preview.value = null
     previewDraft.value = ''
+    renderHtml.value = ''
+    renderSlideIndex.value = 1
+    renderSlideCount.value = 0
+    renderWarnings.value = []
+    isMediaLoading.value = false
+    isRenderLoading.value = false
+    mediaError.value = ''
+    renderError.value = ''
     treeError.value = ''
     previewError.value = ''
     mutationError.value = ''
@@ -283,16 +315,27 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     mutationError.value = ''
 
     if (entry.kind === 'directory') {
-      invalidateScope('preview')
-      isPreviewLoading.value = false
-      preview.value = null
-      previewDraft.value = ''
-      previewError.value = ''
       await toggleDirectory(entry)
       return
     }
 
+    previewEntry.value = entry
+    isPreviewOpen.value = true
     await loadPreview(entry.path)
+  }
+
+  function closePreview(): void {
+    invalidateScope('preview')
+    resetPreviewAssets()
+    isPreviewOpen.value = false
+    preview.value = null
+    previewDraft.value = ''
+    previewError.value = ''
+  }
+
+  async function refreshPreview(): Promise<void> {
+    if (!previewEntry.value || isPreviewLoading.value) return
+    await loadPreview(previewEntry.value.path)
   }
 
   async function loadPreview(path: string, contextToken?: WorkspaceContextToken): Promise<void> {
@@ -300,6 +343,7 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     const conversationId = contextToken?.conversationId ?? requireConversationId()
     const normalizedPath = requireRelativePath(path)
     const request = createRequestContext(conversationId, 'preview')
+    resetPreviewAssets()
     isPreviewLoading.value = true
     previewError.value = ''
 
@@ -316,6 +360,11 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
       if (!isRequestCurrent(request)) return
       preview.value = normalizedPreview
       previewDraft.value = preview.value.content ?? ''
+      await loadPreviewAsset(normalizedPreview, {
+        generation: request.generation,
+        conversationId: request.conversationId,
+        workspaceId: request.workspaceId
+      })
     } catch (error) {
       if (!isRequestCurrent(request) || isAbortError(error)) return
       preview.value = null
@@ -364,6 +413,8 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
         if (!isContextTokenActive(contextToken)) return false
         selectedEntry.value = entry
         if (entry.kind === 'file') {
+          previewEntry.value = entry
+          isPreviewOpen.value = true
           if (!isContextTokenActive(contextToken)) return false
           await loadPreview(entry.path, contextToken)
           if (!isContextTokenActive(contextToken)) return false
@@ -406,6 +457,10 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     if (!isContextTokenActive(contextToken)) return false
     selectedEntry.value = updated
     if (updated.kind === 'file') {
+      if (previewEntry.value?.path === entry.path) {
+        previewEntry.value = updated
+        isPreviewOpen.value = true
+      }
       if (!isContextTokenActive(contextToken)) return false
       await loadPreview(updated.path, contextToken)
       if (!isContextTokenActive(contextToken)) return false
@@ -466,8 +521,16 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
       )
       if (!isRequestCurrent(request)) return false
       selectedEntry.value = null
-      preview.value = null
-      previewDraft.value = ''
+      if (
+        previewEntry.value?.path === entry.path ||
+        previewEntry.value?.path.startsWith(`${entry.path}/`)
+      ) {
+        previewEntry.value = null
+        isPreviewOpen.value = false
+        preview.value = null
+        previewDraft.value = ''
+        resetPreviewAssets()
+      }
       expandedPaths.value = expandedPaths.value.filter(
         (path) => path !== entry.path && !path.startsWith(`${entry.path}/`)
       )
@@ -486,12 +549,141 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
 
   function clearSelection(): void {
     invalidateScope('preview')
+    resetPreviewAssets()
     isPreviewLoading.value = false
     selectedEntry.value = null
+    previewEntry.value = null
+    isPreviewOpen.value = false
     preview.value = null
     previewDraft.value = ''
     previewError.value = ''
     mutationError.value = ''
+  }
+
+  async function loadPreviewAsset(
+    value: WorkspaceFilePreview,
+    contextToken: WorkspaceContextToken
+  ): Promise<void> {
+    if (!isContextTokenActive(contextToken)) return
+    if ((value.previewKind === 'image' || value.previewKind === 'pdf') && value.mediaAvailable) {
+      await loadPreviewMedia(value.path, contextToken)
+      return
+    }
+    if (
+      (value.previewKind === 'docx' ||
+        value.previewKind === 'xlsx' ||
+        value.previewKind === 'pptx') &&
+      value.renderAvailable
+    ) {
+      renderSlideCount.value = value.previewKind === 'pptx' ? (value.itemCount ?? 0) : 0
+      renderSlideIndex.value = 1
+      await loadPreviewRender(
+        value.path,
+        contextToken,
+        value.previewKind === 'pptx' ? 1 : undefined
+      )
+    }
+  }
+
+  async function loadPreviewMedia(
+    path: string,
+    contextToken: WorkspaceContextToken
+  ): Promise<void> {
+    if (!isContextTokenActive(contextToken)) return
+    const request = createRequestContext(contextToken.conversationId, 'preview-media')
+    isMediaLoading.value = true
+    mediaError.value = ''
+    try {
+      const query = new URLSearchParams({ path: requireRelativePath(path) })
+      const response = await requestResponse(
+        `/api/v1/conversations/${encodeURIComponent(contextToken.conversationId)}/workspace/files/media?${query.toString()}`,
+        { signal: request.controller.signal },
+        '读取媒体预览失败'
+      )
+      const blob = await response.blob()
+      if (!isRequestCurrent(request) || !isContextTokenActive(contextToken)) return
+      if (!blob.size) throw new Error('媒体文件为空或已损坏，无法预览。')
+      revokeMediaObjectUrl()
+      mediaObjectUrl.value = URL.createObjectURL(blob)
+    } catch (error) {
+      if (!isRequestCurrent(request) || isAbortError(error)) return
+      mediaError.value = getReadableError(error, '读取媒体预览失败')
+    } finally {
+      releaseRequest(request)
+      if (isRequestCurrent(request)) isMediaLoading.value = false
+    }
+  }
+
+  async function loadPreviewRender(
+    path: string,
+    contextToken: WorkspaceContextToken,
+    slide?: number
+  ): Promise<void> {
+    if (!isContextTokenActive(contextToken)) return
+    const request = createRequestContext(contextToken.conversationId, 'preview-render')
+    isRenderLoading.value = true
+    renderError.value = ''
+    renderHtml.value = ''
+    if (slide !== undefined) renderSlideIndex.value = slide
+    try {
+      const query = new URLSearchParams({ path: requireRelativePath(path) })
+      if (slide !== undefined) query.set('slide', String(slide))
+      const response = await requestResponse(
+        `/api/v1/conversations/${encodeURIComponent(contextToken.conversationId)}/workspace/files/render?${query.toString()}`,
+        { signal: request.controller.signal },
+        '读取 Office 预览失败'
+      )
+      const html = await response.text()
+      if (!isRequestCurrent(request) || !isContextTokenActive(contextToken)) return
+      if (!html.trim()) throw new Error('Office 预览内容为空或文件已损坏。')
+      const responseSlideIndex = Number(response.headers.get('X-Uikana-Slide-Index'))
+      const responseSlideCount = Number(response.headers.get('X-Uikana-Slide-Count'))
+      if (Number.isInteger(responseSlideIndex) && responseSlideIndex > 0) {
+        renderSlideIndex.value = responseSlideIndex
+      }
+      if (Number.isInteger(responseSlideCount) && responseSlideCount > 0) {
+        renderSlideCount.value = responseSlideCount
+      }
+      renderWarnings.value = (response.headers.get('X-Uikana-Preview-Warnings') ?? '')
+        .split(',')
+        .map((value) => value.trim())
+        .filter(Boolean)
+      renderHtml.value = html
+    } catch (error) {
+      if (!isRequestCurrent(request) || isAbortError(error)) return
+      renderError.value = getReadableError(error, '读取 Office 预览失败')
+    } finally {
+      releaseRequest(request)
+      if (isRequestCurrent(request)) isRenderLoading.value = false
+    }
+  }
+
+  async function changePreviewSlide(slide: number): Promise<void> {
+    if (preview.value?.previewKind !== 'pptx' || !previewEntry.value || !Number.isInteger(slide)) {
+      return
+    }
+    const count = renderSlideCount.value || preview.value.itemCount || 1
+    const target = Math.min(count, Math.max(1, slide))
+    await loadPreviewRender(previewEntry.value.path, captureContextToken(), target)
+  }
+
+  function resetPreviewAssets(): void {
+    invalidateScope('preview-media')
+    invalidateScope('preview-render')
+    revokeMediaObjectUrl()
+    renderHtml.value = ''
+    renderSlideIndex.value = 1
+    renderSlideCount.value = 0
+    renderWarnings.value = []
+    isMediaLoading.value = false
+    isRenderLoading.value = false
+    mediaError.value = ''
+    renderError.value = ''
+  }
+
+  function revokeMediaObjectUrl(): void {
+    if (mediaObjectUrl.value) URL.revokeObjectURL(mediaObjectUrl.value)
+    mediaObjectUrl.value = ''
   }
 
   async function updateEntry(
@@ -647,9 +839,20 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     truncatedPaths,
     includeHidden,
     selectedEntry,
+    previewEntry,
+    isPreviewOpen,
     preview,
     previewDraft,
     isPreviewLoading,
+    mediaObjectUrl,
+    renderHtml,
+    renderSlideIndex,
+    renderSlideCount,
+    renderWarnings,
+    isMediaLoading,
+    isRenderLoading,
+    mediaError,
+    renderError,
     isPreviewEditable,
     isPreviewDirty,
     isTreeLoading,
@@ -671,7 +874,10 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     setIncludeHidden,
     searchWorkspace,
     selectWorkspaceEntry,
+    closePreview,
+    refreshPreview,
     loadPreview,
+    changePreviewSlide,
     createEntry,
     renameEntry,
     savePreview,
@@ -731,18 +937,49 @@ function normalizePreview(value: WorkspaceFilePreview): WorkspaceFilePreview {
     binary: value.binary === true,
     truncated: value.truncated === true,
     updatedAt: Number(value.updatedAt ?? 0) || 0,
-    sha256: null
+    sha256: null,
+    previewKind: normalizePreviewKind(value.previewKind, value.binary),
+    mimeType: typeof value.mimeType === 'string' ? value.mimeType : null,
+    mediaAvailable: value.mediaAvailable === true,
+    renderAvailable: value.renderAvailable === true,
+    editable: value.editable === true,
+    itemCount: Number.isFinite(Number(value.itemCount)) ? Number(value.itemCount) : null,
+    itemCountKind:
+      value.itemCountKind === 'pages' ||
+      value.itemCountKind === 'sheets' ||
+      value.itemCountKind === 'slides'
+        ? value.itemCountKind
+        : null
   }
 }
 
 function isEditableTextPreview(value: WorkspaceFilePreview | null): boolean {
   return Boolean(
     value &&
+    value.editable &&
     !value.binary &&
     !value.truncated &&
     value.content !== null &&
     isUtf8Encoding(value.encoding)
   )
+}
+
+function normalizePreviewKind(value: unknown, binary: boolean): WorkspacePreviewKind {
+  const kinds: WorkspacePreviewKind[] = [
+    'text',
+    'binary',
+    'image',
+    'pdf',
+    'docx',
+    'xlsx',
+    'pptx',
+    'unsupported'
+  ]
+  return kinds.includes(value as WorkspacePreviewKind)
+    ? (value as WorkspacePreviewKind)
+    : binary
+      ? 'binary'
+      : 'text'
 }
 
 function isUtf8Encoding(encoding: string | null | undefined): boolean {
@@ -853,6 +1090,23 @@ async function requestJson<T>(
   return (await response.json()) as T
 }
 
+async function requestResponse(
+  path: string,
+  init: RequestInit,
+  fallback: string
+): Promise<Response> {
+  useServicesStore().assertBusinessReady()
+  let response: Response
+  try {
+    response = await fetch(`${businessApiBaseUrl}${path}`, init)
+  } catch (error) {
+    if (isAbortError(error)) throw error
+    throw new Error(`${fallback}：本地服务暂不可用，请稍后重试。`)
+  }
+  if (!response.ok) throw new Error(await readApiError(response, fallback))
+  return response
+}
+
 async function readApiError(response: Response, fallback: string): Promise<string> {
   try {
     const data = (await response.json()) as ApiErrorPayload
@@ -886,7 +1140,12 @@ function translateErrorCode(code: string): string {
     workspace_path_invalid: '工作区路径无效。',
     file_too_large: '文件过大，无法在应用内完整预览。',
     binary_file_unsupported: '该文件是二进制文件，无法作为文本预览或编辑。',
-    file_conflict: '文件已在外部发生变化，请刷新后重试。'
+    file_conflict: '文件已在外部发生变化，请刷新后重试。',
+    workspace_preview_unsupported: '该文件类型暂不支持安全预览。',
+    workspace_preview_too_large: '文件超过安全预览大小限制。',
+    workspace_preview_invalid: '文件已损坏，或扩展名与实际内容不一致。',
+    workspace_preview_encrypted: '加密文件暂不支持预览。',
+    workspace_preview_limit_exceeded: '文件内容超过安全预览限制。'
   }
   return messages[code] ?? ''
 }

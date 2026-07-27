@@ -19,6 +19,7 @@ from app.api.workspace_files import router as workspace_files_router
 from app.config import get_config
 from app.dependencies import get_store
 from app.errors import register_error_handlers
+from app.services.agent_operations import AgentOperationService
 from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
 from app.services.ai_client import AiServiceClient
 from app.services.extensions import ExtensionRegistryService
@@ -51,6 +52,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         config.embedding_api_key,
     ).initialize()
     await FileChangeService(store).recover()
+    await AgentOperationService(store).recover()
     await AgentRuntimeService(store, ai_client).reconcile_runtime()
     command_job_syncer = CommandJobEventSyncer(
         store,
@@ -74,6 +76,12 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "X-Uikana-Slide-Index",
+        "X-Uikana-Slide-Count",
+        "X-Uikana-Preview-Degraded",
+        "X-Uikana-Preview-Warnings",
+    ],
     allow_private_network=True,
 )
 

@@ -1,93 +1,56 @@
 <script setup lang="ts">
-import { Check, CircleStop, Clock, LoaderCircle, Terminal, X } from '@lucide/vue'
-import { computed } from 'vue'
-import type { TerminalJob, TerminalJobStatus } from '../../stores/terminalJobs'
+import { LoaderCircle, Terminal } from '@lucide/vue'
+import type { TerminalJob } from '../../stores/terminalJobs'
 
-const props = defineProps<{
+defineProps<{
   job: TerminalJob
 }>()
 
 const emit = defineEmits<{
   open: [jobId: string]
 }>()
-
-const statusLabel = computed(() => {
-  const labels: Record<TerminalJobStatus, string> = {
-    running: '运行中',
-    succeeded: '已完成',
-    failed: '执行失败',
-    killed: '已终止',
-    interrupted: '已中断'
-  }
-  return labels[props.job.status]
-})
-
-const durationLabel = computed(() => {
-  const duration = props.job.durationMs
-  if (duration === null) return props.job.status === 'running' ? '正在计时' : '耗时未知'
-  if (duration < 1000) return `${duration} ms`
-  const seconds = duration / 1000
-  return seconds < 60
-    ? `${seconds.toFixed(seconds < 10 ? 1 : 0)} 秒`
-    : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`
-})
-
-const outputPreview = computed(() => props.job.output || '等待命令输出…')
 </script>
 
 <template>
-  <article class="command-activity-card" :class="`status-${job.status}`">
-    <button type="button" class="command-card-header" @click="emit('open', job.id)">
+  <article class="command-activity-card">
+    <button
+      type="button"
+      class="command-card-header"
+      :aria-label="`当前正在执行命令：${job.commandPreview}`"
+      @click="emit('open', job.id)"
+    >
       <span class="command-card-icon" aria-hidden="true">
-        <LoaderCircle v-if="job.status === 'running'" class="spin" :size="16" />
-        <Check v-else-if="job.status === 'succeeded'" :size="16" />
-        <CircleStop
-          v-else-if="job.status === 'killed' || job.status === 'interrupted'"
-          :size="16"
-        />
-        <X v-else :size="16" />
+        <LoaderCircle class="spin" :size="15" />
       </span>
       <span class="command-card-title">
-        <strong>执行命令</strong>
+        <strong>Thinking · 执行命令</strong>
         <code :title="job.commandPreview">{{ job.commandPreview }}</code>
       </span>
-      <span class="command-card-meta">
-        <span>{{ statusLabel }}</span>
-        <small><Clock :size="12" />{{ durationLabel }}</small>
-        <small v-if="job.exitCode !== null">退出码 {{ job.exitCode }}</small>
-      </span>
+      <small v-if="job.cwdRelative" class="command-card-cwd" :title="job.cwdRelative">
+        {{ job.cwdRelative }}
+      </small>
       <Terminal :size="15" aria-hidden="true" />
     </button>
-
-    <pre class="command-card-output" tabindex="0">{{ outputPreview }}</pre>
   </article>
 </template>
 
 <style scoped>
 .command-activity-card {
   overflow: hidden;
-  margin: 8px 0 12px;
-  border: 1px solid rgba(177, 143, 78, 0.28);
-  border-radius: 12px;
-  background: rgba(18, 20, 25, 0.92);
-  color: #e9e0d0;
-}
-
-.command-activity-card.status-succeeded {
-  border-color: rgba(82, 169, 119, 0.35);
-}
-
-.command-activity-card.status-failed {
-  border-color: rgba(210, 93, 83, 0.42);
+  margin: 6px 0 10px;
+  border: 1px dashed rgba(177, 143, 78, 0.34);
+  border-radius: 10px;
+  background: rgba(177, 143, 78, 0.055);
+  color: var(--text-primary, #e9e0d0);
 }
 
 .command-card-header {
   display: grid;
   width: 100%;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) auto;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 9px;
+  padding: 9px 12px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -96,25 +59,17 @@ const outputPreview = computed(() => props.job.output || '等待命令输出…'
 }
 
 .command-card-header:hover {
-  background: rgba(255, 255, 255, 0.035);
+  background: rgba(177, 143, 78, 0.07);
 }
 
 .command-card-icon {
   display: grid;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   place-items: center;
-  border-radius: 8px;
+  border-radius: 7px;
   background: rgba(177, 143, 78, 0.14);
   color: #d8b76f;
-}
-
-.status-succeeded .command-card-icon {
-  color: #70c894;
-}
-
-.status-failed .command-card-icon {
-  color: #ef8278;
 }
 
 .command-card-title {
@@ -124,12 +79,14 @@ const outputPreview = computed(() => props.job.output || '等待命令输出…'
 }
 
 .command-card-title strong {
-  font-size: 13px;
+  color: var(--text-secondary, #c9c0b3);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .command-card-title code {
   overflow: hidden;
-  color: #b8b0a4;
+  color: var(--text-primary, #d7d0c5);
   font:
     12px/1.35 ui-monospace,
     SFMono-Regular,
@@ -139,37 +96,13 @@ const outputPreview = computed(() => props.job.output || '等待命令输出…'
   white-space: nowrap;
 }
 
-.command-card-meta {
-  display: grid;
-  justify-items: end;
-  gap: 2px;
-  color: #c9c0b3;
+.command-card-cwd {
+  max-width: 180px;
+  overflow: hidden;
+  color: var(--text-tertiary, #8f887e);
   font-size: 11px;
-}
-
-.command-card-meta small {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: #8f887e;
-}
-
-.command-card-output {
-  max-height: 150px;
-  overflow: auto;
-  margin: 0;
-  padding: 10px 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
-  background: #0d0f13;
-  color: #cfd4dc;
-  font:
-    12px/1.5 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-  user-select: text;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spin {

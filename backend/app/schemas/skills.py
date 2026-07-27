@@ -137,6 +137,7 @@ class SkillRuntimeInternalIn(BaseModel):
     description: str
     version: str | None
     content_sha256: str = Field(alias="contentSha256")
+    base_path: str = Field(alias="basePath", repr=False)
     instructions: str = Field(repr=False)
     allowed_tools: list[str] = Field(alias="allowedTools")
     resources: list[SkillResourceRuntimeInternalIn] = Field(repr=False)

@@ -26,6 +26,7 @@ INDEX_FILES = (
     "agent/tool-permission-rules.json",
     "agent/plans/index.json",
     "agent/goals/index.json",
+    "agent/operations/index.json",
 )
 FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 
@@ -336,6 +337,7 @@ class LocalStore:
             "agent/file-changes/snapshots",
             "agent/file-changes/decisions",
             "agent/tool-audit-archive",
+            "agent/operations",
             "extensions/journal/pending",
             "extensions/journal/archive",
             "extensions/skills/content",

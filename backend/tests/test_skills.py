@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import socket
 import zipfile
 from collections.abc import AsyncIterator
@@ -69,6 +70,64 @@ class ExtensionRequestAiClient(AiServiceClient):
         body = json.dumps(self.payload, ensure_ascii=False)
         yield f"event: message\ndata: {body}\n\n".encode()
         yield b'event: done\ndata: {"status":"completed"}\n\n'
+
+
+class HostOperationAiClient(AiServiceClient):
+    def __init__(
+        self,
+        path: str,
+        *,
+        duplicate_request: bool = False,
+        fail_resolution: bool = False,
+    ) -> None:
+        self.path = path
+        self.duplicate_request = duplicate_request
+        self.fail_resolution = fail_resolution
+        self.payloads: list[dict[str, Any]] = []
+        self.resolutions: list[dict[str, Any]] = []
+        self.operation_id = "11111111-1111-4111-8111-111111111111"
+
+    async def stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[bytes]:
+        self.payloads.append(payload)
+        event = {
+            "kind": "host_operation_requested",
+            "schemaVersion": 1,
+            "operationId": self.operation_id,
+            "idempotencyKey": "host-operation-test-key",
+            "operationType": "skill_install_local",
+            "runId": payload["runId"],
+            "conversationId": payload["conversationId"],
+            "toolCallId": "install-skill-1",
+            "payload": {"path": self.path, "enabled": True},
+        }
+        yield f"event: message\ndata: {json.dumps(event)}\n\n".encode()
+        if self.duplicate_request:
+            yield f"event: message\ndata: {json.dumps(event)}\n\n".encode()
+        yield (
+            f'event: done\ndata: {{"status":"waiting_host",'
+            f'"runId":"{payload["runId"]}"}}\n\n'
+        ).encode()
+
+    async def resolve_host_operation(self, **kwargs: Any) -> None:
+        if self.fail_resolution:
+            raise AiServiceError("测试注入的结果回灌失败。")
+        self.resolutions.append(dict(kwargs))
+
+    async def resume_agent_run_stream(self, run_id: str) -> AsyncIterator[bytes]:
+        yield (
+            "event: delta\ndata: "
+            + json.dumps(
+                {
+                    "delta": "Skill 已安装，并已继续完成原始任务。",
+                    "runId": run_id,
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        ).encode()
+        yield (
+            f'event: done\ndata: {{"status":"completed",' f'"runId":"{run_id}"}}\n\n'
+        ).encode()
 
 
 class FakeRemoteSkillClient:
@@ -480,6 +539,11 @@ async def test_validation_updates_without_revision_and_snapshot_is_global(
     assert selected_flags == {enabled_id: True, second_enabled_id: False}
     assert automatic.registry_revision >= 1
     assert len(automatic.snapshot_sha256) == 64
+    enabled_snapshot = next(item for item in automatic.skills if item.id == enabled_id)
+    assert (
+        Path(enabled_snapshot.base_path)
+        == (local_store.data_dir / "extensions" / "skills" / enabled_id).resolve()
+    )
     filtered = await service.build_snapshot(
         selected_skill_ids=[], disabled_skill_ids=[enabled_id]
     )
@@ -492,6 +556,26 @@ async def test_validation_updates_without_revision_and_snapshot_is_global(
     with pytest.raises(ApiError) as missing_error:
         await service.build_snapshot(selected_skill_ids=["skill_missing"])
     assert missing_error.value.code == "skill_invalid"
+
+
+async def test_legacy_skill_content_moves_to_application_extensions_directory(
+    local_store: LocalStore,
+) -> None:
+    service = SkillService(local_store)
+    skill_id = await create_skill(service, "legacy-location")
+    external = local_store.data_dir / "extensions" / "skills" / skill_id
+    legacy = local_store.path(f"extensions/skills/content/{skill_id}")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(external), str(legacy))
+
+    restarted = SkillService(LocalStore(local_store.data_dir))
+    await restarted._store.initialize()
+    await restarted.initialize()
+
+    assert external.is_dir()
+    assert not legacy.exists()
+    snapshot = await restarted.build_snapshot(selected_skill_ids=[skill_id])
+    assert Path(snapshot.skills[0].base_path) == external.resolve()
 
 
 async def test_invalid_context_remains_editable_but_never_enters_snapshot(
@@ -522,7 +606,7 @@ async def test_resource_symlink_hardlink_and_size_are_rejected(
 ) -> None:
     service = SkillService(local_store)
     skill_id = await create_skill(service, "resource-safe")
-    content = local_store.path(f"extensions/skills/content/{skill_id}")
+    content = local_store.data_dir / "extensions" / "skills" / skill_id
     references = content / "references"
     references.mkdir()
     outside = tmp_path / "outside.txt"
@@ -731,6 +815,195 @@ async def test_chat_extension_request_imports_local_skill(
     assert "agent-imported-skill" in response.text
     assert listed.status_code == 200
     assert [item["name"] for item in listed.json()["items"]] == ["agent-imported-skill"]
+
+
+async def test_chat_host_operation_waits_for_install_then_resumes_same_run(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    history = ChatHistoryService(local_store)
+    conversation_id = "host-operation-install"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Host operation")
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    package = tmp_path / "host-operation-skill"
+    package.mkdir()
+    (package / "SKILL.md").write_text(
+        "---\n"
+        "name: host-operation-skill\n"
+        "description: 宿主事务测试 Skill\n"
+        "---\n"
+        "按测试流程继续完成原始任务。\n",
+        encoding="utf-8",
+    )
+    ai = HostOperationAiClient(str(package))
+    settings = SettingsService(
+        tmp_path / "settings.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [
+                        {
+                            "id": "user-1",
+                            "role": "user",
+                            "content": "安装 Skill 后继续完成任务",
+                        }
+                    ],
+                },
+            )
+            operations = await client.get(
+                f"/api/v1/conversations/{conversation_id}/agent-operations"
+            )
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert "waiting_host" not in response.text
+    assert "Skill 已安装，并已继续完成原始任务。" in response.text
+    assert "agent_operation_status" in response.text
+    assert ai.resolutions[0]["status"] == "succeeded"
+    assert ai.resolutions[0]["result"]["skill"]["name"] == "host-operation-skill"
+    assert operations.status_code == 200
+    assert operations.json()["items"][0]["status"] == "succeeded"
+
+
+async def test_duplicate_host_operation_does_not_repeat_install_side_effect(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    history = ChatHistoryService(local_store)
+    conversation_id = "host-operation-duplicate"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Host duplicate")
+    )
+    workspace = tmp_path / "workspace-duplicate"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    package = tmp_path / "duplicate-skill"
+    package.mkdir()
+    (package / "SKILL.md").write_text(
+        "---\nname: duplicate-safe-skill\ndescription: Duplicate safe\n---\n正文。\n",
+        encoding="utf-8",
+    )
+    ai = HostOperationAiClient(str(package), duplicate_request=True)
+    settings = SettingsService(
+        tmp_path / "settings-duplicate.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [
+                        {"id": "user-1", "role": "user", "content": "安装一次"}
+                    ],
+                },
+            )
+            skills = await client.get("/api/v1/skills")
+            operations = await client.get(
+                f"/api/v1/conversations/{conversation_id}/agent-operations"
+            )
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert [item["name"] for item in skills.json()["items"]] == ["duplicate-safe-skill"]
+    assert operations.json()["items"][0]["status"] == "succeeded"
+    assert len(ai.resolutions) == 2
+
+
+async def test_resolution_failure_marks_operation_interrupted_without_reinstall(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+) -> None:
+    history = ChatHistoryService(local_store)
+    conversation_id = "host-operation-resolution-failure"
+    await history.create_conversation(
+        ConversationCreateIn(id=conversation_id, title="Host resolution failure")
+    )
+    workspace = tmp_path / "workspace-resolution-failure"
+    workspace.mkdir()
+    await AgentRuntimeService(local_store).save_workspace(
+        conversation_id,
+        WorkspaceIn(workspacePath=str(workspace)),
+    )
+    package = tmp_path / "resolution-failure-skill"
+    package.mkdir()
+    (package / "SKILL.md").write_text(
+        "---\n"
+        "name: resolution-failure-skill\n"
+        "description: Resolve failure\n"
+        "---\n"
+        "正文。\n",
+        encoding="utf-8",
+    )
+    ai = HostOperationAiClient(str(package), fail_resolution=True)
+    settings = SettingsService(
+        tmp_path / "settings-resolution-failure.json",
+        FixedKeychain(),
+        SettingsFile(model="test-model", temperature=0),
+    )
+    app.dependency_overrides[get_ai_service_client] = lambda: ai
+    app.dependency_overrides[get_settings_service] = lambda: settings
+    try:
+        async with api_client as client:
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": conversation_id,
+                    "messages": [
+                        {"id": "user-1", "role": "user", "content": "安装 Skill"}
+                    ],
+                },
+            )
+            operations = await client.get(
+                f"/api/v1/conversations/{conversation_id}/agent-operations"
+            )
+            skills = await client.get("/api/v1/skills")
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+
+    assert response.status_code == 200
+    assert "ai_service_error" in response.text
+    assert operations.json()["items"][0]["status"] == "interrupted"
+    assert operations.json()["items"][0]["requiresUserAction"] is True
+    assert [item["name"] for item in skills.json()["items"]] == [
+        "resolution-failure-skill"
+    ]
+    assert (
+        local_store.read_json(f"agent/operations/private/{ai.operation_id}.json")[
+            "status"
+        ]
+        == "succeeded"
+    )
 
 
 async def test_chat_extension_request_imports_remote_skill_url(

@@ -25,6 +25,15 @@ if (!hasSingleInstanceLock) {
   app.quit()
 }
 
+// 开发启动器通过进程信号停止桌面端时，仍走 Electron 的 before-quit，
+// 确保由当前应用托管的两个本地服务先被完整关闭。
+const requestGracefulShutdown = (): void => {
+  if (!shutdownComplete) app.quit()
+}
+
+process.once('SIGTERM', requestGracefulShutdown)
+process.once('SIGINT', requestGracefulShutdown)
+
 // 只允许在系统浏览器中打开常规网页，避免不受信任内容触发本机自定义协议。
 function isAllowedExternalUrl(url: string): boolean {
   try {

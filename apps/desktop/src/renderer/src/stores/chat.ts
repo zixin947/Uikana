@@ -25,6 +25,7 @@ type ApprovalApiDecision = 'approved' | 'denied'
 type ApprovalDecisionScope = 'once' | 'conversation' | 'workspace' | null
 export type AgentRunStatus =
   | 'running'
+  | 'waiting_host'
   | 'waiting_approval'
   | 'waiting_confirmation'
   | 'completed'
@@ -266,6 +267,39 @@ export interface AgentRun {
   updatedAt?: number
 }
 
+export type AgentOperationStatus =
+  | 'requested'
+  | 'waiting_host'
+  | 'waiting_approval'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+export interface AgentOperation {
+  id: string
+  runId: string
+  conversationId: string
+  operationType: string
+  executor: 'ai_runtime' | 'business_api'
+  status: AgentOperationStatus
+  subjectType?: string | null
+  subjectId?: string | null
+  approvalId?: string | null
+  publicSummary: string
+  errorCode?: string | null
+  requiresUserAction: boolean
+  createdAt: number
+  updatedAt: number
+  finishedAt?: number | null
+}
+
+interface AgentOperationsOut {
+  conversationId: string
+  items: AgentOperation[]
+}
+
 export interface FileToolActivity {
   id: string
   conversationId: string
@@ -368,11 +402,15 @@ export const useChatStore = defineStore('chat', () => {
   const toolSettings = ref<Record<string, ToolSettingsOut>>({})
   const agentRuns = ref<Record<string, AgentRun>>({})
   const approvals = ref<Record<string, AgentApproval>>({})
+  const agentOperations = ref<Record<string, AgentOperation>>({})
+  const pendingAssistantMessageIdsByRun = ref<Record<string, string>>({})
   const plans = ref<Record<string, PlanOut | null>>({})
   const goalStates = ref<Record<string, GoalRuntimeState | null>>({})
   const fileToolActivities = ref<Record<string, FileToolActivity>>({})
   const commandJobs = ref<Record<string, CommandJob>>({})
   const commandJobOrder = ref<Record<string, string[]>>({})
+  // 聊天 Thinking 区只展示本轮正在执行的一条命令；完整历史由 Terminal Store 管理。
+  const activeThinkingCommandId = ref('')
 
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
@@ -428,6 +466,7 @@ export const useChatStore = defineStore('chat', () => {
   watch(
     activeConversationId,
     (conversationId) => {
+      activeThinkingCommandId.value = ''
       toolSettingsError.value = ''
       const cancelled = toolSettingsRequestRegistry.cancelExcept(conversationId)
       if (!cancelled.length) return
@@ -966,8 +1005,34 @@ export const useChatStore = defineStore('chat', () => {
     await Promise.all([
       loadWorkspace(conversationId),
       loadToolSettings(conversationId),
-      loadCommandJobs(conversationId)
+      loadCommandJobs(conversationId),
+      loadAgentOperations(conversationId)
     ])
+  }
+
+  async function loadAgentOperations(conversationId: string): Promise<void> {
+    if (!conversationId || !servicesStore.canLoadBusinessData) return
+    try {
+      const data = await requestJson<AgentOperationsOut>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent-operations`,
+        undefined,
+        '读取 Agent 事务状态失败'
+      )
+      for (const item of data.items ?? []) {
+        const operation = normalizeAgentOperation(item)
+        agentOperations.value[operation.id] = operation
+        if (['requested', 'waiting_host', 'running'].includes(operation.status)) {
+          upsertAgentRun({
+            id: operation.runId,
+            conversationId: operation.conversationId,
+            status: 'waiting_host',
+            updatedAt: operation.updatedAt
+          })
+        }
+      }
+    } catch (error) {
+      runtimeError.value = getReadableErrorMessage(error, '读取 Agent 事务状态失败')
+    }
   }
 
   async function loadWorkspace(conversationId: string): Promise<void> {
@@ -1263,9 +1328,7 @@ export const useChatStore = defineStore('chat', () => {
         approvalPayload.decision === 'approved'
       )
 
-      if (approvalPayload.decision === 'approved') {
-        await resumeAgentRun(approval.runId)
-      }
+      await resumeAgentRun(approval.runId)
     } catch (error) {
       if (error instanceof ApiRequestError && error.status === 409) {
         await reconcileApprovalConflict(approval)
@@ -1616,6 +1679,7 @@ export const useChatStore = defineStore('chat', () => {
     isGenerating.value = true
     generationStartedAt.value = Date.now()
     isStopRequested.value = false
+    activeThinkingCommandId.value = ''
 
     const requestMessages = activeMessages.value.map((message) => ({
       id: message.id,
@@ -1659,11 +1723,15 @@ export const useChatStore = defineStore('chat', () => {
         (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
       )
 
-      if (donePayload.status === 'waiting_approval' && donePayload.runId) {
+      if (
+        (donePayload.status === 'waiting_approval' || donePayload.status === 'waiting_host') &&
+        donePayload.runId
+      ) {
+        pendingAssistantMessageIdsByRun.value[donePayload.runId] = assistantMessage.id
         upsertAgentRun({
           id: donePayload.runId,
           conversationId,
-          status: 'waiting_approval',
+          status: donePayload.status,
           updatedAt: Date.now()
         })
       }
@@ -1690,15 +1758,13 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       if (!assistantMessage.content.trim()) {
-        replaceMessageContent(
-          assistantMessage.id,
-          donePayload.status === 'waiting_approval'
-            ? '等待审批后继续执行。'
-            : isStopRequested.value
-              ? '已停止生成。'
-              : '模型没有返回内容。',
-          { persist: false }
-        )
+        if (!['waiting_approval', 'waiting_host'].includes(String(donePayload.status))) {
+          replaceMessageContent(
+            assistantMessage.id,
+            isStopRequested.value ? '已停止生成。' : '模型没有返回内容。',
+            { persist: false }
+          )
+        }
       }
     } catch (error) {
       if (!isStopRequested.value) {
@@ -1713,6 +1779,7 @@ export const useChatStore = defineStore('chat', () => {
       }
     } finally {
       if (
+        assistantMessage.content.trim() &&
         conversationId &&
         messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
       ) {
@@ -1724,6 +1791,7 @@ export const useChatStore = defineStore('chat', () => {
       isGenerating.value = false
       generationStartedAt.value = null
       isStopRequested.value = false
+      activeThinkingCommandId.value = ''
       if (activeChatStreamController === streamController) {
         activeChatStreamController = null
       }
@@ -2155,7 +2223,11 @@ export const useChatStore = defineStore('chat', () => {
 
     isGenerating.value = true
     generationStartedAt.value = Date.now()
-    const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
+    activeThinkingCommandId.value = ''
+    const pendingMessageId = pendingAssistantMessageIdsByRun.value[runId]
+    const pendingMessage = pendingMessageId ? findMessage(pendingMessageId).message : undefined
+    const assistantMessage =
+      pendingMessage ?? addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
 
@@ -2177,6 +2249,7 @@ export const useChatStore = defineStore('chat', () => {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      let donePayload: ChatStreamDonePayload = {}
 
       try {
         while (true) {
@@ -2193,17 +2266,27 @@ export const useChatStore = defineStore('chat', () => {
             (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
           )
           buffer = result.buffer
+          donePayload = result.donePayload ?? donePayload
         }
 
         buffer += decoder.decode()
-        consumeSseBuffer(
+        const result = consumeSseBuffer(
           buffer,
           (delta) => appendMessageContent(assistantMessage.id, delta),
           (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id),
           true
         )
+        donePayload = result.donePayload ?? donePayload
       } finally {
         reader.releaseLock()
+      }
+      if (
+        (donePayload.status === 'waiting_approval' || donePayload.status === 'waiting_host') &&
+        donePayload.runId
+      ) {
+        pendingAssistantMessageIdsByRun.value[donePayload.runId] = assistantMessage.id
+      } else {
+        delete pendingAssistantMessageIdsByRun.value[runId]
       }
     } catch (error) {
       if (!streamController.signal.aborted) {
@@ -2211,6 +2294,7 @@ export const useChatStore = defineStore('chat', () => {
       }
     } finally {
       if (
+        assistantMessage.content.trim() &&
         conversationId &&
         messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
       ) {
@@ -2221,6 +2305,7 @@ export const useChatStore = defineStore('chat', () => {
 
       isGenerating.value = false
       generationStartedAt.value = null
+      activeThinkingCommandId.value = ''
       if (activeChatStreamController === streamController) {
         activeChatStreamController = null
       }
@@ -2289,8 +2374,33 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    if (kind === 'thinking_delta' && assistantMessageId) {
-      appendMessageThinking(assistantMessageId, String(payload.delta ?? ''))
+    if ((kind === 'thinking_delta' || kind === 'agent_thinking') && assistantMessageId) {
+      appendMessageThinking(
+        assistantMessageId,
+        String(kind === 'agent_thinking' ? (payload.content ?? '') : (payload.delta ?? ''))
+      )
+      return
+    }
+
+    if (kind === 'agent_operation_status' && isPlainRecord(payload.operation)) {
+      const operation = normalizeAgentOperation(payload.operation)
+      const previous = agentOperations.value[operation.id]
+      agentOperations.value[operation.id] = operation
+      if (assistantMessageId && previous?.status !== operation.status) {
+        const suffix = formatAgentOperationStatus(operation.status)
+        appendMessageThinking(
+          assistantMessageId,
+          `${operation.publicSummary}${suffix ? ` · ${suffix}` : ''}\n`
+        )
+      }
+      if (['requested', 'waiting_host', 'running'].includes(operation.status)) {
+        upsertAgentRun({
+          id: operation.runId,
+          conversationId: operation.conversationId || conversationId,
+          status: 'waiting_host',
+          updatedAt: operation.updatedAt
+        })
+      }
       return
     }
 
@@ -2356,7 +2466,16 @@ export const useChatStore = defineStore('chat', () => {
     terminalJobsStore.consumeChatCommandEvent(payload, conversationId)
 
     if (kind === 'command_job_started' || kind === 'command_job_status') {
-      upsertCommandJob(normalizeCommandJob({ ...payload, conversationId }))
+      const source = isPlainRecord(payload.job) ? payload.job : payload
+      const job = normalizeCommandJob({ ...source, conversationId })
+      upsertCommandJob(job)
+
+      if (kind === 'command_job_started' && job.status === 'running') {
+        // 后开始的命令直接替换上一条，聊天区不累积历史命令。
+        activeThinkingCommandId.value = job.id
+      } else if (job.status !== 'running' && activeThinkingCommandId.value === job.id) {
+        activeThinkingCommandId.value = ''
+      }
       return
     }
 
@@ -3189,6 +3308,27 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  function normalizeAgentOperation(data: unknown): AgentOperation {
+    const source = isPlainRecord(data) ? data : {}
+    return {
+      id: String(source.id ?? createId('operation')),
+      runId: String(source.runId ?? ''),
+      conversationId: String(source.conversationId ?? activeConversationId.value),
+      operationType: String(source.operationType ?? 'host_operation'),
+      executor: source.executor === 'ai_runtime' ? 'ai_runtime' : 'business_api',
+      status: normalizeAgentOperationStatus(source.status),
+      subjectType: typeof source.subjectType === 'string' ? source.subjectType : null,
+      subjectId: typeof source.subjectId === 'string' ? source.subjectId : null,
+      approvalId: typeof source.approvalId === 'string' ? source.approvalId : null,
+      publicSummary: String(source.publicSummary ?? '正在执行宿主事务'),
+      errorCode: typeof source.errorCode === 'string' ? source.errorCode : null,
+      requiresUserAction: source.requiresUserAction === true,
+      createdAt: numberOrUndefined(source.createdAt) ?? Date.now(),
+      updatedAt: numberOrUndefined(source.updatedAt) ?? Date.now(),
+      finishedAt: source.finishedAt === null ? null : numberOrUndefined(source.finishedAt)
+    }
+  }
+
   function normalizeCommandJob(data: unknown): CommandJob {
     const source = isPlainRecord(data) ? data : {}
 
@@ -3249,6 +3389,7 @@ export const useChatStore = defineStore('chat', () => {
   function normalizeAgentRunStatus(status: unknown): AgentRunStatus {
     return [
       'running',
+      'waiting_host',
       'waiting_approval',
       'waiting_confirmation',
       'completed',
@@ -3258,6 +3399,35 @@ export const useChatStore = defineStore('chat', () => {
     ].includes(String(status))
       ? (status as AgentRunStatus)
       : 'running'
+  }
+
+  function normalizeAgentOperationStatus(status: unknown): AgentOperationStatus {
+    return [
+      'requested',
+      'waiting_host',
+      'waiting_approval',
+      'running',
+      'succeeded',
+      'failed',
+      'cancelled',
+      'interrupted'
+    ].includes(String(status))
+      ? (status as AgentOperationStatus)
+      : 'requested'
+  }
+
+  function formatAgentOperationStatus(status: AgentOperationStatus): string {
+    const labels: Record<AgentOperationStatus, string> = {
+      requested: '已提交',
+      waiting_host: '等待宿主',
+      waiting_approval: '等待审批',
+      running: '执行中',
+      succeeded: '已完成',
+      failed: '失败',
+      cancelled: '已取消',
+      interrupted: '已中断'
+    }
+    return labels[status]
   }
 
   function normalizeCommandJobStatus(status: unknown): CommandJobStatus {
@@ -3526,6 +3696,7 @@ export const useChatStore = defineStore('chat', () => {
     conversations,
     messages,
     plans,
+    agentOperations,
     activeConversationId,
     draft,
     selectedContextFile,
@@ -3559,6 +3730,7 @@ export const useChatStore = defineStore('chat', () => {
     activeGoalStatus,
     activePlan,
     activeGoalState,
+    activeThinkingCommandId,
     activeCommandJobs,
     activeApprovals,
     activeFileToolActivities,

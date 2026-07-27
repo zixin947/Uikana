@@ -83,13 +83,16 @@ def main() -> int:
         return 1
 
     processes: list[ManagedProcess] = []
+    data_dir = Path(
+        os.environ.get("UIKANA_DATA_DIR", str(backend_dir / ".data"))
+    ).expanduser()
     try:
         processes.append(
             start_process(
                 "AI 编排服务",
                 ai_service_command(),
                 ai_service_dir,
-                extra_env={"UIKANA_DISABLE_SANDBOX": "1"},
+                extra_env={"UIKANA_DATA_DIR": str(data_dir.resolve())},
             )
         )
         processes.append(

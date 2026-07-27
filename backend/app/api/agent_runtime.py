@@ -6,8 +6,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
 
-from app.dependencies import get_ai_service_client, get_store
+from app.dependencies import get_ai_service_client, get_mcp_service, get_store
 from app.errors import ApiError
+from app.schemas.agent_operations import AgentOperationOut, AgentOperationsOut
 from app.schemas.agent_runtime import (
     AgentRunOut,
     ApprovalDecisionIn,
@@ -37,6 +38,7 @@ from app.schemas.file_changes import (
     AgentFileChangesBulkDecisionOut,
     AgentFileChangesOut,
 )
+from app.services.agent_operations import AgentOperationService
 from app.services.agent_runtime import (
     AgentRuntimeService,
     mark_run_terminal_in_store,
@@ -45,10 +47,34 @@ from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.file_changes import (
     FileChangeService,
 )
-from app.sse import encode_sse, iter_sse_events
+from app.services.host_operations import iter_ai_events_with_host_operations
+from app.services.mcp import McpService
+from app.sse import encode_sse
 from app.store import LocalStore
 
 router = APIRouter(tags=["agent-runtime"])
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/agent-operations",
+    response_model=AgentOperationsOut,
+)
+async def list_agent_operations(
+    conversation_id: str,
+    store: LocalStore = Depends(get_store),
+) -> AgentOperationsOut:
+    return await AgentOperationService(store).list_for_conversation(conversation_id)
+
+
+@router.get(
+    "/api/v1/agent-operations/{operation_id}",
+    response_model=AgentOperationOut,
+)
+async def get_agent_operation(
+    operation_id: UUID,
+    store: LocalStore = Depends(get_store),
+) -> AgentOperationOut:
+    return await AgentOperationService(store).get(operation_id)
 
 
 def get_agent_runtime_service(
@@ -277,13 +303,18 @@ async def resume_agent_run_stream(
     run_id: UUID,
     ai_client: AiServiceClient = Depends(get_ai_service_client),
     store: LocalStore = Depends(get_store),
+    mcp_service: McpService = Depends(get_mcp_service),
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
         service = AgentRuntimeService(store, ai_client)
         run = await service.get_agent_run_snapshot(run_id)
         try:
-            async for event, payload in iter_sse_events(
-                ai_client.resume_agent_run_stream(str(run_id))
+            async for event, payload in iter_ai_events_with_host_operations(
+                ai_client.resume_agent_run_stream(str(run_id)),
+                ai_client=ai_client,
+                store=store,
+                mcp_service=mcp_service,
+                selected_skill_ids=[],
             ):
                 forwarded = await service.process_ai_sse_event(
                     event,

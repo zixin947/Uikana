@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 
 ROOT = Path(SPECPATH).resolve().parents[4]
@@ -11,8 +11,15 @@ analysis = Analysis(
     [str(ENTRYPOINT)],
     pathex=[str(BACKEND)],
     binaries=[],
-    datas=[],
-    hiddenimports=collect_submodules("app"),
+    datas=collect_data_files("openpyxl") + collect_data_files("PIL"),
+    hiddenimports=(
+        collect_submodules("app")
+        + collect_submodules("PIL")
+        + collect_submodules("docx")
+        + collect_submodules("openpyxl")
+        + collect_submodules("pptx")
+        + collect_submodules("pypdf")
+    ),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
