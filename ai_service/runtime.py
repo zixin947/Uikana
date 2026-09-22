@@ -28,6 +28,7 @@ from commands import (
     SandboxUnavailableError,
     WorkspaceSubprocessPermissionMismatchError,
 )
+from context_compression.models import ContextCompressionRuntimeInternalIn
 from errors import OrchestrationError
 from file_tools import FileMutationPlan, WorkspaceFileError, WorkspaceFileTools
 from graphs.chat import to_langchain_messages
@@ -654,6 +655,10 @@ class AgentSession:
     request: ChatStreamInternalIn
     messages: list[BaseMessage]
     extensions: ExtensionsSnapshot | None = field(default=None, repr=False)
+    context_compression: ContextCompressionRuntimeInternalIn | None = field(
+        default=None,
+        repr=False,
+    )
     activated_skill_ids: set[str] = field(default_factory=set)
     failed_skill_ids: set[str] = field(default_factory=set)
     mcp_tools: dict[str, McpToolBinding] = field(default_factory=dict, repr=False)
@@ -756,8 +761,15 @@ class AgentRuntime:
         if run_id in self._sessions or self._get_tombstone(run_id) is not None:
             raise RuntimeStateError("run_already_exists", "Agent run 已在运行。")
         extensions = freeze_extensions(request.extensions)
-        safe_request = request.model_copy(update={"extensions": None})
-        system_content = build_agent_system_prompt(request, extensions)
+        context_compression = request.context_compression
+        safe_request = request.model_copy(
+            update={"extensions": None, "context_compression": None}
+        )
+        system_content = build_agent_system_prompt(
+            request,
+            extensions,
+            context_compression,
+        )
         session = AgentSession(
             request=safe_request,
             messages=[
@@ -765,6 +777,7 @@ class AgentRuntime:
                 *to_langchain_messages(safe_request),
             ],
             extensions=extensions,
+            context_compression=context_compression,
             goal_state=self._goal_state_from_payload(request.goal_state),
         )
         self._sessions[run_id] = session

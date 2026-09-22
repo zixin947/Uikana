@@ -7,6 +7,7 @@ import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
 import { useTerminalJobsStore } from '../stores/terminalJobs'
 import { useExtensionsStore } from '../stores/extensions'
+import { useContextCompressionStore } from '../stores/contextCompression'
 import type {
   AgentApproval,
   ApprovalDecision,
@@ -19,6 +20,7 @@ import CommandActivityCard from '../components/chat/CommandActivityCard.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
 import FileChangeReview from '../components/chat/FileChangeReview.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
+import ContextCompressionEvent from '../components/chat/ContextCompressionEvent.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
@@ -31,10 +33,12 @@ const ragStore = useRagStore()
 const servicesStore = useServicesStore()
 const terminalJobsStore = useTerminalJobsStore()
 const extensionsStore = useExtensionsStore()
+const contextCompressionStore = useContextCompressionStore()
 const { businessReady, canUseAi } = storeToRefs(servicesStore)
 const { isSavingConversationSetting } = storeToRefs(ragStore)
 const { isSavingOverrides } = storeToRefs(extensionsStore)
 const { jobs: terminalJobs } = storeToRefs(terminalJobsStore)
+const { timelineEvents: contextCompressionEvents } = storeToRefs(contextCompressionStore)
 
 const {
   activeApprovals,
@@ -59,6 +63,17 @@ const activeThinkingCommand = computed(() => {
 })
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
+const contextEventsByMessageId = computed(() => {
+  const grouped = new Map<string, typeof contextCompressionEvents.value>()
+  for (const event of contextCompressionEvents.value) {
+    grouped.set(event.afterMessageId, [...(grouped.get(event.afterMessageId) ?? []), event])
+  }
+  return grouped
+})
+const orphanContextEvents = computed(() => {
+  const messageIds = new Set(activeMessages.value.map((message) => message.id))
+  return contextCompressionEvents.value.filter((event) => !messageIds.has(event.afterMessageId))
+})
 
 const messageListRef = ref<HTMLElement | null>(null)
 const resolvingApprovalId = ref('')
@@ -166,7 +181,7 @@ async function scrollToBottom(): Promise<void> {
 
 // 监听消息列表变化；用户发送和助手回复时都会自动滚动到底部。
 watch(
-  activeMessages,
+  [activeMessages, contextCompressionEvents],
   () => {
     scrollToBottom()
   },
@@ -178,7 +193,11 @@ watch(
 
 watch(
   [activeConversationId, businessReady],
-  ([conversationId, ready]) => {
+  ([conversationId, ready], previous) => {
+    const [previousConversationId, previousReady] = previous ?? ['', false]
+    const force = conversationId === previousConversationId && ready !== previousReady
+    void contextCompressionStore.activateConversation(conversationId, [], force)
+
     if (!conversationId) {
       terminalJobsStore.deactivate()
       return
@@ -194,6 +213,7 @@ watch(
 
 onBeforeUnmount(() => {
   terminalJobsStore.deactivate()
+  void contextCompressionStore.activateConversation('', [], true)
 })
 
 // 删除单条消息，并由 Store 负责同步本地聊天记录。
@@ -395,7 +415,19 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :message-id="message.id"
                 @remove="handleRemoveContextDivider"
               />
+
+              <ContextCompressionEvent
+                v-for="event in contextEventsByMessageId.get(message.id) ?? []"
+                :key="event.compressionId"
+                :event="event"
+              />
             </template>
+
+            <ContextCompressionEvent
+              v-for="event in orphanContextEvents"
+              :key="event.compressionId"
+              :event="event"
+            />
 
             <section
               v-if="activeThinkingCommand"

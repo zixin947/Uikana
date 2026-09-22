@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from context_compression.prompt import context_compression_system_context
 from llm.openai_compatible import OpenAICompatibleGateway
 from schemas import ChatStreamInternalIn
 
@@ -94,6 +95,11 @@ class ChatGraph:
         collaboration_context = collaboration_system_context(request)
         if collaboration_context:
             messages = [SystemMessage(content=collaboration_context), *messages]
+        compression_context = context_compression_system_context(
+            request.context_compression
+        )
+        if compression_context:
+            messages = [SystemMessage(content=compression_context), *messages]
         async for chunk in self._gateway.stream_chat_with_reasoning(
             api_key=request.api_key.get_secret_value(),
             base_url=request.base_url,

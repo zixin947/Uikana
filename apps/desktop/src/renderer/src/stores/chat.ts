@@ -9,6 +9,7 @@ import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 import { formatChatStreamError } from './chatErrors'
 import { useTerminalJobsStore } from './terminalJobs'
+import { isCompactCommand, useContextCompressionStore } from './contextCompression'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -183,6 +184,7 @@ interface ConversationsOut {
 interface MessagesOut {
   messages: ChatMessage[]
   contextDividers?: string[]
+  contextEvents?: unknown[]
 }
 
 interface BranchConversationOut {
@@ -386,6 +388,7 @@ export const useChatStore = defineStore('chat', () => {
   const ragStore = useRagStore()
   const extensionsStore = useExtensionsStore()
   const terminalJobsStore = useTerminalJobsStore()
+  const contextCompressionStore = useContextCompressionStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -950,6 +953,15 @@ export const useChatStore = defineStore('chat', () => {
       )
       messages.value[conversationId] = data.messages.map(normalizeMessage)
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
+      if (contextCompressionStore.activeConversationId !== conversationId) {
+        await contextCompressionStore.activateConversation(
+          conversationId,
+          data.contextEvents ?? [],
+          false
+        )
+      } else {
+        contextCompressionStore.restoreTimelineEvents(conversationId, data.contextEvents ?? [])
+      }
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
     }
@@ -1800,11 +1812,18 @@ export const useChatStore = defineStore('chat', () => {
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
+    const content = draft.value.trim()
+
+    if (isCompactCommand(content)) {
+      draft.value = ''
+      await requestManualContextCompression()
+      return
+    }
+
     if (!servicesStore.canUseAi) {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
     }
-    const content = draft.value.trim()
     const contextFile = selectedContextFile.value
     const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
       ...reference
@@ -1845,6 +1864,42 @@ export const useChatStore = defineStore('chat', () => {
     contextFileError.value = ''
 
     await generateAssistantReply({ collaborationMode })
+  }
+
+  async function requestManualContextCompression(): Promise<void> {
+    const conversationId = activeConversationId.value
+    if (!conversationId) {
+      contextCompressionStore.setManualBlocked('当前没有可压缩的会话。')
+      return
+    }
+    if (isGenerating.value) {
+      contextCompressionStore.setManualBlocked('当前正在生成回复，请完成或停止后再压缩。')
+      return
+    }
+
+    if (activeApprovals.value.some((approval) => approval.status === 'pending')) {
+      contextCompressionStore.setManualBlocked('当前仍有待处理审批，请完成审批后再压缩。')
+      return
+    }
+
+    const blockingRun = Object.values(agentRuns.value).find(
+      (run) =>
+        run.conversationId === conversationId &&
+        (run.status === 'waiting_host' || run.status === 'waiting_approval')
+    )
+    if (blockingRun?.status === 'waiting_approval') {
+      contextCompressionStore.setManualBlocked('当前仍有待处理审批，请完成审批后再压缩。')
+      return
+    }
+    if (blockingRun?.status === 'waiting_host') {
+      contextCompressionStore.setManualBlocked('当前任务正在等待宿主完成，请稍后再压缩。')
+      return
+    }
+
+    if (contextCompressionStore.activeConversationId !== conversationId) {
+      await contextCompressionStore.activateConversation(conversationId)
+    }
+    await contextCompressionStore.requestManualCompression()
   }
 
   async function executePlan(messageId: string): Promise<void> {
@@ -2333,6 +2388,10 @@ export const useChatStore = defineStore('chat', () => {
         if (message && citations)
           message.ragCitations = citations.map((citation) => ({ ...citation }))
       }
+      return
+    }
+
+    if (contextCompressionStore.consumeSseEvent(payload, conversationId)) {
       return
     }
 

@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.context_compression import ContextTimelineEventOut
 from app.schemas.rag import RagCitationOut
 
 
@@ -177,6 +178,10 @@ class MessagesOut(BaseModel):
 
     messages: list[MessageOut]
     context_dividers: list[str] = Field(default_factory=list, alias="contextDividers")
+    context_events: list[ContextTimelineEventOut] = Field(
+        default_factory=list,
+        alias="contextEvents",
+    )
 
 
 class ConversationBranchOut(BaseModel):

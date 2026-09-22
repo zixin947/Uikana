@@ -14,6 +14,8 @@ from pydantic import (
     model_validator,
 )
 
+from context_compression.models import ContextCompressionRuntimeInternalIn
+
 Sha256 = Annotated[
     str,
     StringConstraints(
@@ -340,7 +342,23 @@ class ChatStreamInternalIn(BaseModel):
         default=None,
         repr=False,
     )
+    context_compression: ContextCompressionRuntimeInternalIn | None = Field(
+        default=None,
+        alias="contextCompression",
+        repr=False,
+    )
     rag: "RagChatInternalIn | None" = None
+
+    @model_validator(mode="after")
+    def validate_context_compression_scope(self) -> "ChatStreamInternalIn":
+        context = self.context_compression
+        if context is None:
+            return self
+        if self.conversation_id is None:
+            raise ValueError("上下文压缩需要当前会话。")
+        if context.snapshot.conversation_id != self.conversation_id:
+            raise ValueError("上下文压缩快照不属于当前会话。")
+        return self
 
     @property
     def is_agent_request(self) -> bool:

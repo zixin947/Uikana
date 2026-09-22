@@ -27,6 +27,7 @@ INDEX_FILES = (
     "agent/plans/index.json",
     "agent/goals/index.json",
     "agent/operations/index.json",
+    "context-compression/index.json",
 )
 FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 
@@ -61,6 +62,7 @@ class LocalStore:
         self._skill_lock = asyncio.Lock()
         self._mcp_lock = asyncio.Lock()
         self._extensions_lock = asyncio.Lock()
+        self._context_compression_locks: dict[str, asyncio.Lock] = {}
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
 
@@ -71,6 +73,12 @@ class LocalStore:
     def rag_task_lock(self, task_id: str) -> asyncio.Lock:
         """同一 RAG 子任务的投递、刷新与取消共用串行化边界。"""
         return self._rag_task_locks.setdefault(task_id, asyncio.Lock())
+
+    def context_compression_lock(self, conversation_id: str) -> asyncio.Lock:
+        """同一会话的压缩 claim、发布、回滚与失效共用串行化边界。"""
+        return self._context_compression_locks.setdefault(
+            conversation_id, asyncio.Lock()
+        )
 
     @property
     def skill_lock(self) -> asyncio.Lock:
@@ -338,6 +346,8 @@ class LocalStore:
             "agent/file-changes/decisions",
             "agent/tool-audit-archive",
             "agent/operations",
+            "context-compression/snapshots",
+            "context-compression/journal",
             "extensions/journal/pending",
             "extensions/journal/archive",
             "extensions/skills/content",

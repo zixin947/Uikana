@@ -8,6 +8,7 @@ import {
   Folder,
   Gauge,
   List,
+  Layers3,
   LoaderCircle,
   Paperclip,
   Shield,
@@ -28,6 +29,8 @@ import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
 import { useExtensionsStore } from '../../stores/extensions'
+import { useContextCompressionStore } from '../../stores/contextCompression'
+import type { ContextCompressionStrategy } from '../../stores/contextCompression'
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
@@ -36,6 +39,7 @@ const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
 const extensionsStore = useExtensionsStore()
+const contextCompressionStore = useContextCompressionStore()
 const {
   businessReady,
   canUseAi,
@@ -82,6 +86,21 @@ const {
   overridesKnown
 } = storeToRefs(extensionsStore)
 const { availableModels, settings } = storeToRefs(settingsStore)
+const {
+  activeActivity: activeCompressionActivity,
+  autoEnabled: compressionAutoEnabled,
+  integrationUnavailable: compressionIntegrationUnavailable,
+  isLoading: isLoadingCompression,
+  isManualCompressing,
+  isSavingSettings: isSavingCompressionSettings,
+  loadError: compressionLoadError,
+  manualError: compressionManualError,
+  recoveryNotice: compressionRecoveryNotice,
+  settings: compressionSettings,
+  settingsError: compressionSettingsError,
+  strategy: compressionStrategy,
+  summarizerModel: compressionSummarizerModel
+} = storeToRefs(contextCompressionStore)
 
 const isCollaborationMenuOpen = ref(false)
 const isContextMenuOpen = ref(false)
@@ -96,6 +115,11 @@ const skillSlashIndex = ref(0)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
 const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
+const compressionStrategyOptions: ContextCompressionStrategy[] = [
+  'hierarchical',
+  'sliding_window',
+  'hybrid'
+]
 const collaborationButtonRef = ref<HTMLElement | null>(null)
 const collaborationPopoverRef = ref<HTMLElement | null>(null)
 const contextMenuRef = ref<HTMLElement | null>(null)
@@ -110,6 +134,13 @@ const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
+const compressionModelOptions = computed(() => [
+  ...new Set(
+    [compressionSummarizerModel.value, ...modelOptions.value].filter((model): model is string =>
+      Boolean(model)
+    )
+  )
+])
 const canSend = computed(
   () =>
     Boolean(
@@ -118,7 +149,8 @@ const canSend = computed(
     canUseAi.value &&
     !isSavingToolSettings.value &&
     !isSavingConversationSetting.value &&
-    !isSavingOverrides.value
+    !isSavingOverrides.value &&
+    !isManualCompressing.value
 )
 const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const activeRagRetrieval = computed(() => {
@@ -232,7 +264,8 @@ function handleSend(): void {
     !canSend.value ||
     isSavingToolSettings.value ||
     isSavingConversationSetting.value ||
-    isSavingOverrides.value
+    isSavingOverrides.value ||
+    isManualCompressing.value
   ) {
     return
   }
@@ -426,6 +459,54 @@ function setContextLength(length: ContextLength): void {
   chatStore.updateContextLength(length)
 }
 
+async function setCompressionStrategy(strategy: ContextCompressionStrategy): Promise<void> {
+  if (
+    !compressionSettings.value ||
+    strategy === compressionStrategy.value ||
+    isSavingCompressionSettings.value ||
+    isManualCompressing.value
+  ) {
+    return
+  }
+  await contextCompressionStore.saveSettings({
+    strategy,
+    autoEnabled: compressionAutoEnabled.value,
+    summarizerModel: compressionSummarizerModel.value
+  })
+}
+
+async function toggleCompressionAuto(): Promise<void> {
+  if (
+    !compressionSettings.value ||
+    isSavingCompressionSettings.value ||
+    isManualCompressing.value
+  ) {
+    return
+  }
+  await contextCompressionStore.saveSettings({
+    strategy: compressionStrategy.value,
+    autoEnabled: !compressionAutoEnabled.value,
+    summarizerModel: compressionSummarizerModel.value
+  })
+}
+
+async function setCompressionModel(event: Event): Promise<void> {
+  if (
+    !compressionSettings.value ||
+    isSavingCompressionSettings.value ||
+    isManualCompressing.value
+  ) {
+    return
+  }
+  const value = (event.target as HTMLSelectElement).value || null
+  if (value === compressionSummarizerModel.value) return
+  await contextCompressionStore.saveSettings({
+    strategy: compressionStrategy.value,
+    autoEnabled: compressionAutoEnabled.value,
+    summarizerModel: value
+  })
+}
+
 // 在当前最后一条消息后切换上下文分隔线。
 function handleClearContext(): void {
   chatStore.clearContextAfterLatestMessage()
@@ -434,6 +515,15 @@ function handleClearContext(): void {
 
 function formatContextLength(length: ContextLength): string {
   return length === 'infinite' ? '全部' : `${length} 条`
+}
+
+function formatCompressionStrategy(strategy: ContextCompressionStrategy): string {
+  const labels: Record<ContextCompressionStrategy, string> = {
+    hierarchical: '分层摘要',
+    sliding_window: '滑动窗口',
+    hybrid: '混合策略'
+  }
+  return labels[strategy]
 }
 
 // 打开或关闭模型选择浮层。
@@ -868,6 +958,18 @@ function stopGenerationTimer(): void {
         </p>
 
         <p
+          v-if="compressionManualError || compressionRecoveryNotice"
+          class="context-file-error"
+          role="alert"
+        >
+          {{ compressionManualError || compressionRecoveryNotice }}
+        </p>
+
+        <p v-if="isManualCompressing" class="rag-retrieval-status" role="status">
+          正在压缩当前会话上下文…
+        </p>
+
+        <p
           v-if="activeRagRetrieval?.status === 'retrieving'"
           class="rag-retrieval-status"
           role="status"
@@ -1023,6 +1125,94 @@ function stopGenerationTimer(): void {
                 @click="handleClearContext"
               >
                 清除上下文
+              </button>
+
+              <div class="context-section-divider" />
+              <div class="context-title compression-title">
+                <span><Layers3 :size="14" />上下文压缩</span>
+                <small v-if="isSavingCompressionSettings">保存中</small>
+              </div>
+
+              <div class="compression-strategies" role="listbox" aria-label="上下文压缩策略">
+                <button
+                  v-for="option in compressionStrategyOptions"
+                  :key="option"
+                  class="compression-strategy"
+                  type="button"
+                  role="option"
+                  :aria-selected="compressionStrategy === option"
+                  :class="{ active: compressionStrategy === option }"
+                  :disabled="
+                    !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                  "
+                  @click="setCompressionStrategy(option)"
+                >
+                  <span>{{ formatCompressionStrategy(option) }}</span>
+                  <Check v-if="compressionStrategy === option" :size="13" />
+                </button>
+              </div>
+
+              <button
+                class="compression-toggle"
+                type="button"
+                role="switch"
+                :aria-checked="compressionAutoEnabled"
+                :disabled="
+                  !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                "
+                @click="toggleCompressionAuto"
+              >
+                <span><strong>自动压缩</strong><small>达到安全阈值时自动执行</small></span>
+                <span class="switch compact" :class="{ on: compressionAutoEnabled }" />
+              </button>
+
+              <label class="compression-model">
+                <span>摘要模型</span>
+                <select
+                  :value="compressionSummarizerModel ?? ''"
+                  :disabled="
+                    !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                  "
+                  @change="setCompressionModel"
+                >
+                  <option value="">跟随当前模型</option>
+                  <option v-for="model in compressionModelOptions" :key="model" :value="model">
+                    {{ model }}
+                  </option>
+                </select>
+              </label>
+
+              <p v-if="isLoadingCompression" class="compression-state" role="status">
+                <LoaderCircle class="loading-icon" :size="13" />正在读取压缩设置
+              </p>
+              <p v-else-if="activeCompressionActivity" class="compression-state" role="status">
+                <LoaderCircle class="loading-icon" :size="13" />正在压缩当前会话上下文
+              </p>
+              <p
+                v-if="
+                  compressionLoadError ||
+                  compressionSettingsError ||
+                  compressionManualError ||
+                  compressionRecoveryNotice
+                "
+                class="compression-state error"
+                role="alert"
+              >
+                {{
+                  compressionManualError ||
+                  compressionSettingsError ||
+                  compressionRecoveryNotice ||
+                  compressionLoadError
+                }}
+              </p>
+              <button
+                v-if="compressionIntegrationUnavailable || compressionLoadError"
+                class="compression-retry"
+                type="button"
+                :disabled="isLoadingCompression"
+                @click="contextCompressionStore.retryLoad"
+              >
+                重试加载
               </button>
             </div>
           </div>
@@ -2049,7 +2239,9 @@ function stopGenerationTimer(): void {
 }
 
 .context-popover {
-  width: 190px;
+  width: min(320px, calc(100vw - 48px));
+  max-height: min(620px, calc(100vh - 150px));
+  overflow: auto;
 }
 
 .context-title {
@@ -2108,6 +2300,173 @@ function stopGenerationTimer(): void {
 .context-clear-button:disabled {
   cursor: not-allowed;
   opacity: 0.42;
+}
+
+.context-section-divider {
+  height: 1px;
+  margin: 8px 4px 6px;
+  background: rgba(187, 153, 85, 0.16);
+}
+
+.compression-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compression-title > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.compression-title small {
+  color: #8f877a;
+  font-size: 9px;
+}
+
+.compression-strategies {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.compression-strategy {
+  display: grid;
+  min-width: 0;
+  min-height: 34px;
+  grid-template-columns: minmax(0, 1fr) 13px;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid rgba(187, 153, 85, 0.14);
+  border-radius: 8px;
+  background: transparent;
+  color: #aaa297;
+  cursor: pointer;
+  padding: 0 6px;
+}
+
+.compression-strategy span {
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 750;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compression-strategy.active {
+  border-color: rgba(187, 153, 85, 0.4);
+  background: rgba(187, 153, 85, 0.12);
+  color: #f0d9a6;
+}
+
+.compression-strategy:disabled,
+.compression-toggle:disabled,
+.compression-model select:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.compression-toggle {
+  display: grid;
+  min-width: 0;
+  min-height: 48px;
+  grid-template-columns: minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #d8d0c2;
+  cursor: pointer;
+  padding: 5px 7px;
+  text-align: left;
+}
+
+.compression-toggle:hover:not(:disabled) {
+  background: rgba(187, 153, 85, 0.08);
+}
+
+.compression-toggle > span:first-child {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.compression-toggle strong {
+  font-size: 11px;
+}
+
+.compression-toggle small {
+  color: #827b70;
+  font-size: 9px;
+}
+
+.switch.compact {
+  width: 38px;
+  height: 24px;
+  pointer-events: none;
+}
+
+.switch.compact::after {
+  width: 16px;
+  height: 16px;
+}
+
+.switch.compact.on::after {
+  transform: translateX(14px);
+}
+
+.compression-model {
+  display: grid;
+  gap: 5px;
+  color: #a79e90;
+  font-size: 10px;
+  font-weight: 750;
+  padding: 2px 7px;
+}
+
+.compression-model select {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  border: 1px solid rgba(187, 153, 85, 0.2);
+  border-radius: 8px;
+  background: #111318;
+  color: #ded5c7;
+  font: inherit;
+  padding: 0 8px;
+}
+
+.compression-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 2px 7px;
+  color: #8faebd;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.compression-state.error {
+  color: #ef9b87;
+}
+
+.compression-retry {
+  min-height: 30px;
+  border: 1px solid rgba(112, 159, 184, 0.28);
+  border-radius: 8px;
+  background: rgba(112, 159, 184, 0.08);
+  color: #b8d2df;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.compression-retry:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
 }
 
 .model-popover {

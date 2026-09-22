@@ -18,9 +18,20 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from context_compression.models import (
+    ContextCompressionInternalIn,
+    ContextCompressionInternalOut,
+    ContextEstimateInternalIn,
+    ContextEstimateInternalOut,
+)
+from context_compression.service import (
+    ContextCompressionEngine,
+    ContextCompressionError,
+)
 from dependencies import (
     get_agent_runtime,
     get_chat_graph,
+    get_context_compression_engine,
     get_gateway,
     get_mcp_host,
     get_rag_service,
@@ -102,6 +113,16 @@ async def safe_internal_mcp_validation_error(
                 }
             },
         )
+    if request.url.path.startswith("/internal/v1/context-compression/"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "context_compaction_invalid_request",
+                    "message": "上下文压缩请求参数无效。",
+                }
+            },
+        )
     return await request_validation_exception_handler(request, error)
 
 
@@ -110,6 +131,34 @@ def _rag_http_error(error: RagServiceError) -> HTTPException:
         status_code=error.status_code,
         detail={"code": error.code, "message": str(error)},
     )
+
+
+@app.post(
+    "/internal/v1/context-compression/estimate",
+    response_model=ContextEstimateInternalOut,
+)
+async def estimate_context_compression(
+    request: ContextEstimateInternalIn,
+    engine: ContextCompressionEngine = Depends(get_context_compression_engine),
+) -> ContextEstimateInternalOut:
+    return engine.estimate(request)
+
+
+@app.post(
+    "/internal/v1/context-compression/compact",
+    response_model=ContextCompressionInternalOut,
+)
+async def compact_context_compression(
+    request: ContextCompressionInternalIn,
+    engine: ContextCompressionEngine = Depends(get_context_compression_engine),
+) -> ContextCompressionInternalOut:
+    try:
+        return await engine.compact(request)
+    except ContextCompressionError as error:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": error.code, "message": str(error)},
+        ) from error
 
 
 @app.post("/internal/v1/models/list", response_model=ModelsListInternalOut)
@@ -136,10 +185,14 @@ async def stream_chat(
     graph: ChatGraph = Depends(get_chat_graph),
     runtime: AgentRuntime = Depends(get_agent_runtime),
     rag_service: RagService = Depends(get_rag_service),
+    context_compression_engine: ContextCompressionEngine = Depends(
+        get_context_compression_engine
+    ),
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
         try:
-            prepared = await rag_service.prepare_chat(request)
+            compressed_request = await context_compression_engine.prepare_chat(request)
+            prepared = await rag_service.prepare_chat(compressed_request)
             for event, payload in prepared.events:
                 yield encode_sse(event, payload)
             chat_request = prepared.request
