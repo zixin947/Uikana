@@ -8,6 +8,7 @@ from starlette.responses import Response
 from app.api.agent_runtime import router as agent_runtime_router
 from app.api.attachments import router as attachments_router
 from app.api.chat import router as chat_router
+from app.api.context_compression import router as context_compression_router
 from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
 from app.api.mcp import router as mcp_router
@@ -22,6 +23,7 @@ from app.errors import register_error_handlers
 from app.services.agent_operations import AgentOperationService
 from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
 from app.services.ai_client import AiServiceClient
+from app.services.context_compression import ContextCompressionService
 from app.services.extensions import ExtensionRegistryService
 from app.services.file_changes import FileChangeService
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
@@ -35,6 +37,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config = get_config()
     store = get_store()
     await store.initialize()
+    await ContextCompressionService(store).initialize()
     mcp_secrets = MacOSMcpSecretStore(config.keychain_service)
     await ExtensionRegistryService(store, mcp_secrets).initialize()
     await SkillService(store).initialize()
@@ -103,6 +106,7 @@ app.include_router(settings_router)
 app.include_router(models_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
+app.include_router(context_compression_router)
 app.include_router(agent_runtime_router)
 app.include_router(skills_router)
 app.include_router(mcp_router)

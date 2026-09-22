@@ -5,6 +5,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from app.errors import ApiError
+from app.schemas.context_compression import ContextTimelineEventOut
 from app.schemas.conversations import (
     AttachmentOut,
     ContextDividerCreateIn,
@@ -33,6 +34,10 @@ from app.schemas.rag import (
     RagCitationOut,
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.context_compression import (
+    context_events_relative,
+    invalidate_active_context_snapshot,
+)
 from app.services.rag import RAG_SETTINGS, pending_citations_relative
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -172,6 +177,13 @@ class ChatHistoryService:
                 "disabled_mcp_server_ids": [],
                 "extension_overrides_revision": 1,
                 "extension_overrides_updated_at": created_at,
+                "context_compression_strategy": "hybrid",
+                "context_compression_auto_enabled": True,
+                "context_compression_summarizer_model": None,
+                "context_compression_revision": 1,
+                "active_context_snapshot_id": None,
+                "last_context_compressed_at": None,
+                "pending_compression_reason": None,
                 "branched_from_conversation_id": None,
                 "branched_from_message_id": None,
                 "created_at": created_at,
@@ -263,6 +275,13 @@ class ChatHistoryService:
                 "disabled_mcp_server_ids": [],
                 "extension_overrides_revision": 1,
                 "extension_overrides_updated_at": now,
+                "context_compression_strategy": "hybrid",
+                "context_compression_auto_enabled": True,
+                "context_compression_summarizer_model": None,
+                "context_compression_revision": 1,
+                "active_context_snapshot_id": None,
+                "last_context_compressed_at": None,
+                "pending_compression_reason": None,
                 "branched_from_conversation_id": conversation_id,
                 "branched_from_message_id": request.message_id,
                 "created_at": now,
@@ -735,6 +754,8 @@ class ChatHistoryService:
             self._append_message(conversation_id, "upsert", record)
             conversation["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            if {"content", "attachments"} & request.model_fields_set:
+                invalidate_active_context_snapshot(self._store, conversation_id)
             return self._message_out(record)
 
     async def delete_message(self, conversation_id: str, message_id: str) -> None:
@@ -753,6 +774,7 @@ class ChatHistoryService:
             self._write_dividers(conversation_id, dividers)
             conversation["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            invalidate_active_context_snapshot(self._store, conversation_id)
 
     async def truncate_messages(
         self,
@@ -790,6 +812,8 @@ class ChatHistoryService:
             )
             conversation["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            if removed_ids:
+                invalidate_active_context_snapshot(self._store, conversation_id)
             return self._messages_out(conversation_id)
 
     async def create_context_divider(
@@ -813,6 +837,7 @@ class ChatHistoryService:
                 existing = {"message_id": request.message_id, "created_at": now_ms()}
                 dividers.append(existing)
                 self._write_dividers(conversation_id, dividers)
+                invalidate_active_context_snapshot(self._store, conversation_id)
             return ContextDividerOut(
                 messageId=request.message_id,
                 createdAt=cast(int, existing["created_at"]),
@@ -831,6 +856,7 @@ class ChatHistoryService:
                     if item.get("message_id") != message_id
                 ],
             )
+            invalidate_active_context_snapshot(self._store, conversation_id)
 
     async def get_context_controls(
         self, conversation_id: str
@@ -1273,6 +1299,12 @@ class ChatHistoryService:
                 cast(str, item["message_id"])
                 for item in self._divider_records(conversation_id)
                 if isinstance(item.get("message_id"), str)
+            ],
+            contextEvents=[
+                ContextTimelineEventOut.model_validate(item)
+                for item in self._store.read_jsonl(
+                    context_events_relative(self._store, conversation_id)
+                )
             ],
         )
 

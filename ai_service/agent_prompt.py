@@ -5,6 +5,8 @@
 
 from typing import Any
 
+from context_compression.models import ContextCompressionRuntimeInternalIn
+from context_compression.prompt import context_compression_system_context
 from graphs.chat import collaboration_system_context
 from schemas import ChatStreamInternalIn
 from skills import ExtensionsSnapshot, catalog_system_context
@@ -156,6 +158,7 @@ def session_context(request: ChatStreamInternalIn) -> str:
 def build_agent_system_prompt(
     request: ChatStreamInternalIn,
     extensions: ExtensionsSnapshot | None = None,
+    context_compression: ContextCompressionRuntimeInternalIn | None = None,
 ) -> str:
     sections = [
         identity_prompt(workspace_path=request.workspace_path),
@@ -169,6 +172,7 @@ def build_agent_system_prompt(
         mode_context(request),
         collaboration_system_context(request),
         catalog_system_context(extensions) if extensions is not None else "",
+        context_compression_system_context(context_compression),
     ]
     return _join_sections(*sections)
 

@@ -4,6 +4,7 @@ from fastapi import Depends
 
 from app.config import get_config
 from app.services.ai_client import AiServiceClient
+from app.services.context_compression import ContextCompressionService
 from app.services.extensions import ExtensionRegistryService
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
 from app.services.mcp import McpService
@@ -39,6 +40,14 @@ def get_settings_service() -> SettingsService:
 @lru_cache
 def get_ai_service_client() -> AiServiceClient:
     return AiServiceClient(get_config().ai_service_url)
+
+
+def get_context_compression_service(
+    store: LocalStore = Depends(get_store),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+    settings_service: SettingsService = Depends(get_settings_service),
+) -> ContextCompressionService:
+    return ContextCompressionService(store, ai_client, settings_service)
 
 
 def get_rag_service(

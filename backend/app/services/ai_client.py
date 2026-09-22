@@ -4,8 +4,12 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import httpx
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
+from app.schemas.context_compression import (
+    ContextCompressionInternalOut,
+    ContextEstimateInternalOut,
+)
 from app.schemas.file_changes import (
     FileChangeSnapshotAckInternalIn,
     FileChangeSnapshotAckInternalOut,
@@ -46,6 +50,87 @@ class AiServiceClient:
 
     def _unavailable_message(self) -> str:
         return "AI 编排服务暂不可用，请稍后重试。"
+
+    async def estimate_context_compression(
+        self, payload: dict[str, Any]
+    ) -> ContextEstimateInternalOut:
+        try:
+            data = await self._context_compression_json_request(
+                "/internal/v1/context-compression/estimate",
+                payload,
+                read_timeout=15,
+            )
+            return ContextEstimateInternalOut.model_validate(data)
+        except ValidationError as error:
+            raise self._invalid_context_compression_response() from error
+
+    async def compact_context(
+        self, payload: dict[str, Any]
+    ) -> ContextCompressionInternalOut:
+        wire_payload = dict(payload)
+        summarizer = dict(payload.get("summarizer", {}))
+        secret = summarizer.get("apiKey")
+        if isinstance(secret, SecretStr):
+            summarizer["apiKey"] = secret.get_secret_value()
+        wire_payload["summarizer"] = summarizer
+        try:
+            data = await self._context_compression_json_request(
+                "/internal/v1/context-compression/compact",
+                wire_payload,
+                read_timeout=110,
+            )
+            return ContextCompressionInternalOut.model_validate(data)
+        except ValidationError as error:
+            raise self._invalid_context_compression_response() from error
+
+    async def _context_compression_json_request(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        read_timeout: float,
+    ) -> Any:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(15, connect=5, read=read_timeout),
+                trust_env=self._TRUST_ENV,
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}{path}",
+                    json=payload,
+                )
+                if response.is_error:
+                    raise AiServiceError(
+                        "上下文压缩服务暂不可用。",
+                        code="context_compaction_service_unavailable",
+                        status_code=503,
+                    )
+                return response.json()
+        except AiServiceError:
+            raise
+        except httpx.ConnectError as error:
+            raise AiServiceError(
+                "上下文压缩服务暂不可用。",
+                code="context_compaction_service_unavailable",
+                status_code=503,
+                request_not_sent=True,
+            ) from error
+        except httpx.TimeoutException as error:
+            raise AiServiceError(
+                "上下文压缩服务响应超时。",
+                code="context_compaction_service_unavailable",
+                status_code=503,
+            ) from error
+        except (httpx.HTTPError, ValueError) as error:
+            raise self._invalid_context_compression_response() from error
+
+    @staticmethod
+    def _invalid_context_compression_response() -> AiServiceError:
+        return AiServiceError(
+            "上下文压缩服务返回了无效响应。",
+            code="context_compaction_service_unavailable",
+            status_code=503,
+        )
 
     async def probe_mcp_server(
         self, server_id: str, payload: dict[str, Any]
