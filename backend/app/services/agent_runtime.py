@@ -44,6 +44,7 @@ from app.schemas.agent_runtime import (
 )
 from app.schemas.file_changes import AgentFileChangeSummaryOut
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.context_compression import record_context_stage_change
 from app.services.file_changes import (
     PRIVATE_FILE_CHANGE_KINDS,
     PUBLIC_FILE_CHANGE_KINDS,
@@ -2434,12 +2435,29 @@ class AgentRuntimeService:
     def _write_job(self, job: JsonObject) -> None:
         records = self._store.read_items(JOBS_INDEX)
         current = self._find(records, cast(str, job["id"]))
+        previous_status = current.get("status") if current else None
         if current is None:
             records.append(job)
         elif current is not job:
             current.clear()
             current.update(job)
         self._store.write_items(JOBS_INDEX, records)
+        record_context_stage_change(
+            self._store,
+            str(job["conversation_id"]),
+            source=f"command:{job['id']}",
+            previous=previous_status,
+            current=job.get("status"),
+            reason="long_task_finished",
+            qualifies=(
+                previous_status not in TERMINAL_JOB_STATUSES
+                and job.get("status") in TERMINAL_JOB_STATUSES
+                and int(job.get("finished_at") or 0)
+                - int(job.get("started_at") or job.get("created_at") or 0)
+                >= 30_000
+            ),
+            terminal=job.get("status") in TERMINAL_JOB_STATUSES,
+        )
 
     def _persisted_trigger_message_id(
         self, conversation_id: str, message_id: str | None

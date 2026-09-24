@@ -7,7 +7,12 @@ import { canStartChatGeneration, useRagStore } from './rag'
 import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 import { createSkillIdsRequest, useExtensionsStore } from './extensions'
-import { formatChatStreamError } from './chatErrors'
+import {
+  ChatStreamError,
+  contextBudgetErrorMessage,
+  formatChatStreamError,
+  isContextBudgetError
+} from './chatErrors'
 import { useTerminalJobsStore } from './terminalJobs'
 import { isCompactCommand, useContextCompressionStore } from './contextCompression'
 
@@ -397,6 +402,8 @@ export const useChatStore = defineStore('chat', () => {
 
   // 按会话 ID 分组保存的消息记录。
   const messages = ref<Record<string, ChatMessage[]>>({})
+  // 预算拒绝的新消息仍是待发送项；下次发送替换它，不重复收集旧输入与附件。
+  const budgetPendingMessageIds = new Map<string, string>()
 
   // 按会话 ID 保存上下文清除分隔线所在的消息 ID。
   const contextDividers = ref<Record<string, string[]>>({})
@@ -945,6 +952,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    const compressionGeneration = contextCompressionStore.contextGeneration
     try {
       const data = await requestJson<MessagesOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -953,6 +961,8 @@ export const useChatStore = defineStore('chat', () => {
       )
       messages.value[conversationId] = data.messages.map(normalizeMessage)
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
+      if (activeConversationId.value !== conversationId) return
+      if (contextCompressionStore.contextGeneration !== compressionGeneration) return
       if (contextCompressionStore.activeConversationId !== conversationId) {
         await contextCompressionStore.activateConversation(
           conversationId,
@@ -1676,16 +1686,21 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
-  async function generateAssistantReply(options: SendDraftOptions = {}): Promise<void> {
+  async function generateAssistantReply(
+    options: SendDraftOptions = {},
+    sourceMessages = activeMessages.value,
+    beforePersist?: () => void,
+    onBudgetRejected?: () => void
+  ): Promise<boolean> {
     if (!canStartGeneration()) {
-      return
+      return false
     }
 
     const settingsStore = useSettingsStore()
 
     if (!settingsStore.isModelReady) {
       addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
-      return
+      return false
     }
 
     isGenerating.value = true
@@ -1693,12 +1708,12 @@ export const useChatStore = defineStore('chat', () => {
     isStopRequested.value = false
     activeThinkingCommandId.value = ''
 
-    const requestMessages = activeMessages.value.map((message) => ({
+    const requestMessages = sourceMessages.map((message) => ({
       id: message.id,
       role: message.role,
       content: createRequestMessageContent(message)
     }))
-    const attachmentIds = collectAttachmentIds(activeMessages.value)
+    const attachmentIds = collectAttachmentIds(sourceMessages)
     const conversationId = activeConversationId.value
     const collaborationMode =
       options.collaborationMode === 'plan'
@@ -1715,6 +1730,7 @@ export const useChatStore = defineStore('chat', () => {
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
+    let budgetBlocked = false
 
     try {
       const donePayload = await streamAssistantReply(
@@ -1779,7 +1795,18 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
     } catch (error) {
-      if (!isStopRequested.value) {
+      if (isContextBudgetError(error)) {
+        budgetBlocked = true
+        onBudgetRejected?.()
+        streamController.abort()
+        if (activeConversationId.value === conversationId) {
+          runtimeError.value = contextBudgetErrorMessage
+        }
+        // 预算拒绝不是助手回复，保留用户历史，只移除本轮未持久化占位。
+        messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
+          (item) => item.id !== assistantMessage.id
+        )
+      } else if (!isStopRequested.value) {
         const message = error instanceof Error ? error.message : '模型调用失败'
         replaceMessageContent(
           assistantMessage.id,
@@ -1790,7 +1817,18 @@ export const useChatStore = defineStore('chat', () => {
         replaceMessageContent(assistantMessage.id, '已停止生成。', { persist: false })
       }
     } finally {
+      if (!budgetBlocked) {
+        beforePersist?.()
+        if (
+          sourceMessages.some(
+            (message) => message.id === budgetPendingMessageIds.get(conversationId)
+          )
+        ) {
+          budgetPendingMessageIds.delete(conversationId)
+        }
+      }
       if (
+        !budgetBlocked &&
         assistantMessage.content.trim() &&
         conversationId &&
         messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
@@ -1808,11 +1846,13 @@ export const useChatStore = defineStore('chat', () => {
         activeChatStreamController = null
       }
     }
+    return !budgetBlocked
   }
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
     const content = draft.value.trim()
+    const originalDraft = draft.value
 
     if (isCompactCommand(content)) {
       draft.value = ''
@@ -1825,6 +1865,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     const contextFile = selectedContextFile.value
+    const conversationId = activeConversationId.value
     const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
       ...reference
     }))
@@ -1855,15 +1896,53 @@ export const useChatStore = defineStore('chat', () => {
         })
       }, '保存目标失败')
     }
-    addMessage('user', messageContent, contextFile ? [contextFile] : undefined, {
-      workspaceReferences
-    })
+    const pendingId = budgetPendingMessageIds.get(conversationId)
+    const pendingMessage = (messages.value[conversationId] ?? []).find(
+      (message) => message.id === pendingId && message.role === 'user'
+    )
+    const userMessage = pendingMessage
+      ? {
+          ...pendingMessage,
+          content: messageContent,
+          attachments: contextFile ? [contextFile] : [],
+          workspaceReferences
+        }
+      : addMessage('user', messageContent, contextFile ? [contextFile] : undefined, {
+          workspaceReferences
+        })
+    const requestMessages = activeMessages.value.map((message) =>
+      message.id === pendingMessage?.id ? userMessage : message
+    )
     draft.value = ''
     selectedContextFile.value = null
     pendingWorkspaceReferences.value = []
     contextFileError.value = ''
 
-    await generateAssistantReply({ collaborationMode })
+    const completed = await generateAssistantReply(
+      { collaborationMode },
+      requestMessages,
+      () => {
+        budgetPendingMessageIds.delete(conversationId)
+        if (!pendingMessage) return
+        messages.value[conversationId] = messages.value[conversationId].map((message) =>
+          message.id === pendingMessage.id ? userMessage : message
+        )
+        queueChatHistoryMutation(async () => {
+          await updateMessageRemote(conversationId, userMessage.id, {
+            content: userMessage.content,
+            attachments: cloneAttachments(userMessage.attachments) ?? []
+          })
+        }, '保存修改后的待发送消息失败')
+      },
+      () => budgetPendingMessageIds.set(conversationId, userMessage.id)
+    )
+    if (!completed && activeConversationId.value === conversationId && !draft.value) {
+      draft.value = originalDraft
+      if (!selectedContextFile.value) selectedContextFile.value = contextFile
+      if (!pendingWorkspaceReferences.value.length) {
+        pendingWorkspaceReferences.value = workspaceReferences
+      }
+    }
   }
 
   async function requestManualContextCompression(): Promise<void> {
@@ -2032,13 +2111,15 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    messages.value[conversationId] = conversationMessages.slice(0, latestAssistantIndex)
-    touchConversation(conversationId)
-
-    queueChatHistoryMutation(async () => {
-      await truncateMessagesRemote(conversationId, latestMessage.id, true)
-    }, '截断会话消息失败')
-    await generateAssistantReply()
+    await generateAssistantReply({}, conversationMessages.slice(0, latestAssistantIndex), () => {
+      messages.value[conversationId] = messages.value[conversationId].filter(
+        (message) => message.id !== latestMessage.id
+      )
+      touchConversation(conversationId)
+      queueChatHistoryMutation(async () => {
+        await truncateMessagesRemote(conversationId, latestMessage.id, true)
+      }, '截断会话消息失败')
+    })
   }
 
   // 编辑已发送的用户消息后重发：保留该用户消息，截断它之后的上下文。
@@ -2063,19 +2144,29 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    const targetMessage = conversationMessages[targetMessageIndex]
-    targetMessage.content = normalizedContent
-    messages.value[conversationId] = conversationMessages.slice(0, targetMessageIndex + 1)
-    touchConversation(conversationId)
-
-    queueChatHistoryMutation(async () => {
-      await updateMessageRemote(conversationId, targetMessage.id, {
-        content: targetMessage.content,
-        attachments: cloneAttachments(targetMessage.attachments)
-      })
-      await truncateMessagesRemote(conversationId, targetMessage.id, false)
-    }, '保存编辑后的消息失败')
-    await generateAssistantReply()
+    const targetMessage = {
+      ...conversationMessages[targetMessageIndex],
+      content: normalizedContent
+    }
+    const requestMessages = [...conversationMessages.slice(0, targetMessageIndex), targetMessage]
+    const oldIds = new Set(conversationMessages.map((message) => message.id))
+    const completed = await generateAssistantReply({}, requestMessages, () => {
+      messages.value[conversationId] = [
+        ...requestMessages,
+        ...messages.value[conversationId].filter((message) => !oldIds.has(message.id))
+      ]
+      touchConversation(conversationId)
+      queueChatHistoryMutation(async () => {
+        await updateMessageRemote(conversationId, targetMessage.id, {
+          content: targetMessage.content,
+          attachments: cloneAttachments(targetMessage.attachments)
+        })
+        await truncateMessagesRemote(conversationId, targetMessage.id, false)
+      }, '保存编辑后的消息失败')
+    })
+    if (!completed && activeConversationId.value === conversationId && !draft.value) {
+      draft.value = normalizedContent
+    }
   }
 
   // 调试备用入口也复用流式业务 API，避免回到旧的 llm IPC。
@@ -2126,7 +2217,7 @@ export const useChatStore = defineStore('chat', () => {
     })
 
     if (!response.ok || !response.body) {
-      throw new Error(await readHttpError(response))
+      throw await readHttpError(response)
     }
 
     const reader = response.body.getReader()
@@ -2230,7 +2321,8 @@ export const useChatStore = defineStore('chat', () => {
       const detail = isPlainRecord(errorPayload.detail) ? errorPayload.detail : {}
       const code = errorPayload.code || String(detail.code ?? '')
       const remoteMessage = errorPayload.message || String(detail.message ?? '')
-      throw new Error(
+      throw new ChatStreamError(
+        code,
         formatChatStreamError(code, remoteMessage, translateApiErrorCode(code), '模型调用失败')
       )
     }
@@ -2298,7 +2390,7 @@ export const useChatStore = defineStore('chat', () => {
       )
 
       if (!response.ok || !response.body) {
-        throw new Error(await readHttpError(response))
+        throw await readHttpError(response)
       }
 
       const reader = response.body.getReader()
@@ -2345,7 +2437,14 @@ export const useChatStore = defineStore('chat', () => {
       }
     } catch (error) {
       if (!streamController.signal.aborted) {
-        runtimeError.value = getReadableErrorMessage(error, '恢复执行失败')
+        if (activeConversationId.value === conversationId) {
+          runtimeError.value = getReadableErrorMessage(error, '恢复执行失败')
+        }
+        if (isContextBudgetError(error) && !pendingMessage) {
+          messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
+            (item) => item.id !== assistantMessage.id
+          )
+        }
       }
     } finally {
       if (
@@ -3623,21 +3722,27 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function readHttpError(response: Response): Promise<string> {
+  async function readHttpError(response: Response): Promise<ChatStreamError> {
     try {
       const data = (await response.json()) as ChatStreamErrorPayload
       const detail = isPlainRecord(data.detail) ? data.detail : {}
       const code = data.code || String(detail.code ?? '')
       if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
       const translatedMessage = translateApiErrorCode(code)
-      return formatChatStreamError(
+      return new ChatStreamError(
         code,
-        data.message || String(detail.message ?? ''),
-        translatedMessage,
-        response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
+        formatChatStreamError(
+          code,
+          data.message || String(detail.message ?? ''),
+          translatedMessage,
+          response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
+        )
       )
     } catch {
-      return response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
+      return new ChatStreamError(
+        '',
+        response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
+      )
     }
   }
 

@@ -18,12 +18,15 @@ from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
 from app.api.workspace_files import router as workspace_files_router
 from app.config import get_config
-from app.dependencies import get_store
+from app.dependencies import get_settings_service, get_store
 from app.errors import register_error_handlers
 from app.services.agent_operations import AgentOperationService
 from app.services.agent_runtime import AgentRuntimeService, CommandJobEventSyncer
 from app.services.ai_client import AiServiceClient
-from app.services.context_compression import ContextCompressionService
+from app.services.context_compression import (
+    ContextCompressionRecoveryWorker,
+    ContextCompressionService,
+)
 from app.services.extensions import ExtensionRegistryService
 from app.services.file_changes import FileChangeService
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
@@ -37,13 +40,17 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config = get_config()
     store = get_store()
     await store.initialize()
-    await ContextCompressionService(store).initialize()
+    ai_client = AiServiceClient(config.ai_service_url)
+    context_service = ContextCompressionService(
+        store, ai_client, get_settings_service()
+    )
+    await context_service.initialize()
     mcp_secrets = MacOSMcpSecretStore(config.keychain_service)
     await ExtensionRegistryService(store, mcp_secrets).initialize()
     await SkillService(store).initialize()
     mcp_service = McpService(
         store,
-        ai_client := AiServiceClient(config.ai_service_url),
+        ai_client,
         mcp_secrets,
     )
     await mcp_service.initialize()
@@ -57,15 +64,18 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await FileChangeService(store).recover()
     await AgentOperationService(store).recover()
     await AgentRuntimeService(store, ai_client).reconcile_runtime()
+    context_worker = ContextCompressionRecoveryWorker(context_service)
     command_job_syncer = CommandJobEventSyncer(
         store,
         ai_client,
     )
     command_job_syncer.start()
     mcp_cleanup_worker.start()
+    context_worker.start()
     try:
         yield
     finally:
+        await context_worker.stop()
         await mcp_cleanup_worker.stop()
         await command_job_syncer.stop()
 

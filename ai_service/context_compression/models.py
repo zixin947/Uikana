@@ -11,6 +11,8 @@ from pydantic import (
     model_validator,
 )
 
+from embedding_runtime import EmbeddingRuntimeInternalIn
+
 Sha256 = Annotated[
     str,
     StringConstraints(
@@ -79,6 +81,7 @@ class ContextSourceMessageInternalIn(_StrictModel):
 
 
 class ContextProtectedStateInternalIn(_StrictModel):
+    key_message_ids: list[str] = Field(default_factory=list, alias="keyMessageIds")
     plan_ids: list[str] = Field(default_factory=list, alias="planIds")
     goal_ids: list[str] = Field(default_factory=list, alias="goalIds")
     operation_ids: list[str] = Field(default_factory=list, alias="operationIds")
@@ -225,8 +228,15 @@ class ContextCompressionInternalIn(_StrictModel):
         default=None, alias="previousSnapshot", repr=False
     )
     summarizer: ContextSummarizerRuntimeInternalIn = Field(repr=False)
-    embedding: dict[str, object] | None = Field(default=None, repr=False)
+    embedding: EmbeddingRuntimeInternalIn | None = Field(default=None, repr=False)
     token_budget: ContextEstimateInternalOut = Field(alias="tokenBudget")
+
+    @model_validator(mode="after")
+    def validate_key_sources(self) -> ContextCompressionInternalIn:
+        ids = {message.id for message in self.source_messages}
+        if not set(self.protected_context.key_message_ids).issubset(ids):
+            raise ValueError("关键消息不属于当前压缩来源。")
+        return self
 
 
 class ContextCompressionInternalOut(_StrictModel):
@@ -246,6 +256,7 @@ class ContextCompressionInternalOut(_StrictModel):
 
 
 class ContextCompressionRuntimeInternalIn(_StrictModel):
+    embedding: EmbeddingRuntimeInternalIn | None = Field(default=None, repr=False)
     snapshot_id: str = Field(alias="snapshotId", min_length=1)
     snapshot: ContextCompressionSnapshotInternalIn = Field(repr=False)
     memory_generation_id: str | None = Field(alias="memoryGenerationId")
@@ -259,3 +270,20 @@ class ContextCompressionRuntimeInternalIn(_StrictModel):
         if self.snapshot.compression_id != self.snapshot_id:
             raise ValueError("上下文压缩快照标识不一致。")
         return self
+
+
+class ContextMemoryRebuildInternalIn(_StrictModel):
+    request_id: str = Field(alias="requestId", min_length=1)
+    conversation_id: str = Field(alias="conversationId", min_length=1)
+    snapshot_id: str = Field(alias="snapshotId", min_length=1)
+    source_sha256: Sha256 = Field(alias="sourceSha256")
+    messages: list[ContextSourceMessageInternalIn] = Field(repr=False)
+    embedding: EmbeddingRuntimeInternalIn = Field(repr=False)
+
+
+class ContextMemoryRebuildInternalOut(_StrictModel):
+    request_id: str = Field(alias="requestId")
+    conversation_id: str = Field(alias="conversationId")
+    snapshot_id: str = Field(alias="snapshotId")
+    source_sha256: Sha256 = Field(alias="sourceSha256")
+    memory_generation_id: str = Field(alias="memoryGenerationId")

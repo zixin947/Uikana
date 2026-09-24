@@ -1506,9 +1506,11 @@ def _inject_system_message(
     index = 0
     while index < len(messages) and messages[index].role == "system":
         index += 1
+    retrieval = ChatMessageInternalIn(role="system", content=content)
+    retrieval._retrieval = True
     return [
         *messages[:index],
-        ChatMessageInternalIn(role="system", content=content),
+        retrieval,
         *messages[index:],
     ]
 

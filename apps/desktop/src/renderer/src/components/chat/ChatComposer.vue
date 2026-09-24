@@ -96,6 +96,10 @@ const {
   loadError: compressionLoadError,
   manualError: compressionManualError,
   recoveryNotice: compressionRecoveryNotice,
+  memoryNotice: compressionMemoryNotice,
+  reconciliationError: compressionReconciliationError,
+  pollingStopped: compressionPollingStopped,
+  isReconciling: isReconcilingCompression,
   settings: compressionSettings,
   settingsError: compressionSettingsError,
   strategy: compressionStrategy,
@@ -775,6 +779,12 @@ function stopGenerationTimer(): void {
           activeGoalText ||
           activeGoalState ||
           activePlan ||
+          compressionManualError ||
+          compressionRecoveryNotice ||
+          compressionMemoryNotice ||
+          compressionReconciliationError ||
+          compressionPollingStopped ||
+          isManualCompressing ||
           activeRagRetrieval
         "
         class="context-file-area"
@@ -968,6 +978,27 @@ function stopGenerationTimer(): void {
         <p v-if="isManualCompressing" class="rag-retrieval-status" role="status">
           正在压缩当前会话上下文…
         </p>
+
+        <p v-if="compressionMemoryNotice" class="rag-retrieval-status degraded" role="status">
+          {{ compressionMemoryNotice }}
+        </p>
+        <p v-if="compressionReconciliationError" class="context-file-error" role="alert">
+          {{ compressionReconciliationError }}
+        </p>
+        <p v-if="compressionPollingStopped" class="rag-retrieval-status" role="status">
+          自动对账已达到两分钟上限，可手动刷新继续确认。
+        </p>
+        <button
+          v-if="
+            compressionPollingStopped || compressionReconciliationError || compressionMemoryNotice
+          "
+          class="compression-retry"
+          type="button"
+          :disabled="isLoadingCompression || isReconcilingCompression"
+          @click="contextCompressionStore.retryLoad"
+        >
+          刷新压缩与记忆状态
+        </button>
 
         <p
           v-if="activeRagRetrieval?.status === 'retrieving'"

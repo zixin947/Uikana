@@ -57,6 +57,10 @@ class LocalStore:
         self.data_dir = data_dir.expanduser()
         self.root = self.data_dir / "store" / "v1"
         self._lock = asyncio.Lock()
+        self.context_execution_lock = asyncio.Lock()
+        self.context_execution_stopping = False
+        self.context_execution_epoch = 0
+        self.context_execution_tasks: set[asyncio.Task[Any]] = set()
         self._file_change_locks: dict[str, asyncio.Lock] = {}
         self._rag_task_locks: dict[str, asyncio.Lock] = {}
         self._skill_lock = asyncio.Lock()

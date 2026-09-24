@@ -28,6 +28,12 @@ _SENSITIVE_KEYS = {
     "authentication",
     "credential",
     "credentials",
+    "thinking",
+    "reasoning",
+    "command",
+    "rawcommand",
+    "privatepayload",
+    "attachments",
 }
 _QUOTED_KEY = re.compile(r"""(?P<key>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*:\s*""")
 _SECRET_PATTERN = re.compile(
@@ -121,7 +127,7 @@ def _json_value(value: Any, depth: int, known_secrets: tuple[str, ...]) -> Any:
             for label, item in value.items()
         )
         return {
-            _replace_known(key, known_secrets): (
+            _plain_text(_replace_known(key, known_secrets)): (
                 "[已脱敏]"
                 if _sensitive_key(key)
                 or (credential_pair and key.casefold() in {"value", "values"})

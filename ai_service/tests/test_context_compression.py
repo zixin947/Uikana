@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -7,9 +8,9 @@ from typing import Any, cast
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import BaseMessage
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from context_compression.memory import ConversationMemoryStore
+from context_compression.memory import ConversationMemoryError, ConversationMemoryStore
 from context_compression.models import (
     ContextCompressionInternalIn,
     ContextCompressionRuntimeInternalIn,
@@ -19,6 +20,7 @@ from context_compression.models import (
 from context_compression.safety import sanitize_text
 from context_compression.service import ContextCompressionEngine
 from dependencies import get_context_compression_engine
+from embedding_runtime import EmbeddingRuntimeInternalIn
 from llm.openai_compatible import AgentModelChunk, OpenAICompatibleGateway
 from main import app
 from rag_extractors import RagChunk
@@ -27,6 +29,25 @@ from runtime import AgentRuntime
 from schemas import ChatStreamInternalIn
 
 pytestmark = pytest.mark.anyio
+
+
+def embedding_runtime() -> EmbeddingRuntimeInternalIn:
+    return EmbeddingRuntimeInternalIn(
+        provider="online",
+        baseUrl="https://embedding.invalid",
+        model="fixture-semantic",
+        dimensions=2,
+        apiKey=SecretStr("fixture-embedding-key"),
+    )
+
+
+class FixtureEmbedding:
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return [[1.0, 0.1] if "苹果" in text else [0.1, 1.0] for text in texts]
+
+
+def memory_store(root: Path) -> ConversationMemoryStore:
+    return ConversationMemoryStore(root, provider_factory=lambda _: FixtureEmbedding())
 
 
 def summary_json(text: str = "整理计划并完成验证") -> str:
@@ -491,14 +512,16 @@ async def test_json_credentials_redacted_at_all_summary_and_memory_boundaries(
         _manifest: GenerationManifest,
         chunks: list[RagChunk],
         _embeddings: list[list[float]],
+        **kwargs: Any,
     ) -> None:
         captured_chunks.extend(chunks)
 
     monkeypatch.setattr(ChromaVectorStore, "publish", publish)
-    memory = ConversationMemoryStore(tmp_path / "memory")
-    memory.index(
+    memory = memory_store(tmp_path / "memory")
+    await memory.index(
         "conversation-a",
         [{"id": "direct", "content": private_text, "createdAt": 1}],
+        embedding=embedding_runtime(),
     )
     gateway = SummaryGateway([summary_json(private_text)])
     history = [
@@ -512,12 +535,14 @@ async def test_json_credentials_redacted_at_all_summary_and_memory_boundaries(
     ]
     result = await ContextCompressionEngine(memory, gateway=gateway).compact(
         ContextCompressionInternalIn.model_validate(
-            compact_payload(sourceMessages=history)
+            compact_payload(sourceMessages=history, embedding=embedding_runtime())
         )
     )
     assert result.warnings == []
     assert result.memory_status == "ready"
-    assert captured_chunks[0].chunk_id.endswith("_direct")
+    assert captured_chunks[0].chunk_id.endswith(
+        "_" + hashlib.sha256(b"direct").hexdigest()[:24]
+    )
     assert len(captured_chunks) > 1
     boundaries = [
         str(gateway.calls[0]["messages"][1].content),
@@ -606,19 +631,22 @@ async def test_decoded_secret_and_header_case_never_reach_publication(
         _manifest: GenerationManifest,
         chunks: list[RagChunk],
         _embeddings: list[list[float]],
+        **kwargs: Any,
     ) -> None:
         chunks_seen.extend(chunks)
 
     monkeypatch.setattr(ChromaVectorStore, "publish", publish)
-    memory = ConversationMemoryStore(tmp_path / "memory")
-    memory.index(
+    memory = memory_store(tmp_path / "memory")
+    await memory.index(
         "conversation-a",
         [{"id": "direct", "content": private_text, "createdAt": 1}],
         known_secrets=("opaque-runtime-key",),
+        embedding=embedding_runtime(),
     )
     gateway = SummaryGateway([summary_json(private_text)])
     request = ContextCompressionInternalIn.model_validate(
         compact_payload(
+            embedding=embedding_runtime(),
             sourceMessages=[
                 {
                     "id": f"m-{index + 1}",
@@ -627,7 +655,7 @@ async def test_decoded_secret_and_header_case_never_reach_publication(
                     "createdAt": index + 1,
                 }
                 for index in range(24)
-            ]
+            ],
         )
     )
     request.summarizer.api_key = request.summarizer.api_key.__class__(
@@ -728,28 +756,36 @@ async def test_production_dependency_injects_existing_gateway(
     assert result.warnings == []
 
 
-def test_conversation_memory_generation_isolated_and_restartable(
+async def test_conversation_memory_generation_isolated_and_restartable(
     tmp_path: Path,
 ) -> None:
-    memory = ConversationMemoryStore(tmp_path / "rag" / "v1")
-    generation_a = memory.index(
+    memory = memory_store(tmp_path / "rag" / "v1")
+    generation_a = await memory.index(
         "conversation-a",
         [
             {"id": "a-1", "content": "苹果项目细节", "createdAt": 1},
             {"id": "a-2", "content": "sk-live-secret /private/file", "createdAt": 2},
         ],
+        embedding=embedding_runtime(),
     )
-    generation_b = memory.index(
+    generation_b = await memory.index(
         "conversation-b",
         [{"id": "b-1", "content": "香蕉项目细节", "createdAt": 1}],
+        embedding=embedding_runtime(),
     )
     assert generation_a != generation_b
-    assert memory.query("conversation-a", generation_a, "苹果", 3)
-    with pytest.raises(ValueError, match="conversation"):
-        memory.query("conversation-a", generation_b, "香蕉", 3)
+    assert await memory.query(
+        "conversation-a", generation_a, "苹果", 3, embedding=embedding_runtime()
+    )
+    with pytest.raises(ConversationMemoryError):
+        await memory.query(
+            "conversation-a", generation_b, "香蕉", 3, embedding=embedding_runtime()
+        )
 
-    restarted = ConversationMemoryStore(tmp_path / "rag" / "v1")
-    assert restarted.query("conversation-a", generation_a, "苹果", 3)
+    restarted = memory_store(tmp_path / "rag" / "v1")
+    assert await restarted.query(
+        "conversation-a", generation_a, "苹果", 3, embedding=embedding_runtime()
+    )
     disk = "".join(
         path.read_text(encoding="utf-8", errors="ignore")
         for path in (tmp_path / "rag" / "v1" / "chroma").rglob("*")

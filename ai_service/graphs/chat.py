@@ -40,7 +40,7 @@ def _goal_state_context(goal_state: dict[str, object]) -> str:
     todos = goal_state.get("todos")
     if isinstance(todos, list) and todos:
         lines.append("- Todo：")
-        for index, item in enumerate(todos[:50], start=1):
+        for index, item in enumerate(todos, start=1):
             if not isinstance(item, dict):
                 continue
             text = item.get("text")
@@ -52,7 +52,7 @@ def _goal_state_context(goal_state: dict[str, object]) -> str:
         evidence = goal_state.get("evidence")
     if isinstance(evidence, list) and evidence:
         lines.append("- 已记录证据：")
-        for index, item in enumerate(evidence[:20], start=1):
+        for index, item in enumerate(evidence, start=1):
             if isinstance(item, str) and item.strip():
                 lines.append(f"  {index}. [manual] {item.strip()}")
             elif isinstance(item, dict):
@@ -72,10 +72,38 @@ def to_langchain_messages(request: ChatStreamInternalIn) -> list[BaseMessage]:
         "user": HumanMessage,
         "assistant": AIMessage,
     }
-    return [
-        message_types[message.role](content=message.content)
-        for message in request.messages
-    ]
+    output: list[BaseMessage] = []
+    protected = (
+        set(request.context_protection.protected_message_indexes)
+        if request.context_protection
+        else set()
+    )
+    original_index = 0
+    for message in request.messages:
+        output.append(
+            message_types[message.role](
+                content=message.content,
+                response_metadata={
+                    "uikana_retrieval": message._retrieval,
+                    "uikana_protected": not message._retrieval
+                    and original_index in protected,
+                },
+            )
+        )
+        if not message._retrieval:
+            original_index += 1
+    return output
+
+
+def build_chat_messages(request: ChatStreamInternalIn) -> list[BaseMessage]:
+    messages = to_langchain_messages(request)
+    for context in (
+        collaboration_system_context(request),
+        context_compression_system_context(request.context_compression),
+    ):
+        if context:
+            messages.insert(0, SystemMessage(content=context))
+    return messages
 
 
 class ChatGraph:
@@ -91,15 +119,9 @@ class ChatGraph:
         self,
         request: ChatStreamInternalIn,
     ) -> AsyncIterator[tuple[str, dict[str, str]]]:
-        messages = to_langchain_messages(request)
-        collaboration_context = collaboration_system_context(request)
-        if collaboration_context:
-            messages = [SystemMessage(content=collaboration_context), *messages]
-        compression_context = context_compression_system_context(
-            request.context_compression
-        )
-        if compression_context:
-            messages = [SystemMessage(content=compression_context), *messages]
+        from context_compression.budget import enforce_budget
+
+        messages = enforce_budget(request, build_chat_messages(request), ())
         async for chunk in self._gateway.stream_chat_with_reasoning(
             api_key=request.api_key.get_secret_value(),
             base_url=request.base_url,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check, Clock, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../stores/chat'
 import { useRagStore } from '../stores/rag'
@@ -192,12 +192,25 @@ watch(
 )
 
 watch(
-  [activeConversationId, businessReady],
-  ([conversationId, ready], previous) => {
-    const [previousConversationId, previousReady] = previous ?? ['', false]
-    const force = conversationId === previousConversationId && ready !== previousReady
-    void contextCompressionStore.activateConversation(conversationId, [], force)
+  activeConversationId,
+  (conversationId) => {
+    void contextCompressionStore.activateConversation(conversationId)
+  },
+  { immediate: true, flush: 'sync' }
+)
 
+function handleVisibilityChange(): void {
+  contextCompressionStore.setForeground(document.visibilityState !== 'hidden')
+}
+
+onMounted(() => {
+  handleVisibilityChange()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
+watch(
+  [activeConversationId, businessReady],
+  ([conversationId, ready]) => {
     if (!conversationId) {
       terminalJobsStore.deactivate()
       return
@@ -212,6 +225,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   terminalJobsStore.deactivate()
   void contextCompressionStore.activateConversation('', [], true)
 })

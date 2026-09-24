@@ -18,11 +18,19 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from context_compression.budget import (
+    ContextBudgetInternalIn,
+    ContextBudgetInternalOut,
+    preflight_budget,
+)
+from context_compression.memory import ConversationMemoryError
 from context_compression.models import (
     ContextCompressionInternalIn,
     ContextCompressionInternalOut,
     ContextEstimateInternalIn,
     ContextEstimateInternalOut,
+    ContextMemoryRebuildInternalIn,
+    ContextMemoryRebuildInternalOut,
 )
 from context_compression.service import (
     ContextCompressionEngine,
@@ -87,6 +95,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await asyncio.gather(
         get_agent_runtime().close(),
         get_rag_service().close(),
+        get_context_compression_engine().close(),
     )
 
 
@@ -114,11 +123,16 @@ async def safe_internal_mcp_validation_error(
             },
         )
     if request.url.path.startswith("/internal/v1/context-compression/"):
+        rebuild = request.url.path.endswith("/memory/rebuild")
         return JSONResponse(
-            status_code=422,
+            status_code=400 if rebuild else 422,
             content={
                 "detail": {
-                    "code": "context_compaction_invalid_request",
+                    "code": (
+                        "context_memory_limit_exceeded"
+                        if rebuild
+                        else "context_compaction_invalid_request"
+                    ),
                     "message": "上下文压缩请求参数无效。",
                 }
             },
@@ -131,6 +145,31 @@ def _rag_http_error(error: RagServiceError) -> HTTPException:
         status_code=error.status_code,
         detail={"code": error.code, "message": str(error)},
     )
+
+
+@app.post(
+    "/internal/v1/context-compression/budget",
+    response_model=ContextBudgetInternalOut,
+)
+async def context_budget(request: ContextBudgetInternalIn) -> ContextBudgetInternalOut:
+    return preflight_budget(request.chat)
+
+
+@app.post(
+    "/internal/v1/context-compression/memory/rebuild",
+    response_model=ContextMemoryRebuildInternalOut,
+)
+async def rebuild_context_memory(
+    request: ContextMemoryRebuildInternalIn,
+    engine: ContextCompressionEngine = Depends(get_context_compression_engine),
+) -> ContextMemoryRebuildInternalOut:
+    try:
+        return await engine.rebuild_memory(request)
+    except ConversationMemoryError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"code": error.code, "message": str(error)},
+        ) from None
 
 
 @app.post(
@@ -192,6 +231,8 @@ async def stream_chat(
     async def stream_events() -> AsyncIterator[bytes]:
         try:
             compressed_request = await context_compression_engine.prepare_chat(request)
+            for memory_event in compressed_request._memory_events:
+                yield encode_sse("message", memory_event)
             prepared = await rag_service.prepare_chat(compressed_request)
             for event, payload in prepared.events:
                 yield encode_sse(event, payload)

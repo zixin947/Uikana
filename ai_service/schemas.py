@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     SecretStr,
     StringConstraints,
     TypeAdapter,
@@ -15,6 +16,7 @@ from pydantic import (
 )
 
 from context_compression.models import ContextCompressionRuntimeInternalIn
+from embedding_runtime import EmbeddingRuntimeInternalIn as EmbeddingRuntimeInternalIn
 
 Sha256 = Annotated[
     str,
@@ -44,6 +46,7 @@ class ChatMessageInternalIn(BaseModel):
 
     role: Literal["system", "user", "assistant"]
     content: str
+    _retrieval: bool = PrivateAttr(default=False)
 
 
 class PermissionRuleInternalIn(BaseModel):
@@ -302,6 +305,18 @@ class McpCapabilityPageInternalOut(BaseModel):
     next_cursor: str | None = Field(default=None, alias="nextCursor")
 
 
+class ContextProtectionInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    protected_message_indexes: list[Annotated[int, Field(ge=0)]] = Field(
+        alias="protectedMessageIndexes"
+    )
+
+    @field_validator("protected_message_indexes")
+    @classmethod
+    def unique_indexes(cls, value: list[int]) -> list[int]:
+        return list(dict.fromkeys(value))
+
+
 class ChatStreamInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -348,9 +363,18 @@ class ChatStreamInternalIn(BaseModel):
         repr=False,
     )
     rag: "RagChatInternalIn | None" = None
+    context_protection: ContextProtectionInternalIn | None = Field(
+        default=None, alias="contextProtection", repr=False
+    )
+    _memory_events: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="after")
     def validate_context_compression_scope(self) -> "ChatStreamInternalIn":
+        if self.context_protection and any(
+            index >= len(self.messages)
+            for index in self.context_protection.protected_message_indexes
+        ):
+            raise ValueError("受保护消息索引超出当前消息范围。")
         context = self.context_compression
         if context is None:
             return self
@@ -459,31 +483,6 @@ class RagSourceHandleInternalIn(BaseModel):
     size: int = Field(ge=0)
     media_type: str = Field(alias="mediaType", min_length=1)
     display_name: str = Field(alias="displayName", min_length=1, max_length=512)
-
-
-class EmbeddingRuntimeInternalIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
-
-    provider: Literal["online", "local"]
-    base_url: str | None = Field(default=None, alias="baseUrl", repr=False)
-    model: str
-    dimensions: int = Field(ge=1, le=65_536)
-    api_key: SecretStr | None = Field(default=None, alias="apiKey", repr=False)
-    batch_size: int = Field(default=64, alias="batchSize", ge=1, le=256)
-    timeout_seconds: float = Field(
-        default=30,
-        alias="timeoutSeconds",
-        gt=0,
-        le=300,
-    )
-
-    @model_validator(mode="after")
-    def validate_supported_runtime(self) -> "EmbeddingRuntimeInternalIn":
-        if self.provider == "local":
-            raise ValueError("当前版本尚无已验证的本地 Embedding 模型。")
-        if not self.base_url or self.api_key is None:
-            raise ValueError("在线 Embedding 配置不完整。")
-        return self
 
 
 class ChunkerInternalIn(BaseModel):
