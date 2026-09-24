@@ -8,6 +8,7 @@ from app.errors import ApiError
 from app.schemas.context_compression import ContextTimelineEventOut
 from app.schemas.conversations import (
     AttachmentOut,
+    CollaborationMode,
     ContextDividerCreateIn,
     ContextDividerOut,
     ContextLength,
@@ -21,7 +22,10 @@ from app.schemas.conversations import (
     FolderCreateIn,
     FolderOut,
     FolderUpdateIn,
+    GoalEvidenceOut,
     GoalOut,
+    GoalStatus,
+    GoalTodoOut,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
@@ -37,6 +41,7 @@ from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.context_compression import (
     context_events_relative,
     invalidate_active_context_snapshot,
+    record_context_stage_change,
 )
 from app.services.rag import RAG_SETTINGS, pending_citations_relative
 from app.store import JsonObject, LocalStore, now_ms
@@ -397,6 +402,13 @@ class ChatHistoryService:
                 or request.goal_status is not None
             ):
                 record["updated_at"] = request.updated_at or now_ms()
+            latest = self._require_conversation_record(conversation_id)
+            for key, value in latest.items():
+                if (
+                    key.startswith("context_stage_")
+                    or key == "pending_compression_reason"
+                ):
+                    record[key] = value
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
             return self._conversation_out(record)
 
@@ -491,6 +503,7 @@ class ChatHistoryService:
             self._require_conversation_record(conversation_id)
             plans = self._plan_records()
             record = self._require_plan_record(conversation_id, plan_id, plans)
+            previous_status = record.get("status")
             now = now_ms()
             if request.assistant_message_id:
                 record["assistant_message_id"] = request.assistant_message_id
@@ -509,6 +522,15 @@ class ChatHistoryService:
             record["updated_at"] = now
             self._store.write_items(PLANS_INDEX, plans)
             self._append_plan_event(request.decision, record)
+            record_context_stage_change(
+                self._store,
+                conversation_id,
+                source=f"plan:{plan_id}",
+                previous=previous_status,
+                current=record["status"],
+                reason="plan_execution",
+                qualifies=record["status"] == "confirmed",
+            )
             return self._plan_out(record)
 
     async def confirmed_plan_context(
@@ -600,6 +622,8 @@ class ChatHistoryService:
                 conversation_id,
                 conversations,
             )
+            if conversation.get("goal_status") == status:
+                return
             conversation["goal_status"] = status
             if status in {"completed", "idle"}:
                 conversation["collaboration_mode"] = "chat"
@@ -1024,11 +1048,21 @@ class ChatHistoryService:
         existing = active_records[0] if active_records else None
         now = now_ms()
         if existing is not None:
+            previous_status = existing.get("status")
             existing["user_prompt"] = user_prompt
             existing["status"] = status if status != "idle" else "running"
             existing["updated_at"] = now
             self._store.write_items(GOALS_INDEX, records)
             self._append_goal_event("updated", existing)
+            record_context_stage_change(
+                self._store,
+                conversation_id,
+                source=f"goal:{existing['id']}",
+                previous=previous_status,
+                current=existing["status"],
+                reason="goal_changed",
+                qualifies=True,
+            )
             return existing
         record: JsonObject = {
             "id": f"goal_{uuid4().hex}",
@@ -1052,6 +1086,9 @@ class ChatHistoryService:
 
     def _write_goal_record(self, record: JsonObject, *, event: str) -> None:
         records = self._goal_records()
+        previous = next(
+            (item for item in records if item.get("id") == record.get("id")), {}
+        )
         for index, item in enumerate(records):
             if item.get("id") == record.get("id"):
                 records[index] = record
@@ -1060,6 +1097,29 @@ class ChatHistoryService:
             records.append(record)
         self._store.write_items(GOALS_INDEX, records)
         self._append_goal_event(event, record)
+        conversation_id = str(record["conversation_id"])
+        record_context_stage_change(
+            self._store,
+            conversation_id,
+            source=f"goal:{record['id']}",
+            previous=previous.get("status"),
+            current=record.get("status"),
+            reason="goal_changed",
+            qualifies=True,
+            terminal=record.get("status") in {"idle", "completed"},
+        )
+        old_todos = {item.get("id"): item for item in previous.get("todos", [])}
+        for todo in record.get("todos", []):
+            record_context_stage_change(
+                self._store,
+                conversation_id,
+                source=f"todo:{record['id']}:{todo['id']}",
+                previous=old_todos.get(todo["id"], {}).get("status"),
+                current=todo.get("status"),
+                reason="todo_completed",
+                qualifies=todo.get("status") == "completed",
+                terminal=todo.get("status") == "completed",
+            )
 
     def _update_active_goal_status(self, conversation_id: str, status: str) -> None:
         record = self._active_goal_record(conversation_id)
@@ -1131,9 +1191,10 @@ class ChatHistoryService:
                 continue
             if not isinstance(item, dict):
                 continue
-            summary = item.get("summary")
-            if not isinstance(summary, str) or not summary.strip():
+            raw_summary = item.get("summary")
+            if not isinstance(raw_summary, str) or not raw_summary.strip():
                 continue
+            summary = raw_summary
             kind = item.get("kind")
             if kind not in {"verification", "diff", "files", "manual"}:
                 kind = "manual"
@@ -1317,9 +1378,11 @@ class ChatHistoryService:
             workspacePath=cast(str | None, record.get("workspace_path")),
             contextLength=cast(ContextLength, record.get("context_length", "infinite")),
             ragEnabled=bool(record.get("rag_enabled", self._default_rag_enabled())),
-            collaborationMode=cast(str, record.get("collaboration_mode", "chat")),
+            collaborationMode=cast(
+                CollaborationMode, record.get("collaboration_mode", "chat")
+            ),
             goalText=cast(str | None, record.get("goal_text")),
-            goalStatus=cast(str, record.get("goal_status", "idle")),
+            goalStatus=cast(GoalStatus, record.get("goal_status", "idle")),
             createdAt=cast(int, record["created_at"]),
             updatedAt=cast(int, record["updated_at"]),
         )
@@ -1346,25 +1409,31 @@ class ChatHistoryService:
             status=cast(Any, record.get("status", "running")),
             userPrompt=cast(str, record.get("user_prompt", "")),
             summary=cast(str, record.get("summary", "")),
-            todos=self._normalize_goal_todos(
-                cast(list[object], record.get("todos", []))
-                if isinstance(record.get("todos"), list)
-                else []
-            ),
+            todos=[
+                GoalTodoOut.model_validate(item)
+                for item in self._normalize_goal_todos(
+                    cast(list[object], record.get("todos", []))
+                    if isinstance(record.get("todos"), list)
+                    else []
+                )
+            ],
             evidence=[
                 item
                 for item in cast(list[object], record.get("evidence", []))
                 if isinstance(item, str)
             ],
-            evidenceDetails=self._normalize_goal_evidence(
-                cast(list[object], record.get("evidence_details", []))
-                if isinstance(record.get("evidence_details"), list)
-                else (
-                    cast(list[object], record.get("evidence", []))
-                    if isinstance(record.get("evidence"), list)
-                    else []
+            evidenceDetails=[
+                GoalEvidenceOut.model_validate(item)
+                for item in self._normalize_goal_evidence(
+                    cast(list[object], record.get("evidence_details", []))
+                    if isinstance(record.get("evidence_details"), list)
+                    else (
+                        cast(list[object], record.get("evidence", []))
+                        if isinstance(record.get("evidence"), list)
+                        else []
+                    )
                 )
-            ),
+            ],
             verificationStatus=cast(
                 Any,
                 record.get("verification_status", "unknown"),

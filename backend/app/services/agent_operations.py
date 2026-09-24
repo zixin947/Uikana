@@ -9,6 +9,7 @@ from app.schemas.agent_operations import (
     AgentOperationsOut,
     AgentOperationStatus,
 )
+from app.services.context_compression import record_context_stage_change
 from app.store import JsonObject, LocalStore, now_ms
 
 INDEX = "agent/operations/index.json"
@@ -35,6 +36,7 @@ class AgentOperationService:
                 }:
                     continue
                 timestamp = now_ms()
+                previous_status = record.get("status")
                 record.update(
                     {
                         "status": "interrupted",
@@ -46,6 +48,7 @@ class AgentOperationService:
                     }
                 )
                 self._append_event(record)
+                self._record_stage(record, previous_status)
                 changed = True
             if changed:
                 self._write(records)
@@ -129,7 +132,25 @@ class AgentOperationService:
                 record["finishedAt"] = record["updatedAt"]
             self._write(records)
             self._append_event(record)
+            self._record_stage(record, current_status)
             return self._public(record)
+
+    def _record_stage(self, record: JsonObject, previous_status: object) -> None:
+        record_context_stage_change(
+            self._store,
+            str(record["conversationId"]),
+            source=f"operation:{record['id']}",
+            previous=previous_status,
+            current=record.get("status"),
+            reason="long_task_finished",
+            qualifies=(
+                previous_status not in TERMINAL_STATUSES
+                and record.get("status") in TERMINAL_STATUSES
+                and int(record.get("finishedAt") or 0) - int(record["createdAt"])
+                >= 30_000
+            ),
+            terminal=record.get("status") in TERMINAL_STATUSES,
+        )
 
     async def save_resolution(
         self,

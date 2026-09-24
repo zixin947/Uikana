@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import heapq
 import json
 from typing import Any, cast
 from uuid import uuid4
@@ -32,6 +34,72 @@ COMPRESSIONS_EVENTS = "context-compression/events.jsonl"
 SNAPSHOT_LIMIT = 256 * 1024
 DEFAULT_STRATEGY = "hybrid"
 DEFAULT_COUNTER_VERSION = "uikana-conservative-v1"
+RETRY_DELAYS_MS = (5_000, 30_000, 120_000)
+
+
+def record_context_stage_change(
+    store: LocalStore,
+    conversation_id: str,
+    *,
+    source: str,
+    previous: object,
+    current: object,
+    reason: str,
+    qualifies: bool,
+    terminal: bool = False,
+) -> None:
+    """仅在宿主事务内调用；旧状态来自业务事实，缓存淘汰不改变去重语义。"""
+    conversations = store.read_items(CONVERSATIONS_INDEX)
+    conversation = next(
+        (row for row in conversations if row.get("id") == conversation_id), None
+    )
+    if conversation is None or conversation.get("deleted_at") is not None:
+        return
+    ContextCompressionService._ensure_defaults(conversation)
+    sources = conversation["context_stage_sources"]
+    fingerprint = hashlib.sha256(str(current).encode()).hexdigest()
+    prior = sources.get(source)
+    if (
+        previous == current
+        and prior is not None
+        and prior.get("fingerprint") == fingerprint
+    ):
+        return
+    changed = previous is not None and previous != current
+    if (
+        qualifies
+        and changed
+        and (prior is None or prior.get("fingerprint") != fingerprint)
+    ):
+        conversation["context_stage_sequence"] += 1
+        conversation["pending_compression_reason"] = reason
+        store.append_jsonl(
+            COMPRESSIONS_EVENTS,
+            {
+                "kind": "stage_pending",
+                "conversationId": conversation_id,
+                "sequence": conversation["context_stage_sequence"],
+                "reason": reason,
+            },
+        )
+    sources[source] = {
+        "fingerprint": fingerprint,
+        "sequence": conversation["context_stage_sequence"],
+        "terminal": terminal,
+    }
+    if len(sources) > 1024:
+        consumed = conversation["context_stage_consumed_sequence"]
+        victims = sorted(
+            sources,
+            key=lambda key: (
+                not (sources[key]["terminal"] and sources[key]["sequence"] <= consumed),
+                sources[key]["sequence"],
+                key,
+            ),
+        )
+        for key in victims[: len(sources) - 1024]:
+            del sources[key]
+    store.write_items(CONVERSATIONS_INDEX, conversations)
 
 
 class ContextCompressionService:
@@ -52,8 +120,30 @@ class ContextCompressionService:
             changed = False
             for record in records:
                 if record.get("status") == "running":
-                    record["status"] = "queued"
+                    attempts = max(1, int(record.get("attempt_count", 0)))
+                    record["attempt_count"] = attempts
+                    record["status"] = "failed" if attempts >= 3 else "queued"
+                    record["next_attempt_at"] = (
+                        now_ms() + RETRY_DELAYS_MS[min(attempts, 2)]
+                    )
+                    if attempts >= 3:
+                        record["error_code"] = "context_compaction_service_unavailable"
+                        record["finished_at"] = now_ms()
+                        self._store.delete(self._journal_relative(str(record["id"])))
                     record["updated_at"] = now_ms()
+                    self._store.append_jsonl(
+                        COMPRESSIONS_EVENTS,
+                        self._safe_task_event(
+                            "recovery_failed" if attempts >= 3 else "recovery_queued",
+                            record,
+                        ),
+                    )
+                    changed = True
+                elif (
+                    record.get("status") == "queued"
+                    and record.get("next_attempt_at") is None
+                ):
+                    record["next_attempt_at"] = now_ms() + RETRY_DELAYS_MS[0]
                     changed = True
             for conversation in conversations:
                 if self._ensure_defaults(conversation):
@@ -297,51 +387,48 @@ class ContextCompressionService:
         self,
         conversation_id: str,
     ) -> JsonObject | None:
-        async with self._store.context_compression_lock(conversation_id):
-            async with self._store.transaction():
-                conversations = self._store.read_items(CONVERSATIONS_INDEX)
-                conversation = self._require_conversation(
-                    conversation_id,
-                    conversations,
-                )
-                active_id = conversation.get("active_context_snapshot_id")
-                if not isinstance(active_id, str):
-                    return None
-                records = self._store.read_items(COMPRESSIONS_INDEX)
-                record = self._find(records, active_id)
-                snapshot = self._read_snapshot(active_id)
-                if (
-                    record is None
-                    or record.get("status") != "succeeded"
-                    or snapshot is None
-                ):
-                    return None
-                through_message_id = record.get("source_through_message_id")
-                if not isinstance(through_message_id, str) or self._source_sha256(
-                    conversation_id,
-                    through_message_id=through_message_id,
-                ) != record.get("source_sha256"):
-                    self._mark_stale_record(record, conversation)
-                    self._store.write_items(COMPRESSIONS_INDEX, records)
-                    self._store.write_items(CONVERSATIONS_INDEX, conversations)
-                    return None
-                try:
-                    snapshot_payload = ContextCompressionSnapshotOut.model_validate(
-                        snapshot
-                    ).model_dump(mode="json", by_alias=True)
-                except ValueError:
-                    self._mark_stale_record(record, conversation)
-                    self._store.write_items(COMPRESSIONS_INDEX, records)
-                    self._store.write_items(CONVERSATIONS_INDEX, conversations)
-                    return None
-                aggressive = record.get("strength") == "aggressive"
-                return {
-                    "snapshotId": active_id,
-                    "snapshot": snapshot_payload,
-                    "memoryGenerationId": record.get("memory_generation_id"),
-                    "memoryTopK": 6 if aggressive else 12,
-                    "memoryMaxContextChars": 4_000 if aggressive else 8_000,
-                }
+        # 快照与指针在同一 store 事务内读取，不等待正在进行的网络摘要。
+        async with self._store.transaction():
+            conversations = self._store.read_items(CONVERSATIONS_INDEX)
+            conversation = self._require_conversation(conversation_id, conversations)
+            active_id = conversation.get("active_context_snapshot_id")
+            if not isinstance(active_id, str):
+                return None
+            records = self._store.read_items(COMPRESSIONS_INDEX)
+            record = self._find(records, active_id)
+            snapshot = self._read_snapshot(active_id)
+            if (
+                record is None
+                or record.get("status") != "succeeded"
+                or snapshot is None
+            ):
+                return None
+            through_message_id = record.get("source_through_message_id")
+            if not isinstance(through_message_id, str) or self._source_sha256(
+                conversation_id,
+                through_message_id=through_message_id,
+            ) != record.get("source_sha256"):
+                self._mark_stale_record(record, conversation)
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                self._store.write_items(CONVERSATIONS_INDEX, conversations)
+                return None
+            try:
+                snapshot_payload = ContextCompressionSnapshotOut.model_validate(
+                    snapshot
+                ).model_dump(mode="json", by_alias=True)
+            except ValueError:
+                self._mark_stale_record(record, conversation)
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                self._store.write_items(CONVERSATIONS_INDEX, conversations)
+                return None
+            aggressive = record.get("strength") == "aggressive"
+            return {
+                "snapshotId": active_id,
+                "snapshot": snapshot_payload,
+                "memoryGenerationId": record.get("memory_generation_id"),
+                "memoryTopK": 6 if aggressive else 12,
+                "memoryMaxContextChars": 4_000 if aggressive else 8_000,
+            }
 
     async def _create_automatic(
         self,
@@ -358,6 +445,8 @@ class ContextCompressionService:
         estimate: ContextEstimateInternalOut,
     ) -> ContextCompressionOut | None:
         lock = self._store.context_compression_lock(conversation_id)
+        if lock.locked() or self._store.context_execution_lock.locked():
+            return None
         async with lock:
             record = await self._claim_automatic(
                 conversation_id,
@@ -389,6 +478,48 @@ class ContextCompressionService:
         base_url: str | None = None,
         api_key: str | None = None,
         estimate_override: ContextEstimateInternalOut | None = None,
+        recovery: bool = False,
+    ) -> ContextCompressionOut:
+        task = asyncio.current_task()
+        if task is not None:
+            self._store.context_execution_tasks.add(task)
+        epoch = self._store.context_execution_epoch
+        try:
+            async with self._store.context_execution_lock:
+                if (
+                    self._store.context_execution_stopping
+                    or epoch != self._store.context_execution_epoch
+                ):
+                    return self._out(record)
+                result = await self._execute_locked(
+                    conversation_id,
+                    record,
+                    request_id=str(record["request_id"]),
+                    model=model,
+                    base_url=base_url,
+                    api_key=api_key,
+                    estimate_override=estimate_override,
+                    recovery=recovery,
+                )
+                return result
+        except asyncio.CancelledError:
+            await self._retry_task(conversation_id, str(record["id"]), shutdown=True)
+            raise
+        finally:
+            if task is not None:
+                self._store.context_execution_tasks.discard(task)
+
+    async def _execute_locked(
+        self,
+        conversation_id: str,
+        record: JsonObject,
+        *,
+        request_id: str,
+        model: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        estimate_override: ContextEstimateInternalOut | None = None,
+        recovery: bool = False,
     ) -> ContextCompressionOut:
         if record.get("status") != "queued":
             return self._out(record)
@@ -482,12 +613,14 @@ class ContextCompressionService:
                 estimate.model_dump(mode="python"),
                 result.model_dump(mode="python", by_alias=True),
                 model,
+                recovery=recovery,
             )
         except (ApiError, AiServiceError, ValueError) as error:
             return await self._fail_task(
                 conversation_id,
                 compression_id,
                 getattr(error, "code", "context_compaction_service_unavailable"),
+                retry=recovery,
             )
 
     async def list_compressions(
@@ -612,6 +745,12 @@ class ContextCompressionService:
                 conversations,
             )
             self._ensure_defaults(conversation)
+            if self._busy(conversation_id) or self._store.context_execution_stopping:
+                return None
+            if not conversation["context_compression_auto_enabled"]:
+                return None
+            strategy = str(conversation["context_compression_strategy"])
+            summarizer_model = conversation.get("context_compression_summarizer_model")
             records = self._store.read_items(COMPRESSIONS_INDEX)
             active = next(
                 (
@@ -644,7 +783,7 @@ class ContextCompressionService:
                     for row in records
                     if row.get("conversation_id") == conversation_id
                     and row.get("idempotency_key") == idempotency
-                    and row.get("status") == "succeeded"
+                    and row.get("status") in {"succeeded", "failed"}
                 ),
                 None,
             )
@@ -682,6 +821,7 @@ class ContextCompressionService:
                 "created_at": timestamp,
                 "updated_at": timestamp,
                 "finished_at": None,
+                **self._task_fence(conversation),
             }
             records.append(record)
             self._store.write_items(COMPRESSIONS_INDEX, records)
@@ -721,6 +861,12 @@ class ContextCompressionService:
             )
             if same_request is not None:
                 return same_request
+            if self._busy(conversation_id) or self._store.context_execution_stopping:
+                raise ApiError(
+                    409,
+                    "context_compaction_busy",
+                    "当前会话仍有未完成事务，暂不能压缩上下文。",
+                )
             current_revision = int(conversation["context_compression_revision"])
             if request.expected_settings_revision != current_revision:
                 raise ApiError(
@@ -810,6 +956,7 @@ class ContextCompressionService:
                 "created_at": timestamp,
                 "updated_at": timestamp,
                 "finished_at": None,
+                **self._task_fence(conversation),
             }
             records.append(record)
             self._store.write_items(COMPRESSIONS_INDEX, records)
@@ -896,6 +1043,40 @@ class ContextCompressionService:
                 raise ApiError(404, "context_compaction_not_found", "压缩任务不存在。")
             if record.get("status") != "queued":
                 return record
+            if self._store.context_execution_stopping:
+                return record
+            if int(record.get("next_attempt_at") or 0) > now_ms():
+                return record
+            if self._busy(conversation_id):
+                self._defer_busy_record(record, records)
+                return record
+            conversations = self._store.read_items(CONVERSATIONS_INDEX)
+            conversation = self._find(conversations, conversation_id)
+            if conversation is None or conversation.get("deleted_at") is not None:
+                record.update(
+                    status="stale",
+                    error_code="context_compaction_stale",
+                    finished_at=now_ms(),
+                )
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                self._store.delete(self._journal_relative(compression_id))
+                return record
+            for key, value in self._task_fence(conversation).items():
+                record.setdefault(key, value)
+            if not self._fence_matches(record, conversation):
+                self._mark_stale_record(record, conversation)
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                self._store.delete(self._journal_relative(compression_id))
+                return record
+            if int(record.get("attempt_count", 0)) >= 3:
+                record.update(
+                    status="failed",
+                    error_code="context_compaction_service_unavailable",
+                    finished_at=now_ms(),
+                )
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                self._store.delete(self._journal_relative(compression_id))
+                return record
             current_sha = self._source_sha256(
                 conversation_id,
                 through_message_id=cast(str, record["source_through_message_id"]),
@@ -917,6 +1098,8 @@ class ContextCompressionService:
                 return record
             timestamp = now_ms()
             record["status"] = "running"
+            record["attempt_count"] = int(record.get("attempt_count", 0)) + 1
+            record["execution_epoch"] = self._store.context_execution_epoch
             record["updated_at"] = timestamp
             self._store.write_items(COMPRESSIONS_INDEX, records)
             self._store.append_jsonl(
@@ -942,25 +1125,47 @@ class ContextCompressionService:
         estimate: dict[str, Any],
         result: dict[str, Any],
         model: str,
+        *,
+        recovery: bool = False,
     ) -> ContextCompressionOut:
         if "summary_degraded_sliding_window" in result.get("warnings", []):
             return await self._fail_task(
                 conversation_id,
                 compression_id,
                 "context_compaction_service_unavailable",
+                retry=recovery,
             )
         async with self._store.transaction():
             records = self._store.read_items(COMPRESSIONS_INDEX)
             record = self._find(records, compression_id)
             if record is None:
                 raise ApiError(404, "context_compaction_not_found", "压缩任务不存在。")
+            if record.get("status") != "running":
+                return self._out(record)
+            if (
+                self._store.context_execution_stopping
+                or record.get("execution_epoch", 0)
+                != self._store.context_execution_epoch
+            ):
+                record["status"] = "queued"
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                return self._out(record)
             conversations = self._store.read_items(CONVERSATIONS_INDEX)
             conversation = self._require_conversation(conversation_id, conversations)
+            if self._busy(conversation_id):
+                # 摘要成功但安全边界已改变，只退还本次预占额度。
+                record["attempt_count"] = max(
+                    0, int(record.get("attempt_count", 0)) - 1
+                )
+                self._defer_busy_record(record, records)
+                return self._out(record)
             current_sha = self._source_sha256(
                 conversation_id,
                 through_message_id=cast(str, record["source_through_message_id"]),
             )
-            if current_sha != record.get("source_sha256"):
+            if current_sha != record.get("source_sha256") or not self._fence_matches(
+                record, conversation
+            ):
                 self._mark_stale_record(record, conversation)
                 self._store.write_items(COMPRESSIONS_INDEX, records)
                 self._store.write_items(CONVERSATIONS_INDEX, conversations)
@@ -1025,7 +1230,20 @@ class ContextCompressionService:
             )
             conversation["active_context_snapshot_id"] = compression_id
             conversation["last_context_compressed_at"] = timestamp
-            conversation["pending_compression_reason"] = None
+            captured = int(record.get("stage_sequence", 0))
+            conversation["context_stage_consumed_sequence"] = max(
+                captured, int(conversation.get("context_stage_consumed_sequence", 0))
+            )
+            if int(conversation.get("context_stage_sequence", 0)) <= captured:
+                conversation["pending_compression_reason"] = None
+            self._store.append_jsonl(
+                COMPRESSIONS_EVENTS,
+                {
+                    "kind": "stage_consumed",
+                    "conversationId": conversation_id,
+                    "sequence": captured,
+                },
+            )
             conversation["context_compression_revision"] = (
                 int(conversation.get("context_compression_revision", 1)) + 1
             )
@@ -1061,29 +1279,140 @@ class ContextCompressionService:
             return self._out(record)
 
     async def _fail_task(
-        self, conversation_id: str, compression_id: str, code: str
+        self,
+        conversation_id: str,
+        compression_id: str,
+        code: str,
+        *,
+        retry: bool = False,
     ) -> ContextCompressionOut:
         async with self._store.transaction():
             records = self._store.read_items(COMPRESSIONS_INDEX)
             record = self._find(records, compression_id)
             if record is None:
                 raise ApiError(404, "context_compaction_not_found", "压缩任务不存在。")
+            if record.get("status") in {"succeeded", "stale"}:
+                return self._out(record)
+            if self._store.context_execution_stopping:
+                record["status"] = "queued"
+                record["finished_at"] = None
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+                return self._out(record)
             timestamp = now_ms()
+            attempts = int(record.get("attempt_count", 0))
+            retry = retry and attempts < 3
             record.update(
                 {
-                    "status": "failed",
+                    "status": "queued" if retry else "failed",
                     "error_code": code,
                     "updated_at": timestamp,
-                    "finished_at": timestamp,
+                    "finished_at": None if retry else timestamp,
+                    "next_attempt_at": timestamp + RETRY_DELAYS_MS[min(attempts, 2)],
                 }
             )
             self._store.write_items(COMPRESSIONS_INDEX, records)
             self._store.append_jsonl(
-                COMPRESSIONS_EVENTS, self._safe_task_event("failed", record)
+                COMPRESSIONS_EVENTS,
+                self._safe_task_event("recovery_queued" if retry else "failed", record),
             )
-            self._store.delete(self._journal_relative(compression_id))
+            if not retry:
+                self._store.delete(self._journal_relative(compression_id))
             _ = conversation_id
             return self._out(record)
+
+    def _defer_busy_record(self, record: JsonObject, records: list[JsonObject]) -> None:
+        """调用方持有 store 事务；延期与额度一起原子提交。"""
+        timestamp = now_ms()
+        record.update(
+            status="queued",
+            next_attempt_at=timestamp + RETRY_DELAYS_MS[0],
+            updated_at=timestamp,
+            finished_at=None,
+        )
+        self._store.write_items(COMPRESSIONS_INDEX, records)
+        self._store.write_json(
+            self._journal_relative(str(record["id"])),
+            {
+                "compressionId": record["id"],
+                "conversationId": record["conversation_id"],
+                "sourceSha256": record["source_sha256"],
+                "phase": "claimed",
+                "updatedAt": timestamp,
+            },
+        )
+
+    async def defer_locked_task(self, compression_id: str) -> None:
+        async with self._store.transaction():
+            records = self._store.read_items(COMPRESSIONS_INDEX)
+            record = self._find(records, compression_id)
+            if (
+                record is not None
+                and record.get("status") == "queued"
+                and int(record.get("next_attempt_at") or 0) <= now_ms()
+            ):
+                self._defer_busy_record(record, records)
+
+    async def _retry_task(
+        self, conversation_id: str, compression_id: str, *, shutdown: bool = False
+    ) -> ContextCompressionOut:
+        async with self._store.transaction():
+            records = self._store.read_items(COMPRESSIONS_INDEX)
+            record = self._find(records, compression_id)
+            if record is None:
+                raise ApiError(404, "context_compaction_not_found", "压缩任务不存在。")
+            if record.get("status") in {"succeeded", "stale"}:
+                return self._out(record)
+            if shutdown and record.get("status") == "queued":
+                return self._out(record)
+            attempts = int(record.get("attempt_count", 0))
+            retry = shutdown or attempts < 3
+            record.update(
+                status="queued" if retry else "failed",
+                next_attempt_at=now_ms()
+                + RETRY_DELAYS_MS[max(0, min(attempts - 1, 2))],
+                updated_at=now_ms(),
+                finished_at=None if retry else now_ms(),
+            )
+            self._store.write_items(COMPRESSIONS_INDEX, records)
+            self._store.append_jsonl(
+                COMPRESSIONS_EVENTS,
+                self._safe_task_event(
+                    "recovery_queued" if retry else "recovery_failed", record
+                ),
+            )
+            if retry:
+                self._store.write_json(
+                    self._journal_relative(compression_id),
+                    {
+                        "compressionId": compression_id,
+                        "conversationId": conversation_id,
+                        "sourceSha256": record["source_sha256"],
+                        "phase": "claimed",
+                    },
+                )
+            return self._out(record)
+
+    @staticmethod
+    def _task_fence(conversation: JsonObject) -> JsonObject:
+        return {
+            "stage_sequence": int(conversation.get("context_stage_sequence", 0)),
+            "settings_revision": int(
+                conversation.get("context_compression_revision", 1)
+            ),
+            "parent_snapshot_id": conversation.get("active_context_snapshot_id"),
+            "attempt_count": 0,
+            "next_attempt_at": None,
+        }
+
+    @staticmethod
+    def _fence_matches(record: JsonObject, conversation: JsonObject) -> bool:
+        return record.get(
+            "settings_revision", conversation.get("context_compression_revision", 1)
+        ) == conversation.get("context_compression_revision", 1) and record.get(
+            "parent_snapshot_id", conversation.get("active_context_snapshot_id")
+        ) == conversation.get(
+            "active_context_snapshot_id"
+        )
 
     def _source_messages(
         self,
@@ -1175,7 +1504,8 @@ class ContextCompressionService:
         return [
             cast(str, item["id"])
             for item in self._store.read_items(relative)
-            if item.get("conversation_id") == conversation_id
+            if item.get("conversation_id", item.get("conversationId"))
+            == conversation_id
             and isinstance(item.get("id"), str)
         ]
 
@@ -1195,14 +1525,46 @@ class ContextCompressionService:
                 {"requested", "waiting_host", "waiting_approval", "running"},
             ),
             ("agent/command-jobs/index.json", {"running"}),
-            ("agent/file-changes/index.json", {"pending", "accepted"}),
         )
-        return any(
-            item.get("conversation_id") == conversation_id
+        if any(
+            item.get("conversation_id", item.get("conversationId")) == conversation_id
             and item.get("status") in statuses
             for relative, statuses in sources
             for item in self._store.read_items(relative)
-        )
+        ):
+            return True
+        for item in self._store.read_items("agent/file-changes/index.json"):
+            if item.get("conversation_id") != conversation_id:
+                continue
+            if item.get("ingest_state") != "complete" or item.get("status") not in {
+                "accepted",
+                "rejected",
+                "reverted",
+            }:
+                return True
+            if item.get("status") == "accepted" and (
+                not item.get("after")
+                or not item.get("decision_id")
+                or item.get("error_code")
+            ):
+                return True
+        for path in self._store.path("agent/file-changes/decisions").glob("*.json"):
+            journal = self._store.read_json(
+                path.relative_to(self._store.root).as_posix()
+            )
+            if (
+                not isinstance(journal, dict)
+                or journal.get("conversation_id") == conversation_id
+            ):
+                return True
+            run_id = journal.get("run_id")
+            if any(
+                row.get("id") == run_id
+                and row.get("conversation_id") == conversation_id
+                for row in self._store.read_items("agent/runs/index.json")
+            ):
+                return True
+        return False
 
     @staticmethod
     def _ensure_defaults(record: JsonObject) -> bool:
@@ -1214,6 +1576,9 @@ class ContextCompressionService:
             "active_context_snapshot_id": None,
             "last_context_compressed_at": None,
             "pending_compression_reason": None,
+            "context_stage_sequence": 0,
+            "context_stage_consumed_sequence": 0,
+            "context_stage_sources": {},
         }
         changed = False
         for key, value in defaults.items():
@@ -1375,6 +1740,137 @@ class ContextCompressionService:
         if value < 0:
             raise ApiError(400, "context_compaction_not_found", "分页游标无效。")
         return value
+
+
+class ContextCompressionRecoveryWorker:
+    """顺序恢复已持久任务；网络期间不持 LocalStore 事务。"""
+
+    def __init__(
+        self, service: ContextCompressionService, *, shutdown_timeout: float = 5
+    ) -> None:
+        self._service = service
+        self._store = service._store
+        self._task: asyncio.Task[None] | None = None
+        self._stopped = asyncio.Event()
+        self._next_health_at = 0
+        self._healthy = False
+        self._shutdown_timeout = min(5, shutdown_timeout)
+
+    def start(self) -> None:
+        if self._task is None:
+            self._store.context_execution_stopping = False
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self._stopped.set()
+        self._store.context_execution_stopping = True
+        self._store.context_execution_epoch += 1
+        tasks = set(self._store.context_execution_tasks)
+        if self._task is not None:
+            tasks.add(self._task)
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=self._shutdown_timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                # 取消不保证第三方协程立即返回；先关闭发布资格，不无限等待。
+                done, late = await asyncio.wait(pending, timeout=0)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                for task in late:
+                    task.add_done_callback(self._consume_result)
+        async with self._store.transaction():
+            records = self._store.read_items(COMPRESSIONS_INDEX)
+            changed = False
+            for record in records:
+                if record.get("status") == "running":
+                    record.update(
+                        status="queued",
+                        finished_at=None,
+                        next_attempt_at=now_ms() + RETRY_DELAYS_MS[0],
+                    )
+                    self._store.append_jsonl(
+                        COMPRESSIONS_EVENTS,
+                        self._service._safe_task_event("recovery_queued", record),
+                    )
+                    changed = True
+            if changed:
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+        self._task = None
+
+    @staticmethod
+    def _consume_result(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _run(self) -> None:
+        while not self._stopped.is_set():
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 存储故障停止本次调度，保留 journal 供下一启动恢复。
+                return
+            try:
+                await asyncio.wait_for(self._stopped.wait(), timeout=1)
+            except TimeoutError:
+                pass
+
+    async def candidates(self) -> list[JsonObject]:
+        async with self._store.transaction():
+            return heapq.nsmallest(
+                20,
+                (
+                    row
+                    for row in self._store.read_items(COMPRESSIONS_INDEX)
+                    if row.get("status") == "queued"
+                    and int(row.get("next_attempt_at") or 0) <= now_ms()
+                ),
+                key=lambda row: (
+                    int(row.get("next_attempt_at") or 0),
+                    int(row.get("created_at", 0)),
+                    str(row["id"]),
+                ),
+            )
+
+    async def run_once(self) -> None:
+        if (
+            self._stopped.is_set()
+            or self._store.context_execution_stopping
+            or self._store.context_execution_lock.locked()
+        ):
+            return
+        candidates = await self.candidates()
+        if not candidates:
+            return
+        if now_ms() >= self._next_health_at:
+            self._next_health_at = now_ms() + 30_000
+            try:
+                if self._service._ai is None:
+                    return
+                async with asyncio.timeout(3):
+                    self._healthy = bool(await self._service._ai.get_runtime_health())
+            except (AiServiceError, TimeoutError):
+                self._healthy = False
+        if not self._healthy:
+            return
+        for candidate in candidates:
+            if self._stopped.is_set() or self._store.context_execution_lock.locked():
+                break
+            conversation_id = str(candidate["conversation_id"])
+            lock = self._store.context_compression_lock(conversation_id)
+            if lock.locked():
+                await self._service.defer_locked_task(str(candidate["id"]))
+                continue
+            async with lock:
+                await self._service._execute_claimed(
+                    conversation_id,
+                    candidate,
+                    request_id=str(candidate["request_id"]),
+                    recovery=True,
+                )
 
 
 def context_events_relative(store: LocalStore, conversation_id: str) -> str:

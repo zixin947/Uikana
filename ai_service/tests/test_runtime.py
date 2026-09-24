@@ -1869,9 +1869,11 @@ async def test_read_file_has_no_change_event_or_public_content(tmp_path: Path) -
 
 @pytest.mark.anyio
 async def test_oversized_write_fails_before_private_event(tmp_path: Path) -> None:
+    from context_compression.budget import ContextBudgetError
+
     workspace = tmp_path / "workspace-oversized"
     workspace.mkdir()
-    runtime, _, _ = runtime_with(
+    runtime, gateway, _ = runtime_with(
         [
             file_tool_round(
                 "write_file",
@@ -1882,11 +1884,12 @@ async def test_oversized_write_fails_before_private_event(tmp_path: Path) -> Non
         ]
     )
 
-    events = await collect_events(
-        runtime.stream(
+    events = []
+    with pytest.raises(ContextBudgetError):
+        async for event in runtime.stream(
             agent_request(workspacePath=str(workspace), toolApprovalMode="yolo")
-        )
-    )
+        ):
+            events.append(event)
     serialized = json.dumps(events, ensure_ascii=False)
     done = next(
         payload for _, payload in events if payload.get("kind") == "tool_call_done"
@@ -1895,6 +1898,8 @@ async def test_oversized_write_fails_before_private_event(tmp_path: Path) -> Non
     assert done["result"]["code"] == "file_too_large"
     assert "_file_change_" not in serialized
     assert not (workspace / "large.txt").exists()
+    assert len(gateway.messages) == 1
+    assert "run-1" not in runtime._sessions
     await runtime.close()
 
 

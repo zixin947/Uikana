@@ -1415,13 +1415,17 @@ class AgentRuntime:
                 )
             content = ""
             accumulators: dict[int, _ToolCallAccumulator] = {}
+            from context_compression.budget import enforce_budget
+
+            tools = () if force_summary else self._session_tools(session)
+            model_messages = enforce_budget(session.request, session.messages, tools)
             async for chunk in self.gateway.stream_agent(
                 api_key=session.request.api_key.get_secret_value(),
                 base_url=session.request.base_url,
                 model=session.request.model,
                 temperature=session.request.temperature,
-                messages=session.messages,
-                tools=() if force_summary else self._session_tools(session),
+                messages=model_messages,
+                tools=tools,
             ):
                 if chunk.thinking:
                     yield "message", {
@@ -1989,6 +1993,24 @@ class AgentRuntime:
                 ToolMessage(
                     content=json.dumps(result, ensure_ascii=False),
                     tool_call_id=call.id,
+                    name=call.name,
+                    response_metadata={
+                        "uikana_protected": result.get("status")
+                        in {"running", "waiting_approval", "waiting_host"},
+                        "uikana_tool_facts": {
+                            key: value
+                            for key, value in result.items()
+                            if key
+                            in {
+                                "status",
+                                "exitCode",
+                                "jobId",
+                                "operationId",
+                                "changeId",
+                            }
+                            and isinstance(value, (str, int, bool, type(None)))
+                        },
+                    },
                 )
             )
 
@@ -2967,8 +2989,9 @@ class AgentRuntime:
             "mcpSchemaSha256": binding.schema_sha256,
         }
 
-    def _session_tools(self, session: AgentSession) -> tuple[dict[str, Any], ...]:
-        limit = self._active_skill_tool_limit(session)
+    @staticmethod
+    def _session_tools(session: AgentSession) -> tuple[dict[str, Any], ...]:
+        limit = AgentRuntime._active_skill_tool_limit(session)
         if session.request.workspace_path is None:
             builtin_tools: tuple[dict[str, Any], ...] = ()
         else:
@@ -3334,8 +3357,8 @@ class AgentRuntime:
             )
         return "\n".join(lines)
 
+    @staticmethod
     def _active_skill_tool_limit(
-        self,
         session: AgentSession,
     ) -> frozenset[str] | None:
         snapshot = session.extensions

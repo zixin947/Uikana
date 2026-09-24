@@ -6,7 +6,9 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,9 +43,11 @@ class GenerationManifest:
     file_count: int
     chunk_count: int
     content_digest: str
+    conversation_id: str | None = None
+    embedding_adapter: str | None = None
 
     def as_json(self) -> dict[str, Any]:
-        return {
+        value: dict[str, Any] = {
             "schemaVersion": 1,
             "generationId": self.generation_id,
             "generationKey": self.generation_key,
@@ -58,6 +62,35 @@ class GenerationManifest:
             "chunkCount": self.chunk_count,
             "contentDigest": self.content_digest,
         }
+        if self.scope == "conversation":
+            value["conversationId"] = self.conversation_id
+            value["embeddingAdapter"] = self.embedding_adapter
+        return value
+
+
+class GenerationPublishGuard:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+
+    def check(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise RagVectorStoreError(
+                    "context_memory_degraded", "会话记忆任务已取消。"
+                )
+
+    def publish(self, action: Callable[[], None]) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise RagVectorStoreError(
+                    "context_memory_degraded", "会话记忆任务已取消。"
+                )
+            action()
 
 
 @dataclass(frozen=True)
@@ -186,6 +219,8 @@ class ChromaVectorStore:
         manifest: GenerationManifest,
         chunks: list[RagChunk],
         embeddings: list[list[float]],
+        *,
+        guard: GenerationPublishGuard | None = None,
     ) -> None:
         self.initialize()
         _validate_identifier(manifest.generation_id)
@@ -205,9 +240,12 @@ class ChromaVectorStore:
                 COLLECTION_NAME,
                 metadata={"hnsw:space": "cosine"},
             )
-            for start in range(0, len(chunks), 256):
-                batch_chunks = chunks[start : start + 256]
-                batch_embeddings = embeddings[start : start + 256]
+            batch_size = 128 if guard is not None else 256
+            for start in range(0, len(chunks), batch_size):
+                if guard is not None:
+                    guard.check()
+                batch_chunks = chunks[start : start + batch_size]
+                batch_embeddings = embeddings[start : start + batch_size]
                 collection.add(
                     ids=[chunk.chunk_id for chunk in batch_chunks],
                     embeddings=batch_embeddings,
@@ -218,7 +256,10 @@ class ChromaVectorStore:
             del client
             _atomic_json(shadow / "manifest.json", manifest.as_json())
             _fsync_directory(shadow)
-            self._replace_generation(target, shadow)
+            if guard is None:
+                self._replace_generation(target, shadow)
+            else:
+                guard.publish(lambda: self._replace_generation(target, shadow))
         except Exception:
             shutil.rmtree(shadow, ignore_errors=True)
             raise
@@ -285,6 +326,8 @@ class ChromaVectorStore:
                 file_count=int(payload["fileCount"]),
                 chunk_count=int(payload["chunkCount"]),
                 content_digest=str(payload["contentDigest"]),
+                conversation_id=payload.get("conversationId"),
+                embedding_adapter=payload.get("embeddingAdapter"),
             )
         except RagVectorStoreError:
             raise

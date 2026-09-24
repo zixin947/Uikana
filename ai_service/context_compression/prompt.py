@@ -18,9 +18,12 @@ def context_compression_system_context(
         ("执行过程", summary.execution_process),
         ("未解决问题", summary.unresolved_issues),
         ("关键决定", summary.key_decisions),
+        ("用户偏好", summary.user_preferences),
+        ("失败原因", summary.failure_reasons),
+        ("关键实体", summary.key_entities),
     ):
         if not items:
             continue
         sections.append(f"### {title}")
-        sections.extend(f"- {item.text[:4096]}" for item in items[:50])
+        sections.extend(f"- {item.text}" for item in items)
     return "\n".join(sections)

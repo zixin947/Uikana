@@ -1,24 +1,57 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
+import math
 from pathlib import Path
 from typing import Any, cast
 
+from context_compression.models import (
+    ContextMemoryRebuildInternalIn,
+    ContextMemoryRebuildInternalOut,
+)
 from context_compression.safety import sanitize_text
+from embedding_runtime import EmbeddingRuntimeInternalIn
+from rag_embeddings import EmbeddingProviderFactory, create_embedding_provider
 from rag_extractors import RagChunk
-from rag_vector_store import ChromaVectorStore, GenerationManifest, VectorSearchHit
+from rag_vector_store import (
+    ChromaVectorStore,
+    GenerationManifest,
+    GenerationPublishGuard,
+    VectorSearchHit,
+)
+
+REBUILD_TIMEOUT = 60.0
+QUERY_TIMEOUT = 3.0
+MAX_MESSAGES = 2000
+MAX_BYTES = 8 * 1024 * 1024
 
 
-def _embedding(value: str, dimensions: int = 32) -> list[float]:
-    digest = hashlib.sha256(value.encode("utf-8")).digest()
-    vector = [float(byte) / 255 for byte in digest[:dimensions]]
-    norm = sum(item * item for item in vector) ** 0.5 or 1
-    return [item / norm for item in vector]
+class ConversationMemoryError(RuntimeError):
+    def __init__(
+        self, code: str = "context_memory_degraded", status_code: int = 503
+    ) -> None:
+        super().__init__("当前会话记忆暂不可用，继续使用结构化摘要。")
+        self.code = code
+        self.status_code = status_code
 
 
 class ConversationMemoryStore:
-    def __init__(self, rag_root: Path) -> None:
+    def __init__(
+        self,
+        rag_root: Path,
+        *,
+        provider_factory: EmbeddingProviderFactory = create_embedding_provider,
+    ) -> None:
         self._store = ChromaVectorStore(rag_root)
+        self._provider_factory = provider_factory
+        self._write_lock = asyncio.Lock()
+        self._jobs: set[asyncio.Task[str]] = set()
+        self._guards: set[GenerationPublishGuard] = set()
+        self._stopped = False
+        self._requests: dict[str, str] = {}
+        self._inflight: dict[str, tuple[asyncio.Task[str], GenerationPublishGuard]] = {}
 
     @staticmethod
     def generation_id(conversation_id: str, content_key: str = "") -> str:
@@ -26,77 +59,274 @@ class ConversationMemoryStore:
         content_hash = hashlib.sha256(content_key.encode()).hexdigest()[:24]
         return f"conv_{conversation_hash}_{content_hash}"
 
-    def index(
+    @staticmethod
+    def _safe_messages(
+        messages: list[dict[str, Any]],
+        known_secrets: tuple[str, ...],
+    ) -> list[dict[str, str]]:
+        if (
+            len(messages) > MAX_MESSAGES
+            or len(json.dumps(messages, ensure_ascii=False).encode()) > MAX_BYTES
+        ):
+            raise ConversationMemoryError("context_memory_limit_exceeded", 400)
+        return [
+            {
+                "id": hashlib.sha256(str(item.get("id", "")).encode()).hexdigest(),
+                "content": sanitize_text(
+                    str(item.get("content", "")), known_secrets=known_secrets
+                ),
+            }
+            for item in messages
+        ]
+
+    async def index(
         self,
         conversation_id: str,
         messages: list[dict[str, Any]],
         *,
+        embedding: EmbeddingRuntimeInternalIn | None = None,
         known_secrets: tuple[str, ...] = (),
+        request_id: str | None = None,
+        source_key: str = "",
     ) -> str:
-        content_key = "|".join(
-            f"{item.get('id')}:{item.get('content', '')}" for item in messages
+        if embedding is None or self._stopped:
+            raise ConversationMemoryError()
+        secrets = (
+            *known_secrets,
+            embedding.api_key.get_secret_value() if embedding.api_key else "",
         )
-        generation_id = self.generation_id(conversation_id, content_key)
-        chunks: list[RagChunk] = []
-        embeddings: list[list[float]] = []
-        for item in messages:
-            message_id = item.get("id")
-            content = item.get("content")
-            if not isinstance(message_id, str) or not isinstance(content, str):
-                continue
-            safe_content = sanitize_text(content, known_secrets=known_secrets)
-            if not safe_content.strip():
-                continue
-            content_sha = hashlib.sha256(safe_content.encode()).hexdigest()
-            chunks.append(
+        safe = self._safe_messages(messages, secrets)
+        content_key = json.dumps(
+            {
+                "messages": safe,
+                "model": embedding.model,
+                "dimensions": embedding.dimensions,
+                "provider": embedding.provider,
+                "source": source_key,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        fingerprint = hashlib.sha256(content_key.encode()).hexdigest()
+        identity = hashlib.sha256(
+            f"{conversation_id}:{request_id or fingerprint}".encode()
+        ).hexdigest()
+        generation_id = self.generation_id(conversation_id, identity)
+        known = self._requests.get(identity)
+        if known is not None and known != fingerprint:
+            raise ConversationMemoryError("context_memory_rebuild_conflict", 409)
+        self._requests[identity] = fingerprint
+        if identity in self._inflight:
+            existing, existing_guard = self._inflight[identity]
+            return await self._wait_for_job(existing, existing_guard)
+        if self._jobs:
+            raise ConversationMemoryError()
+        guard = GenerationPublishGuard()
+        self._guards.add(guard)
+        job = asyncio.create_task(
+            self._index_locked(
+                conversation_id, generation_id, fingerprint, safe, embedding, guard
+            )
+        )
+        self._jobs.add(job)
+        self._inflight[identity] = (job, guard)
+
+        def finished(task: asyncio.Task[str]) -> None:
+            self._jobs.discard(task)
+            self._guards.discard(guard)
+            self._inflight.pop(identity, None)
+            if not task.cancelled():
+                task.exception()
+
+        job.add_done_callback(finished)
+        return await self._wait_for_job(job, guard)
+
+    @staticmethod
+    async def _wait_for_job(
+        job: asyncio.Task[str], guard: GenerationPublishGuard
+    ) -> str:
+        try:
+            async with asyncio.timeout(REBUILD_TIMEOUT):
+                return await asyncio.shield(job)
+        except BaseException as error:
+            guard.cancel()
+            job.cancel()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            if isinstance(error, ConversationMemoryError):
+                raise
+            raise ConversationMemoryError() from None
+
+    async def _index_locked(
+        self,
+        conversation_id: str,
+        generation_id: str,
+        fingerprint: str,
+        messages: list[dict[str, str]],
+        embedding: EmbeddingRuntimeInternalIn,
+        guard: GenerationPublishGuard,
+    ) -> str:
+        async with self._write_lock:
+            guard.check()
+            try:
+                manifest = await asyncio.to_thread(self._store.validate, generation_id)
+            except Exception:
+                manifest = None
+            if manifest is not None:
+                if manifest.generation_key != fingerprint:
+                    raise ConversationMemoryError(
+                        "context_memory_rebuild_conflict", 409
+                    )
+                self._validate_manifest(manifest, conversation_id, embedding)
+                return generation_id
+            chunks = [
                 RagChunk(
-                    chunk_id=f"{generation_id}_{message_id}",
+                    chunk_id=f"{generation_id}_{item['id'][:24]}",
                     generation_id=generation_id,
-                    source_id=f"conversation:{conversation_id}",
+                    source_id=f"conversation:{hashlib.sha256(conversation_id.encode()).hexdigest()}",
                     source_scope=cast(Any, "conversation"),
                     display_name="conversation-history",
                     relative_path=None,
-                    content_sha256=content_sha,
-                    text=safe_content,
+                    content_sha256=hashlib.sha256(item["content"].encode()).hexdigest(),
+                    text=item["content"],
                     page=None,
                     line_start=None,
                     line_end=None,
                     section=None,
                 )
+                for item in messages
+                if item["content"].strip()
+            ]
+            provider = self._provider_factory(
+                embedding.model_copy(
+                    update={"batch_size": min(128, embedding.batch_size)}
+                )
             )
-            embeddings.append(_embedding(safe_content))
-        manifest = GenerationManifest(
-            generation_id=generation_id,
-            generation_key=hashlib.sha256(content_key.encode()).hexdigest(),
-            scope="conversation",
-            workspace_id=None,
-            embedding_model="uikana-conversation-hash-v1",
-            dimensions=32,
-            chunker_version="uikana-context-compression-v1",
-            filter_policy_version="uikana-context-memory-filter-v1",
-            file_count=len(chunks),
-            chunk_count=len(chunks),
-            content_digest=hashlib.sha256(
-                "".join(chunk.content_sha256 for chunk in chunks).encode()
-            ).hexdigest(),
-        )
-        self._store.publish(manifest, chunks, embeddings)
-        return generation_id
+            embeddings: list[list[float]] = []
+            for start in range(0, len(chunks), 128):
+                guard.check()
+                vectors = await provider.embed(
+                    [chunk.text for chunk in chunks[start : start + 128]]
+                )
+                if len(vectors) != len(chunks[start : start + 128]) or any(
+                    len(vector) != embedding.dimensions
+                    or any(not math.isfinite(value) for value in vector)
+                    for vector in vectors
+                ):
+                    raise ConversationMemoryError()
+                embeddings.extend(vectors)
+            guard.check()
+            manifest = GenerationManifest(
+                generation_id=generation_id,
+                generation_key=fingerprint,
+                scope="conversation",
+                workspace_id=None,
+                conversation_id=conversation_id,
+                embedding_adapter=embedding.provider,
+                embedding_model=embedding.model,
+                dimensions=embedding.dimensions,
+                chunker_version="uikana-context-compression-v1",
+                filter_policy_version="uikana-context-memory-filter-v1",
+                file_count=len(chunks),
+                chunk_count=len(chunks),
+                content_digest=hashlib.sha256(
+                    "".join(chunk.content_sha256 for chunk in chunks).encode()
+                ).hexdigest(),
+            )
+            native = asyncio.create_task(
+                asyncio.to_thread(
+                    self._store.publish, manifest, chunks, embeddings, guard=guard
+                )
+            )
+            try:
+                await asyncio.shield(native)
+            except asyncio.CancelledError:
+                # 原生调用结束前继续持有全局写锁；guard 已禁止晚到发布。
+                try:
+                    await asyncio.shield(native)
+                except Exception:
+                    pass
+                raise
+            guard.check()
+            return generation_id
 
-    def query(
+    @staticmethod
+    def _validate_manifest(
+        manifest: GenerationManifest,
+        conversation_id: str,
+        embedding: EmbeddingRuntimeInternalIn,
+    ) -> None:
+        if (
+            manifest.scope != "conversation"
+            or manifest.conversation_id != conversation_id
+            or manifest.embedding_adapter != embedding.provider
+            or manifest.embedding_model != embedding.model
+            or manifest.dimensions != embedding.dimensions
+        ):
+            raise ConversationMemoryError()
+
+    async def query(
         self,
         conversation_id: str,
         generation_id: str,
         query: str,
         limit: int,
+        *,
+        embedding: EmbeddingRuntimeInternalIn | None = None,
     ) -> list[VectorSearchHit]:
-        expected_prefix = (
-            f"conv_{hashlib.sha256(conversation_id.encode()).hexdigest()[:32]}_"
+        if embedding is None or self._stopped:
+            raise ConversationMemoryError()
+        prefix = f"conv_{hashlib.sha256(conversation_id.encode()).hexdigest()[:32]}_"
+        if not generation_id.startswith(prefix):
+            raise ConversationMemoryError()
+        try:
+            async with asyncio.timeout(QUERY_TIMEOUT):
+                manifest = await asyncio.to_thread(self._store.validate, generation_id)
+                self._validate_manifest(manifest, conversation_id, embedding)
+                safe = sanitize_text(
+                    query,
+                    known_secrets=(
+                        (
+                            embedding.api_key.get_secret_value()
+                            if embedding.api_key
+                            else ""
+                        ),
+                    ),
+                )
+                vectors = await self._provider_factory(embedding).embed([safe])
+                if len(vectors) != 1 or len(vectors[0]) != manifest.dimensions:
+                    raise ConversationMemoryError()
+                return await asyncio.to_thread(
+                    self._store.query, generation_id, vectors[0], min(limit, 12)
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise ConversationMemoryError() from None
+
+    async def rebuild(
+        self, request: ContextMemoryRebuildInternalIn
+    ) -> ContextMemoryRebuildInternalOut:
+        generation_id = await self.index(
+            request.conversation_id,
+            [item.model_dump(mode="json", by_alias=True) for item in request.messages],
+            embedding=request.embedding,
+            request_id=request.request_id,
+            source_key=f"{request.snapshot_id}:{request.source_sha256}",
         )
-        if not generation_id.startswith(expected_prefix):
-            raise ValueError("conversation generation 不匹配。")
-        return self._store.query(
-            generation_id,
-            _embedding(sanitize_text(query)),
-            min(limit, 12),
+        return ContextMemoryRebuildInternalOut(
+            requestId=request.request_id,
+            conversationId=request.conversation_id,
+            snapshotId=request.snapshot_id,
+            sourceSha256=request.source_sha256,
+            memoryGenerationId=generation_id,
         )
+
+    async def close(self) -> None:
+        self._stopped = True
+        for guard in self._guards:
+            guard.cancel()
+        for job in self._jobs:
+            job.cancel()
+        if self._jobs:
+            await asyncio.wait(self._jobs, timeout=0)

@@ -12,13 +12,15 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from context_compression.memory import ConversationMemoryStore
+from context_compression.memory import ConversationMemoryError, ConversationMemoryStore
 from context_compression.models import (
     ContextCompressionDraftSnapshotInternalOut,
     ContextCompressionInternalIn,
     ContextCompressionInternalOut,
     ContextEstimateInternalIn,
     ContextEstimateInternalOut,
+    ContextMemoryRebuildInternalIn,
+    ContextMemoryRebuildInternalOut,
     ContextSegmentInternalIn,
     ContextSummaryInternalOut,
 )
@@ -56,29 +58,22 @@ class TokenBudgetEstimator:
         self, request: ContextEstimateInternalIn
     ) -> ContextEstimateInternalOut:
         context_window = self.context_windows.get(request.model, 32_768)
-        if request.last_provider_usage is not None:
-            input_tokens = request.last_provider_usage.input_tokens
-            count_method: Literal["provider_usage", "tokenizer", "estimated"] = (
-                "provider_usage"
-            )
-            counter_version = "provider"
-        else:
-            text_bytes = sum(
-                len(segment.content.encode("utf-8")) for segment in request.segments
-            )
-            text_units = sum(
-                2 if ord(char) > 127 else 1
-                for segment in request.segments
-                for char in segment.content
-            )
-            raw = math.ceil(text_units / 2) + math.ceil(text_bytes / 16)
-            framing = len(request.segments) * 8
-            schema_tokens = math.ceil(
-                (request.tool_schema_bytes + request.extension_schema_bytes) / 4
-            )
-            input_tokens = math.ceil((raw + framing + schema_tokens) * 1.15)
-            count_method = "estimated"
-            counter_version = "uikana-conservative-v1"
+        text_bytes = sum(
+            len(segment.content.encode("utf-8")) for segment in request.segments
+        )
+        text_units = sum(
+            2 if ord(char) > 127 else 1
+            for segment in request.segments
+            for char in segment.content
+        )
+        raw = math.ceil(text_units / 2) + math.ceil(text_bytes / 16)
+        framing = len(request.segments) * 8
+        schema_tokens = math.ceil(
+            (request.tool_schema_bytes + request.extension_schema_bytes) / 4
+        )
+        input_tokens = math.ceil((raw + framing + schema_tokens) * 1.15)
+        count_method: Literal["provider_usage", "tokenizer", "estimated"] = "estimated"
+        counter_version = "uikana-conservative-v1"
         return ContextEstimateInternalOut(
             model=request.model,
             contextWindowTokens=context_window,
@@ -154,13 +149,16 @@ class ContextCompressionEngine:
                 for item in request.source_messages
                 if item.id not in set(recent_ids)
             ]
-            if historical and self._memory_store is not None:
+            if historical:
                 try:
-                    memory_generation_id = await asyncio.to_thread(
-                        self._memory_store.index,
+                    if self._memory_store is None:
+                        raise ConversationMemoryError()
+                    memory_generation_id = await self._memory_store.index(
                         request.conversation_id,
                         historical,
                         known_secrets=(request.summarizer.api_key.get_secret_value(),),
+                        embedding=request.embedding,
+                        request_id=request.request_id,
                     )
                     memory_status = "ready"
                 except Exception:
@@ -206,7 +204,7 @@ class ContextCompressionEngine:
             },
             "retention": {
                 "recentRawMessageIds": recent_ids,
-                "keyMessageIds": [],
+                "keyMessageIds": request.protected_context.key_message_ids,
                 "protectedContextSha256": protected_hash,
             },
             "integrity": {
@@ -219,7 +217,7 @@ class ContextCompressionEngine:
                 snapshot
             ),
             recentRawMessageIds=recent_ids,
-            keyMessageIds=[],
+            keyMessageIds=request.protected_context.key_message_ids,
             memoryGenerationId=memory_generation_id,
             memoryStatus=memory_status,
             tokensAfter=tokens_after,
@@ -234,12 +232,7 @@ class ContextCompressionEngine:
         request: ChatStreamInternalIn,
     ) -> ChatStreamInternalIn:
         context = request.context_compression
-        if (
-            context is None
-            or context.memory_generation_id is None
-            or request.conversation_id is None
-            or self._memory_store is None
-        ):
+        if context is None or request.conversation_id is None:
             return request
         user_query = next(
             (
@@ -252,15 +245,27 @@ class ContextCompressionEngine:
         if not user_query.strip():
             return request
         try:
-            hits = await asyncio.to_thread(
-                self._memory_store.query,
+            if self._memory_store is None or context.memory_generation_id is None:
+                raise ConversationMemoryError()
+            hits = await self._memory_store.query(
                 request.conversation_id,
                 context.memory_generation_id,
                 user_query,
                 context.memory_top_k,
+                embedding=context.embedding,
             )
         except Exception:
-            return request
+            prepared = request.model_copy()
+            prepared._memory_events = [
+                {
+                    "kind": "_context_memory_degraded",
+                    "conversationId": request.conversation_id,
+                    "snapshotId": context.snapshot_id,
+                    "memoryGenerationId": context.memory_generation_id,
+                    "code": "context_memory_degraded",
+                }
+            ]
+            return prepared
         remaining = context.memory_max_context_chars
         excerpts: list[str] = []
         for hit in hits:
@@ -283,9 +288,22 @@ class ContextCompressionEngine:
                 + "\n\n".join(excerpts)
             ),
         )
+        memory_message._retrieval = True
         return request.model_copy(
             update={"messages": [memory_message, *request.messages]}
         )
+
+    async def rebuild_memory(
+        self,
+        request: ContextMemoryRebuildInternalIn,
+    ) -> ContextMemoryRebuildInternalOut:
+        if self._memory_store is None:
+            raise ConversationMemoryError()
+        return await self._memory_store.rebuild(request)
+
+    async def close(self) -> None:
+        if self._memory_store is not None:
+            await self._memory_store.close()
 
     async def _build_summary(
         self,
@@ -341,6 +359,17 @@ class ContextCompressionEngine:
         )
         for model in models:
             try:
+                from context_compression.budget import enforce_budget
+                from schemas import ChatMessageInternalIn, ChatStreamInternalIn
+
+                summary_request = ChatStreamInternalIn(
+                    apiKey=request.summarizer.api_key,
+                    baseUrl=request.summarizer.base_url,
+                    model=model,
+                    temperature=0,
+                    messages=[ChatMessageInternalIn(role="user", content=content)],
+                )
+                budgeted_messages = enforce_budget(summary_request, messages, ())
                 chunks: list[str] = []
                 size = 0
                 async with aclosing(
@@ -351,7 +380,7 @@ class ContextCompressionEngine:
                             base_url=request.summarizer.base_url,
                             model=model,
                             temperature=0,
-                            messages=messages,
+                            messages=budgeted_messages,
                         ),
                     )
                 ) as stream:
@@ -371,7 +400,14 @@ class ContextCompressionEngine:
     def _safe_summary_text(text: str, request: ContextCompressionInternalIn) -> str:
         return sanitize_text(
             text,
-            known_secrets=(request.summarizer.api_key.get_secret_value(),),
+            known_secrets=(
+                request.summarizer.api_key.get_secret_value(),
+                (
+                    request.embedding.api_key.get_secret_value()
+                    if request.embedding and request.embedding.api_key
+                    else ""
+                ),
+            ),
         )
 
     def _validate_summary(
@@ -455,7 +491,12 @@ class ContextCompressionEngine:
         if len(user_indices) <= keep_turns:
             return [item.id for item in request.source_messages]
         start = user_indices[-keep_turns]
-        return [item.id for item in request.source_messages[start:]]
+        keys = set(request.protected_context.key_message_ids)
+        return [
+            item.id
+            for index, item in enumerate(request.source_messages)
+            if index >= start or item.id in keys or item.role == "system"
+        ]
 
     @staticmethod
     def _estimate_summary_tokens(

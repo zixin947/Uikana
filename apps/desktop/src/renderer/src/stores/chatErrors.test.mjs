@@ -1,5 +1,10 @@
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
-import { formatChatStreamError } from './chatErrors.ts'
+import {
+  ChatStreamError,
+  contextBudgetErrorMessage,
+  formatChatStreamError,
+  isContextBudgetError
+} from './chatErrors.ts'
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -23,4 +28,15 @@ assert(
 assert(
   formatChatStreamError('', '', '', '模型调用失败') === '模型调用失败',
   '缺少错误码和消息时应使用安全兜底文案'
+)
+
+assert(
+  formatChatStreamError('context_protected_budget_exceeded', 'private diagnostic', '') ===
+    contextBudgetErrorMessage,
+  '预算拒绝必须使用固定中文恢复文案'
+)
+assert(
+  isContextBudgetError(new ChatStreamError('context_protected_budget_exceeded', 'private')) &&
+    !isContextBudgetError(new Error('context_protected_budget_exceeded')),
+  '只识别结构化错误码，不根据任意文本推断预算错误'
 )
