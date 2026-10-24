@@ -171,7 +171,9 @@ async def test_agent_chat_and_health_internal_api_shapes() -> None:
         health = await client.get("/internal/v1/runtime/health")
         chat = await client.post(
             "/internal/v1/chat/stream",
-            json=agent_payload(),
+            json=agent_payload(
+                messages=[{"role": "user", "content": "解释 pytest 的作用。"}]
+            ),
         )
 
     health_payload = health.json()
@@ -186,7 +188,8 @@ async def test_agent_chat_and_health_internal_api_shapes() -> None:
     }
     assert health_payload["activeJobIds"] == ["job-active"]
     assert events[0][1]["kind"] == "assistant_start"
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-api"})
+    assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
+    assert events[-1][1]["loop"]["outcome"] == "completed"
     assert "secret-api-key" not in chat.text
 
 
@@ -248,8 +251,9 @@ async def test_approval_api_and_denied_resume_return_structured_error() -> None:
     assert repeated.json()["status"] == "denied"
     assert health.json()["activeRunIds"] == []
     assert resume.status_code == 200
-    assert "用户拒绝了该操作" in resume.text
-    assert '"status":"completed"' in resume.text
+    assert "本轮未完成" in resume.text
+    assert '"status":"failed"' in resume.text
+    assert '"code":"agent_permission_blocked"' in resume.text
 
 
 @pytest.mark.anyio
@@ -318,8 +322,9 @@ async def test_host_operation_resolve_then_http_resume_continues_same_run() -> N
 
     assert resolved.status_code == 200
     assert resumed.status_code == 200
-    assert "Skill 已安装并完成原始任务。" in resumed.text
-    assert '"status":"completed"' in resumed.text
+    assert "Skill 已安装并完成原始任务。" not in resumed.text
+    assert '"status":"failed"' in resumed.text
+    assert '"code":"agent_loop_integration_not_ready"' in resumed.text
 
 
 @pytest.mark.anyio

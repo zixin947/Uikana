@@ -17,7 +17,9 @@ from fastapi import (
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
+from agent_loop import RunReadinessResolveInternalIn, RunReadinessResolveInternalOut
 from context_compression.budget import (
     ContextBudgetInternalIn,
     ContextBudgetInternalOut,
@@ -107,11 +109,48 @@ app = FastAPI(
 )
 
 
+class _ResumeStreamingResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        runtime: AgentRuntime,
+        run_id: str,
+        token: str,
+    ) -> None:
+        super().__init__(
+            content,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self._runtime = runtime
+        self._run_id = run_id
+        self._token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 即使响应头发送失败、正文迭代器从未启动，也必须释放预留票据。
+            await self._runtime.release_resume_claim(self._run_id, self._token)
+
+
 @app.exception_handler(RequestValidationError)
 async def safe_internal_mcp_validation_error(
     request: Request,
     error: RequestValidationError,
 ) -> JSONResponse:
+    if "/checkpoints/" in request.url.path and request.url.path.startswith(
+        "/internal/v1/agent-runs/"
+    ):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "agent_protocol_invalid",
+                    "message": "Agent 完成检查请求参数无效。",
+                }
+            },
+        )
     if request.url.path.startswith("/internal/v1/mcp/servers/"):
         return JSONResponse(
             status_code=422,
@@ -611,13 +650,13 @@ async def resume_agent_run(
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> StreamingResponse:
     try:
-        runtime.validate_resume_request(run_id)
+        claim_token = runtime.reserve_resume(run_id)
     except RuntimeStateError as error:
         raise _runtime_http_error(error) from error
 
     async def stream_events() -> AsyncIterator[bytes]:
         try:
-            async for event, payload in runtime.resume(run_id):
+            async for event, payload in runtime.resume(run_id, claim_token=claim_token):
                 yield encode_sse(event, payload)
         except asyncio.CancelledError:
             raise
@@ -627,12 +666,27 @@ async def resume_agent_run(
                 "error",
                 {"code": error.code, "message": str(error), "runId": run_id},
             )
+        finally:
+            await runtime.release_resume_claim(run_id, claim_token)
 
-    return StreamingResponse(
-        stream_events(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return _ResumeStreamingResponse(stream_events(), runtime, run_id, claim_token)
+
+
+@app.post(
+    "/internal/v1/agent-runs/{runId}/checkpoints/{checkpointId}/resolve",
+    response_model=RunReadinessResolveInternalOut,
+    response_model_by_alias=True,
+)
+async def resolve_run_readiness(
+    run_id: Annotated[str, Path(alias="runId")],
+    checkpoint_id: Annotated[str, Path(alias="checkpointId")],
+    request: RunReadinessResolveInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, Any]:
+    try:
+        return runtime.resolve_checkpoint(run_id, checkpoint_id, request)
+    except RuntimeStateError as error:
+        raise _runtime_http_error(error) from None
 
 
 @app.get(

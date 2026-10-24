@@ -6,7 +6,13 @@ export type FileChangeStatus = 'pending' | 'accepted' | 'rejected' | 'reverted'
 export type FileChangeDecision = 'accepted' | 'rejected' | 'reverted'
 export type ToolStepStatus = 'running' | 'succeeded' | 'failed'
 type AgentRunStatus =
-  'running' | 'waiting_approval' | 'completed' | 'failed' | 'interrupted' | 'cancelled'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_host'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'cancelled'
 type FileChangeContextToken = { generation: number; conversationId: string }
 
 export interface FileSnapshotMeta {
@@ -836,6 +842,7 @@ function normalizeConversationAgentRun(value: unknown): ConversationAgentRun | n
 function normalizeAgentRunStatus(value: unknown): AgentRunStatus | null {
   return value === 'running' ||
     value === 'waiting_approval' ||
+    value === 'waiting_host' ||
     value === 'completed' ||
     value === 'failed' ||
     value === 'cancelled' ||

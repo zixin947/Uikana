@@ -9,6 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import BaseMessage
 from pydantic import SecretStr, ValidationError
+from test_runtime import project_event
 
 from context_compression.memory import ConversationMemoryError, ConversationMemoryStore
 from context_compression.models import (
@@ -820,7 +821,7 @@ async def test_optional_chat_consumer_accepts_snapshot_without_public_sse_leak()
             "baseUrl": "https://provider.invalid/v1",
             "model": "test-model",
             "temperature": 0,
-            "messages": [{"role": "user", "content": "继续"}],
+            "messages": [{"role": "user", "content": "解释 pytest 的作用。"}],
             "conversationId": "conversation-a",
             "runId": "run-context-a",
             "workspacePath": "/tmp/workspace",
@@ -890,7 +891,10 @@ async def test_optional_chat_consumer_accepts_snapshot_without_public_sse_leak()
     )
 
     events = [event async for event in runtime.stream(request)]
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-context-a"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "completed", "runId": "run-context-a"},
+    )
     assert all(
         "sk-live" not in json.dumps(payload, ensure_ascii=False)
         and "/private/" not in json.dumps(payload, ensure_ascii=False)

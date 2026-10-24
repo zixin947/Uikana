@@ -336,17 +336,23 @@ class CommandManager:
             "jobId": job.id,
             "status": job.status,
             "output": job.output[index:],
+            "exitCode": job.exit_code,
             "cursor": job.output_end_offset,
             "truncated": cursor < job.output_start_offset,
         }
 
+    def validate_job_scope(self, job_id: str, conversation_id: str) -> None:
+        if self._require_job(job_id).conversation_id != conversation_id:
+            raise CommandRuntimeError("命令任务不属于当前会话。")
+
     async def wait(self, job_id: str, timeout_seconds: float = 30.0) -> dict[str, Any]:
         job = self._require_job(job_id)
         try:
-            await asyncio.wait_for(
-                job.process.wait(),
-                timeout=max(0.0, timeout_seconds),
-            )
+            if job.process.returncode is None:
+                await asyncio.wait_for(
+                    job.process.wait(),
+                    timeout=max(0.0, timeout_seconds),
+                )
         except TimeoutError:
             return {"jobId": job.id, "status": job.status, "timedOut": True}
         if job.monitor_task is not None:

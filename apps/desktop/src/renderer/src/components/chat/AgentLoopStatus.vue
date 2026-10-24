@@ -1,0 +1,183 @@
+<script setup lang="ts">
+import { AlertTriangle, Clock, LoaderCircle, Play, RefreshCcw } from '@lucide/vue'
+import { computed } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useChatStore } from '../../stores/chat'
+import { useServicesStore } from '../../stores/services'
+import { agentLoopErrorMessage, agentLoopStatusLabel } from '../../stores/agentLoop'
+
+const emit = defineEmits<{ showChanges: [] }>()
+const chatStore = useChatStore()
+const servicesStore = useServicesStore()
+const { activeAgentRuns, agentRunsError, isLoadingAgentRuns, isGenerating, resumingRunIds } =
+  storeToRefs(chatStore)
+const { canLoadBusinessData, canUseAi } = storeToRefs(servicesStore)
+const runs = computed(() =>
+  activeAgentRuns.value.filter(
+    (run) => run.loop || ['waiting_host', 'waiting_approval'].includes(run.status)
+  )
+)
+</script>
+
+<template>
+  <section
+    v-if="runs.length || agentRunsError || isLoadingAgentRuns"
+    class="loop-status"
+    aria-label="Agent 执行状态"
+  >
+    <header>
+      <strong>本轮执行状态</strong>
+      <button
+        type="button"
+        aria-label="刷新 Agent 运行状态"
+        title="刷新 Agent 运行状态"
+        :disabled="!canLoadBusinessData || isLoadingAgentRuns"
+        @click="chatStore.loadAgentRuns()"
+      >
+        <LoaderCircle v-if="isLoadingAgentRuns" class="spin" :size="15" />
+        <RefreshCcw v-else :size="15" />
+      </button>
+    </header>
+    <p v-if="agentRunsError" class="error" role="alert">{{ agentRunsError }}</p>
+    <div
+      v-for="run in runs"
+      :key="run.id"
+      class="loop-run"
+      :class="{ failed: run.status === 'failed' }"
+    >
+      <div class="status-line" role="status">
+        <AlertTriangle v-if="run.status === 'failed' || run.status === 'interrupted'" :size="15" />
+        <Clock v-else :size="15" />
+        <strong>{{
+          run.error === 'agent_protocol_invalid'
+            ? '执行状态异常，请刷新'
+            : run.cancelRequested
+              ? '已请求停止，等待状态确认'
+              : run.status === 'cancelled'
+                ? '已取消'
+                : run.loop
+                  ? agentLoopStatusLabel(run.loop)
+                  : run.status === 'waiting_approval'
+                    ? '等待审批'
+                    : '等待宿主处理'
+        }}</strong>
+        <span v-if="run.loop"
+          >工具步骤 {{ run.loop.workSteps }} · 模型调用 {{ run.loop.modelCalls }}</span
+        >
+      </div>
+      <p v-if="run.loop?.code">
+        {{ agentLoopErrorMessage(run.loop.code) || '执行状态已变化，请检查已完成的进度后继续。' }}
+      </p>
+      <p v-if="run.cancelRequested">
+        已停止本轮继续生成。后台任务是否停止请在 Terminal 中确认，可刷新运行状态对账。
+      </p>
+      <p v-else-if="run.loop?.phase === 'waiting_job'">
+        正在等待关联任务的真实结果，输出会继续更新。后台任务启动不代表任务验收通过。
+      </p>
+      <p v-else-if="run.loop?.phase === 'waiting_input'">
+        请先处理关联的文件修改或人工验收，再继续原任务。
+      </p>
+      <p v-else-if="run.loop?.phase === 'waiting_host'">
+        宿主事务尚未完成；可刷新状态，确认处理结束后继续。
+      </p>
+      <p v-else-if="run.loop?.phase === 'waiting_approval'">
+        请在审批窗口中允许或拒绝，决定后继续同一任务。
+      </p>
+      <div class="actions">
+        <button v-if="run.loop?.pendingChangeIds.length" type="button" @click="emit('showChanges')">
+          查看文件决定
+        </button>
+        <button
+          v-if="run.status === 'waiting_host'"
+          type="button"
+          :disabled="!canUseAi || isGenerating || resumingRunIds.includes(run.id)"
+          @click="chatStore.resumeAgentRun(run.id)"
+        >
+          <LoaderCircle v-if="resumingRunIds.includes(run.id)" class="spin" :size="14" />
+          <Play v-else :size="14" />继续原任务
+        </button>
+        <button
+          type="button"
+          :disabled="!canLoadBusinessData || isLoadingAgentRuns"
+          @click="chatStore.refreshAgentRun(run.id)"
+        >
+          <RefreshCcw :size="14" />刷新状态
+        </button>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.loop-status {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  border-bottom: 1px solid #344048;
+  padding: 4px 0 12px;
+}
+.loop-status header,
+.status-line,
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.loop-status header {
+  justify-content: space-between;
+}
+.loop-status strong {
+  color: #d6e0e4;
+  font-size: 12px;
+}
+.loop-status button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  border: 1px solid #445157;
+  border-radius: 6px;
+  background: transparent;
+  color: #b7cbd4;
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 11px;
+}
+.loop-status button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.loop-run {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+  padding: 6px 0;
+}
+.status-line {
+  color: #b7cbd4;
+}
+.status-line span,
+.loop-run p,
+.error {
+  margin: 0;
+  color: #9baeb6;
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.failed strong,
+.error {
+  color: #f1b0a5;
+}
+.spin {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

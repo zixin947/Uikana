@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import BaseMessage, SystemMessage
+from test_runtime import project_event
 
 import mcp_runtime as mcp_runtime_module
 from dependencies import get_mcp_host
@@ -391,7 +392,10 @@ async def test_agent_executes_mcp_and_public_events_are_redacted(
         assert str(workspace) not in public
         assert "not-for-public-output" not in public
         assert "provider-secret" not in public
-        assert events[-1] == ("done", {"status": "completed", "runId": "run-one"})
+        assert project_event(events[-1]) == (
+            "done",
+            {"status": "failed", "runId": "run-one"},
+        )
         assert runtime._sessions == {}
     finally:
         await runtime.close()
@@ -557,6 +561,7 @@ async def test_stdio_without_workspace_degrades_and_chat_continues(
     request_body = chat_payload(workspace)
     request_body.pop("workspacePath")
     request_body.pop("workspacePlatform")
+    request_body["messages"] = [{"role": "user", "content": "解释 pytest 的作用。"}]
     request = ChatStreamInternalIn.model_validate(request_body)
     gateway = McpGateway()
     gateway.round = 1
@@ -573,7 +578,10 @@ async def test_stdio_without_workspace_degrades_and_chat_continues(
         )
         assert degraded["code"] == "mcp_workspace_required"
         assert degraded["retryable"] is False
-        assert events[-1] == ("done", {"status": "completed", "runId": "run-one"})
+        assert project_event(events[-1]) == (
+            "done",
+            {"status": "completed", "runId": "run-one"},
+        )
         assert all(
             not any(tool["function"]["name"].startswith("mcp__") for tool in tools)
             for tools in gateway.tools
@@ -659,6 +667,7 @@ async def test_mcp_stream_aclose_releases_run_snapshot_and_run_id_is_reusable(
     stream = runtime.stream(request)
     assert (await anext(stream))[0] == "message"
     assert (await anext(stream))[1]["kind"] == "run_status"
+    assert (await anext(stream))[1]["kind"] == "agent_loop_state"
     assert (await anext(stream))[1]["kind"] == "tool_call_started"
     await cast(Any, stream).aclose()
     assert runtime._sessions == {}

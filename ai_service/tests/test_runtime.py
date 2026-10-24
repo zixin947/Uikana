@@ -8,7 +8,6 @@ from typing import Any, cast
 import pytest
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 
-import runtime as runtime_module
 from commands import CommandManager, CommandUpdate
 from file_tools import WorkspaceFileError
 from llm.openai_compatible import (
@@ -265,8 +264,33 @@ def runtime_with(
 
 async def collect_events(
     stream: AsyncIterator[tuple[str, dict[str, Any]]],
+    *,
+    include_loop: bool = False,
 ) -> list[tuple[str, dict[str, Any]]]:
-    return [event async for event in stream]
+    events = [event async for event in stream]
+    if include_loop:
+        return events
+    # 旧行为测试比较既有投影；新协议专项显式保留全部 additive 字段。
+    return [
+        (
+            kind,
+            {
+                key: value
+                for key, value in payload.items()
+                if key not in {"loop", "checkpointId"}
+            },
+        )
+        for kind, payload in events
+        if payload.get("kind") != "agent_loop_state"
+    ]
+
+
+def project_event(event: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+    return event[0], {
+        key: value
+        for key, value in event[1].items()
+        if key not in {"loop", "checkpointId"}
+    }
 
 
 def test_failed_foreground_command_is_a_failed_tool_step() -> None:
@@ -336,43 +360,24 @@ def test_command_artifact_inside_workspace_is_accepted(tmp_path: Path) -> None:
     assert part.result is not None
     assert part.result.get("ok", True) is True
     assert "code" not in part.result
-    assert part.result["taskComplete"] is True
+    assert "taskComplete" not in part.result
     assert part.result["artifactRelativePaths"] == ["聊天 Agent 架构设计.pptx"]
 
 
-def test_fallback_prefers_verified_artifact_over_later_check_step() -> None:
+def test_fallback_does_not_promote_stdout_or_task_complete_to_evidence() -> None:
     session = AgentSession(
         request=agent_request(),
         messages=[
             ToolMessage(
                 content=json.dumps(
-                    {
-                        "ok": True,
-                        "status": "succeeded",
-                        "taskComplete": True,
-                        "artifactRelativePaths": ["聊天 Agent 架构设计.pptx"],
-                    },
-                    ensure_ascii=False,
+                    {"ok": True, "taskComplete": True, "output": "测试通过"}
                 ),
-                tool_call_id="generate-ppt",
-            ),
-            ToolMessage(
-                content=json.dumps(
-                    {"ok": True, "status": "succeeded", "output": "幻灯片数量: 1"},
-                    ensure_ascii=False,
-                ),
-                tool_call_id="verify-ppt",
-            ),
+                tool_call_id="untrusted",
+            )
         ],
     )
-
-    text = AgentRuntime._fallback_completion_text(session)
-
-    assert "任务已完成" in text
-    assert "文件：`聊天 Agent 架构设计.pptx`" in text
-    assert "未完成：无" in text
-    assert "工具状态" not in text
-    assert "退出码" not in text
+    assert "任务尚未完成" in AgentRuntime._fallback_completion_text(session)
+    assert not session.loop.evidence
 
 
 @pytest.mark.anyio
@@ -383,7 +388,10 @@ async def test_plan_mode_exposes_only_read_only_tools() -> None:
         runtime.stream(agent_request(collaborationMode="plan"))
     )
 
-    assert events[-1] == ("done", {"status": "plan_ready", "runId": "run-1"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "plan_ready", "runId": "run-1"},
+    )
     exposed = {
         tool["function"]["name"]
         for tool in gateway.tools[0]
@@ -435,26 +443,23 @@ async def test_plan_mode_blocks_fabricated_write_tool_call(tmp_path: Path) -> No
 @pytest.mark.anyio
 async def test_goal_mode_intercepts_completion_without_evidence() -> None:
     runtime, _, _ = runtime_with([[AgentModelChunk("目标已完成。", ())]])
-
-    events = await collect_events(
-        runtime.stream(
-            agent_request(
-                collaborationMode="goal",
-                goalText="实现一个功能并验证。",
-                goalStatus="running",
-            )
+    try:
+        events = await collect_events(
+            runtime.stream(
+                agent_request(
+                    agentLoopProtocol=1, collaborationMode="goal", goalText="实现并验证"
+                )
+            ),
+            include_loop=True,
         )
-    )
-
-    assert events[-1] == (
-        "done",
-        {"status": "goal_waiting_confirmation", "runId": "run-1"},
-    )
-    assert any(
-        payload.get("status") == "waiting_confirmation"
-        for event, payload in events
-        if event == "message" and payload.get("kind") == "run_status"
-    )
+        assert events[-1][1]["status"] == "waiting_host"
+        checkpoint = next(
+            p for _, p in events if p.get("kind") == "_agent_readiness_requested"
+        )
+        assert checkpoint["requiredChecks"][0]["status"] == "pending"
+        assert not checkpoint["evidence"] and not any(k == "delta" for k, _ in events)
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
@@ -481,6 +486,7 @@ async def test_goal_mode_todo_write_emits_goal_state_and_gates_completion() -> N
     events = await collect_events(
         runtime.stream(
             agent_request(
+                agentLoopProtocol=1,
                 collaborationMode="goal",
                 goalText="实现并验证。",
                 goalStatus="running",
@@ -502,9 +508,9 @@ async def test_goal_mode_todo_write_emits_goal_state_and_gates_completion() -> N
     )
     assert goal_state["summary"] == "正在推进目标"
     assert goal_state["todos"][1]["status"] == "pending"
-    assert events[-1] == (
+    assert project_event(events[-1]) == (
         "done",
-        {"status": "goal_waiting_confirmation", "runId": "run-1"},
+        {"status": "waiting_host", "runId": "run-1"},
     )
 
 
@@ -606,11 +612,9 @@ async def test_agent_loop_aggregates_tool_calls_and_continues_model() -> None:
         "tool_step_succeeded",
         "tool_call_done",
         None,
-        "run_status",
         None,
     ]
-    assert events[-2][1]["status"] == "completed"
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(events[-1]) == ("done", {"status": "failed", "runId": "run-1"})
     assert commands.bash_calls[0]["command"] == "echo ok"
     assert len(gateway.messages) == 2
     assert any(isinstance(message, ToolMessage) for message in gateway.messages[1])
@@ -674,124 +678,96 @@ async def test_agent_loop_does_not_treat_one_successful_tool_as_task_completion(
 
     deltas = [payload["delta"] for event, payload in events if event == "delta"]
     final_text = "".join(deltas)
-    assert "任务尚未完成" in final_text
-    assert "已完成：" in final_text
-    assert "未完成：" in final_text
+    assert "本轮未完成" in final_text
     assert "工具状态" not in final_text
     assert "退出码" not in final_text
     assert "最近工具输出" not in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(events[-1]) == ("done", {"status": "failed", "runId": "run-1"})
 
 
 @pytest.mark.anyio
-async def test_empty_terminal_completion_gets_a_dedicated_finalization_round() -> None:
+async def test_empty_execution_candidate_fails_without_extra_summary_model() -> None:
     runtime, gateway, _ = runtime_with(
         [
-            tool_round("printf 'OK artifact.pptx'"),
+            tool_round("echo fixture"),
             [AgentModelChunk("", ())],
-            [AgentModelChunk("PPT 已生成并验证：artifact.pptx。", ())],
+            [AgentModelChunk("不得调用", ())],
         ]
     )
-
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert any(
-        isinstance(message, SystemMessage)
-        and "没有返回任何最终内容" in str(message.content)
-        for message in gateway.messages[-1]
-    )
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
-    )
-    assert "PPT 已生成并验证：artifact.pptx" in final_text
-    assert "本轮未形成可确认的最终结果" not in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert len(gateway.messages) == 2
+        assert events[-1][1]["status"] == "failed"
+        assert events[-1][1]["loop"]["code"] == "agent_evidence_missing"
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
-async def test_agent_loop_automatically_waits_for_running_background_job() -> None:
-    runtime, _, commands = runtime_with(
+async def test_agent_loop_waits_before_requesting_background_completion_candidate() -> (
+    None
+):
+    runtime, gateway, commands = runtime_with(
         [
             file_tool_round(
                 "bash",
-                {
-                    "command": "node generate_contextweave.cjs",
-                    "runInBackground": True,
-                },
-                call_id="background-diagram",
+                {"command": "fixture", "runInBackground": True},
+                call_id="background",
             ),
-            [AgentModelChunk("", ())],
-            [AgentModelChunk("聊天 Agent 架构图已生成并完成产物验证。", ())],
+            [AgentModelChunk("已完成候选", ())],
         ]
     )
-
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert commands.wait_calls == [("job-1", 30.0)]
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
-    )
-    assert "聊天 Agent 架构图已生成并完成产物验证" in final_text
-    assert "本轮未形成可确认的最终结果" not in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert commands.wait_calls == [("job-1", 30.0)]
+        assert len(gateway.messages) == 2
+        assert events[-1][1]["status"] == "waiting_host"
+        assert not any(event == "delta" for event, _ in events)
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
-async def test_running_job_monitoring_does_not_trigger_forced_summary() -> None:
+async def test_monitoring_calls_have_monotonic_model_budget() -> None:
+    runtime, gateway, _ = runtime_with(
+        [
+            file_tool_round("bash_output", {"jobId": "job-1"}, call_id=f"poll-{i}")
+            for i in range(30)
+        ]
+    )
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert len(gateway.messages) < 10
+        assert events[-1][1]["status"] == "failed"
+        assert events[-1][1]["loop"]["modelCalls"] == len(gateway.messages)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.anyio
+async def test_skill_workflow_uses_ten_monotonic_steps_then_checkpoint() -> None:
     rounds = [
-        tool_round(f"echo prepare-{index}")
-        for index in range(runtime_module.MAX_AGENT_ITERATIONS - 2)
+        file_tool_round("bash", {"command": f"echo step-{i}"}, call_id=f"step-{i}")
+        for i in range(10)
     ]
-    rounds.extend(
-        [
-            file_tool_round(
-                "bash",
-                {
-                    "command": "node generate_contextweave.cjs",
-                    "runInBackground": True,
-                },
-                call_id="background-at-limit",
-            ),
-            file_tool_round(
-                "wait",
-                {"jobId": "job-1", "timeoutSeconds": 30},
-                call_id="wait-at-limit",
-            ),
-            [AgentModelChunk("架构图任务已完成并确认最终文件。", ())],
-        ]
-    )
+    rounds.append([AgentModelChunk("最终候选", ())])
     runtime, gateway, commands = runtime_with(rounds)
-
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert commands.wait_calls == [("job-1", 30.0)]
-    assert gateway.tools[7]
-    assert gateway.tools[-1] == ()
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
-    )
-    assert "架构图任务已完成并确认最终文件" in final_text
-    assert "本轮未形成可确认的最终结果" not in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
-
-
-@pytest.mark.anyio
-async def test_skill_workflow_can_exceed_legacy_eight_round_limit() -> None:
-    rounds = [tool_round(f"echo build-step-{index}") for index in range(10)]
-    rounds.append([AgentModelChunk("PPT 已生成并完成最终文件验证。", ())])
-    runtime, gateway, commands = runtime_with(rounds)
-
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert len(commands.bash_calls) == 10
-    assert gateway.tools[8]
-    assert gateway.tools[9]
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
-    )
-    assert "PPT 已生成并完成最终文件验证" in final_text
-    assert "本轮未形成可确认的最终结果" not in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert len(commands.bash_calls) == 10 and len(gateway.messages) == 11
+        assert events[-1][1]["status"] == "waiting_host"
+        assert events[-1][1]["loop"]["workSteps"] == 10
+        assert events[-1][1]["loop"]["modelCalls"] == 11
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
@@ -813,64 +789,46 @@ async def test_agent_loop_passes_controlled_bash_timeout() -> None:
 
 
 @pytest.mark.anyio
-async def test_agent_loop_continues_after_incomplete_transition_sentences() -> None:
+async def test_transition_words_are_not_a_completion_or_continuation_gate() -> None:
     runtime, gateway, commands = runtime_with(
         [
-            tool_round("python -m pip install plotly pandas"),
-            [AgentModelChunk("依赖安装成功。现在测试脚本：", ())],
-            tool_round("python test_skill.py"),
-            [
-                AgentModelChunk(
-                    "脚本运行成功！现在用真实测试数据生成图表，证明 Skill 可用：",
-                    (),
-                )
-            ],
-            tool_round("python generate_chart.py"),
-            [AgentModelChunk("图表生成成功，已完成真实数据验证。", ())],
+            tool_round("echo fixture"),
+            [AgentModelChunk("接下来测试：", ())],
+            tool_round("不得自动执行"),
         ]
     )
-
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert [call["command"] for call in commands.bash_calls] == [
-        "python -m pip install plotly pandas",
-        "python test_skill.py",
-        "python generate_chart.py",
-    ]
-    assert len(gateway.messages) == 6
-    assert (
-        sum(
-            isinstance(message, SystemMessage)
-            and "上一条回复以未完成的过渡语结束" in str(message.content)
-            for messages in gateway.messages
-            for message in messages
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
         )
-        >= 2
-    )
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+        assert len(gateway.messages) == 2 and len(commands.bash_calls) == 1
+        assert events[-1][1]["status"] == "waiting_host"
+        assert not any(kind == "delta" for kind, _ in events)
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
-async def test_agent_loop_closes_incomplete_response_after_retry_limit() -> None:
-    runtime, _, _ = runtime_with(
-        [
-            tool_round("echo dependency-ready"),
-            [AgentModelChunk("依赖安装成功。现在测试脚本：", ())],
-            [AgentModelChunk("继续测试：", ())],
-        ]
+async def test_answer_with_colon_does_not_create_a_retry_loop() -> None:
+    runtime, gateway, _ = runtime_with(
+        [[AgentModelChunk("解释如下：", ())], [AgentModelChunk("不应请求", ())]]
     )
+    try:
+        events = await collect_events(
+            runtime.stream(
+                agent_request(
+                    messages=[{"role": "user", "content": "解释 pytest 的作用。"}]
+                )
+            )
+        )
+        assert len(gateway.messages) == 1
+        assert ("delta", {"delta": "解释如下：", "runId": "run-1"}) in events
+        assert events[-1][1]["status"] == "completed"
+    finally:
+        await runtime.close()
 
-    events = await collect_events(runtime.stream(agent_request()))
 
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
-    )
-    assert "本轮未能完成刚才承诺的后续操作" in final_text
-    assert "尚未确认" in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
-
-
-def test_agent_loop_fallback_explains_failed_tool_and_next_step() -> None:
+def test_fallback_uses_safe_generic_incomplete_projection() -> None:
     session = AgentSession(
         request=agent_request(),
         messages=[
@@ -878,65 +836,32 @@ def test_agent_loop_fallback_explains_failed_tool_and_next_step() -> None:
                 content=json.dumps(
                     {
                         "ok": False,
-                        "code": "command_failed",
-                        "message": "pip 安装被系统限制。",
-                        "status": "failed",
-                        "exitCode": 1,
-                        "output": "externally-managed-environment\n",
-                    },
-                    ensure_ascii=False,
+                        "message": "private-canary",
+                        "output": "/private/path",
+                    }
                 ),
-                tool_call_id="bash-1",
+                tool_call_id="failed",
             )
         ],
     )
-
     text = AgentRuntime._fallback_completion_text(session)
-
     assert "任务尚未完成" in text
-    assert "已完成：" in text
-    assert "未完成：" in text
-    assert "pip 安装被系统限制" in text
-    assert "externally-managed-environment" not in text
-    assert "工具状态" not in text
-    assert "退出码" not in text
-    assert "下一步" in text
+    assert "private-canary" not in text and "/private" not in text
 
 
-def test_agent_loop_does_not_treat_downloaded_html_as_skill_install_success() -> None:
+def test_downloaded_html_does_not_create_skill_specific_completion() -> None:
     session = AgentSession(
-        request=agent_request(
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        "请根据 https://skillhub.cn/install/skillhub.md，"
-                        "安装 tax-policy-knowledge Skill。"
-                    ),
-                }
-            ]
-        ),
+        request=agent_request(),
         messages=[
             ToolMessage(
-                content=json.dumps(
-                    {
-                        "ok": True,
-                        "status": "succeeded",
-                        "exitCode": 0,
-                        "output": "<!DOCTYPE html><html><title>SkillHub</title></html>",
-                    },
-                    ensure_ascii=False,
-                ),
-                tool_call_id="download-doc",
+                content=json.dumps({"ok": True, "output": "<html>成功</html>"}),
+                tool_call_id="download",
             )
         ],
     )
-
     text = AgentRuntime._fallback_completion_text(session)
-
-    assert "Skill 尚未安装" in text
-    assert "HTML 网页" in text
-    assert "安装成功" not in text
+    assert "任务尚未完成" in text
+    assert "安装成功" not in text and not session.loop.evidence
 
 
 @pytest.mark.anyio
@@ -963,7 +888,7 @@ async def test_skill_install_local_emits_host_registration_request() -> None:
     )
     assert request_event["operationType"] == "skill_install_local"
     assert request_event["payload"]["path"] == "/Users/alice/Skills/demo/SKILL.md"
-    assert events[-1] == (
+    assert project_event(events[-1]) == (
         "done",
         {"status": "waiting_host", "runId": "run-1"},
     )
@@ -1071,7 +996,13 @@ async def test_host_operation_resolution_resumes_same_run() -> None:
         ]
     )
 
-    initial = await collect_events(runtime.stream(agent_request()))
+    initial = await collect_events(
+        runtime.stream(
+            agent_request(
+                agentLoopProtocol=1,
+            )
+        )
+    )
     request_event = next(
         payload
         for _, payload in initial
@@ -1109,8 +1040,11 @@ async def test_host_operation_resolution_resumes_same_run() -> None:
     final_text = "".join(
         payload["delta"] for event, payload in resumed if event == "delta"
     )
-    assert final_text == "Skill 已安装并完成后续任务。"
-    assert resumed[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert final_text == ""
+    assert project_event(resumed[-1]) == (
+        "done",
+        {"status": "waiting_host", "runId": "run-1"},
+    )
     tool_result = next(
         message
         for messages in gateway.messages
@@ -1133,7 +1067,13 @@ async def test_host_operation_refreshes_catalog_after_tool_message() -> None:
         ]
     )
 
-    initial = await collect_events(runtime.stream(agent_request()))
+    initial = await collect_events(
+        runtime.stream(
+            agent_request(
+                agentLoopProtocol=1,
+            )
+        )
+    )
     request_event = next(
         payload
         for _, payload in initial
@@ -1192,10 +1132,14 @@ async def test_host_operation_refreshes_catalog_after_tool_message() -> None:
         ),
     )
 
+    session = runtime._sessions["run-1"]
     resumed = await collect_events(runtime.resume("run-1"))
 
-    assert resumed[-1] == ("done", {"status": "completed", "runId": "run-1"})
-    resumed_messages = gateway.messages[1]
+    assert project_event(resumed[-1]) == (
+        "done",
+        {"status": "failed", "runId": "run-1"},
+    )
+    resumed_messages = session.messages
     tool_index = next(
         index
         for index, message in enumerate(resumed_messages)
@@ -1209,7 +1153,7 @@ async def test_host_operation_refreshes_catalog_after_tool_message() -> None:
         and "当前 run 可发现的 Skill 安全目录" in str(message.content)
     )
     assert tool_index < catalog_index
-    assert gateway.tools[1] == ()
+    assert len(gateway.messages) == 1
 
 
 @pytest.mark.anyio
@@ -1269,12 +1213,15 @@ async def test_non_retryable_host_failure_forces_truthful_completion() -> None:
     resumed = await collect_events(runtime.resume("run-1"))
 
     assert commands.bash_calls == []
-    assert gateway.tools[1] == ()
+    assert len(gateway.messages) == 1
     final_text = "".join(
         payload["delta"] for event, payload in resumed if event == "delta"
     )
-    assert "Skill YAML 字段无效" in final_text
-    assert resumed[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert "本轮未完成" in final_text
+    assert project_event(resumed[-1]) == (
+        "done",
+        {"status": "failed", "runId": "run-1"},
+    )
 
 
 @pytest.mark.anyio
@@ -1320,53 +1267,48 @@ async def test_host_operation_resolution_rejects_caller_supplied_partial_hash() 
 
 
 @pytest.mark.anyio
-async def test_agent_loop_forces_summary_before_iteration_limit() -> None:
-    rounds = [
-        file_tool_round(
-            "bash",
-            {"command": f"echo {index}"},
-            call_id=f"tool-call-{index}",
-        )
-        for index in range(runtime_module.MAX_AGENT_ITERATIONS - 1)
-    ]
-    rounds.append([AgentModelChunk("我已经停止继续调用工具，并总结当前进展。", ())])
-    runtime, gateway, commands = runtime_with(rounds)
+async def test_work_budget_stops_without_forcing_false_success() -> None:
+    from agent_loop import LoopLimits
 
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert events[-2][1]["status"] == "completed"
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
-    assert len(commands.bash_calls) == runtime_module.MAX_AGENT_ITERATIONS - 1
-    assert gateway.tools[-1] == ()
-    assert any(
-        isinstance(message, SystemMessage)
-        and "接近本轮 Agent 的工具调用上限" in str(message.content)
-        for message in gateway.messages[-1]
+    runtime, gateway, commands = runtime_with(
+        [
+            file_tool_round("bash", {"command": f"echo {i}"}, call_id=f"call-{i}")
+            for i in range(4)
+        ]
     )
+    runtime._loop_limits = LoopLimits(work_steps=2)
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert len(commands.bash_calls) == 2 and len(gateway.messages) == 2
+        assert events[-1][1]["status"] == "failed"
+        assert events[-1][1]["loop"]["outcome"] == "budget_exhausted"
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
-async def test_agent_loop_ignores_tool_call_during_forced_summary() -> None:
-    rounds = [
-        file_tool_round(
-            "bash",
-            {"command": f"echo {index}"},
-            call_id=f"tool-call-{index}",
-        )
-        for index in range(runtime_module.MAX_AGENT_ITERATIONS)
-    ]
-    rounds.append([AgentModelChunk("已停止继续调用工具，并基于现有结果完整收尾。", ())])
-    runtime, gateway, commands = runtime_with(rounds)
+async def test_model_budget_does_not_allow_an_extra_summary_call() -> None:
+    from agent_loop import LoopLimits
 
-    events = await collect_events(runtime.stream(agent_request()))
-
-    assert len(commands.bash_calls) == runtime_module.MAX_AGENT_ITERATIONS - 1
-    assert gateway.tools[-1] == ()
-    final_text = "".join(
-        payload["delta"] for event, payload in events if event == "delta"
+    runtime, gateway, commands = runtime_with(
+        [
+            file_tool_round("bash", {"command": f"echo {i}"}, call_id=f"call-{i}")
+            for i in range(4)
+        ]
     )
-    assert "已停止继续调用工具，并基于现有结果完整收尾" in final_text
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    runtime._loop_limits = LoopLimits(model_calls=2)
+    try:
+        events = await collect_events(
+            runtime.stream(agent_request(agentLoopProtocol=1)), include_loop=True
+        )
+        assert len(commands.bash_calls) == 2 and len(gateway.messages) == 2
+        assert all(gateway.tools)
+        assert events[-1][1]["status"] == "failed"
+        assert events[-1][1]["loop"]["modelCalls"] == 2
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.anyio
@@ -1399,6 +1341,7 @@ async def test_agent_loop_executes_file_tools_and_keeps_sse_shape(
     events = await collect_events(
         runtime.stream(
             agent_request(
+                agentLoopProtocol=1,
                 workspacePath=str(workspace),
                 toolApprovalMode="yolo",
             )
@@ -1431,7 +1374,10 @@ async def test_agent_loop_executes_file_tools_and_keeps_sse_shape(
     assert [payload["sequence"] for payload in prepare_events] == [1, 2]
     assert all("content" not in json.dumps(payload) for payload in prepare_events)
     assert all(len(tools) == 10 for tools in gateway.tools)
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "waiting_host", "runId": "run-1"},
+    )
 
 
 @pytest.mark.anyio
@@ -1464,7 +1410,8 @@ async def test_file_change_prepare_and_commit_ack_gate_exact_sequence(
         )
     )
 
-    first = [await anext(stream) for _ in range(5)]
+    first = [await anext(stream) for _ in range(6)]
+    first = [event for event in first if event[1].get("kind") != "agent_loop_state"]
     prepare = first[-1][1]
 
     assert [payload.get("kind") for _, payload in first] == [
@@ -1500,7 +1447,10 @@ async def test_file_change_prepare_and_commit_ack_gate_exact_sequence(
     assert tool_done[1]["kind"] == "tool_call_done"
     assert "content" not in json.dumps(tool_done[1], ensure_ascii=False)
     remaining = [event async for event in stream]
-    assert remaining[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(remaining[-1]) == (
+        "done",
+        {"status": "failed", "runId": "run-1"},
+    )
     await runtime.close()
 
 
@@ -1587,7 +1537,11 @@ async def test_prepare_ack_timeout_never_writes_file(tmp_path: Path) -> None:
 
     assert error.value.code == "snapshot_ack_timeout"
     assert not (workspace / "blocked.txt").exists()
-    kinds = [payload.get("kind") for _, payload in events]
+    kinds = [
+        payload.get("kind")
+        for _, payload in events
+        if payload.get("kind") != "agent_loop_state"
+    ]
     assert kinds == [
         "assistant_start",
         "run_status",
@@ -2018,7 +1972,7 @@ async def test_builtin_ask_pauses_then_approved_resume_continues() -> None:
         if event == "message" and payload.get("kind") == "approval_requested"
     )
 
-    assert paused_events[-1] == (
+    assert project_event(paused_events[-1]) == (
         "done",
         {"status": "waiting_approval", "runId": "run-1"},
     )
@@ -2092,7 +2046,10 @@ async def test_denied_approval_resumes_with_real_denial_result_and_expired_canno
         if event == "message" and payload.get("kind") == "tool_call_done"
     )
     assert denied_result["code"] == "approval_denied"
-    assert resumed[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(resumed[-1]) == (
+        "done",
+        {"status": "failed", "runId": "run-1"},
+    )
 
     expired_runtime, _, expired_commands = runtime_with(
         [tool_round("rm expired.txt")],
@@ -2156,6 +2113,7 @@ async def test_denied_first_of_multiple_tool_calls_pairs_every_tool_message() ->
         for event, payload in initial
         if event == "message" and payload.get("kind") == "approval_requested"
     )
+    session = runtime._sessions["run-1"]
     runtime.resolve_approval(
         "run-1",
         approval_id,
@@ -2176,11 +2134,14 @@ async def test_denied_first_of_multiple_tool_calls_pairs_every_tool_message() ->
     ]
     paired_ids = {
         message.tool_call_id
-        for message in gateway.messages[-1]
+        for message in session.messages
         if isinstance(message, ToolMessage)
     }
     assert {"denied-first", "cancelled-second"} <= paired_ids
-    assert resumed[-1] == ("done", {"status": "completed", "runId": "run-1"})
+    assert project_event(resumed[-1]) == (
+        "done",
+        {"status": "failed", "runId": "run-1"},
+    )
 
 
 @pytest.mark.anyio

@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, cast
 
 import pytest
@@ -10,6 +10,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from pydantic import ValidationError
+from test_runtime import project_event
 
 from commands import CommandManager, CommandUpdate
 from llm.openai_compatible import (
@@ -111,7 +112,7 @@ def skill_payload(
 def request_payload(
     *,
     skills: list[dict[str, Any]] | None = None,
-    user_content: str = "请处理当前请求",
+    user_content: str = "解释 pytest 的作用。",
     permission_rules: list[dict[str, Any]] | None = None,
     with_workspace: bool = True,
     tool_approval_mode: str = "yolo",
@@ -285,7 +286,10 @@ async def test_old_payload_keeps_original_tools_and_behavior() -> None:
         "skill_install_url",
         "mcp_register",
     }
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-skill"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "completed", "runId": "run-skill"},
+    )
 
 
 @pytest.mark.anyio
@@ -313,7 +317,10 @@ async def test_global_skill_runs_without_workspace_and_hides_workspace_tools() -
             "kill_shell",
         }
     )
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-skill"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "completed", "runId": "run-skill"},
+    )
 
 
 @pytest.mark.anyio
@@ -482,8 +489,8 @@ async def test_allowed_tools_hides_and_blocks_unlisted_builtins() -> None:
     ]
     assert [payload["result"]["code"] for payload in completed] == [
         "tool_denied",
-        "tool_denied",
     ]
+    assert len(gateway.messages) == 1
 
 
 @pytest.mark.anyio
@@ -709,7 +716,10 @@ async def test_resource_failure_is_safe_degraded_and_chat_continues(
             "message": "技能无法加载，本次已继续执行。",
         }
     ]
-    assert events[-1] == ("done", {"status": "completed", "runId": "run-skill"})
+    assert project_event(events[-1]) == (
+        "done",
+        {"status": "completed", "runId": "run-skill"},
+    )
     serialized = json.dumps(events, ensure_ascii=False)
     assert "/etc/passwd" not in serialized
     assert "../outside.txt" not in serialized
@@ -747,7 +757,8 @@ async def test_user_permission_rule_can_deny_skill_loading() -> None:
     assert not any(payload.get("kind") == "skill_activated" for _, payload in events)
     assert not any(
         isinstance(message, ToolMessage) and "按安全流程整理结果" in message.content
-        for message in gateway.messages[1]
+        for messages in gateway.messages
+        for message in messages
     )
     done = next(
         payload for _, payload in events if payload.get("kind") == "tool_call_done"
@@ -817,7 +828,7 @@ async def test_expired_approval_releases_skill_snapshot_and_body() -> None:
     )
 
     events = await collect_events(runtime.stream(request))
-    assert events[-1] == (
+    assert project_event(events[-1]) == (
         "done",
         {"status": "waiting_approval", "runId": "run-skill"},
     )
@@ -839,10 +850,7 @@ async def test_stream_aclose_releases_snapshot_and_run_id(event_count: int) -> N
             skills=[skill_payload(explicitly_selected=True)],
         )
     )
-    stream = cast(
-        AsyncGenerator[tuple[str, dict[str, Any]], None],
-        runtime.stream(request),
-    )
+    stream = runtime.stream(request)
 
     for _ in range(event_count):
         await anext(stream)
@@ -853,7 +861,7 @@ async def test_stream_aclose_releases_snapshot_and_run_id(event_count: int) -> N
 
     assert "run-skill" not in runtime._sessions
     reused_events = await collect_events(runtime.stream(request))
-    assert reused_events[-1] == (
+    assert project_event(reused_events[-1]) == (
         "done",
         {"status": "completed", "runId": "run-skill"},
     )
@@ -884,10 +892,7 @@ async def test_aclose_at_waiting_boundary_does_not_preserve_partial_session(
             ],
         )
     )
-    stream = cast(
-        AsyncGenerator[tuple[str, dict[str, Any]], None],
-        runtime.stream(request),
-    )
+    stream = runtime.stream(request)
 
     while True:
         event_name, payload = await anext(stream)
@@ -941,16 +946,13 @@ async def test_resume_aclose_releases_snapshot_and_run_id() -> None:
         ApprovalDecisionInternalIn(decision="approved"),
     )
 
-    resumed = cast(
-        AsyncGenerator[tuple[str, dict[str, Any]], None],
-        runtime.resume("run-skill"),
-    )
+    resumed = runtime.resume("run-skill")
     await anext(resumed)
     await resumed.aclose()
 
     assert "run-skill" not in runtime._sessions
     reused_events = await collect_events(runtime.stream(request))
-    assert reused_events[-1] == (
+    assert project_event(reused_events[-1]) == (
         "done",
         {"status": "completed", "runId": "run-skill"},
     )
@@ -990,7 +992,7 @@ async def test_resume_naturally_waiting_again_preserves_session() -> None:
 
     resumed_events = await collect_events(runtime.resume("run-skill"))
 
-    assert resumed_events[-1] == (
+    assert project_event(resumed_events[-1]) == (
         "done",
         {"status": "waiting_approval", "runId": "run-skill"},
     )
@@ -1007,8 +1009,8 @@ async def test_resume_naturally_waiting_again_preserves_session() -> None:
         ApprovalDecisionInternalIn(decision="denied"),
     )
     final_events = await collect_events(runtime.resume("run-skill"))
-    assert final_events[-1] == (
+    assert project_event(final_events[-1]) == (
         "done",
-        {"status": "completed", "runId": "run-skill"},
+        {"status": "failed", "runId": "run-skill"},
     )
     assert "run-skill" not in runtime._sessions

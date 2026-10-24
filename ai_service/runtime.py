@@ -18,6 +18,20 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from agent_loop import (
+    AgentLoopSummaryOut,
+    Checkpoint,
+    LoopLimits,
+    LoopState,
+    RequiredCheckInternalOut,
+    RunReadinessResolveInternalIn,
+    RunReadinessResolveInternalOut,
+    ToolDisposition,
+    ToolEffect,
+    ToolOutcome,
+    call_fingerprint,
+    command_identity,
+)
 from agent_prompt import build_agent_system_prompt
 from commands import (
     CommandJobLimitReachedError,
@@ -65,9 +79,6 @@ from snapshot_spool import SNAPSHOT_TTL_SECONDS, SnapshotSpool, SnapshotSpoolErr
 APPROVAL_TTL_SECONDS = 1800.0
 APPROVAL_TOMBSTONE_TTL_SECONDS = 300.0
 MAX_APPROVAL_TOMBSTONES = 1024
-MAX_AGENT_ITERATIONS = 24
-MAX_AUTOMATIC_BACKGROUND_WAITS = 10
-MAX_EMPTY_COMPLETION_RETRIES = 1
 JOB_EVENT_BUFFER_SIZE = 1024
 
 _ARTIFACT_PATH_PATTERN = re.compile(
@@ -80,37 +91,6 @@ _ARTIFACT_COMPLETION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-AGENT_ITERATION_SUMMARY_PROMPT = (
-    "你已经接近本轮 Agent 的工具调用上限。现在必须停止调用任何工具，直接用中文给用户"
-    "输出简明总结：\n"
-    "1. 已经完成了什么；\n"
-    "2. 当前卡在哪里或最可能的原因；\n"
-    "3. 还需要用户做什么；\n"
-    "4. 下一步建议。\n"
-    "不要再请求工具，不要编造尚未验证的结果。"
-)
-AGENT_INCOMPLETE_CONTINUATION_PROMPT = (
-    "你上一条回复以未完成的过渡语结束。不要重复该句，也不要宣布完成。"
-    "如果你刚才承诺要测试、生成、验证或继续操作，现在必须立即调用相应工具；"
-    "如果确实无法调用，必须完整说明未完成事项、真实原因、已有输出和下一步。"
-)
-AGENT_EMPTY_COMPLETION_PROMPT = (
-    "你刚才没有返回任何最终内容。现在禁止调用工具，必须直接依据已有的真实工具结果，"
-    "用中文完整回答用户：说明实际完成了什么、最终产物或失败原因、验证证据和下一步。"
-    "不要输出内部工具协议，不要只说任务仍在运行，也不要省略最终结论。"
-)
-
-INCOMPLETE_RESPONSE_SUFFIXES = (
-    "接下来",
-    "下一步",
-    "然后",
-    "现在开始",
-    "准备执行",
-    "开始测试",
-    "继续测试",
-    "继续验证",
-    "继续执行",
-)
 
 PLAN_READ_ONLY_TOOL_NAMES = frozenset(
     {
@@ -120,16 +100,6 @@ PLAN_READ_ONLY_TOOL_NAMES = frozenset(
         "mcp_read_resource",
         "mcp_get_prompt",
     }
-)
-
-GOAL_COMPLETION_MARKERS = (
-    "[goal:complete]",
-    "目标已完成",
-    "任务已完成",
-    "已经完成",
-    "已完成目标",
-    "goal complete",
-    "completed the goal",
 )
 
 SseEvent = tuple[str, dict[str, Any]]
@@ -192,6 +162,11 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                     "command": {"type": "string"},
                     "cwd": {"type": "string"},
                     "runInBackground": {"type": "boolean", "default": False},
+                    "completionPolicy": {
+                        "type": "string",
+                        "enum": ["required", "keep_running"],
+                        "default": "required",
+                    },
                     "timeoutSeconds": {
                         "type": "number",
                         "minimum": 1,
@@ -666,14 +641,10 @@ class AgentSession:
     status: str = "running"
     pending: PendingApproval | None = None
     pending_operation: PendingHostOperation | None = None
-    agent_iterations: int = 0
-    incomplete_continuations: int = 0
-    empty_completion_retries: int = 0
-    automatic_background_waits: dict[str, int] = field(default_factory=dict)
-    forced_completion_prompt: str | None = None
     mutation_sequence: int = 0
     mutations: dict[str, "FileMutationIdentity"] = field(default_factory=dict)
     goal_state: GoalState = field(default_factory=GoalState)
+    loop: LoopState = field(default_factory=LoopState, repr=False)
 
 
 @dataclass
@@ -714,6 +685,8 @@ class AgentRuntime:
         mcp_host: McpHost | None = None,
         private_event_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         snapshot_ack_timeout_seconds: float = SNAPSHOT_TTL_SECONDS,
+        loop_limits: LoopLimits | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.gateway = gateway
         self.runtime_instance_id = str(uuid4())
@@ -740,6 +713,9 @@ class AgentRuntime:
         self.mcp = mcp_host or McpHost()
         self._private_event_hook = private_event_hook
         self._snapshot_ack_timeout_seconds = snapshot_ack_timeout_seconds
+        self._loop_limits = loop_limits or LoopLimits()
+        self._clock = clock
+        self._expired_runs: set[str] = set()
 
     def health(self) -> dict[str, Any]:
         self._expire_approvals()
@@ -755,7 +731,9 @@ class AgentRuntime:
             "activeJobIds": self.commands.active_job_ids,
         }
 
-    async def stream(self, request: ChatStreamInternalIn) -> AsyncIterator[SseEvent]:
+    async def stream(
+        self, request: ChatStreamInternalIn
+    ) -> AsyncGenerator[SseEvent, None]:
         self._require_agent_request(request)
         run_id = self._required(request.run_id)
         if run_id in self._sessions or self._get_tombstone(run_id) is not None:
@@ -779,8 +757,19 @@ class AgentRuntime:
             extensions=extensions,
             context_compression=context_compression,
             goal_state=self._goal_state_from_payload(request.goal_state),
+            loop=LoopState(limits=self._loop_limits, created_at=self._clock()),
         )
+        session.loop.advancing = True
+        session.loop.task_kind = (
+            "plan" if request.collaboration_mode == "plan" else "answer"
+        )
+        if session.loop.task_kind != "plan":
+            session.loop.bind_sources(
+                [(message.role, message.content) for message in request.messages],
+                str(request.workspace_path),
+            )
         self._sessions[run_id] = session
+        session.loop.proposed_todos.update(todo.id for todo in session.goal_state.todos)
         preserve_waiting = False
         try:
             yield "message", self._assistant_start_event(run_id, "running")
@@ -812,6 +801,8 @@ class AgentRuntime:
             session.status = "failed"
             raise
         finally:
+            if not preserve_waiting:
+                await self._cancel_remaining(session)
             self._finalize_stream_session(
                 run_id,
                 session,
@@ -828,6 +819,7 @@ class AgentRuntime:
         if tombstone is not None:
             return self._resolve_tombstone(run_id, approval_id, decision, tombstone)
         session = self._require_session(run_id)
+        self._require_idle(session)
         pending = self._require_pending(session, approval_id)
         self._ensure_not_expired(run_id, pending)
         if pending.status != "pending":
@@ -840,6 +832,15 @@ class AgentRuntime:
         pending.status = decision.decision
         pending.decision_scope = decision.decision_scope or "once"
         pending.reason = decision.reason
+        session.loop.approval_by_call[pending.tool_call.id] = pending.id
+        if pending.status == "approved" and pending.decision_scope == "once":
+            session.loop.approved_calls.add(pending.tool_call.id)
+        if (
+            pending.status == "approved"
+            and pending.tool_call.args.get("completionPolicy") == "keep_running"
+            and pending.decision_scope == "once"
+        ):
+            session.loop.keep_running_calls.add(pending.tool_call.id)
         return self._approval_state(run_id, pending)
 
     def resolve_host_operation(
@@ -849,6 +850,7 @@ class AgentRuntime:
         resolution: HostOperationResolutionInternalIn,
     ) -> dict[str, Any]:
         session = self._require_session(run_id)
+        self._require_idle(session)
         pending = session.pending_operation
         if pending is None or pending.id != operation_id:
             raise RuntimeStateError(
@@ -886,7 +888,37 @@ class AgentRuntime:
             "detail": {"runId": run_id, "operationId": operation_id},
         }
 
-    async def resume(self, run_id: str) -> AsyncIterator[SseEvent]:
+    async def resume(
+        self, run_id: str, *, claim_token: str | None = None
+    ) -> AsyncGenerator[SseEvent, None]:
+        from contextlib import aclosing
+
+        session = self._require_session(run_id)
+        if claim_token is not None:
+            if session.loop.resume_claim != claim_token:
+                raise RuntimeStateError(
+                    "agent_checkpoint_conflict", "运行推进票据已失效。"
+                )
+            session.loop.resume_claim = None
+        self._require_idle(session)
+        self._require_source_resolution(session)
+        session.loop.advancing = True
+        preserve = False
+        try:
+            if session.loop.checkpoint is not None:
+                stream = self._resume_checkpoint(session)
+            else:
+                stream = self._resume_tools(run_id)
+            async with aclosing(cast(AsyncGenerator[SseEvent, None], stream)):
+                async for event in stream:
+                    yield event
+            preserve = session.status in {"waiting_host", "waiting_approval"}
+        finally:
+            if not preserve:
+                await self._cancel_remaining(session)
+            self._finalize_stream_session(run_id, session, preserve_waiting=preserve)
+
+    async def _resume_tools(self, run_id: str) -> AsyncIterator[SseEvent]:
         session = self._require_session(run_id)
         if session.pending_operation is not None:
             async for event in self._resume_host_operation(session):
@@ -895,9 +927,12 @@ class AgentRuntime:
         session, pending = self.validate_resume(run_id)
 
         session.status = "running"
+        session.loop.phase = "running"
+        session.loop.revision += 1
         preserve_waiting = False
         try:
             yield "message", self._run_status_event(run_id, "running")
+            yield "message", self._loop_event(session)
             approval_event = {
                 "kind": "approval_resolved",
                 "runId": run_id,
@@ -915,6 +950,27 @@ class AgentRuntime:
             )
             yield "message", approval_event
             session.pending = None
+            if (
+                pending.status == "approved"
+                and pending.tool_call.name in EXTENSION_INSTALL_TOOL_NAMES
+            ):
+                session.loop.approved_calls.add(pending.tool_call.id)
+                async for event in self._process_calls(
+                    session, [pending.tool_call, *pending.remaining_calls]
+                ):
+                    yield event
+                preserve_waiting = session.status in {
+                    "waiting_host",
+                    "waiting_approval",
+                }
+                if not preserve_waiting and session.status == "running":
+                    async for event in self._continue_session(session):
+                        yield event
+                    preserve_waiting = session.status in {
+                        "waiting_host",
+                        "waiting_approval",
+                    }
+                return
             result: dict[str, Any] | None = None
             if pending.status == "denied":
                 result = {
@@ -954,11 +1010,11 @@ class AgentRuntime:
                 result,
                 session.mcp_tools.get(pending.tool_call.name),
             )
-            session.messages.append(
-                ToolMessage(
-                    content=json.dumps(result, ensure_ascii=False),
-                    tool_call_id=pending.tool_call.id,
-                )
+            self._append_tool_result(
+                session,
+                pending.tool_call,
+                result,
+                status="denied" if pending.status == "denied" else None,
             )
             if pending.status == "denied":
                 for remaining_call in pending.remaining_calls:
@@ -992,14 +1048,8 @@ class AgentRuntime:
                         cancelled_result,
                         session.mcp_tools.get(remaining_call.name),
                     )
-                    session.messages.append(
-                        ToolMessage(
-                            content=json.dumps(
-                                cancelled_result,
-                                ensure_ascii=False,
-                            ),
-                            tool_call_id=remaining_call.id,
-                        )
+                    self._append_tool_result(
+                        session, remaining_call, cancelled_result, status="cancelled"
                     )
             else:
                 async for remaining_event in self._process_calls(
@@ -1044,9 +1094,12 @@ class AgentRuntime:
                 "宿主事务尚未完成。",
             )
         session.status = "running"
+        session.loop.phase = "running"
+        session.loop.revision += 1
         preserve_waiting = False
         try:
             yield "message", self._run_status_event(run_id, "running")
+            yield "message", self._loop_event(session)
             result = dict(resolution.result)
             result.setdefault("ok", resolution.status == "succeeded")
             result.setdefault("status", resolution.status)
@@ -1084,23 +1137,17 @@ class AgentRuntime:
                 result,
                 session.mcp_tools.get(pending.tool_call.name),
             )
-            session.messages.append(
-                ToolMessage(
-                    content=json.dumps(result, ensure_ascii=False),
-                    tool_call_id=pending.tool_call.id,
-                )
+            self._append_tool_result(
+                session,
+                pending.tool_call,
+                result,
+                status=resolution.status,
+                operation_id=pending.id,
             )
             # OpenAI 兼容接口要求 ToolMessage 紧跟声明该 tool_call 的
             # AIMessage；扩展目录只能在工具结果完成配对后刷新。
             if refreshed_catalog:
                 session.messages.append(SystemMessage(content=refreshed_catalog))
-            if resolution.status != "succeeded" and result.get("retryable") is False:
-                failure_message = str(result.get("message") or "宿主事务执行失败。")
-                session.forced_completion_prompt = (
-                    "宿主事务已经以不可重试失败结束。不要再调用任何工具，"
-                    "不要尝试用 Bash、文件工具或其它方式绕过校验；"
-                    f"请直接用中文向用户完整说明真实失败原因：{failure_message}"
-                )
             async for remaining_event in self._process_calls(
                 session,
                 pending.remaining_calls,
@@ -1137,6 +1184,17 @@ class AgentRuntime:
 
     def validate_resume_request(self, run_id: str) -> None:
         session = self._require_session(run_id)
+        self._require_idle(session)
+        self._require_source_resolution(session)
+        if session.loop.checkpoint is not None:
+            if (
+                session.loop.checkpoint.resolution is None
+                and session.loop.phase != "waiting_input"
+            ):
+                raise RuntimeStateError(
+                    "agent_checkpoint_conflict", "完成检查点尚未处理。"
+                )
+            return
         pending_operation = session.pending_operation
         if pending_operation is not None:
             if pending_operation.resolution is None:
@@ -1146,6 +1204,23 @@ class AgentRuntime:
                 )
             return
         self.validate_resume(run_id)
+
+    def reserve_resume(self, run_id: str) -> str:
+        self.validate_resume_request(run_id)
+        token = str(uuid4())
+        self._require_session(run_id).loop.resume_claim = token
+        return token
+
+    async def release_resume_claim(self, run_id: str, token: str) -> None:
+        session = self._sessions.get(run_id)
+        if session is None or session.loop.resume_claim != token:
+            return
+        session.loop.resume_claim = None
+        session.status = "cancelled"
+        try:
+            await self._cancel_remaining(session)
+        finally:
+            self._finalize_stream_session(run_id, session, preserve_waiting=False)
 
     @staticmethod
     def _host_resolution_sha256(
@@ -1370,6 +1445,7 @@ class AgentRuntime:
         self._rerun_tasks.clear()
         self._rerun_results.clear()
         self._rerun_fingerprints.clear()
+        self._expired_runs.clear()
 
     def mark_failed(self, run_id: str | None) -> None:
         if run_id is None:
@@ -1385,10 +1461,17 @@ class AgentRuntime:
         *,
         preserve_waiting: bool,
     ) -> None:
+        session.loop.advancing = False
         if preserve_waiting and session.status in {"waiting_approval", "waiting_host"}:
             return
         if session.status in {"running", "waiting_approval", "waiting_host"}:
             session.status = "cancelled"
+        if session.loop.phase != "terminal":
+            session.loop.phase = "terminal"
+            session.loop.outcome = (
+                "cancelled" if session.status == "cancelled" else "failed"
+            )
+            session.loop.revision += 1
         if self._sessions.get(run_id) is session:
             self._sessions.pop(run_id, None)
 
@@ -1396,416 +1479,686 @@ class AgentRuntime:
         self,
         session: AgentSession,
     ) -> AsyncIterator[SseEvent]:
+        from context_compression.budget import enforce_budget
+
         run_id = self._required(session.request.run_id)
-        while session.agent_iterations < MAX_AGENT_ITERATIONS:
-            remaining_iterations = MAX_AGENT_ITERATIONS - session.agent_iterations
-            forced_completion_prompt = session.forced_completion_prompt
-            has_running_background_job = (
-                self._latest_running_job_id(session) is not None
-            )
-            force_summary = forced_completion_prompt is not None or (
-                remaining_iterations <= 1 and not has_running_background_job
-            )
-            if forced_completion_prompt is not None:
-                session.messages.append(SystemMessage(content=forced_completion_prompt))
-                session.forced_completion_prompt = None
-            elif force_summary:
-                session.messages.append(
-                    SystemMessage(content=AGENT_ITERATION_SUMMARY_PROMPT)
-                )
-            content = ""
+        state = session.loop
+        while True:
+            if state.blocked_code:
+                async for event in self._loop_failure(session, state.blocked_code):
+                    yield event
+                return
+            code = state.budget_code(self._clock())
+            if code:
+                async for event in self._loop_failure(session, code):
+                    yield event
+                return
+            async for event in self._wait_required_jobs(session):
+                yield event
+            if session.status != "running":
+                return
+            if state.budget_code(self._clock()):
+                continue
+            state.phase = "running"
+            state.revision += 1
+            yield "message", self._loop_event(session)
+            tools = self._session_tools(session)
+            messages = enforce_budget(session.request, session.messages, tools)
             accumulators: dict[int, _ToolCallAccumulator] = {}
-            from context_compression.budget import enforce_budget
-
-            tools = () if force_summary else self._session_tools(session)
-            model_messages = enforce_budget(session.request, session.messages, tools)
-            async for chunk in self.gateway.stream_agent(
-                api_key=session.request.api_key.get_secret_value(),
-                base_url=session.request.base_url,
-                model=session.request.model,
-                temperature=session.request.temperature,
-                messages=model_messages,
-                tools=tools,
-            ):
-                if chunk.thinking:
-                    yield "message", {
-                        "kind": "thinking_delta",
-                        "delta": chunk.thinking,
-                        "runId": run_id,
-                    }
-                if chunk.content:
-                    content += chunk.content
-                for fragment in chunk.tool_calls:
-                    accumulator = accumulators.setdefault(
-                        fragment.index,
-                        _ToolCallAccumulator(),
+            content = ""
+            started = self._clock()
+            state.model_calls += 1
+            try:
+                deadline = min(
+                    state.limits.active_seconds - state.active_ms / 1000,
+                    state.limits.ttl_seconds - (started - state.created_at),
+                )
+                async with asyncio.timeout(max(0.001, deadline)):
+                    async for chunk in self.gateway.stream_agent(
+                        api_key=session.request.api_key.get_secret_value(),
+                        base_url=session.request.base_url,
+                        model=session.request.model,
+                        temperature=session.request.temperature,
+                        messages=messages,
+                        tools=tools,
+                    ):
+                        if chunk.thinking:
+                            yield "message", {
+                                "kind": "thinking_delta",
+                                "delta": chunk.thinking,
+                                "runId": run_id,
+                            }
+                        content += chunk.content or ""
+                        for fragment in chunk.tool_calls:
+                            accumulator = accumulators.setdefault(
+                                fragment.index, _ToolCallAccumulator()
+                            )
+                            accumulator.id = fragment.id or accumulator.id
+                            accumulator.name = fragment.name or accumulator.name
+                            accumulator.arguments += fragment.arguments
+            except TimeoutError:
+                async for event in self._loop_failure(
+                    session, "agent_budget_exhausted"
+                ):
+                    yield event
+                return
+            finally:
+                state.active_ms += max(0, int((self._clock() - started) * 1000))
+            if state.progress == state.last_model_progress:
+                state.no_progress += 1
+            else:
+                state.no_progress = 0
+            state.last_model_progress = state.progress
+            calls = self._finalize_tool_calls(accumulators)
+            if any(
+                call.id in state.outcomes
+                or call.id in {source.id for source in state.source_requirements}
+                for call in calls
+            ) or len({call.id for call in calls}) != len(calls):
+                async for event in self._loop_failure(
+                    session, "agent_protocol_invalid"
+                ):
+                    yield event
+                return
+            if calls:
+                session.messages.append(
+                    AIMessage(
+                        content=content,
+                        tool_calls=[
+                            {"id": call.id, "name": call.name, "args": call.args}
+                            for call in calls
+                        ],
                     )
-                    accumulator.id = fragment.id or accumulator.id
-                    accumulator.name = fragment.name or accumulator.name
-                    accumulator.arguments += fragment.arguments
-
-            session.agent_iterations += 1
-            tool_calls = self._finalize_tool_calls(accumulators)
-            monitoring_running_job = self._is_running_job_monitoring_calls(
-                session,
-                tool_calls,
-            )
-            if force_summary and tool_calls:
-                # 某些兼容网关即使没有下发 tools，仍会用文本协议生成工具调用。
-                # 强制总结轮必须硬停止这些调用，并追加一次专用的完整收尾轮。
-                tool_calls = []
-                content = ""
-            if tool_calls:
-                session.incomplete_continuations = 0
-                session.empty_completion_retries = 0
+                )
                 if content.strip():
                     yield "message", {
                         "kind": "agent_thinking",
                         "content": content,
                         "runId": run_id,
                     }
-            if not tool_calls:
-                if not content.strip():
-                    running_job_id = self._latest_running_job_id(session)
-                    wait_count = (
-                        session.automatic_background_waits.get(running_job_id, 0)
-                        if running_job_id is not None
-                        else 0
+                if len(calls) > state.limits.batch:
+                    for call in calls:
+                        self._append_tool_result(
+                            session,
+                            call,
+                            {"ok": False, "code": "agent_protocol_invalid"},
+                            status="cancelled",
+                        )
+                    async for event in self._loop_failure(
+                        session, "agent_protocol_invalid"
+                    ):
+                        yield event
+                    return
+                async for event in self._process_calls(session, calls):
+                    yield event
+                if session.status in {"waiting_approval", "waiting_host"}:
+                    return
+                if session.status != "running":
+                    return
+                continue
+            if not content.strip():
+                content = "本轮没有获得可确认的最终答复。"
+                if state.task_kind == "execution":
+                    async for event in self._loop_failure(
+                        session, "agent_evidence_missing"
+                    ):
+                        yield event
+                    return
+            failed = [
+                check for check in state.checks.values() if check.status == "failed"
+            ]
+            if failed:
+                async for event in self._loop_failure(
+                    session, "agent_acceptance_failed"
+                ):
+                    yield event
+                return
+            state.proposed_todos.update(todo.id for todo in session.goal_state.todos)
+            if session.request.collaboration_mode == "goal":
+                state.proposed_todos.add("goal-confirmation")
+            for todo_id in state.proposed_todos:
+                key = "todo:" + todo_id
+                if key not in state.checks:
+                    state.checks[key] = RequiredCheckInternalOut.model_validate(
+                        {
+                            "id": key,
+                            "kind": "user_confirmation",
+                            "origin": "model_proposed",
+                            "sourceId": todo_id,
+                            "subjectId": todo_id,
+                            "expected": True,
+                            "status": "pending",
+                            "evidenceIds": [],
+                        }
                     )
+            if (
+                state.task_kind == "execution"
+                or state.proposed_todos
+                or (
+                    state.task_kind != "plan"
+                    and (
+                        state.source_intent != "confirmed_answer"
+                        or state.source_pending
+                        or any(
+                            check.status != "passed" for check in state.checks.values()
+                        )
+                    )
+                )
+            ):
+                if session.request.agent_loop_protocol != 1:
+                    async for event in self._loop_failure(
+                        session, "agent_loop_integration_not_ready"
+                    ):
+                        yield event
+                    return
+                if state.keep_running:
+                    content = "后台任务已启动并按本次授权继续运行；就绪状态尚未验证。"
+                async for event in self._request_checkpoint(session, content):
+                    yield event
+                return
+            session.status = "completed"
+            state.phase, state.outcome = "terminal", "completed"
+            state.revision += 1
+            yield "delta", {"delta": content, "runId": run_id}
+            yield "message", self._loop_event(session)
+            yield "done", {
+                "status": (
+                    "plan_ready"
+                    if session.request.collaboration_mode == "plan"
+                    else "completed"
+                ),
+                "runId": run_id,
+                "loop": self._loop_summary(session),
+            }
+            return
+
+    @staticmethod
+    def _require_idle(session: AgentSession) -> None:
+        if session.loop.advancing or session.loop.resume_claim is not None:
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "该运行正在推进，请勿重复操作。"
+            )
+
+    @staticmethod
+    def _require_source_resolution(session: AgentSession) -> None:
+        checkpoint = session.loop.checkpoint
+        if (
+            checkpoint is not None
+            and checkpoint.resolution is None
+            and session.loop.source_pending
+        ):
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict",
+                "来源要求尚待澄清或人工确认，不能自动继续。",
+            )
+
+    def _loop_summary(self, session: AgentSession) -> dict[str, Any]:
+        state = session.loop
+        return AgentLoopSummaryOut.model_validate(
+            {
+                "revision": state.revision,
+                "phase": state.phase,
+                "outcome": state.outcome,
+                "code": state.code,
+                "pendingJobIds": list(
+                    dict.fromkeys(
+                        [
+                            *state.remote_pending.get("pendingJobIds", []),
+                            *[
+                                key
+                                for key, value in state.jobs.items()
+                                if value["status"] == "running"
+                                and key not in state.keep_running
+                            ],
+                        ]
+                    )
+                ),
+                "pendingApprovalIds": list(
+                    dict.fromkeys(
+                        [
+                            *state.remote_pending.get("pendingApprovalIds", []),
+                            *([session.pending.id] if session.pending else []),
+                        ]
+                    )
+                ),
+                "pendingOperationIds": list(
+                    dict.fromkeys(
+                        [
+                            *state.remote_pending.get("pendingOperationIds", []),
+                            *(
+                                [session.pending_operation.id]
+                                if session.pending_operation
+                                else []
+                            ),
+                        ]
+                    )
+                ),
+                "pendingChangeIds": list(
+                    dict.fromkeys(
+                        [
+                            *state.remote_pending.get("pendingChangeIds", []),
+                            *[
+                                outcome.change_id
+                                for outcome in state.outcomes.values()
+                                if outcome.change_id
+                                and outcome.change_id not in state.settled_changes
+                            ],
+                        ]
+                    )
+                ),
+                "workSteps": state.work_steps,
+                "modelCalls": state.model_calls,
+                "waitMs": state.wait_ms,
+                "activeMs": state.active_ms,
+                "checkpointId": state.checkpoint.id if state.checkpoint else None,
+            }
+        ).model_dump(mode="json", by_alias=True)
+
+    def _loop_event(self, session: AgentSession) -> dict[str, Any]:
+        return {
+            "kind": "agent_loop_state",
+            "runId": session.request.run_id,
+            "conversationId": session.request.conversation_id,
+            "loop": self._loop_summary(session),
+        }
+
+    async def _loop_failure(
+        self, session: AgentSession, code: str
+    ) -> AsyncIterator[SseEvent]:
+        state = session.loop
+        session.status = "failed"
+        state.phase = "terminal"
+        state.outcome = (
+            "budget_exhausted"
+            if code
+            in {"agent_budget_exhausted", "agent_no_progress", "agent_repeated_failure"}
+            else "blocked"
+        )
+        state.code = code
+        state.revision += 1
+        yield "message", self._loop_event(session)
+        yield "delta", {
+            "runId": session.request.run_id,
+            "delta": (
+                "本轮未完成：执行要求尚未满足或运行预算已用尽。"
+                "请检查任务状态后继续。"
+            ),
+        }
+        yield "done", {
+            "status": "failed",
+            "runId": session.request.run_id,
+            "loop": self._loop_summary(session),
+        }
+
+    async def _wait_required_jobs(
+        self, session: AgentSession
+    ) -> AsyncIterator[SseEvent]:
+        state = session.loop
+        for job_id, job in list(state.jobs.items()):
+            if job_id in state.keep_running and job["status"] == "running":
+                observed = await self.commands.wait(job_id, 0)
+                if observed.get("status") != "running":
+                    job.update(observed)
+                    state.keep_running.discard(job_id)
+                    async for event in self._loop_failure(
+                        session, "agent_acceptance_failed"
+                    ):
+                        yield event
+                    return
+            while job["status"] == "running" and job_id not in state.keep_running:
+                code = state.budget_code(self._clock())
+                if code:
+                    async for event in self._loop_failure(
+                        session, code or "agent_budget_exhausted"
+                    ):
+                        yield event
+                    return
+                state.phase = "waiting_job"
+                state.revision += 1
+                yield "message", self._loop_event(session)
+                started = self._clock()
+                duration = min(
+                    30.0,
+                    state.limits.wait_seconds - state.wait_ms / 1000,
+                    state.limits.active_seconds - state.active_ms / 1000,
+                    state.limits.ttl_seconds - (started - state.created_at),
+                )
+                try:
+                    async with asyncio.timeout(max(0.001, duration)):
+                        result = {"status": "running"}
+                        async for part in self._wait_job_slice(
+                            session, job_id, duration
+                        ):
+                            if part.event is not None:
+                                yield "message", part.event
+                            if part.result is not None:
+                                result = part.result
+                except TimeoutError:
+                    result = {"status": "running"}
+                finally:
+                    elapsed = max(0, int((self._clock() - started) * 1000))
+                    state.wait_ms += elapsed
+                    state.active_ms += elapsed
+                if result.get("status") == "running":
+                    continue
+                job.update(
+                    status=result.get("status", "failed"),
+                    exitCode=result.get("exitCode"),
+                )
+                state.finish_job(str(session.request.run_id), job_id, result)
+                state.progress += 1
+                state.revision += 1
+                for message in session.messages:
                     if (
-                        running_job_id is not None
-                        and wait_count < MAX_AUTOMATIC_BACKGROUND_WAITS
+                        isinstance(message, ToolMessage)
+                        and message.response_metadata.get("uikana_tool_facts", {}).get(
+                            "jobId"
+                        )
+                        == job_id
                     ):
-                        # 空回复不应把仍在运行的后台命令变成最终答复。
-                        # 自动等待不消耗模型工具迭代额度，命令结束后再让模型完整收尾。
-                        session.agent_iterations = max(0, session.agent_iterations - 1)
-                        session.automatic_background_waits[running_job_id] = (
-                            wait_count + 1
-                        )
-                        wait_call = ToolCall(
-                            id=f"auto-wait-{uuid4()}",
-                            name="wait",
-                            args={"jobId": running_job_id, "timeoutSeconds": 30},
-                        )
-                        session.messages.append(
-                            AIMessage(
-                                content="",
-                                tool_calls=[
-                                    {
-                                        "id": wait_call.id,
-                                        "name": wait_call.name,
-                                        "args": wait_call.args,
-                                    }
-                                ],
-                            )
-                        )
-                        async for event in self._process_calls(session, [wait_call]):
-                            yield event
-                        if session.status in {"waiting_approval", "waiting_host"}:
-                            return
+                        message.response_metadata["uikana_protected"] = False
+                session.messages.append(
+                    SystemMessage(
+                        content=json.dumps(
+                            {
+                                "jobId": job_id,
+                                "status": job["status"],
+                                "exitCode": job["exitCode"],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        response_metadata={"uikana_protected": True},
+                    )
+                )
+
+    async def _wait_job_slice(
+        self, session: AgentSession, job_id: str, duration: float
+    ) -> AsyncGenerator[ToolExecutionPart, None]:
+        cursor = self._event_cursor
+        waiter = asyncio.create_task(self.commands.wait(job_id, max(0.0, duration)))
+        notification: asyncio.Task[None] | None = None
+
+        async def changed() -> None:
+            async with self._event_condition:
+                await self._event_condition.wait_for(
+                    lambda: self._event_cursor > cursor
+                )
+
+        try:
+            while not waiter.done():
+                notification = asyncio.create_task(changed())
+                await asyncio.wait(
+                    {waiter, notification}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not notification.done():
+                    notification.cancel()
+                await asyncio.gather(notification, return_exceptions=True)
+                for event in tuple(self._job_events):
+                    if self._event_cursor_value(event) <= cursor:
                         continue
-                    if running_job_id is not None:
-                        content = self._background_wait_timeout_text()
-                    elif (
-                        session.empty_completion_retries < MAX_EMPTY_COMPLETION_RETRIES
+                    if (
+                        event.get("jobId") == job_id
+                        and event.get("runId") == session.request.run_id
+                        and event.get("conversationId")
+                        == session.request.conversation_id
                     ):
-                        session.empty_completion_retries += 1
-                        session.agent_iterations = max(0, session.agent_iterations - 1)
-                        session.messages.append(
-                            SystemMessage(content=AGENT_EMPTY_COMPLETION_PROMPT)
-                        )
+                        yield ToolExecutionPart(event=dict(event))
+                cursor = self._event_cursor
+            yield ToolExecutionPart(result=waiter.result())
+        finally:
+            for task in (waiter, notification):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                waiter,
+                *([notification] if notification else []),
+                return_exceptions=True,
+            )
+
+    async def _request_checkpoint(
+        self, session: AgentSession, candidate: str
+    ) -> AsyncIterator[SseEvent]:
+        state = session.loop
+        if (
+            state.checkpoints >= 32
+            or len(state.evidence) > 128
+            or len(state.checks) > 128
+            or len(candidate.encode("utf-8")) > 64 * 1024
+        ):
+            async for event in self._loop_failure(session, "agent_budget_exhausted"):
+                yield event
+            return
+        state.checkpoints += 1
+        state.revision += 1
+        state.checkpoint = Checkpoint(
+            str(uuid4()), state.checkpoints, state.revision, candidate
+        )
+        state.phase = "waiting_input" if state.source_pending else "waiting_host"
+        state.code = "agent_evidence_missing" if state.source_pending else None
+        session.status = "waiting_host"
+        yield "message", self._loop_event(session)
+        if state.source_pending:
+            yield "message", {
+                "kind": "agent_thinking",
+                "runId": session.request.run_id,
+                "content": (
+                    "尚未确认本次请求的执行与验收要求，未判定完成。请说明仅需解释，"
+                    "还是需要实际执行；若已执行，请核对对应结果。"
+                ),
+            }
+        yield "message", {
+            "kind": "_agent_readiness_requested",
+            "runId": session.request.run_id,
+            "conversationId": session.request.conversation_id,
+            "checkpointId": state.checkpoint.id,
+            "sequence": state.checkpoint.sequence,
+            "runtimeInstanceId": self.runtime_instance_id,
+            "runtimeEpoch": self.runtime_epoch,
+            "localRevision": state.checkpoint.revision,
+            "requiredChecks": [
+                item.model_dump(mode="json", by_alias=True)
+                for item in state.checks.values()
+            ],
+            "evidence": [
+                item.model_dump(mode="json", by_alias=True) for item in state.evidence
+            ],
+        }
+        yield "done", {
+            "status": "waiting_host",
+            "runId": session.request.run_id,
+            "loop": self._loop_summary(session),
+        }
+
+    def resolve_checkpoint(
+        self, run_id: str, checkpoint_id: str, decision: RunReadinessResolveInternalIn
+    ) -> dict[str, Any]:
+        try:
+            session = self._require_session(run_id)
+        except RuntimeStateError as error:
+            if error.status_code == 404:
+                raise RuntimeStateError(
+                    "agent_run_not_found", "Agent 运行不存在或实例已重启。", 404
+                ) from None
+            raise
+        self._require_idle(session)
+        checkpoint = session.loop.checkpoint
+        if checkpoint is None or checkpoint.id != checkpoint_id:
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "完成检查点不存在或已失效。"
+            )
+        if (
+            decision.runtime_instance_id != self.runtime_instance_id
+            or decision.runtime_epoch != self.runtime_epoch
+            or decision.sequence != checkpoint.sequence
+            or decision.local_revision != checkpoint.revision
+            or session.loop.revision != checkpoint.revision
+            or decision.business_revision < session.loop.business_revision
+        ):
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "完成检查点的实例或版本不匹配。"
+            )
+        if checkpoint.resolution is not None and checkpoint.resolution != decision:
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "完成检查点已使用不同结果处理。"
+            )
+        if any(item.run_id != run_id for item in decision.evidence):
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "完成证据不属于当前运行。"
+            )
+        local_pending = {
+            "pendingJobIds": [
+                key
+                for key, value in session.loop.jobs.items()
+                if value["status"] == "running" and key not in session.loop.keep_running
+            ],
+            "pendingApprovalIds": [session.pending.id] if session.pending else [],
+            "pendingOperationIds": (
+                [session.pending_operation.id] if session.pending_operation else []
+            ),
+            "pendingChangeIds": [
+                value.change_id
+                for value in session.loop.outcomes.values()
+                if value.change_id
+                and value.change_id not in session.loop.settled_changes
+            ],
+        }
+        for key, values in {
+            "pendingJobIds": decision.pending_job_ids,
+            "pendingApprovalIds": decision.pending_approval_ids,
+            "pendingOperationIds": decision.pending_operation_ids,
+            "pendingChangeIds": decision.pending_change_ids,
+        }.items():
+            if len(set(values) | set(local_pending[key])) > 128:
+                raise RuntimeStateError(
+                    "agent_checkpoint_conflict", "完成检查点待处理项超过上限。"
+                )
+        checks = dict(session.loop.checks)
+        for evidence in decision.evidence:
+            if evidence.effect_revision != session.loop.effect_revision:
+                raise RuntimeStateError(
+                    "agent_checkpoint_conflict", "完成证据版本已失效。"
+                )
+            for key, check in checks.items():
+                if (
+                    evidence.subject_id == check.subject_id
+                    and evidence.kind == check.kind
+                    and evidence.status == "passed"
+                ):
+                    if (
+                        key in session.loop.check_command_keys
+                        and evidence.source != "user_decision"
+                    ):
+                        # 远端回执不能替代本 run 原生命令绑定；人工确认另有明确来源。
                         continue
-                    else:
-                        content = self._fallback_completion_text(session)
-                elif self._looks_incomplete_response(content):
-                    if not force_summary and session.incomplete_continuations < 1:
-                        session.incomplete_continuations += 1
-                        session.messages.append(AIMessage(content=content))
-                        session.messages.append(
-                            SystemMessage(content=AGENT_INCOMPLETE_CONTINUATION_PROMPT)
-                        )
+                    if (
+                        check.kind == "user_confirmation"
+                        and evidence.source != "user_decision"
+                    ):
                         continue
-                    content += self._incomplete_completion_text(session)
-                yield "delta", {"delta": content, "runId": run_id}
+                    checks[key] = check.model_copy(
+                        update={"status": "passed", "evidence_ids": [evidence.id]}
+                    )
+        if decision.decision == "ready" and (
+            decision.pending_job_ids
+            or decision.pending_approval_ids
+            or decision.pending_operation_ids
+            or decision.pending_change_ids
+            or any(check.status != "passed" for check in checks.values())
+        ):
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "仍有未完成的执行要求。"
+            )
+        checkpoint.resolution = decision
+        for key, check in checks.items():
+            if check.kind == "user_confirmation" and check.status == "passed":
+                session.loop.confirmation_revisions[key] = session.loop.effect_revision
+        session.loop.business_revision = decision.business_revision
+        session.loop.checks = checks
+        return RunReadinessResolveInternalOut(
+            runId=run_id, checkpointId=checkpoint_id, sequence=checkpoint.sequence
+        ).model_dump(mode="json", by_alias=True)
+
+    async def _resume_checkpoint(
+        self, session: AgentSession
+    ) -> AsyncIterator[SseEvent]:
+        state = session.loop
+        checkpoint = state.checkpoint
+        assert checkpoint is not None
+        decision = checkpoint.resolution
+        if decision is None and state.phase == "waiting_input":
+            async for event in self._request_checkpoint(session, checkpoint.candidate):
+                yield event
+            return
+        if decision is None:
+            raise RuntimeStateError("agent_checkpoint_conflict", "完成检查点尚未处理。")
+        if decision.decision == "ready":
+            for job_id in tuple(state.keep_running):
+                observed = await self.commands.wait(job_id, 0)
+                if observed.get("status") != "running":
+                    state.jobs[job_id].update(observed)
+                    state.keep_running.discard(job_id)
+                    async for event in self._loop_failure(
+                        session, "agent_acceptance_failed"
+                    ):
+                        yield event
+                    return
+            state.remote_pending.clear()
+            state.code = None
+            state.settled_changes.update(
+                value.change_id for value in state.outcomes.values() if value.change_id
+            )
+            state.phase, state.outcome, session.status = (
+                "terminal",
+                "completed",
+                "completed",
+            )
+            state.revision += 1
+            yield "delta", {
+                "delta": checkpoint.candidate,
+                "runId": session.request.run_id,
+                "checkpointId": checkpoint.id,
+            }
+            yield "message", self._loop_event(session)
+            yield "done", {
+                "status": "completed",
+                "runId": session.request.run_id,
+                "loop": self._loop_summary(session),
+            }
+        elif decision.decision == "blocked":
+            async for event in self._loop_failure(session, "agent_acceptance_failed"):
+                yield event
+        elif decision.decision == "wait":
+            state.remote_pending = {
+                "pendingJobIds": decision.pending_job_ids,
+                "pendingApprovalIds": decision.pending_approval_ids,
+                "pendingOperationIds": decision.pending_operation_ids,
+                "pendingChangeIds": decision.pending_change_ids,
+            }
+            state.phase, session.status = "waiting_input", "waiting_host"
+            state.revision += 1
+            checkpoint.resolution = None
+            checkpoint.revision = state.revision
+            yield "message", self._loop_event(session)
+            yield "done", {
+                "status": "waiting_host",
+                "runId": session.request.run_id,
+                "loop": self._loop_summary(session),
+            }
+        else:
+            state.checkpoint = None
+            state.revision += 1
+            session.status = "running"
             session.messages.append(
-                AIMessage(
-                    content=content,
-                    tool_calls=[
-                        {"id": call.id, "name": call.name, "args": call.args}
-                        for call in tool_calls
-                    ],
+                SystemMessage(
+                    content="宿主要求重新核验执行事实，请继续完成尚未满足的要求。"
                 )
             )
-            if not tool_calls:
-                if self._should_intercept_goal_completion(session, content):
-                    session.status = "completed"
-                    yield "delta", {
-                        "delta": (
-                            "\n\n目标模式提示：我已经检测到模型声称目标完成。请先核对上方输出是否包含"
-                            "明确验收证据、测试结果或可检查的完成标准；确认无误后可手动结束目标，"
-                            "否则继续要求 Uikana 补齐验证。"
-                        ),
-                        "runId": run_id,
-                    }
-                    yield "message", self._run_status_event(
-                        run_id, "waiting_confirmation"
-                    )
-                    yield "done", {
-                        "status": "goal_waiting_confirmation",
-                        "runId": run_id,
-                    }
-                else:
-                    session.status = "completed"
-                    yield "message", self._run_status_event(run_id, "completed")
-                    yield "done", {
-                        "status": (
-                            "plan_ready"
-                            if session.request.collaboration_mode == "plan"
-                            else "completed"
-                        ),
-                        "runId": run_id,
-                    }
-                self._sessions.pop(run_id, None)
-                return
-
-            async for event in self._process_calls(session, tool_calls):
+            async for event in self._continue_session(session):
                 yield event
-            if monitoring_running_job:
-                # wait/bash_output 只是在等待已经启动的后台任务，
-                # 不应耗尽 Agent 的工作迭代。
-                session.agent_iterations = max(0, session.agent_iterations - 1)
-            if session.status in {"waiting_approval", "waiting_host"}:
-                return
-
-        session.status = "failed"
-        self._sessions.pop(run_id, None)
-        raise RuntimeStateError(
-            "agent_iteration_limit",
-            "Agent 已停止继续调用工具：本轮工具调用次数过多。"
-            "请缩小任务范围，或修复连续失败的"
-            "权限/命令问题后再继续。",
-        )
 
     @staticmethod
     def _fallback_completion_text(session: AgentSession) -> str:
-        unconfirmed_success_seen = False
-        for message in reversed(session.messages):
-            if not isinstance(message, ToolMessage) or not isinstance(
-                message.content, str
-            ):
-                continue
-            try:
-                result = json.loads(message.content)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(result, dict):
-                continue
-
-            succeeded = result.get("ok", True) is not False
-            reason = result.get("message")
-            output = result.get("output")
-            if (
-                succeeded
-                and AgentRuntime._is_skill_install_intent(session)
-                and not isinstance(result.get("skill"), dict)
-            ):
-                lines = [
-                    "Skill 尚未安装。",
-                    "",
-                    "- 当前结果：只确认最近一条命令执行成功",
-                    "- 尚未确认：Skill 包已经下载并注册到 Uikana 全局 Skill Store",
-                ]
-                if isinstance(output, str) and AgentRuntime._looks_like_html(output):
-                    lines.append(
-                        "- 检测结果：命令返回的是 HTML 网页，不是 Skill 安装结果"
-                    )
-                lines.extend(
-                    [
-                        "",
-                        "下一步：读取安装协议，下载包含 SKILL.md 的真实包，"
-                        "再调用 Uikana Skill 导入工具并等待注册结果。",
-                    ]
-                )
-                return "\n".join(lines)
-            confirmed_success = succeeded and (
-                isinstance(result.get("skill"), dict)
-                or result.get("taskComplete") is True
-            )
-            if confirmed_success:
-                lines = [
-                    "任务已完成。",
-                    "",
-                    "已完成：",
-                    "- 已完成用户要求，并获得可确认的最终结果。",
-                ]
-                artifacts = result.get("artifactRelativePaths")
-                if isinstance(artifacts, list):
-                    for artifact in artifacts:
-                        if isinstance(artifact, str) and artifact:
-                            lines.append(f"- 文件：`{artifact}`")
-                lines.extend(["", "未完成：无。"])
-                return "\n".join(lines)
-            if succeeded and not confirmed_success:
-                unconfirmed_success_seen = True
-                continue
-            lines = [
-                "任务尚未完成。",
-                "",
-                "已完成：",
-                "- 已执行到当前步骤并获得明确结果。",
-                "",
-                "未完成：",
-                "- 用户要求的最终结果尚未生成或尚未通过验证。",
-            ]
-            if isinstance(reason, str) and reason.strip():
-                lines.extend(["", f"原因：{reason.strip()}"])
-            lines.extend(
-                [
-                    "",
-                    "下一步：修正当前问题后继续执行，并验证工作区内的最终产物。",
-                ]
-            )
-            return "\n".join(lines)
-        if unconfirmed_success_seen:
-            return "\n".join(
-                [
-                    "任务尚未完成。",
-                    "",
-                    "已完成：",
-                    "- 已执行最近一个工作步骤。",
-                    "",
-                    "未完成：",
-                    "- 尚未确认最终产物已在当前工作区生成并通过验证。",
-                    "",
-                    "下一步：继续执行剩余步骤，验证工作区内的最终文件后再回复用户。",
-                ]
-            )
-        return "\n".join(
-            [
-                "任务尚未完成。",
-                "",
-                "已完成：无可确认结果。",
-                "",
-                "未完成：",
-                "- 尚未执行或验证用户要求的最终结果。",
-                "",
-                "下一步：重新执行任务，并在当前工作区验证最终产物。",
-            ]
-        )
-
-    @staticmethod
-    def _latest_running_job_id(session: AgentSession) -> str | None:
-        seen_job_ids: set[str] = set()
-        for message in reversed(session.messages):
-            if not isinstance(message, ToolMessage) or not isinstance(
-                message.content, str
-            ):
-                continue
-            try:
-                result = json.loads(message.content)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(result, dict):
-                continue
-            job_id = result.get("jobId")
-            status = result.get("status")
-            if not isinstance(job_id, str) or not job_id or job_id in seen_job_ids:
-                continue
-            seen_job_ids.add(job_id)
-            if status == "running":
-                return job_id
-        return None
-
-    @staticmethod
-    def _is_running_job_monitoring_calls(
-        session: AgentSession,
-        calls: list[ToolCall],
-    ) -> bool:
-        running_job_id = AgentRuntime._latest_running_job_id(session)
-        if running_job_id is None or not calls:
-            return False
-        return all(
-            call.name in {"wait", "bash_output"}
-            and call.args.get("jobId") == running_job_id
-            for call in calls
-        )
-
-    @staticmethod
-    def _background_wait_timeout_text() -> str:
-        return (
-            "操作未完成。\n\n"
-            "- 状态：后台任务在持续等待后仍未结束\n"
-            "- 已自动等待：最多 300 秒\n\n"
-            "Uikana 已停止继续占用本轮 Agent；当前不能确认最终产物。"
-            "请检查正在运行的命令状态，确认是否卡在网络、外部服务或交互输入。"
-        )
-
-    @staticmethod
-    def _is_skill_install_intent(session: AgentSession) -> bool:
-        user_text = next(
-            (
-                message.content
-                for message in reversed(session.request.messages)
-                if message.role == "user"
-            ),
-            "",
-        ).casefold()
-        return "skill" in user_text and ("安装" in user_text or "install" in user_text)
-
-    @staticmethod
-    def _looks_like_html(value: str) -> bool:
-        normalized = value.lstrip().casefold()
-        return normalized.startswith("<!doctype html") or normalized.startswith("<html")
-
-    @staticmethod
-    def _incomplete_completion_text(session: AgentSession) -> str:
-        lines = [
-            "\n\n本轮未能完成刚才承诺的后续操作。",
-            "",
-        ]
-        for message in reversed(session.messages):
-            if not isinstance(message, ToolMessage) or not isinstance(
-                message.content, str
-            ):
-                continue
-            try:
-                result = json.loads(message.content)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(result, dict):
-                continue
-            succeeded = result.get("ok", True) is not False
-            lines.append(f"- 最近一次工具状态：{'成功' if succeeded else '失败'}")
-            exit_code = result.get("exitCode")
-            if isinstance(exit_code, int):
-                lines.append(f"- 退出码：{exit_code}")
-            reason = result.get("message") or result.get("code")
-            if isinstance(reason, str) and reason.strip():
-                lines.append(f"- 原因：{reason.strip()}")
-            output = result.get("output")
-            if isinstance(output, str) and output.strip():
-                lines.extend(["- 已有输出：", "```text", output.rstrip(), "```"])
-            break
-        lines.extend(
-            [
-                "- 尚未确认：上述回复中提到的下一项测试、生成或验证操作。",
-                "",
-                "下一步：请继续当前任务，Agent 应从已完成步骤之后恢复。",
-            ]
-        )
-        return "\n".join(lines)
-
-    @staticmethod
-    def _looks_incomplete_response(content: str) -> bool:
-        normalized = content.rstrip()
-        if not normalized:
-            return False
-        if normalized.endswith((":", "：")):
-            return True
-        last_line = normalized.rsplit("\n", 1)[-1].strip()
-        return any(
-            last_line.endswith(suffix) for suffix in INCOMPLETE_RESPONSE_SUFFIXES
-        )
+        return "任务尚未完成。请根据结构化执行状态检查未满足的要求。"
 
     async def _process_calls(
         self,
@@ -1814,10 +2167,70 @@ class AgentRuntime:
     ) -> AsyncIterator[SseEvent]:
         run_id = self._required(session.request.run_id)
         for index, call in enumerate(calls):
+            state = session.loop
+            fingerprint = call_fingerprint(call.name, call.args)
+            code = state.budget_code(self._clock(), include_model=False)
+            if any(
+                count >= state.limits.same_failure - 1
+                for key, count in state.failures.items()
+                if key.startswith(fingerprint + ":")
+            ):
+                code = "agent_repeated_failure"
+            if state.blocked_code:
+                code = state.blocked_code
+            if code:
+                for remaining in calls[index:]:
+                    cancelled = {
+                        "ok": False,
+                        "code": code,
+                        "message": "本轮后续工具调用已取消。",
+                    }
+                    self._append_tool_result(
+                        session,
+                        remaining,
+                        cancelled,
+                        status="cancelled",
+                    )
+                    yield "message", self._tool_done_event(
+                        run_id,
+                        remaining,
+                        cancelled,
+                        session.mcp_tools.get(remaining.name),
+                    )
+                async for event in self._loop_failure(session, code):
+                    yield event
+                return
+            if call.id not in state.dispatched_calls:
+                state.work_steps += 1
+                state.dispatched_calls.add(call.id)
+            state.revision += 1
             subject = self._tool_subject(call)
+            permission_subject = subject
+            keep_running_requested = (
+                call.name == "bash"
+                and call.args.get("completionPolicy") == "keep_running"
+            )
+            repeated_command = (
+                fingerprint in state.successful_effects
+                and call.id not in state.approved_calls
+                and (
+                    call.name != "bash"
+                    or any(
+                        value == fingerprint
+                        and state.call_start_revisions.get(key, 0)
+                        == state.effect_revision
+                        for key, value in state.check_fingerprints.items()
+                    )
+                )
+            )
+            if repeated_command:
+                subject += "；重复执行已成功的副作用操作，需要新的明确确认"
+            if keep_running_requested:
+                subject += "；保持该任务在后台运行，任务答复后不停止"
             mcp_binding = session.mcp_tools.get(call.name)
             if mcp_binding is not None:
                 subject = mcp_binding.subject
+                permission_subject = mcp_binding.subject
             started_event = {
                 "kind": "tool_call_started",
                 "runId": run_id,
@@ -1847,12 +2260,7 @@ class AgentRuntime:
                 yield "message", self._tool_done_event(
                     run_id, call, capped_result, mcp_binding
                 )
-                session.messages.append(
-                    ToolMessage(
-                        content=json.dumps(capped_result, ensure_ascii=False),
-                        tool_call_id=call.id,
-                    )
-                )
+                self._append_tool_result(session, call, capped_result, status="denied")
                 continue
             mode = cast(
                 ToolApprovalMode,
@@ -1861,20 +2269,28 @@ class AgentRuntime:
             if mcp_binding is None:
                 permission = decide_tool_permission(
                     tool_name=call.name,
-                    subject=subject,
+                    subject=permission_subject,
                     mode=mode,
                     rules=session.request.permission_rules,
                 )
             else:
                 permission = decide_mcp_tool_permission(
                     tool_name=call.name,
-                    subject=subject,
+                    subject=permission_subject,
                     mode=mode,
                     rules=session.request.permission_rules,
                     read_only=mcp_binding.read_only,
                     destructive=mcp_binding.destructive,
                 )
-            if permission.decision == "ask":
+            if (
+                (permission.decision == "ask" and call.id not in state.approved_calls)
+                or (repeated_command and permission.decision != "deny")
+                or (
+                    keep_running_requested
+                    and call.id not in state.keep_running_calls
+                    and permission.decision != "deny"
+                )
+            ):
                 approval = PendingApproval(
                     id=str(uuid4()),
                     tool_call=call,
@@ -1884,6 +2300,7 @@ class AgentRuntime:
                 )
                 session.pending = approval
                 session.status = "waiting_approval"
+                state.phase = "waiting_approval"
                 approval_event = {
                     "kind": "approval_requested",
                     "runId": run_id,
@@ -1895,7 +2312,11 @@ class AgentRuntime:
                 }
                 approval_event.update(self._mcp_event_metadata(mcp_binding))
                 yield "message", approval_event
-                yield "done", {"status": "waiting_approval", "runId": run_id}
+                yield "done", {
+                    "status": "waiting_approval",
+                    "runId": run_id,
+                    "loop": self._loop_summary(session),
+                }
                 return
 
             if permission.decision == "deny":
@@ -1946,6 +2367,7 @@ class AgentRuntime:
                         idempotency_key=idempotency_key,
                     )
                     session.status = "waiting_host"
+                    state.phase = "waiting_host"
                     yield "message", self._tool_step_event(
                         session,
                         call,
@@ -1958,6 +2380,7 @@ class AgentRuntime:
                         "idempotencyKey": idempotency_key,
                         "operationType": call.name,
                         "runId": run_id,
+                        "loop": self._loop_summary(session),
                         "conversationId": self._required(
                             session.request.conversation_id
                         ),
@@ -1989,32 +2412,212 @@ class AgentRuntime:
 
             yield "message", self._tool_done_event(run_id, call, result, mcp_binding)
 
-            session.messages.append(
-                ToolMessage(
-                    content=json.dumps(result, ensure_ascii=False),
-                    tool_call_id=call.id,
-                    name=call.name,
-                    response_metadata={
-                        "uikana_protected": result.get("status")
-                        in {"running", "waiting_approval", "waiting_host"},
-                        "uikana_tool_facts": {
-                            key: value
-                            for key, value in result.items()
-                            if key
-                            in {
-                                "status",
-                                "exitCode",
-                                "jobId",
-                                "operationId",
-                                "changeId",
-                            }
-                            and isinstance(value, (str, int, bool, type(None)))
-                        },
-                    },
-                )
+            self._append_tool_result(
+                session,
+                call,
+                result,
+                status="denied" if permission.decision == "deny" else None,
             )
 
+    @staticmethod
+    def _append_tool_result(
+        session: AgentSession,
+        call: ToolCall,
+        result: dict[str, Any],
+        *,
+        status: str | None = None,
+        operation_id: str | None = None,
+    ) -> None:
+        if call.id in session.loop.outcomes:
+            return
+        if call.name == "bash":
+            session.loop.command_keys.setdefault(
+                call.id,
+                command_identity(
+                    call.args.get("command"),
+                    str(session.request.workspace_path),
+                    call.args.get("cwd"),
+                )
+                or "opaque:" + call_fingerprint(call.name, call.args),
+            )
+        # 所有恢复入口只写入已取得的结果；事实来自执行器/宿主回执，不重新执行工具。
+        facts = {
+            key: value
+            for key, value in result.items()
+            if key
+            in {"status", "exitCode", "jobId", "operationId", "changeId", "errorCode"}
+            and isinstance(value, (str, int, bool, type(None)))
+        }
+        facts["toolCallId"] = call.id
+        facts["status"] = (
+            status
+            or facts.get("status")
+            or (
+                "failed"
+                if result.get("ok") is False or result.get("code")
+                else "succeeded"
+            )
+        )
+        if "errorCode" not in facts and isinstance(result.get("code"), str):
+            facts["errorCode"] = result["code"]
+        if operation_id is not None:
+            facts["operationId"] = operation_id
+        session.messages.append(
+            ToolMessage(
+                content=json.dumps(result, ensure_ascii=False),
+                tool_call_id=call.id,
+                name=call.name,
+                response_metadata={
+                    "uikana_protected": facts["status"]
+                    in {
+                        "running",
+                        "pending",
+                        "queued",
+                        "waiting_job",
+                        "waiting_approval",
+                        "waiting_host",
+                        "waiting_input",
+                    },
+                    "uikana_tool_facts": facts,
+                },
+            )
+        )
+        status_value = str(facts["status"])
+        disposition = (
+            "waiting_job"
+            if status_value in {"running", "queued", "pending", "waiting_job"}
+            else status_value
+        )
+        if disposition in {"killed", "interrupted"}:
+            disposition = "cancelled"
+        elif disposition not in {
+            "succeeded",
+            "failed",
+            "denied",
+            "cancelled",
+            "waiting_job",
+            "waiting_approval",
+            "waiting_host",
+        }:
+            disposition = "failed"
+        if disposition == "succeeded" and result.get("ok") is False:
+            disposition = "failed"
+        effect = (
+            "command"
+            if call.name in {"bash", "wait", "bash_output", "kill_shell"}
+            else (
+                "write"
+                if call.name in {"write_file", "edit_file"}
+                else (
+                    "host"
+                    if call.name in EXTENSION_INSTALL_TOOL_NAMES
+                    else (
+                        "read"
+                        if call.name in PLAN_READ_ONLY_TOOL_NAMES
+                        or call.name
+                        in {
+                            "load_skill",
+                            "read_skill_resource",
+                            "todo_write",
+                            "complete_step",
+                        }
+                        else "unknown"
+                    )
+                )
+            )
+        )
+        binding = session.mcp_tools.get(call.name)
+        if binding is not None and binding.read_only and not binding.destructive:
+            effect = "read"
+        session.loop.record(
+            ToolOutcome(
+                run_id=str(session.request.run_id),
+                tool_call_id=call.id,
+                tool_name=call.name,
+                disposition=cast(ToolDisposition, disposition),
+                retryable=result.get("retryable", True) is not False
+                and disposition not in {"denied", "cancelled"},
+                error_code=str(facts["errorCode"]) if facts.get("errorCode") else None,
+                job_id=str(facts["jobId"]) if facts.get("jobId") else None,
+                operation_id=(
+                    str(facts["operationId"]) if facts.get("operationId") else None
+                ),
+                approval_id=session.loop.approval_by_call.get(call.id),
+                change_id=str(facts["changeId"]) if facts.get("changeId") else None,
+                exit_code=(
+                    cast(int, facts["exitCode"])
+                    if isinstance(facts.get("exitCode"), int)
+                    else None
+                ),
+                effect=cast(ToolEffect, effect),
+                result=dict(result),
+            ),
+            call_fingerprint(call.name, call.args),
+        )
+
+    async def _cancel_remaining(self, session: AgentSession) -> None:
+        if session.status == "completed":
+            return
+        paired = {
+            m.tool_call_id for m in session.messages if isinstance(m, ToolMessage)
+        }
+        for message in tuple(session.messages):
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    if call.get("id") and call["id"] not in paired:
+                        self._append_tool_result(
+                            session,
+                            ToolCall(str(call["id"]), call["name"], call["args"]),
+                            {"ok": False, "code": "agent_cancelled"},
+                            status="cancelled",
+                        )
+        for job_id, job in session.loop.jobs.items():
+            if job["status"] == "running" and job_id not in session.loop.keep_running:
+                try:
+                    result = await self.commands.kill(job_id)
+                    job["status"] = result.get("status", "running")
+                except Exception:
+                    # 终止失败仍保留真实 running 事实，由终端后续处理。
+                    pass
+
     async def _execute_tool_safely(
+        self,
+        session: AgentSession,
+        call: ToolCall,
+    ) -> AsyncIterator[ToolExecutionPart]:
+        from contextlib import aclosing
+
+        started = self._clock()
+        session.loop.call_start_revisions.setdefault(
+            call.id, session.loop.effect_revision
+        )
+        remaining = min(
+            session.loop.limits.active_seconds - session.loop.active_ms / 1000,
+            session.loop.limits.ttl_seconds - (started - session.loop.created_at),
+        )
+        try:
+            async with asyncio.timeout(max(0.001, remaining)):
+                async with aclosing(
+                    cast(
+                        AsyncGenerator[ToolExecutionPart, None],
+                        self._execute_tool_parts(session, call),
+                    )
+                ) as parts:
+                    async for part in parts:
+                        yield part
+        except TimeoutError:
+            session.loop.blocked_code = "agent_budget_exhausted"
+            yield ToolExecutionPart(
+                result={
+                    "ok": False,
+                    "code": "agent_budget_exhausted",
+                    "retryable": False,
+                }
+            )
+        finally:
+            session.loop.active_ms += max(0, int((self._clock() - started) * 1000))
+
+    async def _execute_tool_parts(
         self,
         session: AgentSession,
         call: ToolCall,
@@ -2092,6 +2695,7 @@ class AgentRuntime:
                     result={
                         "ok": False,
                         "code": "plan_mode_side_effect_blocked",
+                        "retryable": False,
                         "message": (
                             "计划模式只允许只读分析，" "确认计划前已阻止副作用工具。"
                         ),
@@ -2361,11 +2965,21 @@ class AgentRuntime:
             return
 
         if call.name == "bash":
+            policy = call.args.get("completionPolicy", "required")
+            if policy not in {"required", "keep_running"}:
+                raise CommandRuntimeError("后台完成策略无效。")
+            if (
+                policy == "keep_running"
+                and call.id not in session.loop.keep_running_calls
+            ):
+                raise CommandRuntimeError("常驻后台任务尚未获得一次性明确授权。")
             command = self._required_string_arg(call.args, "command")
             cwd = self._optional_string_arg(call.args, "cwd")
             background = call.args.get("runInBackground", False)
             if not isinstance(background, bool):
                 raise CommandRuntimeError("runInBackground 必须是布尔值。")
+            if policy == "keep_running" and not background:
+                raise CommandRuntimeError("常驻后台策略必须同时启用后台运行。")
             timeout = call.args.get("timeoutSeconds", 30)
             if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
                 raise CommandRuntimeError("timeoutSeconds 必须是数字。")
@@ -2385,6 +2999,10 @@ class AgentRuntime:
             return
 
         job_id = self._required_string_arg(call.args, "jobId")
+        if isinstance(self.commands, CommandManager):
+            self.commands.validate_job_scope(
+                job_id, self._required(request.conversation_id)
+            )
         if call.name == "bash_output":
             cursor = call.args.get("cursor", 0)
             if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
@@ -2411,6 +3029,18 @@ class AgentRuntime:
         run_id = self._required(session.request.run_id)
         conversation_id = self._required(session.request.conversation_id)
         identity = self._file_mutation_identity(session, call, plan)
+        mutation_key = call_fingerprint(
+            call.name, {"path": plan.relative_path, "after": plan.after_sha256}
+        )
+        saved = session.loop.mutations.get(mutation_key)
+        if (
+            saved is not None
+            and saved[0] == session.loop.effect_revision
+            and plan.before_sha256 == plan.after_sha256
+        ):
+            session.loop.reused_calls.add(call.id)
+            yield ToolExecutionPart(result=dict(saved[1]))
+            return
         if identity.result is not None:
             yield ToolExecutionPart(result=dict(identity.result))
             return
@@ -2485,6 +3115,11 @@ class AgentRuntime:
         yield ToolExecutionPart(event=commit_event)
         await self._await_private_ack(commit_event, after_entry.handle)
         identity.result = dict(result)
+        result["changeId"] = identity.change_id
+        session.loop.mutations[mutation_key] = (
+            session.loop.effect_revision + 1,
+            dict(result),
+        )
         yield ToolExecutionPart(result=result)
 
     async def _await_private_ack(
@@ -2910,7 +3545,6 @@ class AgentRuntime:
                 if verified_artifacts and _ARTIFACT_COMPLETION_PATTERN.search(
                     result["output"]
                 ):
-                    result["taskComplete"] = True
                     result["artifactRelativePaths"] = verified_artifacts
         return ToolExecutionPart(event=update.event, result=result)
 
@@ -3029,24 +3663,6 @@ class AgentRuntime:
         )
         return (*builtin_tools, *extension_tools, *mcp_tools)
 
-    @staticmethod
-    def _should_intercept_goal_completion(
-        session: AgentSession,
-        content: str,
-    ) -> bool:
-        if session.request.collaboration_mode != "goal":
-            return False
-        text = content.casefold()
-        if not any(marker.casefold() in text for marker in GOAL_COMPLETION_MARKERS):
-            return False
-        if any(todo.status != "completed" for todo in session.goal_state.todos):
-            return True
-        evidence_markers = ("测试", "验证", "通过", "证据", "已检查", "验收")
-        has_text_evidence = any(marker in content for marker in evidence_markers)
-        has_structured_evidence = bool(session.goal_state.evidence)
-        verification_passed = session.goal_state.verification_status == "passed"
-        return not (has_text_evidence or has_structured_evidence or verification_passed)
-
     def _apply_goal_state_update(
         self,
         session: AgentSession,
@@ -3057,7 +3673,11 @@ class AgentRuntime:
             session.goal_state.summary = summary.strip()[:1000]
         verification_status = args.get("verificationStatus")
         if verification_status in {"unknown", "pending", "passed", "failed"}:
-            session.goal_state.verification_status = cast(str, verification_status)
+            session.goal_state.verification_status = (
+                "pending"
+                if verification_status == "passed"
+                else cast(str, verification_status)
+            )
         raw_evidence = args.get("evidence")
         if isinstance(raw_evidence, list):
             session.goal_state.evidence = self._normalize_goal_evidence(raw_evidence)
@@ -3087,6 +3707,7 @@ class AgentRuntime:
                 )
             )
         session.goal_state.todos = todos
+        session.loop.proposed_todos.update(todo.id for todo in todos)
         return {
             "ok": True,
             "todoCount": len(todos),
@@ -3142,13 +3763,7 @@ class AgentRuntime:
         ][:50]
         session.goal_state.summary = result.strip()[:1000]
         if all(todo.status == "completed" for todo in session.goal_state.todos):
-            session.goal_state.verification_status = (
-                "passed"
-                if any(
-                    item.kind == "verification" for item in session.goal_state.evidence
-                )
-                else "pending"
-            )
+            session.goal_state.verification_status = "pending"
         elif session.goal_state.verification_status == "unknown":
             session.goal_state.verification_status = "pending"
 
@@ -3200,7 +3815,11 @@ class AgentRuntime:
             state.summary = summary.strip()[:1000]
         verification_status = payload.get("verificationStatus")
         if verification_status in {"unknown", "pending", "passed", "failed"}:
-            state.verification_status = cast(str, verification_status)
+            state.verification_status = (
+                "pending"
+                if verification_status == "passed"
+                else cast(str, verification_status)
+            )
         raw_todos = payload.get("todos")
         if isinstance(raw_todos, list):
             todos: list[GoalTodo] = []
@@ -3573,6 +4192,16 @@ class AgentRuntime:
 
     def _require_session(self, run_id: str) -> AgentSession:
         session = self._sessions.get(run_id)
+        if (
+            session is not None
+            and self._clock() - session.loop.created_at
+            >= session.loop.limits.ttl_seconds
+        ):
+            self._sessions.pop(run_id, None)
+            self._expired_runs.add(run_id)
+            session = None
+        if run_id in self._expired_runs:
+            raise RuntimeStateError("agent_run_expired", "Agent 运行已过期。", 410)
         if session is None:
             tombstone = self._get_tombstone(run_id)
             if tombstone is not None:
@@ -3612,6 +4241,16 @@ class AgentRuntime:
         self._cleanup_tombstones()
         now = time.monotonic()
         for run_id, session in list(self._sessions.items()):
+            if (
+                not session.loop.advancing
+                and self._clock() - session.loop.created_at
+                >= session.loop.limits.ttl_seconds
+            ):
+                self._sessions.pop(run_id, None)
+                if len(self._expired_runs) >= 1024:
+                    self._expired_runs.pop()
+                self._expired_runs.add(run_id)
+                continue
             pending = session.pending
             if (
                 pending is not None

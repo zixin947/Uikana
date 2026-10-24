@@ -26,6 +26,7 @@ import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
 import ExtensionActivityFeed from '../components/chat/ExtensionActivityFeed.vue'
+import AgentLoopStatus from '../components/chat/AgentLoopStatus.vue'
 import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
 
 const chatStore = useChatStore()
@@ -51,16 +52,32 @@ const {
   chatHistoryError,
   isBranchingConversation,
   isGenerating,
+  hasPendingAgentRun,
   runtimeError
 } = storeToRefs(chatStore)
 
 // 聊天区只展示本轮当前运行的命令；历史任务统一留在 Terminal 面板。
 const activeThinkingCommand = computed(() => {
-  if (!isGenerating.value || !activeThinkingCommandId.value) return null
+  if ((!isGenerating.value && !hasPendingAgentRun.value) || !activeThinkingCommandId.value)
+    return null
 
   const job = terminalJobs.value.find((item) => item.id === activeThinkingCommandId.value)
-  return job?.status === 'running' ? job : null
+  return job ?? null
 })
+
+watch(
+  [activeConversationId, businessReady, () => servicesStore.snapshot?.generation],
+  ([conversationId, ready]) => {
+    if (conversationId && ready) void chatStore.loadAgentRuns(conversationId)
+  },
+  { immediate: true }
+)
+
+function showFileDecisions(): void {
+  messageListRef.value
+    ?.querySelector<HTMLElement>('#file-change-review')
+    ?.scrollIntoView({ block: 'start' })
+}
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 const contextEventsByMessageId = computed(() => {
@@ -373,7 +390,8 @@ function getRelativePath(args?: Record<string, unknown>): string {
               {{ runtimeError }}
             </p>
 
-            <FileChangeReview />
+            <AgentLoopStatus @show-changes="showFileDecisions" />
+            <FileChangeReview id="file-change-review" />
             <ExtensionActivityFeed />
 
             <section
@@ -403,12 +421,14 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :message="message"
                 :can-retry="
                   !isGenerating &&
+                  !hasPendingAgentRun &&
                   !isSavingConversationSetting &&
                   !isSavingOverrides &&
                   message.id === retryableAssistantMessageId
                 "
                 :can-edit="
                   !isGenerating &&
+                  !hasPendingAgentRun &&
                   !isSavingConversationSetting &&
                   !isSavingOverrides &&
                   message.role === 'user'

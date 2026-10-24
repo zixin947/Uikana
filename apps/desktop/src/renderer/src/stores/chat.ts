@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useFileChangesStore } from './fileChanges'
@@ -15,6 +15,13 @@ import {
 } from './chatErrors'
 import { useTerminalJobsStore } from './terminalJobs'
 import { isCompactCommand, useContextCompressionStore } from './contextCompression'
+import {
+  agentLoopErrorMessage,
+  agentLoopRunStatus,
+  compareAgentLoop,
+  normalizeAgentLoop
+} from './agentLoop'
+import type { AgentLoopSummaryOut } from './agentLoop'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -173,6 +180,12 @@ interface ChatStreamDonePayload {
   status?: string
   runId?: string
   planId?: string
+  loop?: AgentLoopSummaryOut | null
+}
+
+interface AgentRuntimeOwner {
+  conversationId: string
+  generation: number
 }
 
 interface SendDraftOptions {
@@ -272,6 +285,9 @@ export interface AgentRun {
   error?: string
   createdAt?: number
   updatedAt?: number
+  loop?: AgentLoopSummaryOut | null
+  finishedAt?: number | null
+  cancelRequested?: boolean
 }
 
 export type AgentOperationStatus =
@@ -424,6 +440,53 @@ export const useChatStore = defineStore('chat', () => {
 
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
+  let agentRuntimeGeneration = 0
+  let replyRevision = 0
+  const runtimeReadControllers = new Set<AbortController>()
+  const resumeOwners = new Map<string, AgentRuntimeOwner>()
+  const approvalOwners = new Map<string, AgentRuntimeOwner>()
+  const finalMessageIdsByRun = new Map<string, string>()
+  const pendingHistoryCommitsByRun = new Map<string, () => void>()
+  const isLoadingAgentRuns = ref(false)
+  const agentRunsError = ref('')
+  const resumingRunIds = ref<string[]>([])
+  let runListRequest: Promise<void> | null = null
+
+  function captureRuntimeOwner(): AgentRuntimeOwner {
+    return { conversationId: activeConversationId.value, generation: agentRuntimeGeneration }
+  }
+
+  function ownsRuntime(owner: AgentRuntimeOwner): boolean {
+    return (
+      owner.conversationId === activeConversationId.value &&
+      owner.generation === agentRuntimeGeneration
+    )
+  }
+
+  function invalidateRuntimeReads(): void {
+    agentRuntimeGeneration += 1
+    for (const controller of runtimeReadControllers) controller.abort()
+    runtimeReadControllers.clear()
+    runListRequest = null
+    isLoadingAgentRuns.value = false
+    agentRunsError.value = ''
+    resumingRunIds.value = []
+    // 切换上下文只解除当前界面的归属，不向旧 run 发送取消。
+    activeChatStreamController = null
+    isGenerating.value = false
+    generationStartedAt.value = null
+  }
+
+  watch(
+    [
+      activeConversationId,
+      () => servicesStore.canLoadBusinessData,
+      () => servicesStore.snapshot?.generation
+    ],
+    invalidateRuntimeReads,
+    { flush: 'sync' }
+  )
+  onScopeDispose(invalidateRuntimeReads)
 
   // 用户当前在输入框里输入的草稿内容。
   const draft = ref('')
@@ -508,6 +571,20 @@ export const useChatStore = defineStore('chat', () => {
 
     return messages.value[activeConversationId.value] ?? []
   })
+  const activeAgentRuns = computed(() =>
+    Object.values(agentRuns.value)
+      .filter((run) => run.conversationId === activeConversationId.value)
+      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+  )
+  const hasPendingAgentRun = computed(() =>
+    activeAgentRuns.value.some((run) =>
+      ['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status)
+        ? false
+        : run.loop
+          ? run.loop.phase !== 'terminal'
+          : ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
+    )
+  )
 
   const activeContextLength = computed<ContextLength>(() => {
     return activeConversation.value?.contextLength ?? defaultContextLength
@@ -953,12 +1030,15 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const compressionGeneration = contextCompressionStore.contextGeneration
+    const owner = captureRuntimeOwner()
+    const revision = replyRevision
     try {
       const data = await requestJson<MessagesOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
         undefined,
         '读取会话消息失败'
       )
+      if (!ownsRuntime(owner) || revision !== replyRevision) return
       messages.value[conversationId] = data.messages.map(normalizeMessage)
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
       if (activeConversationId.value !== conversationId) return
@@ -973,6 +1053,7 @@ export const useChatStore = defineStore('chat', () => {
         contextCompressionStore.restoreTimelineEvents(conversationId, data.contextEvents ?? [])
       }
     } catch (error) {
+      if (!ownsRuntime(owner)) return
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
     }
   }
@@ -1028,20 +1109,132 @@ export const useChatStore = defineStore('chat', () => {
       loadWorkspace(conversationId),
       loadToolSettings(conversationId),
       loadCommandJobs(conversationId),
-      loadAgentOperations(conversationId)
+      loadAgentOperations(conversationId),
+      loadAgentRuns(conversationId)
     ])
   }
 
+  async function loadAgentRuns(conversationId = activeConversationId.value): Promise<void> {
+    if (
+      !conversationId ||
+      conversationId !== activeConversationId.value ||
+      !servicesStore.canLoadBusinessData
+    )
+      return
+    if (runListRequest) return runListRequest
+    const owner = captureRuntimeOwner()
+    const controller = new AbortController()
+    runtimeReadControllers.add(controller)
+    isLoadingAgentRuns.value = true
+    agentRunsError.value = ''
+    const loading = (async () => {
+      try {
+        let cursor: string | null = null
+        const seen = new Set<string>()
+        do {
+          const query = new URLSearchParams({ limit: '100' })
+          if (cursor !== null) query.set('cursor', cursor)
+          const data = await requestJson<{
+            conversationId: string
+            items: AgentRun[]
+            nextCursor: string | null
+          }>(
+            `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent-runs?${query}`,
+            {
+              signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+            },
+            '读取 Agent 运行状态失败'
+          )
+          if (!ownsRuntime(owner)) return
+          if (data.conversationId !== conversationId || !Array.isArray(data.items))
+            throw new Error('Agent 运行状态响应无效，请稍后刷新。')
+          for (const item of data.items) {
+            if (item.conversationId === conversationId && item.id)
+              upsertAgentRun(normalizeAgentRun(item))
+          }
+          cursor = typeof data.nextCursor === 'string' ? data.nextCursor : null
+          if (cursor !== null && seen.has(cursor))
+            throw new Error('Agent 运行状态分页未完成，请稍后刷新。')
+          if (cursor !== null) seen.add(cursor)
+        } while (cursor !== null && ownsRuntime(owner))
+      } catch (error) {
+        if (!ownsRuntime(owner) || controller.signal.aborted) return
+        agentRunsError.value = getAgentRuntimeError(error, '读取 Agent 运行状态失败，请手动刷新。')
+      } finally {
+        runtimeReadControllers.delete(controller)
+        if (ownsRuntime(owner)) {
+          isLoadingAgentRuns.value = false
+          runListRequest = null
+        }
+      }
+    })()
+    runListRequest = loading
+    await loading
+  }
+
+  async function refreshAgentRun(runId: string): Promise<void> {
+    const run = agentRuns.value[runId]
+    if (
+      !run ||
+      run.conversationId !== activeConversationId.value ||
+      !servicesStore.canLoadBusinessData
+    )
+      return
+    const owner = captureRuntimeOwner()
+    const controller = new AbortController()
+    runtimeReadControllers.add(controller)
+    try {
+      const data = await requestJson<AgentRun>(
+        `/api/v1/agent-runs/${encodeURIComponent(runId)}`,
+        {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+        },
+        '刷新 Agent 运行状态失败'
+      )
+      if (ownsRuntime(owner) && data.id === runId && data.conversationId === run.conversationId)
+        upsertAgentRun(normalizeAgentRun(data))
+    } catch (error) {
+      if (ownsRuntime(owner) && !controller.signal.aborted)
+        runtimeError.value = getAgentRuntimeError(error, '刷新状态失败，请手动重试。')
+    } finally {
+      runtimeReadControllers.delete(controller)
+    }
+  }
+
+  async function continueAgentRunAfterFileDecision(runId: string): Promise<void> {
+    const run = agentRuns.value[runId]
+    if (
+      run?.conversationId === activeConversationId.value &&
+      run.status === 'waiting_host' &&
+      (!run.loop || run.loop.phase === 'waiting_input')
+    )
+      await resumeAgentRun(runId)
+  }
+
   async function loadAgentOperations(conversationId: string): Promise<void> {
-    if (!conversationId || !servicesStore.canLoadBusinessData) return
+    if (
+      !conversationId ||
+      conversationId !== activeConversationId.value ||
+      !servicesStore.canLoadBusinessData
+    )
+      return
+    const owner = captureRuntimeOwner()
+    const controller = new AbortController()
+    runtimeReadControllers.add(controller)
     try {
       const data = await requestJson<AgentOperationsOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent-operations`,
-        undefined,
+        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
         '读取 Agent 事务状态失败'
       )
+      if (!ownsRuntime(owner)) return
       for (const item of data.items ?? []) {
         const operation = normalizeAgentOperation(item)
+        if (
+          operation.conversationId !== conversationId ||
+          (agentOperations.value[operation.id]?.updatedAt ?? 0) > operation.updatedAt
+        )
+          continue
         agentOperations.value[operation.id] = operation
         if (['requested', 'waiting_host', 'running'].includes(operation.status)) {
           upsertAgentRun({
@@ -1053,7 +1246,10 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
     } catch (error) {
+      if (!ownsRuntime(owner) || controller.signal.aborted) return
       runtimeError.value = getReadableErrorMessage(error, '读取 Agent 事务状态失败')
+    } finally {
+      runtimeReadControllers.delete(controller)
     }
   }
 
@@ -1327,10 +1523,17 @@ export const useChatStore = defineStore('chat', () => {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
     }
-    if (approval.status !== 'pending') {
+    const conversationId = agentRuns.value[approval.runId]?.conversationId
+    if (
+      approval.status !== 'pending' ||
+      (approvalOwners.has(approval.id) && ownsRuntime(approvalOwners.get(approval.id)!)) ||
+      conversationId !== activeConversationId.value
+    ) {
       return
     }
 
+    const owner = captureRuntimeOwner()
+    approvalOwners.set(approval.id, owner)
     try {
       const approvalPayload = createApprovalDecisionPayload(decision)
       const resolved = await requestJson<AgentApproval>(
@@ -1342,6 +1545,7 @@ export const useChatStore = defineStore('chat', () => {
         },
         '提交审批失败'
       )
+      if (!ownsRuntime(owner)) return
       approvals.value[approval.id] = normalizeApproval(resolved, approval.runId)
       extensionsStore.resolveMcpApprovalActivity(
         agentRuns.value[approval.runId]?.conversationId ?? activeConversationId.value,
@@ -1352,6 +1556,7 @@ export const useChatStore = defineStore('chat', () => {
 
       await resumeAgentRun(approval.runId)
     } catch (error) {
+      if (!ownsRuntime(owner)) return
       if (error instanceof ApiRequestError && error.status === 409) {
         await reconcileApprovalConflict(approval)
         return
@@ -1360,10 +1565,13 @@ export const useChatStore = defineStore('chat', () => {
         approvals.value[approval.id] = { ...approval, status: 'expired', resolvedAt: Date.now() }
       }
       runtimeError.value = getReadableErrorMessage(error, '提交审批失败')
+    } finally {
+      if (approvalOwners.get(approval.id) === owner) approvalOwners.delete(approval.id)
     }
   }
 
   async function reconcileApprovalConflict(approval: AgentApproval): Promise<void> {
+    const owner = captureRuntimeOwner()
     try {
       const run = normalizeAgentRun(
         await requestJson<AgentRun>(
@@ -1372,6 +1580,7 @@ export const useChatStore = defineStore('chat', () => {
           '重新读取审批状态失败'
         )
       )
+      if (!ownsRuntime(owner)) return
       upsertAgentRun(run)
       approvals.value[approval.id] = {
         ...approval,
@@ -1383,6 +1592,7 @@ export const useChatStore = defineStore('chat', () => {
           ? '审批状态发生变化，请重新选择。'
           : '审批已在其他位置处理，已重新读取运行状态。'
     } catch (error) {
+      if (!ownsRuntime(owner)) return
       runtimeError.value = getReadableErrorMessage(error, '重新读取审批状态失败')
     }
   }
@@ -1686,6 +1896,148 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
+  function failAgentProtocol(runId: string | undefined, conversationId: string): void {
+    if (!runId) return
+    const previous = agentRuns.value[runId]
+    if (previous && previous.conversationId !== conversationId) return
+    agentRuns.value[runId] = {
+      ...previous,
+      id: runId,
+      conversationId,
+      status: 'failed',
+      error: 'agent_protocol_invalid',
+      updatedAt: Date.now()
+    }
+  }
+
+  function markCancellationRequested(runId: string, conversationId: string): void {
+    const previous = agentRuns.value[runId]
+    if (previous && previous.conversationId !== conversationId) return
+    agentRuns.value[runId] = {
+      ...previous,
+      id: runId,
+      conversationId,
+      status: 'cancelled',
+      cancelRequested: true,
+      updatedAt: Date.now()
+    }
+    // 停止意图不伪造服务端 loop 版本或后台任务终态，只读对账真实取消结果。
+    void refreshAgentRun(runId)
+  }
+
+  function completeAssistantStream(
+    done: ChatStreamDonePayload,
+    conversationId: string,
+    assistantMessage: ChatMessage,
+    expectedRunId = ''
+  ): boolean {
+    assistantMessage = findMessage(assistantMessage.id).message ?? assistantMessage
+    const runId =
+      done.runId ||
+      expectedRunId ||
+      Object.keys(pendingAssistantMessageIdsByRun.value).find(
+        (id) => pendingAssistantMessageIdsByRun.value[id] === assistantMessage.id
+      ) ||
+      ''
+    const loop = normalizeAgentLoop(done.loop)
+    const status =
+      done.status === 'plan_ready'
+        ? 'completed'
+        : done.status === 'goal_waiting_confirmation'
+          ? 'waiting_host'
+          : done.status
+    if (
+      ![
+        'running',
+        'waiting_approval',
+        'waiting_host',
+        'completed',
+        'failed',
+        'cancelled',
+        'interrupted'
+      ].includes(String(status)) ||
+      (done.loop != null && !loop) ||
+      (loop && agentLoopRunStatus(loop) !== status)
+    ) {
+      failAgentProtocol(runId, conversationId)
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    }
+    const existing = runId ? agentRuns.value[runId] : undefined
+    if (existing && existing.conversationId !== conversationId)
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    const relation = loop ? compareAgentLoop(existing?.loop, loop) : null
+    if (relation === 'conflict') {
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    }
+    if (relation === 'stale') {
+      assistantMessage.content = ''
+      return false
+    }
+    if (status === 'cancelled' && !loop) {
+      if (runId) {
+        markCancellationRequested(runId, conversationId)
+        delete pendingAssistantMessageIdsByRun.value[runId]
+        if (finalMessageIdsByRun.has(runId)) return false
+        finalMessageIdsByRun.set(runId, assistantMessage.id)
+      }
+      assistantMessage.content = '已请求停止本轮执行，后台任务状态请在 Terminal 中确认。'
+      delete assistantMessage.thinking
+      return true
+    }
+    if (
+      !loop &&
+      existing?.loop &&
+      ['completed', 'failed', 'interrupted'].includes(String(status)) &&
+      agentLoopRunStatus(existing.loop) !== status
+    ) {
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    }
+    if (runId)
+      upsertAgentRun({
+        id: runId,
+        conversationId,
+        status: status as AgentRunStatus,
+        ...(loop ? { loop } : {}),
+        updatedAt: Date.now()
+      })
+    const current = runId ? agentRuns.value[runId] : undefined
+    const waiting = loop
+      ? loop.phase !== 'terminal'
+      : ['running', 'waiting_host', 'waiting_approval'].includes(String(status))
+    if (waiting || (current?.loop && current.loop.phase !== 'terminal')) {
+      assistantMessage.content = ''
+      if (runId) pendingAssistantMessageIdsByRun.value[runId] = assistantMessage.id
+      return false
+    }
+    if (runId && finalMessageIdsByRun.has(runId)) return false
+    if (status === 'failed' && !assistantMessage.content.trim()) {
+      assistantMessage.content =
+        agentLoopErrorMessage(loop?.code ?? '') || '本轮任务未完成，已保留执行进度。'
+    }
+    if (status === 'cancelled' || status === 'interrupted') {
+      assistantMessage.content ||=
+        status === 'cancelled' ? '本轮执行已取消。' : '本轮执行已中断，请检查已完成的进度。'
+    }
+    if (runId) {
+      delete pendingAssistantMessageIdsByRun.value[runId]
+      finalMessageIdsByRun.set(runId, assistantMessage.id)
+    }
+    delete assistantMessage.thinking
+    return true
+  }
+
   async function generateAssistantReply(
     options: SendDraftOptions = {},
     sourceMessages = activeMessages.value,
@@ -1703,7 +2055,9 @@ export const useChatStore = defineStore('chat', () => {
       return false
     }
 
+    replyRevision += 1
     isGenerating.value = true
+    runtimeError.value = ''
     generationStartedAt.value = Date.now()
     isStopRequested.value = false
     activeThinkingCommandId.value = ''
@@ -1729,8 +2083,10 @@ export const useChatStore = defineStore('chat', () => {
     const skillIds = extensionsStore.selectedSkillIds(conversationId)
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
+    const owner = captureRuntimeOwner()
     activeChatStreamController = streamController
     let budgetBlocked = false
+    let persistFinal = false
 
     try {
       const donePayload = await streamAssistantReply(
@@ -1746,23 +2102,16 @@ export const useChatStore = defineStore('chat', () => {
         },
         streamController.signal,
         (delta) => {
-          appendMessageContent(assistantMessage.id, delta)
+          if (ownsRuntime(owner)) appendMessageContent(assistantMessage.id, delta)
         },
-        (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
+        (data) => {
+          if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
+        }
       )
-
-      if (
-        (donePayload.status === 'waiting_approval' || donePayload.status === 'waiting_host') &&
-        donePayload.runId
-      ) {
-        pendingAssistantMessageIdsByRun.value[donePayload.runId] = assistantMessage.id
-        upsertAgentRun({
-          id: donePayload.runId,
-          conversationId,
-          status: donePayload.status,
-          updatedAt: Date.now()
-        })
-      }
+      if (!ownsRuntime(owner)) return false
+      persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage)
+      if (!persistFinal && beforePersist && donePayload.runId)
+        pendingHistoryCommitsByRun.set(donePayload.runId, beforePersist)
       if (donePayload.status === 'plan_ready') {
         assistantMessage.planStatus = 'pending'
         if (donePayload.planId) {
@@ -1786,7 +2135,7 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       if (!assistantMessage.content.trim()) {
-        if (!['waiting_approval', 'waiting_host'].includes(String(donePayload.status))) {
+        if (persistFinal) {
           replaceMessageContent(
             assistantMessage.id,
             isStopRequested.value ? '已停止生成。' : '模型没有返回内容。',
@@ -1795,6 +2144,7 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
     } catch (error) {
+      if (!ownsRuntime(owner)) return false
       if (isContextBudgetError(error)) {
         budgetBlocked = true
         onBudgetRejected?.()
@@ -1807,6 +2157,18 @@ export const useChatStore = defineStore('chat', () => {
           (item) => item.id !== assistantMessage.id
         )
       } else if (!isStopRequested.value) {
+        runtimeError.value = getReadableErrorMessage(error, '执行连接中断，请刷新状态后手动重试。')
+        const runId = Object.keys(pendingAssistantMessageIdsByRun.value).find(
+          (id) => pendingAssistantMessageIdsByRun.value[id] === assistantMessage.id
+        )
+        if (error instanceof ChatStreamError && error.code === 'agent_protocol_invalid') {
+          streamController.abort()
+          failAgentProtocol(runId, conversationId)
+        }
+        if (runId) {
+          assistantMessage.content = ''
+          return true
+        }
         const message = error instanceof Error ? error.message : '模型调用失败'
         replaceMessageContent(
           assistantMessage.id,
@@ -1817,7 +2179,7 @@ export const useChatStore = defineStore('chat', () => {
         replaceMessageContent(assistantMessage.id, '已停止生成。', { persist: false })
       }
     } finally {
-      if (!budgetBlocked) {
+      if (persistFinal && !budgetBlocked && ownsRuntime(owner)) {
         beforePersist?.()
         if (
           sourceMessages.some(
@@ -1828,6 +2190,7 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
       if (
+        persistFinal &&
         !budgetBlocked &&
         assistantMessage.content.trim() &&
         conversationId &&
@@ -1838,11 +2201,11 @@ export const useChatStore = defineStore('chat', () => {
         }, '保存助手回复失败')
       }
 
-      isGenerating.value = false
-      generationStartedAt.value = null
-      isStopRequested.value = false
-      activeThinkingCommandId.value = ''
       if (activeChatStreamController === streamController) {
+        isGenerating.value = false
+        generationStartedAt.value = null
+        isStopRequested.value = false
+        if (persistFinal) activeThinkingCommandId.value = ''
         activeChatStreamController = null
       }
     }
@@ -2175,7 +2538,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function canStartGeneration(): boolean {
-    if (extensionsStore.isSavingOverrides) {
+    if (extensionsStore.isSavingOverrides || hasPendingAgentRun.value) {
       return false
     }
     return canStartChatGeneration({
@@ -2220,10 +2583,44 @@ export const useChatStore = defineStore('chat', () => {
       throw await readHttpError(response)
     }
 
+    return readAssistantStream(response, signal, onDelta, onMessage)
+  }
+
+  async function readAssistantStream(
+    response: Response,
+    signal: AbortSignal,
+    onDelta: (delta: string) => void,
+    onMessage: (data: unknown) => void,
+    expectedRunId = ''
+  ): Promise<ChatStreamDonePayload> {
+    if (!response.body) throw new Error('执行连接未返回数据，请刷新状态后重试。')
+
     const reader = response.body.getReader()
+    const cancelReader = (): void => {
+      void reader.cancel().catch(() => {})
+    }
+    signal.addEventListener('abort', cancelReader, { once: true })
     const decoder = new TextDecoder()
     let buffer = ''
-    let donePayload: ChatStreamDonePayload = {}
+    let donePayload: ChatStreamDonePayload | undefined
+    let streamRunId = expectedRunId
+    const checkpointDeltas = new Map<string, string>()
+    let finalCandidate = ''
+    const handleMessage = (data: unknown): void => {
+      if (!isPlainRecord(data)) return
+      if (data.conversationId && data.conversationId !== activeConversationId.value) return
+      const runId = typeof data.runId === 'string' ? data.runId : ''
+      if (streamRunId && runId && runId !== streamRunId) return
+      if (runId) streamRunId = runId
+      onMessage(data)
+    }
+    const handleDelta = (delta: string, checkpointId?: string): void => {
+      if (donePayload || (streamRunId && finalMessageIdsByRun.has(streamRunId))) return
+      if (checkpointId)
+        checkpointDeltas.set(checkpointId, (checkpointDeltas.get(checkpointId) ?? '') + delta)
+      else if (streamRunId && agentRuns.value[streamRunId]?.loop) finalCandidate += delta
+      else onDelta(delta)
+    }
 
     try {
       while (true) {
@@ -2234,30 +2631,87 @@ export const useChatStore = defineStore('chat', () => {
         }
 
         buffer += decoder.decode(value, { stream: true })
-        const result = consumeSseBuffer(buffer, onDelta, onMessage)
+        const result = consumeSseBuffer(buffer, handleDelta, handleMessage)
         buffer = result.buffer
         donePayload = result.donePayload ?? donePayload
+        if (donePayload) break
       }
 
       buffer += decoder.decode()
-      const result = consumeSseBuffer(buffer, onDelta, onMessage, true)
-      donePayload = result.donePayload ?? donePayload
+      if (!donePayload) {
+        const result = consumeSseBuffer(buffer, handleDelta, handleMessage, true)
+        donePayload = result.donePayload
+      }
     } catch (error) {
       if (signal.aborted) {
-        return {}
+        return { status: 'cancelled', ...(streamRunId ? { runId: streamRunId } : {}) }
       }
-
+      await reader.cancel().catch(() => {})
       throw error
     } finally {
+      signal.removeEventListener('abort', cancelReader)
       reader.releaseLock()
     }
-
+    if (signal.aborted) return { status: 'cancelled', runId: streamRunId }
+    if (!donePayload) {
+      if (signal.aborted) return { status: 'cancelled', runId: streamRunId }
+      throw new Error('执行连接已断开，运行状态尚未确认；请刷新状态后手动继续。')
+    }
+    if (streamRunId && donePayload.runId && streamRunId !== donePayload.runId)
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    donePayload.runId ||= streamRunId || undefined
+    const loop = normalizeAgentLoop(donePayload.loop)
+    if (donePayload.loop != null && !loop)
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    const currentLoop = streamRunId ? agentRuns.value[streamRunId]?.loop : null
+    const relation = loop ? compareAgentLoop(currentLoop, loop) : null
+    if (relation === 'conflict')
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    const acceptedFinal =
+      loop?.phase === 'terminal' &&
+      (relation === 'newer' || relation === 'duplicate') &&
+      agentLoopRunStatus(loop) ===
+        (donePayload.status === 'plan_ready' ? 'completed' : donePayload.status)
+    if (
+      acceptedFinal &&
+      checkpointDeltas.size &&
+      (!loop?.checkpointId || [...checkpointDeltas.keys()].some((id) => id !== loop.checkpointId))
+    ) {
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
+    }
+    if (
+      acceptedFinal &&
+      loop &&
+      loop.checkpointId &&
+      !(streamRunId && finalMessageIdsByRun.has(streamRunId))
+    ) {
+      const candidate = checkpointDeltas.get(loop.checkpointId)
+      if (candidate) onDelta(candidate)
+    } else if (
+      acceptedFinal &&
+      finalCandidate &&
+      !(streamRunId && finalMessageIdsByRun.has(streamRunId))
+    ) {
+      onDelta(finalCandidate)
+    }
     return donePayload
   }
 
   function consumeSseBuffer(
     buffer: string,
-    onDelta: (delta: string) => void,
+    onDelta: (delta: string, checkpointId?: string) => void,
     onMessage: (data: unknown) => void,
     flush = false
   ): { buffer: string; donePayload?: ChatStreamDonePayload } {
@@ -2274,6 +2728,7 @@ export const useChatStore = defineStore('chat', () => {
       const rawEvent = nextBuffer.slice(0, boundaryIndex)
       nextBuffer = nextBuffer.slice(boundaryIndex + 2)
       donePayload = handleSseEvent(rawEvent, onDelta, onMessage) ?? donePayload
+      if (donePayload) return { buffer: '', donePayload }
     }
 
     if (flush && nextBuffer.trim()) {
@@ -2286,7 +2741,7 @@ export const useChatStore = defineStore('chat', () => {
 
   function handleSseEvent(
     rawEvent: string,
-    onDelta: (delta: string) => void,
+    onDelta: (delta: string, checkpointId?: string) => void,
     onMessage: (data: unknown) => void
   ): ChatStreamDonePayload | undefined {
     const payload = parseSseEvent(rawEvent)
@@ -2311,7 +2766,11 @@ export const useChatStore = defineStore('chat', () => {
           : ''
 
       if (delta) {
-        onDelta(delta)
+        const checkpointId =
+          isPlainRecord(payload.data) && typeof payload.data.checkpointId === 'string'
+            ? payload.data.checkpointId
+            : undefined
+        onDelta(delta, checkpointId)
       }
       return
     }
@@ -2326,6 +2785,8 @@ export const useChatStore = defineStore('chat', () => {
         formatChatStreamError(code, remoteMessage, translateApiErrorCode(code), '模型调用失败')
       )
     }
+
+    if (payload.event === 'abort') return { status: 'cancelled' }
 
     return undefined
   }
@@ -2359,7 +2820,15 @@ export const useChatStore = defineStore('chat', () => {
   async function resumeAgentRun(runId: string): Promise<void> {
     const conversationId = agentRuns.value[runId]?.conversationId ?? activeConversationId.value
 
-    if (!conversationId) {
+    if (
+      !conversationId ||
+      conversationId !== activeConversationId.value ||
+      (resumeOwners.has(runId) && ownsRuntime(resumeOwners.get(runId)!)) ||
+      isGenerating.value ||
+      finalMessageIdsByRun.has(runId) ||
+      agentRuns.value[runId]?.loop?.phase === 'terminal' ||
+      ['completed', 'failed', 'cancelled', 'interrupted'].includes(agentRuns.value[runId]?.status)
+    ) {
       return
     }
 
@@ -2368,7 +2837,12 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    const owner = captureRuntimeOwner()
+    resumeOwners.set(runId, owner)
+    resumingRunIds.value = [...resumingRunIds.value, runId]
+    replyRevision += 1
     isGenerating.value = true
+    runtimeError.value = ''
     generationStartedAt.value = Date.now()
     activeThinkingCommandId.value = ''
     const pendingMessageId = pendingAssistantMessageIdsByRun.value[runId]
@@ -2377,6 +2851,7 @@ export const useChatStore = defineStore('chat', () => {
       pendingMessage ?? addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
+    let persistFinal = false
 
     try {
       servicesStore.assertAiReady()
@@ -2393,54 +2868,34 @@ export const useChatStore = defineStore('chat', () => {
         throw await readHttpError(response)
       }
 
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let donePayload: ChatStreamDonePayload = {}
-
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-
-          if (done) {
-            break
-          }
-
-          buffer += decoder.decode(value, { stream: true })
-          const result = consumeSseBuffer(
-            buffer,
-            (delta) => appendMessageContent(assistantMessage.id, delta),
-            (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id)
-          )
-          buffer = result.buffer
-          donePayload = result.donePayload ?? donePayload
-        }
-
-        buffer += decoder.decode()
-        const result = consumeSseBuffer(
-          buffer,
-          (delta) => appendMessageContent(assistantMessage.id, delta),
-          (data) => handleToolStreamMessage(data, conversationId, assistantMessage.id),
-          true
-        )
-        donePayload = result.donePayload ?? donePayload
-      } finally {
-        reader.releaseLock()
-      }
-      if (
-        (donePayload.status === 'waiting_approval' || donePayload.status === 'waiting_host') &&
-        donePayload.runId
-      ) {
-        pendingAssistantMessageIdsByRun.value[donePayload.runId] = assistantMessage.id
-      } else {
-        delete pendingAssistantMessageIdsByRun.value[runId]
+      const donePayload = await readAssistantStream(
+        response,
+        streamController.signal,
+        (delta) => {
+          if (ownsRuntime(owner)) appendMessageContent(assistantMessage.id, delta)
+        },
+        (data) => {
+          if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
+        },
+        runId
+      )
+      if (!ownsRuntime(owner)) return
+      persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage, runId)
+      if (persistFinal) {
+        pendingHistoryCommitsByRun.get(runId)?.()
+        pendingHistoryCommitsByRun.delete(runId)
       }
     } catch (error) {
-      if (!streamController.signal.aborted) {
-        if (activeConversationId.value === conversationId) {
-          runtimeError.value = getReadableErrorMessage(error, '恢复执行失败')
+      if (!streamController.signal.aborted && ownsRuntime(owner)) {
+        if (error instanceof ChatStreamError && error.code === 'agent_protocol_invalid') {
+          streamController.abort()
+          failAgentProtocol(runId, conversationId)
+          assistantMessage.content = ''
         }
-        if (isContextBudgetError(error) && !pendingMessage) {
+        if (activeConversationId.value === conversationId) {
+          runtimeError.value = getAgentRuntimeError(error, '恢复执行失败，请刷新后手动重试。')
+        }
+        if (!pendingMessage) {
           messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
             (item) => item.id !== assistantMessage.id
           )
@@ -2448,6 +2903,8 @@ export const useChatStore = defineStore('chat', () => {
       }
     } finally {
       if (
+        persistFinal &&
+        ownsRuntime(owner) &&
         assistantMessage.content.trim() &&
         conversationId &&
         messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
@@ -2457,10 +2914,14 @@ export const useChatStore = defineStore('chat', () => {
         }, '保存助手回复失败')
       }
 
-      isGenerating.value = false
-      generationStartedAt.value = null
-      activeThinkingCommandId.value = ''
+      if (resumeOwners.get(runId) === owner) resumeOwners.delete(runId)
+      if (ownsRuntime(owner))
+        resumingRunIds.value = resumingRunIds.value.filter((id) => id !== runId)
       if (activeChatStreamController === streamController) {
+        isGenerating.value = false
+        generationStartedAt.value = null
+        isStopRequested.value = false
+        if (persistFinal) activeThinkingCommandId.value = ''
         activeChatStreamController = null
       }
     }
@@ -2476,9 +2937,42 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const payload = data as Record<string, unknown>
+    if (
+      activeConversationId.value !== conversationId ||
+      (payload.conversationId && payload.conversationId !== conversationId)
+    )
+      return
     const kind = String(payload.kind ?? '')
     const runId = typeof payload.runId === 'string' ? payload.runId : ''
     const fileChangesStore = useFileChangesStore()
+
+    if (
+      runId &&
+      agentRuns.value[runId]?.conversationId &&
+      agentRuns.value[runId].conversationId !== conversationId
+    )
+      return
+    if (runId && assistantMessageId && !finalMessageIdsByRun.has(runId)) {
+      pendingAssistantMessageIdsByRun.value[runId] = assistantMessageId
+    }
+    if (kind === 'agent_loop_state') {
+      const loop = normalizeAgentLoop(payload.loop)
+      if (!runId || !loop) {
+        failAgentProtocol(runId, conversationId)
+        throw new ChatStreamError(
+          'agent_protocol_invalid',
+          agentLoopErrorMessage('agent_protocol_invalid')
+        )
+      }
+      upsertAgentRun({
+        id: runId,
+        conversationId,
+        status: agentLoopRunStatus(loop),
+        loop,
+        updatedAt: Date.now()
+      })
+      return
+    }
 
     if (ragStore.consumeSseEvent(payload, conversationId, assistantMessageId)) {
       if (assistantMessageId) {
@@ -2631,8 +3125,6 @@ export const useChatStore = defineStore('chat', () => {
       if (kind === 'command_job_started' && job.status === 'running') {
         // 后开始的命令直接替换上一条，聊天区不累积历史命令。
         activeThinkingCommandId.value = job.id
-      } else if (job.status !== 'running' && activeThinkingCommandId.value === job.id) {
-        activeThinkingCommandId.value = ''
       }
       return
     }
@@ -3455,6 +3947,13 @@ export const useChatStore = defineStore('chat', () => {
 
   function normalizeAgentRun(data: unknown): AgentRun {
     const source = isPlainRecord(data) ? data : {}
+    const loop = normalizeAgentLoop(source.loop)
+    const invalidLoop = source.loop != null && !loop
+    if (invalidLoop)
+      throw new ChatStreamError(
+        'agent_protocol_invalid',
+        agentLoopErrorMessage('agent_protocol_invalid')
+      )
 
     return {
       id: String(source.id ?? source.runId ?? createId('run')),
@@ -3462,7 +3961,9 @@ export const useChatStore = defineStore('chat', () => {
       status: normalizeAgentRunStatus(source.status),
       error: typeof source.error === 'string' ? source.error : undefined,
       createdAt: numberOrUndefined(source.createdAt),
-      updatedAt: numberOrUndefined(source.updatedAt)
+      updatedAt: numberOrUndefined(source.updatedAt),
+      loop,
+      finishedAt: source.finishedAt === null ? null : numberOrUndefined(source.finishedAt)
     }
   }
 
@@ -3506,9 +4007,40 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function upsertAgentRun(run: AgentRun): void {
+    const previous = agentRuns.value[run.id]
+    if (previous && previous.conversationId !== run.conversationId) return
+    if (run.loop) {
+      const relation = compareAgentLoop(previous?.loop, run.loop)
+      if (relation === 'stale') return
+      if (relation === 'conflict')
+        throw new ChatStreamError(
+          'agent_protocol_invalid',
+          agentLoopErrorMessage('agent_protocol_invalid')
+        )
+      if (relation === 'duplicate') return
+    }
+    const loop = run.loop ?? previous?.loop
+    const cancellationConfirmed =
+      previous?.cancelRequested &&
+      ['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status) &&
+      (!run.loop || run.loop.phase === 'terminal')
+    const cancelRequested = Boolean(previous?.cancelRequested && !cancellationConfirmed)
+    const status = cancelRequested
+      ? 'cancelled'
+      : cancellationConfirmed && !run.loop
+        ? run.status
+        : loop
+          ? agentLoopRunStatus(loop)
+          : run.status
     agentRuns.value[run.id] = {
-      ...agentRuns.value[run.id],
-      ...run
+      ...previous,
+      ...run,
+      ...(loop ? { loop } : {}),
+      status,
+      cancelRequested,
+      ...(['running', 'waiting_host', 'waiting_approval'].includes(status)
+        ? { finishedAt: null }
+        : {})
     }
   }
 
@@ -3526,11 +4058,11 @@ export const useChatStore = defineStore('chat', () => {
     const order = commandJobOrder.value[job.conversationId] ?? []
     commandJobOrder.value[job.conversationId] = [job.id, ...order.filter((id) => id !== job.id)]
 
-    if (job.runId) {
+    if (job.runId && !agentRuns.value[job.runId]) {
       upsertAgentRun({
         id: job.runId,
         conversationId: job.conversationId,
-        status: mergedJob.status === 'running' ? 'running' : 'completed',
+        status: 'running',
         updatedAt: mergedJob.updatedAt
       })
     }
@@ -3556,7 +4088,7 @@ export const useChatStore = defineStore('chat', () => {
       'interrupted'
     ].includes(String(status))
       ? (status as AgentRunStatus)
-      : 'running'
+      : 'failed'
   }
 
   function normalizeAgentOperationStatus(status: unknown): AgentOperationStatus {
@@ -3690,6 +4222,15 @@ export const useChatStore = defineStore('chat', () => {
     return (await response.json()) as T
   }
 
+  function getAgentRuntimeError(error: unknown, fallback: string): string {
+    if (error instanceof ApiRequestError) {
+      if ([404, 502, 503].includes(error.status))
+        return 'Agent 执行集成未就绪，请在服务恢复后刷新状态。'
+      return agentLoopErrorMessage(error.code) || getReadableErrorMessage(error, fallback)
+    }
+    return getReadableErrorMessage(error, fallback)
+  }
+
   async function readApiError(
     response: Response,
     fallback: string
@@ -3702,6 +4243,7 @@ export const useChatStore = defineStore('chat', () => {
       if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
       const translatedMessage = translateApiErrorCode(code)
       const message =
+        agentLoopErrorMessage(code) ||
         data.message ||
         String(detailRecord.message ?? '') ||
         translatedMessage ||
@@ -3733,7 +4275,7 @@ export const useChatStore = defineStore('chat', () => {
         code,
         formatChatStreamError(
           code,
-          data.message || String(detail.message ?? ''),
+          response.status >= 500 ? '' : data.message || String(detail.message ?? ''),
           translatedMessage,
           response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
         )
@@ -3814,6 +4356,8 @@ export const useChatStore = defineStore('chat', () => {
     if (!code) {
       return ''
     }
+    const loopMessage = agentLoopErrorMessage(code)
+    if (loopMessage) return loopMessage
 
     const messages: Record<string, string> = {
       workspace_required: '请先为当前会话选择工作区。',
@@ -3882,6 +4426,11 @@ export const useChatStore = defineStore('chat', () => {
     pendingDeleteConversationWithJobs,
     activeConversation,
     activeMessages,
+    activeAgentRuns,
+    hasPendingAgentRun,
+    isLoadingAgentRuns,
+    agentRunsError,
+    resumingRunIds,
     activeContextLength,
     activeContextDividers,
     contextDividerSet,
@@ -3942,6 +4491,10 @@ export const useChatStore = defineStore('chat', () => {
     fetchCommandJobOutput,
     killCommandJob,
     resolveApproval,
+    resumeAgentRun,
+    loadAgentRuns,
+    refreshAgentRun,
+    continueAgentRunAfterFileDecision,
     setDraft,
     initializeChat
   }

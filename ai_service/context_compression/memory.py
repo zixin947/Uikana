@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from context_compression.models import (
     ContextMemoryRebuildInternalIn,
@@ -26,6 +26,7 @@ REBUILD_TIMEOUT = 60.0
 QUERY_TIMEOUT = 3.0
 MAX_MESSAGES = 2000
 MAX_BYTES = 8 * 1024 * 1024
+_NativeResult = TypeVar("_NativeResult")
 
 
 class ConversationMemoryError(RuntimeError):
@@ -124,7 +125,7 @@ class ConversationMemoryStore:
         guard = GenerationPublishGuard()
         self._guards.add(guard)
         job = asyncio.create_task(
-            self._index_locked(
+            self._run_owner(
                 conversation_id, generation_id, fingerprint, safe, embedding, guard
             )
         )
@@ -150,11 +151,34 @@ class ConversationMemoryStore:
                 return await asyncio.shield(job)
         except BaseException as error:
             guard.cancel()
-            job.cancel()
             if isinstance(error, asyncio.CancelledError):
                 raise
             if isinstance(error, ConversationMemoryError):
                 raise
+            raise ConversationMemoryError() from None
+
+    async def _run_owner(
+        self,
+        conversation_id: str,
+        generation_id: str,
+        fingerprint: str,
+        messages: list[dict[str, str]],
+        embedding: EmbeddingRuntimeInternalIn,
+        guard: GenerationPublishGuard,
+    ) -> str:
+        # owner 有独立期限；等待者退出只能撤销发布资格，不能取消 owner。
+        try:
+            async with asyncio.timeout(REBUILD_TIMEOUT):
+                return await self._index_locked(
+                    conversation_id,
+                    generation_id,
+                    fingerprint,
+                    messages,
+                    embedding,
+                    guard,
+                )
+        except TimeoutError:
+            guard.cancel()
             raise ConversationMemoryError() from None
 
     async def _index_locked(
@@ -169,7 +193,12 @@ class ConversationMemoryStore:
         async with self._write_lock:
             guard.check()
             try:
-                manifest = await asyncio.to_thread(self._store.validate, generation_id)
+                manifest = await self._await_native(
+                    asyncio.create_task(
+                        asyncio.to_thread(self._store.validate, generation_id)
+                    ),
+                    guard,
+                )
             except Exception:
                 manifest = None
             if manifest is not None:
@@ -238,17 +267,30 @@ class ConversationMemoryStore:
                     self._store.publish, manifest, chunks, embeddings, guard=guard
                 )
             )
+            await self._await_native(native, guard)
+            guard.check()
+            return generation_id
+
+    @staticmethod
+    async def _await_native(
+        native: asyncio.Task[_NativeResult], guard: GenerationPublishGuard
+    ) -> _NativeResult:
+        cancelled = False
+        while not native.done():
             try:
                 await asyncio.shield(native)
             except asyncio.CancelledError:
-                # 原生调用结束前继续持有全局写锁；guard 已禁止晚到发布。
-                try:
-                    await asyncio.shield(native)
-                except Exception:
-                    pass
-                raise
-            guard.check()
-            return generation_id
+                # shutdown/期限可重复取消 owner，但不能释放仍被 native 使用的锁。
+                guard.cancel()
+                cancelled = True
+            except Exception:
+                break
+        if cancelled:
+            # 取出原生异常后再结束 owner，占位清理只能发生在 native 真实结束后。
+            if not native.cancelled():
+                native.exception()
+            raise asyncio.CancelledError()
+        return native.result()
 
     @staticmethod
     def _validate_manifest(
@@ -327,6 +369,7 @@ class ConversationMemoryStore:
         for guard in self._guards:
             guard.cancel()
         for job in self._jobs:
-            job.cancel()
+            if not job.cancelling():
+                job.cancel()
         if self._jobs:
             await asyncio.wait(self._jobs, timeout=0)
