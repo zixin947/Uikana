@@ -90,12 +90,44 @@ async function toggleDetail(change: AgentFileChange): Promise<void> {
   await fileChangesStore.loadChangeDetail(change.runId, change.id)
 }
 
-function decide(change: AgentFileChange, decision: FileChangeDecision): void {
-  void fileChangesStore.decideChange(change, decision)
+async function decide(change: AgentFileChange, decision: FileChangeDecision): Promise<void> {
+  const conversationId = activeConversationId.value
+  const revision = change.revision
+  await fileChangesStore.decideChange(change, decision)
+  if (conversationId !== activeConversationId.value) return
+  const updated = activeChanges.value.find((item) => item.id === change.id)
+  if (
+    updated &&
+    updated.revision > revision &&
+    updated.status === decision &&
+    !decisionErrors.value[change.id]
+  )
+    await continueWaitingRun(change.runId)
 }
 
-function decideRun(runId: string, changes: AgentFileChange[], decision: FileChangeDecision): void {
-  void fileChangesStore.decideBulk(runId, changes, decision)
+async function decideRun(
+  runId: string,
+  changes: AgentFileChange[],
+  decision: FileChangeDecision
+): Promise<void> {
+  const conversationId = activeConversationId.value
+  const revisions = new Map(changes.map((change) => [change.id, change.revision]))
+  await fileChangesStore.decideBulk(runId, changes, decision)
+  if (conversationId !== activeConversationId.value) return
+  if (
+    activeChanges.value.some(
+      (item) =>
+        item.runId === runId &&
+        item.status === decision &&
+        item.revision > (revisions.get(item.id) ?? item.revision) &&
+        !decisionErrors.value[item.id]
+    )
+  )
+    await continueWaitingRun(runId)
+}
+
+async function continueWaitingRun(runId: string): Promise<void> {
+  await chatStore.continueAgentRunAfterFileDecision(runId)
 }
 
 function refreshReview(): void {

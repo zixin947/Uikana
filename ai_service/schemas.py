@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from agent_loop import RunReadinessResolveInternalIn as RunReadinessResolveInternalIn
 from context_compression.models import ContextCompressionRuntimeInternalIn
 from embedding_runtime import EmbeddingRuntimeInternalIn as EmbeddingRuntimeInternalIn
 
@@ -319,6 +320,17 @@ class ContextProtectionInternalIn(BaseModel):
 
 class ChatStreamInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    agent_loop_protocol: Literal[1] | None = Field(
+        default=None, alias="agentLoopProtocol"
+    )
+
+    @field_validator("agent_loop_protocol", mode="before")
+    @classmethod
+    def strict_loop_version(cls, value: Any) -> Any:
+        if value is not None and (type(value) is not int or value != 1):
+            raise ValueError("Agent 循环协议版本无效。")
+        return value
 
     api_key: SecretStr = Field(alias="apiKey")
     base_url: str = Field(alias="baseUrl")

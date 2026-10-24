@@ -234,7 +234,7 @@ async def test_agent_first_call_and_resume_guard_use_actual_messages() -> None:
         payload for _, payload in events if payload.get("kind") == "approval_requested"
     )
     runtime.resolve_approval(
-        "run-1", approval["approvalId"], ApprovalDecisionInternalIn(decision="denied")
+        "run-1", approval["approvalId"], ApprovalDecisionInternalIn(decision="approved")
     )
     runtime._sessions["run-1"].messages.insert(
         0, SystemMessage(content="安全状态" * 50000)

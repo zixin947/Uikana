@@ -195,6 +195,115 @@ async def test_cancel_native_publication_fenced_and_global_writer_stays_busy(
     assert not list(tmp_path.rglob("manifest.json"))
 
 
+async def test_repeated_owner_cancellation_cannot_interrupt_native_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory = semantic_store(tmp_path, [])
+    entered, release = threading.Event(), threading.Event()
+    original = ChromaVectorStore.publish
+
+    def delayed(self: ChromaVectorStore, *args: Any, **kwargs: Any) -> None:
+        entered.set()
+        if not release.wait(5):
+            raise AssertionError("测试未释放原生写入")
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChromaVectorStore, "publish", delayed)
+    waiter = asyncio.create_task(memory.rebuild(rebuild()))
+    assert await asyncio.to_thread(entered.wait, 3)
+    owner = next(iter(memory._jobs))
+    guard = next(iter(memory._guards))
+    cancelled = asyncio.Event()
+    original_cancel = guard.cancel
+
+    def cancel_guard() -> None:
+        original_cancel()
+        cancelled.set()
+
+    monkeypatch.setattr(guard, "cancel", cancel_guard)
+    try:
+        for _ in range(3):
+            cancelled.clear()
+            owner.cancel()
+            await asyncio.wait_for(cancelled.wait(), 1)
+            assert memory._write_lock.locked() and owner in memory._jobs
+            assert len(memory._inflight) == 1 and not owner.done()
+        await memory.close()
+        assert not owner.done()
+    finally:
+        release.set()
+        await asyncio.gather(waiter, owner, return_exceptions=True)
+        await memory.close()
+    assert not memory._jobs and not memory._inflight
+    assert not memory._write_lock.locked()
+    assert not list(tmp_path.rglob("manifest.json"))
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_two_cancelled_waiters_keep_native_owner_until_real_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown: bool
+) -> None:
+    calls: list[dict[str, Any]] = []
+    memory = semantic_store(tmp_path, calls)
+    entered, release = threading.Event(), threading.Event()
+    counter_lock = threading.Lock()
+    active = peak = 0
+    original = ChromaVectorStore.publish
+
+    def delayed(self: ChromaVectorStore, *args: Any, **kwargs: Any) -> None:
+        nonlocal active, peak
+        with counter_lock:
+            active += 1
+            peak = max(peak, active)
+        entered.set()
+        try:
+            if not release.wait(5):
+                raise AssertionError("测试未释放原生写入")
+            original(self, *args, **kwargs)
+        finally:
+            with counter_lock:
+                active -= 1
+
+    monkeypatch.setattr(ChromaVectorStore, "publish", delayed)
+    first = asyncio.create_task(memory.rebuild(rebuild()))
+    await asyncio.to_thread(entered.wait, 3)
+    assert entered.is_set()
+    # 协程推进到首次 await 后即已加入同一个 owner，无需用 sleep 猜调度。
+    joined = asyncio.Event()
+    original_wait = memory._wait_for_job
+
+    async def joined_wait(*args: Any) -> str:
+        joined.set()
+        return await original_wait(*args)
+
+    monkeypatch.setattr(memory, "_wait_for_job", joined_wait)
+    second = asyncio.create_task(memory.rebuild(rebuild()))
+    await joined.wait()
+    owners = tuple(memory._jobs)
+    try:
+        for waiter in (first, second):
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        if shutdown:
+            await memory.close()
+            await memory.close()
+        assert memory._write_lock.locked()
+        assert tuple(memory._jobs) == owners
+        assert len(memory._inflight) == 1
+        with pytest.raises(ConversationMemoryError):
+            await memory.rebuild(rebuild(requestId="second-native"))
+        assert active == peak == 1
+    finally:
+        release.set()
+        await asyncio.gather(first, second, *owners, return_exceptions=True)
+        await memory.close()
+    assert active == 0 and peak == 1
+    assert not memory._write_lock.locked()
+    assert not memory._jobs and not memory._inflight and not memory._guards
+    assert not list(tmp_path.rglob("manifest.json"))
+
+
 async def test_corruption_isolates_only_requested_generation(tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
     memory = semantic_store(tmp_path, calls)

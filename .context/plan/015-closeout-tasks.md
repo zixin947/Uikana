@@ -4,6 +4,12 @@
 主计划：`015-current-conversation-context-compression.md`。
 本文件仅补充下述实码缺口；冲突处以本收尾契约为准，其余沿用主计划。
 
+2026-10-24 状态裁决：015-C-A仍为REVIEW_FAIL，015-C-B2未开始。
+native共享rebuild双取消提前释放writer锁，以及approval/host resume缺失ToolMessage
+name/保护metadata/facts两项先按`016-layered-agent-loop.md`的016-A0修复重验。
+顺序收敛为016-A0 → 016-A1 → 016-B → 015-C-B2；不得以静态门禁通过宣称A已PASS。
+本文件其他015功能契约保留，016仅接管上述缺陷与Agent Loop相关衔接。
+
 ## 1. 理解锁与边界
 
 - 用户已确认先补代码功能，不做 Release、打包、更新源或远端调整。

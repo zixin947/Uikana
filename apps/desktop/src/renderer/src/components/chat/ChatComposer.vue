@@ -62,6 +62,7 @@ const {
   generatedTokenCount,
   generationStartedAt,
   isGenerating,
+  hasPendingAgentRun,
   isSelectingContextFile,
   isSavingToolSettings,
   pendingWorkspaceReferences,
@@ -151,6 +152,7 @@ const canSend = computed(
       draft.value.trim() || selectedContextFile.value || pendingWorkspaceReferences.value.length
     ) &&
     canUseAi.value &&
+    !hasPendingAgentRun.value &&
     !isSavingToolSettings.value &&
     !isSavingConversationSetting.value &&
     !isSavingOverrides.value &&
