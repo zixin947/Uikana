@@ -24,6 +24,7 @@ from agent_loop import (
     LoopLimits,
     LoopState,
     RequiredCheckInternalOut,
+    RunReadinessCommitInternalIn,
     RunReadinessResolveInternalIn,
     RunReadinessResolveInternalOut,
     ToolDisposition,
@@ -1741,7 +1742,6 @@ class AgentRuntime:
                                 outcome.change_id
                                 for outcome in state.outcomes.values()
                                 if outcome.change_id
-                                and outcome.change_id not in state.settled_changes
                             ],
                         ]
                     )
@@ -1916,7 +1916,7 @@ class AgentRuntime:
             )
 
     async def _request_checkpoint(
-        self, session: AgentSession, candidate: str
+        self, session: AgentSession, candidate: str, *, recheck_only: bool = False
     ) -> AsyncIterator[SseEvent]:
         state = session.loop
         if (
@@ -1931,7 +1931,11 @@ class AgentRuntime:
         state.checkpoints += 1
         state.revision += 1
         state.checkpoint = Checkpoint(
-            str(uuid4()), state.checkpoints, state.revision, candidate
+            str(uuid4()),
+            state.checkpoints,
+            state.revision,
+            candidate,
+            recheck_only=recheck_only,
         )
         state.phase = "waiting_input" if state.source_pending else "waiting_host"
         state.code = "agent_evidence_missing" if state.source_pending else None
@@ -1970,7 +1974,10 @@ class AgentRuntime:
         }
 
     def resolve_checkpoint(
-        self, run_id: str, checkpoint_id: str, decision: RunReadinessResolveInternalIn
+        self,
+        run_id: str,
+        checkpoint_id: str,
+        decision: RunReadinessResolveInternalIn | RunReadinessCommitInternalIn,
     ) -> dict[str, Any]:
         try:
             session = self._require_session(run_id)
@@ -1991,11 +1998,36 @@ class AgentRuntime:
             or decision.runtime_epoch != self.runtime_epoch
             or decision.sequence != checkpoint.sequence
             or decision.local_revision != checkpoint.revision
-            or session.loop.revision != checkpoint.revision
-            or decision.business_revision < session.loop.business_revision
         ):
             raise RuntimeStateError(
                 "agent_checkpoint_conflict", "完成检查点的实例或版本不匹配。"
+            )
+        if isinstance(decision, RunReadinessCommitInternalIn):
+            ready = checkpoint.resolution
+            if (
+                not checkpoint.awaiting_commit
+                or session.status != "waiting_host"
+                or session.loop.revision != checkpoint.revision + 1
+                or ready is None
+                or ready.decision != "ready"
+                or ready.business_revision != decision.business_revision
+                or session.loop.business_revision != decision.business_revision
+            ):
+                raise RuntimeStateError(
+                    "agent_checkpoint_conflict", "没有匹配的待确认完成候选。"
+                )
+            self._sessions.pop(run_id)
+            return RunReadinessResolveInternalOut(
+                runId=run_id, checkpointId=checkpoint_id, sequence=checkpoint.sequence
+            ).model_dump(mode="json", by_alias=True)
+        if (
+            checkpoint.awaiting_commit
+            or session.loop.revision != checkpoint.revision
+            or decision.business_revision < session.loop.business_revision
+            or (checkpoint.recheck_only and decision.decision == "retry")
+        ):
+            raise RuntimeStateError(
+                "agent_checkpoint_conflict", "完成检查点不能使用该决议。"
             )
         if checkpoint.resolution is not None and checkpoint.resolution != decision:
             raise RuntimeStateError(
@@ -2019,7 +2051,6 @@ class AgentRuntime:
                 value.change_id
                 for value in session.loop.outcomes.values()
                 if value.change_id
-                and value.change_id not in session.loop.settled_changes
             ],
         }
         for key, values in {
@@ -2085,8 +2116,16 @@ class AgentRuntime:
         checkpoint = state.checkpoint
         assert checkpoint is not None
         decision = checkpoint.resolution
+        if checkpoint.awaiting_commit:
+            async for event in self._request_checkpoint(
+                session, checkpoint.candidate, recheck_only=True
+            ):
+                yield event
+            return
         if decision is None and state.phase == "waiting_input":
-            async for event in self._request_checkpoint(session, checkpoint.candidate):
+            async for event in self._request_checkpoint(
+                session, checkpoint.candidate, recheck_only=checkpoint.recheck_only
+            ):
                 yield event
             return
         if decision is None:
@@ -2104,25 +2143,26 @@ class AgentRuntime:
                     return
             state.remote_pending.clear()
             state.code = None
-            state.settled_changes.update(
-                value.change_id for value in state.outcomes.values() if value.change_id
-            )
-            state.phase, state.outcome, session.status = (
-                "terminal",
-                "completed",
-                "completed",
-            )
+            checkpoint.awaiting_commit = True
+            session.status = "waiting_host"
             state.revision += 1
+            # 终态仅是候选投影，持久提交确认前保留可复核的 session。
+            projection = {
+                **self._loop_summary(session),
+                "phase": "terminal",
+                "outcome": "completed",
+                "pendingChangeIds": [],
+            }
             yield "delta", {
                 "delta": checkpoint.candidate,
                 "runId": session.request.run_id,
                 "checkpointId": checkpoint.id,
             }
-            yield "message", self._loop_event(session)
+            yield "message", {**self._loop_event(session), "loop": projection}
             yield "done", {
                 "status": "completed",
                 "runId": session.request.run_id,
-                "loop": self._loop_summary(session),
+                "loop": projection,
             }
         elif decision.decision == "blocked":
             async for event in self._loop_failure(session, "agent_acceptance_failed"):

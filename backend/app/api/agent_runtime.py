@@ -1,10 +1,11 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.dependencies import get_ai_service_client, get_mcp_service, get_store
 from app.errors import ApiError
@@ -39,11 +40,13 @@ from app.schemas.file_changes import (
     AgentFileChangesOut,
 )
 from app.services.agent_operations import AgentOperationService
+from app.services.agent_readiness import AgentReadiness
 from app.services.agent_runtime import (
     AgentRuntimeService,
     mark_run_terminal_in_store,
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.context_compression import ContextCompressionService
 from app.services.file_changes import (
     FileChangeService,
 )
@@ -305,17 +308,54 @@ async def resume_agent_run_stream(
     store: LocalStore = Depends(get_store),
     mcp_service: McpService = Depends(get_mcp_service),
 ) -> StreamingResponse:
-    async def stream_events() -> AsyncIterator[bytes]:
-        service = AgentRuntimeService(store, ai_client)
-        run = await service.get_agent_run_snapshot(run_id)
+    service = AgentRuntimeService(store, ai_client)
+    run = await service.get_agent_run_snapshot(run_id)
+    run_key = str(run_id)
+    if run_key in store.active_agent_streams or run.finished_at is not None:
+        raise ApiError(409, "agent_checkpoint_conflict", "运行正在推进或已经结束。")
+    store.active_agent_streams.add(run_key)
+    readiness = AgentReadiness(store, run_key, run.conversation_id)
+
+    class ResumeResponse(StreamingResponse):
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    await body.aclose()
+                finally:
+                    store.active_agent_streams.discard(run_key)
+
+    async def stream_events() -> AsyncGenerator[bytes, None]:
         try:
+            if not await readiness.resolve(ai_client):
+                yield encode_sse(
+                    "error",
+                    {
+                        "code": "agent_completion_conflict",
+                        "message": "完成复核未确认。",
+                    },
+                )
+                return
             async for event, payload in iter_ai_events_with_host_operations(
                 ai_client.resume_agent_run_stream(str(run_id)),
                 ai_client=ai_client,
                 store=store,
                 mcp_service=mcp_service,
                 selected_skill_ids=[],
+                readiness=readiness,
+                manual_resume=True,
             ):
+                if (
+                    event == "message"
+                    and payload.get("kind") == "_context_memory_degraded"
+                ):
+                    public = await ContextCompressionService(
+                        store
+                    ).consume_memory_degraded(run.conversation_id, payload)
+                    if public is not None:
+                        yield encode_sse("message", public)
+                    continue
                 forwarded = await service.process_ai_sse_event(
                     event,
                     payload,
@@ -334,13 +374,24 @@ async def resume_agent_run_stream(
             )
             raise
         except AiServiceError as error:
+            if await readiness.ticket() is not None:
+                if error.status_code in {404, 410}:
+                    await mark_run_terminal_in_store(store, run_id, "interrupted")
+                yield encode_sse(
+                    "error",
+                    {
+                        "code": "agent_completion_conflict",
+                        "message": "完成复核未确认。",
+                    },
+                )
+                return
             await service.mark_run_failed(run_id, str(error))
             yield encode_sse(
                 "error",
                 {"code": "ai_service_error", "message": str(error)},
             )
-        except ValueError as error:
-            await service.mark_run_failed(run_id, str(error))
+        except ValueError:
+            await service.mark_run_failed(run_id, "AI 返回了无效事件。")
             yield encode_sse(
                 "error",
                 {"code": "ai_service_error", "message": "AI 编排服务返回了无效事件。"},
@@ -350,7 +401,11 @@ async def resume_agent_run_stream(
                 mark_run_terminal_in_store(
                     store,
                     run_id,
-                    "failed",
+                    (
+                        "interrupted"
+                        if error.code == "agent_run_interrupted"
+                        else "failed"
+                    ),
                     reason=error.message,
                 )
             )
@@ -386,8 +441,9 @@ async def resume_agent_run_stream(
                 {"code": "agent_run_resume_failed", "message": "恢复运行失败。"},
             )
 
-    return StreamingResponse(
-        stream_events(),
+    body = stream_events()
+    return ResumeResponse(
+        body,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

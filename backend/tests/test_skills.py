@@ -35,6 +35,7 @@ from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
 from app.services.skills import RESOURCE_LIMIT, SkillService
 from app.store import LocalStore
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 pytestmark = pytest.mark.anyio
 
@@ -50,7 +51,7 @@ class FixedKeychain(ApiKeyStore):
         return None
 
 
-class CapturingAiClient(AiServiceClient):
+class CapturingAiClient(BudgetPassingAiClient):
     def __init__(self) -> None:
         self.payloads: list[dict[str, Any]] = []
 
@@ -60,7 +61,7 @@ class CapturingAiClient(AiServiceClient):
         yield b'event: done\ndata: {"status":"completed"}\n\n'
 
 
-class ExtensionRequestAiClient(AiServiceClient):
+class ExtensionRequestAiClient(BudgetPassingAiClient):
     def __init__(self, payload: dict[str, Any]) -> None:
         self.payload = payload
         self.payloads: list[dict[str, Any]] = []
@@ -72,7 +73,7 @@ class ExtensionRequestAiClient(AiServiceClient):
         yield b'event: done\ndata: {"status":"completed"}\n\n'
 
 
-class HostOperationAiClient(AiServiceClient):
+class HostOperationAiClient(BudgetPassingAiClient):
     def __init__(
         self,
         path: str,
@@ -148,7 +149,7 @@ class FakeRemoteSkillClient:
         return self.responses.pop(0)
 
 
-class UnavailableAiClient(AiServiceClient):
+class UnavailableAiClient(BudgetPassingAiClient):
     def __init__(self) -> None:
         self.payloads: list[dict[str, Any]] = []
 
@@ -160,12 +161,6 @@ class UnavailableAiClient(AiServiceClient):
             status_code=503,
         )
         yield b""
-
-
-def unused_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def public_getaddrinfo(
@@ -1262,6 +1257,7 @@ async def test_g3_real_ai_client_unavailable_does_not_leak_internal_url(
     api_client: AsyncClient,
     local_store: LocalStore,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     history = ChatHistoryService(local_store)
     await history.create_conversation(
@@ -1277,8 +1273,20 @@ async def test_g3_real_ai_client_unavailable_does_not_leak_internal_url(
         "chat-real-ai-down-skill",
         "真实客户端私密正文 secret-token 不得进入公共 SSE。",
     )
-    port = unused_loopback_port()
+    port = 49153
     internal_base_url = f"http://127.0.0.1:{port}"
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"测试内部地址 {internal_base_url}", request=request)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            transport=httpx.MockTransport(unavailable), **kwargs
+        ),
+    )
     settings = SettingsService(
         tmp_path / "settings.json",
         FixedKeychain(),

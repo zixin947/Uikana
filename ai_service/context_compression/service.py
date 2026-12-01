@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from context_compression.memory import ConversationMemoryError, ConversationMemoryStore
+from context_compression.memory import (
+    ConversationMemoryError,
+    ConversationMemoryStore,
+    WaitForDisconnect,
+)
 from context_compression.models import (
     ContextCompressionDraftSnapshotInternalOut,
     ContextCompressionInternalIn,
@@ -296,10 +300,11 @@ class ContextCompressionEngine:
     async def rebuild_memory(
         self,
         request: ContextMemoryRebuildInternalIn,
+        wait_for_disconnect: WaitForDisconnect | None = None,
     ) -> ContextMemoryRebuildInternalOut:
         if self._memory_store is None:
             raise ConversationMemoryError()
-        return await self._memory_store.rebuild(request)
+        return await self._memory_store.rebuild(request, wait_for_disconnect)
 
     async def close(self) -> None:
         if self._memory_store is not None:
