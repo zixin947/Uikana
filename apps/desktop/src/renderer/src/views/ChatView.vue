@@ -2,6 +2,7 @@
 import { Check, Clock, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import { useInterfaceStore } from '../stores/interface'
 import { useChatStore } from '../stores/chat'
 import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
@@ -18,7 +19,6 @@ import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import CommandActivityCard from '../components/chat/CommandActivityCard.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
-import FileChangeReview from '../components/chat/FileChangeReview.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
 import ContextCompressionEvent from '../components/chat/ContextCompressionEvent.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
@@ -28,6 +28,10 @@ import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel
 import ExtensionActivityFeed from '../components/chat/ExtensionActivityFeed.vue'
 import AgentLoopStatus from '../components/chat/AgentLoopStatus.vue'
 import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
+
+const ui = useInterfaceStore()
+const workspaceLayoutRef = ref<HTMLElement | null>(null)
+let layoutObserver: ResizeObserver | null = null
 
 const chatStore = useChatStore()
 const ragStore = useRagStore()
@@ -74,9 +78,11 @@ watch(
 )
 
 function showFileDecisions(): void {
-  messageListRef.value
-    ?.querySelector<HTMLElement>('#file-change-review')
-    ?.scrollIntoView({ block: 'start' })
+  ui.explorerOpen = true
+  ui.explorerTab = 'changes'
+  void nextTick(() =>
+    document.getElementById('file-change-review')?.scrollIntoView({ block: 'start' })
+  )
 }
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
@@ -221,6 +227,10 @@ function handleVisibilityChange(): void {
 }
 
 onMounted(() => {
+  layoutObserver = new ResizeObserver((entries) => {
+    ui.workbenchWidth = entries[0]?.contentRect.width ?? window.innerWidth
+  })
+  if (workspaceLayoutRef.value) layoutObserver.observe(workspaceLayoutRef.value)
   handleVisibilityChange()
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -242,6 +252,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  layoutObserver?.disconnect()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   terminalJobsStore.deactivate()
   void contextCompressionStore.activateConversation('', [], true)
@@ -376,10 +387,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
 <template>
   <section class="chat-view">
-    <ChatHeader />
-
-    <div class="chat-workspace-layout">
+    <div ref="workspaceLayoutRef" class="chat-workspace-layout">
       <div class="chat-main-column">
+        <ChatHeader />
         <div class="message-area">
           <main ref="messageListRef" class="message-list">
             <p v-if="chatHistoryError" class="history-error" role="alert">
@@ -391,7 +401,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
             </p>
 
             <AgentLoopStatus @show-changes="showFileDecisions" />
-            <FileChangeReview id="file-change-review" />
             <ExtensionActivityFeed />
 
             <section
@@ -609,7 +618,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   height: 100%;
   grid-template-rows: auto minmax(0, 1fr) auto;
   overflow: hidden;
-  background: #15171d;
+  background: var(--ui-bg);
 }
 
 .chat-workspace-layout {
@@ -651,10 +660,10 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
 .history-error {
   margin: 0;
-  border: 1px solid rgba(255, 180, 168, 0.28);
+  border: 1px solid rgba(var(--ui-danger-rgb), 0.28);
   border-radius: 8px;
-  background: rgba(255, 180, 168, 0.08);
-  color: #ffb4a8;
+  background: rgba(var(--ui-danger-rgb), 0.08);
+  color: var(--ui-danger);
   font-size: 13px;
   line-height: 1.5;
   padding: 10px 12px;
@@ -671,10 +680,10 @@ function getRelativePath(args?: Record<string, unknown>): string {
   grid-template-columns: 24px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.06);
-  color: #cdbd9d;
+  background: rgba(var(--ui-accent-rgb), 0.06);
+  color: var(--ui-secondary);
   padding: 8px 10px;
 }
 
@@ -695,28 +704,28 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
 .file-tool-activity strong {
   flex: 0 0 auto;
-  color: #eadfc9;
+  color: var(--ui-text);
 }
 
 .file-tool-activity span {
-  color: #9d9483;
+  color: var(--ui-subtle);
 }
 
 .file-tool-activity small {
-  color: #d0ad64;
+  color: var(--ui-accent);
 }
 
 .file-tool-activity.status-completed small {
-  color: #9ed5b1;
+  color: var(--ui-success);
 }
 
 .file-tool-activity.status-failed {
-  border-color: rgba(230, 118, 101, 0.34);
+  border-color: rgba(var(--ui-danger-rgb), 0.34);
 }
 
 .file-tool-activity.status-failed small,
 .file-tool-activity.status-failed > p {
-  color: #ffb4a8;
+  color: var(--ui-danger);
 }
 
 .file-tool-activity > p {
@@ -730,7 +739,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   position: fixed;
   z-index: 1000;
   display: grid;
-  background: rgba(5, 7, 10, 0.72);
+  background: rgba(var(--ui-text-rgb), 0.72);
   inset: 0;
   padding: 20px;
   place-items: center;
@@ -742,9 +751,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
   max-height: min(720px, calc(100vh - 40px));
   gap: 18px;
   overflow: auto;
-  border: 1px solid rgba(187, 153, 85, 0.42);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.42);
   border-radius: 8px;
-  background: #1b1d22;
+  background: var(--ui-surface);
   box-shadow: 0 24px 72px rgba(0, 0, 0, 0.46);
   padding: 20px;
 }
@@ -761,8 +770,8 @@ function getRelativePath(args?: Record<string, unknown>): string {
   width: 40px;
   height: 40px;
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.14);
-  color: #d8b66d;
+  background: rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-accent);
   place-items: center;
 }
 
@@ -773,13 +782,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
 }
 
 .approval-dialog-header h2 {
-  color: #f5efe2;
+  color: var(--ui-text);
   font-size: 17px;
 }
 
 .approval-dialog-header p {
   margin-top: 4px;
-  color: #a89f8f;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 
@@ -804,7 +813,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
 }
 
 .approval-context dt {
-  color: #81796b;
+  color: var(--ui-subtle);
 }
 
 .approval-context dd {
@@ -812,7 +821,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   overflow: hidden;
   align-items: center;
   gap: 6px;
-  color: #d8cfbf;
+  color: var(--ui-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -827,10 +836,10 @@ function getRelativePath(args?: Record<string, unknown>): string {
   align-items: flex-start;
   gap: 8px;
   margin: 0;
-  border: 1px solid rgba(218, 170, 81, 0.28);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
   border-radius: 8px;
-  background: rgba(218, 170, 81, 0.08);
-  color: #d9c28e;
+  background: rgba(var(--ui-accent-rgb), 0.08);
+  color: var(--ui-accent);
   font-size: 12px;
   line-height: 1.55;
   padding: 10px 12px;
@@ -842,7 +851,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
 }
 
 .approval-command > span {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 12px;
 }
 
@@ -850,10 +859,10 @@ function getRelativePath(args?: Record<string, unknown>): string {
   overflow: auto;
   max-height: 260px;
   margin: 0;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: #101216;
-  color: #eee3d0;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   font:
     13px/1.6 ui-monospace,
     SFMono-Regular,
@@ -876,13 +885,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
 .mcp-confirmation {
   display: grid;
   gap: 12px;
-  border-top: 1px solid rgba(218, 170, 81, 0.2);
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   padding-top: 12px;
 }
 
 .mcp-confirmation > p {
   margin: 0;
-  color: #d8c99f;
+  color: var(--ui-accent);
   font-size: 12px;
   line-height: 1.55;
 }
@@ -893,30 +902,30 @@ function getRelativePath(args?: Record<string, unknown>): string {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.3);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.3);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #e7dece;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 12px;
   padding: 0 12px;
 }
 
 .approval-dialog-actions button:hover:not(:disabled) {
-  border-color: rgba(187, 153, 85, 0.62);
-  background: rgba(187, 153, 85, 0.12);
+  border-color: rgba(var(--ui-accent-rgb), 0.62);
+  background: rgba(var(--ui-accent-rgb), 0.12);
 }
 
 .approval-dialog-actions button.primary {
-  border-color: #bb9955;
-  background: #bb9955;
-  color: #111318;
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+  color: var(--ui-bg);
   font-weight: 720;
 }
 
 .approval-dialog-actions button.danger {
-  border-color: rgba(230, 118, 101, 0.42);
-  color: #ffb2a8;
+  border-color: rgba(var(--ui-danger-rgb), 0.42);
+  color: var(--ui-danger);
 }
 
 .approval-dialog-actions button:disabled {
@@ -928,5 +937,36 @@ function getRelativePath(args?: Record<string, unknown>): string {
   .approval-dialog-actions button {
     flex: 1 1 calc(50% - 4px);
   }
+}
+
+.chat-main-column {
+  container-type: inline-size;
+}
+.message-list {
+  gap: 22px;
+  padding: 24px clamp(12px, 4cqw, 46px);
+}
+.message-list > * {
+  flex-shrink: 0;
+}
+@media (max-width: 680px) {
+  .message-list {
+    padding: 16px 12px;
+  }
+}
+
+.chat-workspace-layout {
+  display: flex;
+}
+.chat-main-column {
+  flex: 1;
+  width: 0;
+}
+
+.chat-view {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.chat-main-column {
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 </style>

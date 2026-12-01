@@ -111,7 +111,7 @@ function zoom(delta: number): void {
   min-height: 0;
   height: 100%;
   grid-template-rows: minmax(0, 1fr);
-  background: #17191f;
+  background: var(--ui-bg);
 }
 .office-preview.pptx {
   grid-template-rows: auto minmax(0, 1fr);
@@ -125,8 +125,8 @@ function zoom(delta: number): void {
   gap: 6px;
   min-height: 42px;
   padding: 7px 10px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.12);
-  color: #aaa49a;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .office-toolbar i {
@@ -137,10 +137,10 @@ function zoom(delta: number): void {
   min-width: 28px;
   height: 28px;
   padding: 0 7px;
-  border: 1px solid rgba(187, 153, 85, 0.16);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.16);
   border-radius: 6px;
-  background: #191b21;
-  color: #d8d2c7;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   place-items: center;
 }
 .office-toolbar button:disabled {
@@ -151,8 +151,8 @@ function zoom(delta: number): void {
   align-items: center;
   gap: 7px;
   padding: 6px 12px;
-  background: rgba(190, 137, 53, 0.12);
-  color: #d8b36c;
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-accent);
   font-size: 12px;
 }
 .office-stage {
@@ -170,7 +170,7 @@ function zoom(delta: number): void {
   inset: 0 auto auto 0;
   display: block;
   border: 0;
-  background: #17191f;
+  background: var(--ui-bg);
 }
 .office-state {
   position: absolute;
@@ -179,10 +179,10 @@ function zoom(delta: number): void {
   align-content: center;
   justify-items: center;
   gap: 10px;
-  color: #a9a399;
+  color: var(--ui-muted);
 }
 .office-state.danger {
-  color: #db8f83;
+  color: var(--ui-danger);
 }
 .spin {
   animation: spin 1s linear infinite;

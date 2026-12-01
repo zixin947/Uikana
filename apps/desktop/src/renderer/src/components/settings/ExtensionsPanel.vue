@@ -30,6 +30,7 @@ import type {
   SkillCreateIn,
   SkillOut
 } from '../../stores/extensions'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import { useServicesStore } from '../../stores/services'
 
 type ExtensionTab = 'skills' | 'mcp' | 'builtin'
@@ -110,6 +111,19 @@ const skillEditorMode = ref<EditorMode>(null)
 const mcpEditorMode = ref<EditorMode>(null)
 const deleteTarget = ref<{ kind: 'skill' | 'mcp'; id: string; name: string } | null>(null)
 const enableMcpTarget = ref<McpServerOut | null>(null)
+const extensionDialogRef = ref<HTMLElement | null>(null)
+const extensionDialogOpen = computed(() =>
+  Boolean(
+    skillEditorMode.value || mcpEditorMode.value || deleteTarget.value || enableMcpTarget.value
+  )
+)
+function closeExtensionDialog(): void {
+  if (enableMcpTarget.value) enableMcpTarget.value = null
+  else if (deleteTarget.value) deleteTarget.value = null
+  else if (mcpEditorMode.value) closeMcpEditor()
+  else skillEditorMode.value = null
+}
+useDialogFocus(extensionDialogRef, extensionDialogOpen, closeExtensionDialog)
 const capabilityType = ref<McpCapabilityType>('tool')
 const skillDraft = ref(createEmptySkillDraft())
 const mcpDraft = ref(createEmptyMcpDraft())
@@ -1040,7 +1054,14 @@ function createEmptyMcpDraft(): McpDraft {
 
     <Teleport to="body">
       <div v-if="skillEditorMode" class="dialog-backdrop">
-        <form class="editor-dialog" @submit.prevent="saveSkill(false)">
+        <form
+          ref="extensionDialogRef"
+          class="editor-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="扩展配置"
+          @submit.prevent="saveSkill(false)"
+        >
           <header>
             <div>
               <h3>{{ skillEditorMode === 'create' ? '新建 Skill' : '编辑 Skill' }}</h3>
@@ -1102,7 +1123,14 @@ function createEmptyMcpDraft(): McpDraft {
       </div>
 
       <div v-if="mcpEditorMode" class="dialog-backdrop">
-        <form class="editor-dialog" @submit.prevent="saveMcp">
+        <form
+          ref="extensionDialogRef"
+          class="editor-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="扩展配置"
+          @submit.prevent="saveMcp"
+        >
           <header>
             <div>
               <h3>{{ mcpEditorMode === 'create' ? '添加 MCP 服务' : '编辑 MCP 服务' }}</h3>
@@ -1241,6 +1269,7 @@ function createEmptyMcpDraft(): McpDraft {
 
       <div v-if="deleteTarget" class="dialog-backdrop">
         <section
+          ref="extensionDialogRef"
           class="confirm-dialog"
           role="dialog"
           aria-modal="true"
@@ -1267,6 +1296,7 @@ function createEmptyMcpDraft(): McpDraft {
 
       <div v-if="enableMcpTarget" class="dialog-backdrop">
         <section
+          ref="extensionDialogRef"
           class="confirm-dialog"
           role="dialog"
           aria-modal="true"
@@ -1317,7 +1347,7 @@ function createEmptyMcpDraft(): McpDraft {
   display: grid;
   min-height: 0;
   grid-template-rows: auto auto minmax(0, 1fr);
-  color: #f5efe2;
+  color: var(--ui-text);
 }
 .extensions-toolbar,
 .resource-list header,
@@ -1329,7 +1359,7 @@ function createEmptyMcpDraft(): McpDraft {
   gap: 12px;
 }
 .extensions-toolbar {
-  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   padding: 14px 20px;
 }
 .extensions-toolbar div {
@@ -1338,12 +1368,12 @@ function createEmptyMcpDraft(): McpDraft {
   gap: 3px;
 }
 .extensions-toolbar span {
-  color: #8f887d;
+  color: var(--ui-subtle);
   font-size: 11px;
 }
 .extensions-toolbar strong {
   overflow: hidden;
-  color: #ddc47f;
+  color: var(--ui-accent);
   font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1357,7 +1387,7 @@ function createEmptyMcpDraft(): McpDraft {
   padding: 10px 20px;
 }
 .extension-tabs {
-  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
 }
 .extension-tabs button,
 .transport-tabs button,
@@ -1371,15 +1401,15 @@ function createEmptyMcpDraft(): McpDraft {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: #9d9483;
+  color: var(--ui-subtle);
   cursor: pointer;
 }
 .extension-tabs button.active,
 .transport-tabs button.active,
 .capability-tabs button.active {
-  border-color: rgba(187, 153, 85, 0.28);
-  background: rgba(187, 153, 85, 0.11);
-  color: #e4ca88;
+  border-color: rgba(var(--ui-accent-rgb), 0.28);
+  background: rgba(var(--ui-accent-rgb), 0.11);
+  color: var(--ui-accent);
 }
 .management-layout {
   display: grid;
@@ -1390,7 +1420,7 @@ function createEmptyMcpDraft(): McpDraft {
 .resource-list {
   min-width: 0;
   overflow: auto;
-  border-right: 1px solid rgba(187, 153, 85, 0.14);
+  border-right: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   padding: 12px;
 }
 .resource-list header {
@@ -1411,14 +1441,14 @@ function createEmptyMcpDraft(): McpDraft {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: #cfc8bd;
+  color: var(--ui-text);
   padding: 3px 5px 3px 8px;
   text-align: left;
 }
 .resource-row:hover,
 .resource-row.active {
-  border-color: rgba(187, 153, 85, 0.24);
-  background: rgba(187, 153, 85, 0.09);
+  border-color: rgba(var(--ui-accent-rgb), 0.24);
+  background: rgba(var(--ui-accent-rgb), 0.09);
 }
 .resource-row-main {
   display: grid;
@@ -1442,7 +1472,7 @@ function createEmptyMcpDraft(): McpDraft {
 }
 .row-switch input {
   margin: 0;
-  accent-color: #bb9955;
+  accent-color: var(--ui-accent);
 }
 .resource-row span {
   min-width: 0;
@@ -1456,7 +1486,7 @@ function createEmptyMcpDraft(): McpDraft {
   white-space: nowrap;
 }
 .resource-row small {
-  color: #8f887d;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 .resource-detail {
@@ -1479,7 +1509,7 @@ function createEmptyMcpDraft(): McpDraft {
 .detail-content header p,
 .detail-section p {
   margin: 4px 0 0;
-  color: #9d9588;
+  color: var(--ui-subtle);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1488,26 +1518,26 @@ function createEmptyMcpDraft(): McpDraft {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1px;
   margin: 0;
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(var(--ui-text-rgb), 0.07);
 }
 .detail-grid div {
   min-width: 0;
-  background: #15171d;
+  background: var(--ui-bg);
   padding: 9px;
 }
 .detail-grid dt {
-  color: #857f75;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 .detail-grid dd {
   margin: 3px 0 0;
   overflow-wrap: anywhere;
-  color: #d7d0c5;
+  color: var(--ui-text);
   font-size: 12px;
 }
 .detail-section {
   min-width: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgba(var(--ui-text-rgb), 0.07);
   padding-top: 12px;
 }
 .detail-section h4 {
@@ -1518,10 +1548,10 @@ function createEmptyMcpDraft(): McpDraft {
 .capability-item pre {
   max-height: 250px;
   overflow: auto;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(var(--ui-text-rgb), 0.07);
   border-radius: 6px;
-  background: #101218;
-  color: #cfc8bd;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   font:
     11px/1.55 ui-monospace,
     monospace;
@@ -1542,7 +1572,7 @@ function createEmptyMcpDraft(): McpDraft {
   justify-content: space-between;
   gap: 8px;
   overflow-wrap: anywhere;
-  color: #bdb6aa;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .resource-metadata-list {
@@ -1560,13 +1590,13 @@ function createEmptyMcpDraft(): McpDraft {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #cfc8bd;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 7px 8px;
   text-align: left;
 }
 .resource-metadata-list button:hover {
-  background: rgba(187, 153, 85, 0.08);
+  background: rgba(var(--ui-accent-rgb), 0.08);
 }
 .resource-metadata-list span,
 .resource-metadata-list small,
@@ -1576,7 +1606,7 @@ function createEmptyMcpDraft(): McpDraft {
   white-space: nowrap;
 }
 .resource-metadata-list small {
-  color: #827c72;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 .resource-preview {
@@ -1584,7 +1614,7 @@ function createEmptyMcpDraft(): McpDraft {
   min-width: 0;
   gap: 7px;
   margin-top: 9px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgba(var(--ui-text-rgb), 0.07);
   padding-top: 9px;
 }
 .resource-preview pre {
@@ -1608,10 +1638,10 @@ button {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  border: 1px solid rgba(187, 153, 85, 0.23);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.23);
   border-radius: 7px;
-  background: rgba(187, 153, 85, 0.07);
-  color: #e6ded1;
+  background: rgba(var(--ui-accent-rgb), 0.07);
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 10px;
 }
@@ -1620,13 +1650,13 @@ button:disabled {
   opacity: 0.45;
 }
 .danger {
-  border-color: rgba(214, 100, 87, 0.3) !important;
-  color: #ffb4a8 !important;
+  border-color: rgba(var(--ui-danger-rgb), 0.3) !important;
+  color: var(--ui-danger) !important;
 }
 .primary {
-  border-color: #bb9955 !important;
-  background: #bb9955 !important;
-  color: #111318 !important;
+  border-color: var(--ui-accent) !important;
+  background: var(--ui-accent) !important;
+  color: var(--ui-bg) !important;
 }
 .icon-button {
   display: grid;
@@ -1634,10 +1664,10 @@ button:disabled {
   height: 32px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid rgba(187, 153, 85, 0.22);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.22);
   border-radius: 7px;
-  background: rgba(187, 153, 85, 0.07);
-  color: #ddc47f;
+  background: rgba(var(--ui-accent-rgb), 0.07);
+  color: var(--ui-accent);
   cursor: pointer;
   padding: 0;
 }
@@ -1645,17 +1675,17 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: #bcb4a8;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .switch-label input {
-  accent-color: #bb9955;
+  accent-color: var(--ui-accent);
 }
 .inline-state,
 .detail-error,
 .error-banner {
   margin: 0;
-  color: #9c9589;
+  color: var(--ui-subtle);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1667,20 +1697,20 @@ button:disabled {
 }
 .detail-error,
 .error-banner {
-  color: #ffb4a8;
+  color: var(--ui-danger);
 }
 .error-banner {
   display: flex;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid rgba(214, 100, 87, 0.2);
-  background: rgba(214, 100, 87, 0.07);
+  border-bottom: 1px solid rgba(var(--ui-danger-rgb), 0.2);
+  background: rgba(var(--ui-danger-rgb), 0.07);
   padding: 9px 20px;
 }
 .service-note {
   margin: 8px 20px 0;
-  border-left: 2px solid rgba(187, 153, 85, 0.42);
-  color: #b9aa83;
+  border-left: 2px solid rgba(var(--ui-accent-rgb), 0.42);
+  color: var(--ui-accent);
   font-size: 11px;
   line-height: 1.5;
   padding: 4px 9px;
@@ -1691,7 +1721,7 @@ button:disabled {
   place-content: center;
   justify-items: center;
   gap: 7px;
-  color: #9b9488;
+  color: var(--ui-subtle);
   padding: 20px;
   text-align: center;
 }
@@ -1699,7 +1729,7 @@ button:disabled {
   min-height: 180px;
 }
 .empty-state strong {
-  color: #d8d0c2;
+  color: var(--ui-text);
 }
 .empty-state p {
   max-width: 360px;
@@ -1718,7 +1748,7 @@ button:disabled {
 }
 .builtin-list header p {
   margin: 3px 0 0;
-  color: #948d82;
+  color: var(--ui-subtle);
   font-size: 12px;
 }
 .builtin-list article {
@@ -1726,7 +1756,7 @@ button:disabled {
   min-width: 0;
   grid-template-columns: 20px minmax(0, 1fr) 18px;
   gap: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgba(var(--ui-text-rgb), 0.07);
   padding: 13px 4px;
 }
 .builtin-list article div {
@@ -1734,12 +1764,12 @@ button:disabled {
 }
 .builtin-list article code {
   margin-left: 8px;
-  color: #bb9955;
+  color: var(--ui-accent);
   font-size: 10px;
 }
 .builtin-list article p {
   margin: 4px 0 0;
-  color: #958e82;
+  color: var(--ui-subtle);
   font-size: 12px;
 }
 .capability-tabs,
@@ -1747,18 +1777,18 @@ button:disabled {
   padding: 0;
 }
 .capability-item {
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid rgba(var(--ui-text-rgb), 0.06);
   padding: 8px 0;
 }
 .capability-item summary {
   cursor: pointer;
-  color: #d8d0c2;
+  color: var(--ui-text);
   font-size: 12px;
 }
 .dialog-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 80;
+  z-index: 320;
   display: grid;
   place-items: center;
   background: rgba(5, 6, 9, 0.72);
@@ -1770,10 +1800,10 @@ button:disabled {
   width: min(640px, 100%);
   max-height: calc(100vh - 36px);
   overflow: auto;
-  border: 1px solid rgba(187, 153, 85, 0.27);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.27);
   border-radius: 8px;
-  background: #17191f;
-  color: #f5efe2;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5);
   padding: 18px;
 }
@@ -1798,7 +1828,7 @@ button:disabled {
 .editor-dialog header p,
 .confirm-dialog p {
   margin: 4px 0 0;
-  color: #999185;
+  color: var(--ui-subtle);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1806,7 +1836,7 @@ button:disabled {
   display: grid;
   min-width: 0;
   gap: 6px;
-  color: #bbb3a7;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .editor-dialog label.switch-label {
@@ -1818,10 +1848,10 @@ button:disabled {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 7px;
-  background: #101218;
-  color: #f0e9dc;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   outline: 0;
   padding: 9px 10px;
 }
@@ -1850,7 +1880,7 @@ button:disabled {
   text-align: center;
 }
 .confirm-dialog > svg {
-  color: #ffb4a8;
+  color: var(--ui-danger);
 }
 .confirm-dialog footer {
   margin-top: 18px;
@@ -1868,13 +1898,13 @@ button:disabled {
   gap: 8px;
 }
 .confirm-facts dt {
-  color: #8f887d;
+  color: var(--ui-subtle);
   font-size: 11px;
 }
 .confirm-facts dd {
   margin: 0;
   overflow-wrap: anywhere;
-  color: #d5cec2;
+  color: var(--ui-text);
   font-size: 11px;
 }
 .load-more {
@@ -1897,7 +1927,7 @@ button:disabled {
   .resource-list {
     max-height: 230px;
     border-right: 0;
-    border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+    border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   }
   .resource-detail {
     overflow: visible;

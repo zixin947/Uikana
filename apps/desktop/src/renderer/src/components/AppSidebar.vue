@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronRight, Folder, FolderOpen, MoreHorizontal, Plus, Trash2 } from '@lucide/vue'
+import {
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  MoreHorizontal,
+  Plus,
+  Trash2,
+  Search,
+  Archive
+} from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import type { Conversation, ConversationFolder } from '../stores/chat'
 import { useChatStore } from '../stores/chat'
+import { useInterfaceStore } from '../stores/interface'
 
 interface FolderGroup {
   folder: ConversationFolder
@@ -15,6 +25,7 @@ interface FolderGroup {
 const collapsedFolderStorageKey = 'uikana.sidebar.collapsedFolderIds'
 
 const chatStore = useChatStore()
+const ui = useInterfaceStore()
 
 const {
   activeConversationId,
@@ -155,11 +166,17 @@ function getFolderMeta(group: FolderGroup): string {
     return String(group.conversations.length)
   }
 
-  return `${group.folder.missing ? '缺失' : '工作区'} · ${group.conversations.length}`
+  return group.folder.missing ? '目录缺失' : '本地项目'
+}
+
+function createInFolder(id: string): void {
+  ui.showPage('chat')
+  chatStore.createConversation(id)
 }
 
 function handleCreateConversation(): void {
   closeMenus()
+  ui.showPage('chat')
   chatStore.createConversation(selectedFolderId.value)
 }
 
@@ -237,6 +254,7 @@ function handleSelectConversation(conversationId: string): void {
 
   selectedFolderId.value = conversation?.folderId ?? null
   closeMenus()
+  ui.showPage('chat')
   chatStore.selectConversation(conversationId)
 }
 
@@ -494,40 +512,27 @@ function clearDragState(): void {
 
 <template>
   <aside class="app-sidebar">
-    <header class="brand">
-      <div class="brand-mark">U</div>
-
-      <div class="brand-copy">
-        <h1>Uikana</h1>
-        <p>Local AI Workspace</p>
-      </div>
-    </header>
-
-    <div class="sidebar-actions">
-      <button
-        class="sidebar-action-button new-chat-button"
-        type="button"
-        @click="handleCreateConversation"
+    <div class="project-actions">
+      <button class="new-task-button" @click="handleCreateConversation">
+        <Plus :size="15" /><span>新建任务</span><kbd>⌘ N</kbd></button
+      ><button
+        class="project-search"
+        aria-label="搜索任务"
+        title="搜索任务"
+        @click="ui.paletteOpen = true"
       >
-        <span class="sidebar-action-label">新建会话</span>
-      </button>
-
-      <button
-        class="sidebar-action-button icon-action"
-        type="button"
-        aria-label="新建文件夹"
-        title="新建文件夹"
-        @click="startCreateFolder"
-      >
-        <Plus :size="17" />
-        <span class="sidebar-action-label">新建文件夹</span>
+        <Search :size="17" />
       </button>
     </div>
-
     <p v-if="chatHistoryError" class="sidebar-error" role="alert">{{ chatHistoryError }}</p>
 
     <section class="conversation-section">
-      <div class="section-title">会话</div>
+      <div class="project-heading">
+        <span>项目</span
+        ><button title="新建文件夹" aria-label="新建文件夹" @click="startCreateFolder">
+          <Plus :size="15" />
+        </button>
+      </div>
 
       <div v-if="isCreatingFolder" class="folder-create">
         <input
@@ -588,6 +593,14 @@ function clearDragState(): void {
               <small :class="{ missing: group.folder.missing }">{{ getFolderMeta(group) }}</small>
             </button>
 
+            <button
+              class="project-add-task"
+              :title="`在 ${group.folder.name} 中新建任务`"
+              :aria-label="`在 ${group.folder.name} 中新建任务`"
+              @click="createInFolder(group.folder.id)"
+            >
+              <Plus :size="13" />
+            </button>
             <button
               class="row-icon-button"
               type="button"
@@ -869,6 +882,9 @@ function clearDragState(): void {
         </button>
       </div>
     </section>
+    <footer class="project-footer">
+      <button @click="ui.showPage('archived')"><Archive :size="15" />已归档</button>
+    </footer>
   </aside>
 </template>
 
@@ -880,99 +896,19 @@ function clearDragState(): void {
   min-width: 0;
   flex-direction: column;
   gap: clamp(10px, 1.8vh, 16px);
-  border-right: 1px solid rgba(187, 153, 85, 0.18);
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 220px), #111318;
+  border-right: 1px solid rgba(var(--ui-accent-rgb), 0.18);
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 220px), var(--ui-bg);
   overflow: hidden;
   padding: clamp(12px, 1.8vw, 20px);
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.brand-mark {
-  flex: 0 0 auto;
-  display: grid;
-  width: clamp(38px, 4.4vw, 42px);
-  height: clamp(38px, 4.4vw, 42px);
-  place-items: center;
-  border: 1px solid rgba(187, 153, 85, 0.55);
-  border-radius: 10px;
-  background: #bb9955;
-  color: #111318;
-  font-size: 18px;
-  font-weight: 800;
-}
-
-.brand-copy {
-  min-width: 0;
-}
-
-.brand-copy h1 {
-  overflow: hidden;
-  margin: 0;
-  color: #f5efe2;
-  font-size: 18px;
-  font-weight: 750;
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.brand-copy p {
-  overflow: hidden;
-  margin: 3px 0 0;
-  color: #9d9483;
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidebar-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.sidebar-action-button {
-  display: inline-flex;
-  height: 40px;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.38);
-  border-radius: 8px;
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 650;
-  overflow: hidden;
-  padding: 0 12px;
-}
-
-.sidebar-action-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidebar-action-button:hover {
-  border-color: rgba(187, 153, 85, 0.72);
-  background: rgba(187, 153, 85, 0.18);
-}
-
 .sidebar-error {
   margin: 0;
-  border: 1px solid rgba(255, 180, 168, 0.24);
+  border: 1px solid rgba(var(--ui-danger-rgb), 0.24);
   border-radius: 8px;
-  background: rgba(255, 180, 168, 0.08);
-  color: #ffb4a8;
+  background: rgba(var(--ui-danger-rgb), 0.08);
+  color: var(--ui-danger);
   font-size: 12px;
   line-height: 1.45;
   padding: 8px 10px;
@@ -1000,7 +936,7 @@ function clearDragState(): void {
 .section-title {
   flex: 0 0 auto;
   overflow: hidden;
-  color: #8d8576;
+  color: var(--ui-subtle);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0;
@@ -1016,10 +952,10 @@ function clearDragState(): void {
   width: 100%;
   min-width: 0;
   height: 30px;
-  border: 1px solid rgba(187, 153, 85, 0.44);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.44);
   border-radius: 7px;
-  background: rgba(17, 19, 24, 0.72);
-  color: #f5efe2;
+  background: rgba(var(--ui-text-rgb), 0.72);
+  color: var(--ui-text);
   outline: none;
   padding: 0 8px;
 }
@@ -1049,7 +985,7 @@ function clearDragState(): void {
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
-  color: #c9c2b6;
+  color: var(--ui-muted);
 }
 
 .folder-row {
@@ -1070,32 +1006,32 @@ function clearDragState(): void {
 
 .folder-row:hover,
 .conversation-item:hover {
-  background: rgba(255, 255, 255, 0.045);
-  color: #f5efe2;
+  background: rgba(var(--ui-text-rgb), 0.045);
+  color: var(--ui-text);
 }
 
 .folder-row.active,
 .conversation-item.active {
-  border-color: rgba(187, 153, 85, 0.35);
-  background: rgba(187, 153, 85, 0.14);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.35);
+  background: rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-text);
 }
 
 .folder-row.selected,
 .ungrouped-block.selected {
-  border-color: rgba(187, 153, 85, 0.26);
-  background: rgba(187, 153, 85, 0.08);
+  border-color: rgba(var(--ui-accent-rgb), 0.26);
+  background: rgba(var(--ui-accent-rgb), 0.08);
 }
 
 .folder-row.missing {
-  border-color: rgba(230, 118, 101, 0.3);
-  background: rgba(230, 118, 101, 0.06);
+  border-color: rgba(var(--ui-danger-rgb), 0.3);
+  background: rgba(var(--ui-danger-rgb), 0.06);
 }
 
 .folder-row.drop-target,
 .ungrouped-block.drop-target {
-  border-color: rgba(187, 153, 85, 0.62);
-  background: rgba(187, 153, 85, 0.16);
+  border-color: rgba(var(--ui-accent-rgb), 0.62);
+  background: rgba(var(--ui-accent-rgb), 0.16);
 }
 
 .conversation-item.dragging {
@@ -1148,12 +1084,12 @@ function clearDragState(): void {
 
 .folder-title-button small {
   flex: 0 0 auto;
-  color: #8d8576;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
 .folder-title-button small.missing {
-  color: #ffb2a8;
+  color: var(--ui-danger);
 }
 
 .row-icon-button,
@@ -1163,7 +1099,7 @@ function clearDragState(): void {
   height: 30px;
   place-items: center;
   border-radius: 7px;
-  color: #8d8576;
+  color: var(--ui-subtle);
   opacity: 0;
   transition:
     background 160ms ease,
@@ -1181,13 +1117,13 @@ function clearDragState(): void {
 }
 
 .row-icon-button:hover {
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .delete-conversation-button:hover {
-  background: rgba(231, 77, 83, 0.12);
-  color: #ffb2a8;
+  background: rgba(var(--ui-danger-rgb), 0.12);
+  color: var(--ui-danger);
 }
 
 .row-menu {
@@ -1198,9 +1134,9 @@ function clearDragState(): void {
   display: grid;
   min-width: min(210px, 72vw);
   gap: 2px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: #17191f;
+  background: var(--ui-bg);
   box-shadow: 0 16px 38px rgba(0, 0, 0, 0.34);
   padding: 5px;
 }
@@ -1213,7 +1149,7 @@ function clearDragState(): void {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #ddd2bf;
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 12px;
   overflow: hidden;
@@ -1224,8 +1160,8 @@ function clearDragState(): void {
 }
 
 .row-menu button:hover:not(:disabled) {
-  background: rgba(187, 153, 85, 0.13);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.13);
+  color: var(--ui-text);
 }
 
 .row-menu button:disabled {
@@ -1234,15 +1170,15 @@ function clearDragState(): void {
 }
 
 .row-menu button.danger {
-  color: #ffb2a8;
+  color: var(--ui-danger);
 }
 
 .sidebar-confirm,
 .folder-delete-confirm {
-  border: 1px solid rgba(230, 118, 101, 0.32);
+  border: 1px solid rgba(var(--ui-danger-rgb), 0.32);
   border-radius: 10px;
-  background: rgba(230, 118, 101, 0.08);
-  color: #f5efe2;
+  background: rgba(var(--ui-danger-rgb), 0.08);
+  color: var(--ui-text);
   padding: 12px;
 }
 
@@ -1255,7 +1191,7 @@ function clearDragState(): void {
 .sidebar-confirm p,
 .folder-delete-confirm p {
   margin: 8px 0 0;
-  color: #d8cabe;
+  color: var(--ui-text);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1271,10 +1207,10 @@ function clearDragState(): void {
 .sidebar-confirm button,
 .folder-delete-confirm button {
   min-height: 32px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #e7dece;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 12px;
   padding: 0 10px;
@@ -1282,84 +1218,149 @@ function clearDragState(): void {
 
 .sidebar-confirm button.danger,
 .folder-delete-confirm button.danger {
-  border-color: rgba(230, 118, 101, 0.52);
-  background: rgba(230, 118, 101, 0.14);
-  color: #ffb2a8;
+  border-color: rgba(var(--ui-danger-rgb), 0.52);
+  background: rgba(var(--ui-danger-rgb), 0.14);
+  color: var(--ui-danger);
 }
 
-@media (max-width: 760px) {
-  .app-sidebar {
-    align-items: center;
-    padding: 12px 10px;
-  }
+/* 紧凑模式由应用壳以完整抽屉呈现，侧栏内的输入和确认始终保留。 */
+.app-sidebar {
+  background: var(--ui-sidebar);
+  border: 0;
+  padding: 16px 12px 10px;
+  gap: 12px;
+}
+.folder-row {
+  border: 0;
+}
+.folder-row.active,
+.conversation-item.active {
+  background: var(--ui-accent-soft);
+}
+.conversation-item {
+  border-color: transparent;
+  border-radius: 7px;
+}
+.conversation-select {
+  padding-block: 6px;
+}
 
-  .brand {
-    justify-content: center;
-  }
-
-  .brand-copy,
-  .section-title,
-  .sidebar-error,
-  .sidebar-confirm,
-  .folder-delete-confirm {
-    display: none;
-  }
-
-  .sidebar-actions {
-    width: 100%;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .sidebar-action-button {
-    width: 100%;
-    padding: 0;
-    font-size: 10px;
-  }
-
-  .sidebar-action-button svg {
-    display: none;
-  }
-
-  .conversation-section,
-  .sidebar-scroll {
-    width: 100%;
-    align-items: center;
-  }
-
-  .folder-row,
-  .conversation-item {
-    width: 44px;
-    grid-template-columns: 1fr;
-    justify-content: center;
-    padding: 0;
-  }
-
-  .folder-title-button,
-  .conversation-select {
-    justify-content: center;
-  }
-
-  .folder-toggle {
-    display: none;
-  }
-
-  .folder-title,
-  .conversation-title {
-    max-width: 1ch;
-  }
-
-  .folder-title-button small,
-  .row-icon-button,
-  .delete-conversation-button,
-  .folder-title-input,
-  .conversation-title-input,
-  .folder-create,
-  .row-menu {
-    display: none;
-  }
-
-  .folder-conversations {
-    padding-left: 0;
-  }
+.app-sidebar {
+  padding: 18px 10px 10px;
+  gap: 18px;
+  background: var(--ui-sidebar);
+}
+.project-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
+  gap: 7px;
+}
+.new-task-button,
+.project-search {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 37px;
+  background: var(--ui-elevated);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.new-task-button kbd {
+  margin-left: auto;
+  color: var(--ui-subtle);
+  font-size: 10px;
+}
+.new-task-button {
+  padding: 0 10px;
+  justify-content: flex-start;
+}
+.project-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ui-muted);
+  font-size: 11px;
+  padding: 0 5px 8px;
+}
+.project-heading button,
+.project-add-task {
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  padding: 3px;
+}
+.folder-row {
+  grid-template-columns: 20px minmax(0, 1fr) 20px 20px;
+  gap: 3px;
+  min-height: 34px;
+  padding: 0 3px;
+  background: transparent !important;
+}
+.folder-toggle {
+  width: 20px;
+  min-width: 0;
+}
+.folder-toggle > svg:first-child {
+  display: none;
+}
+.folder-title-button {
+  gap: 6px;
+}
+.folder-title-button small {
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: var(--ui-hover);
+  font-size: 9px;
+}
+.folder-title {
+  font-size: 12px;
+  font-weight: 500;
+}
+.folder-conversations {
+  padding-left: 16px;
+}
+.conversation-item {
+  min-height: 31px;
+  padding: 0 5px;
+  grid-template-columns: minmax(0, 1fr) 24px 22px;
+}
+.conversation-title {
+  font-size: 11px;
+}
+.row-icon-button,
+.delete-conversation-button {
+  opacity: 0;
+  width: 22px;
+  height: 26px;
+}
+.folder-row:hover .row-icon-button,
+.conversation-item:hover button,
+.row-icon-button:focus-visible,
+.delete-conversation-button:focus-visible {
+  opacity: 1;
+}
+.folder-empty {
+  padding: 3px 7px;
+  color: var(--ui-subtle);
+  font-size: 11px;
+}
+.project-footer {
+  margin-top: auto;
+}
+.project-footer button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  font-size: 12px;
+  padding: 8px;
 }
 </style>

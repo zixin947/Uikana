@@ -61,9 +61,9 @@ function formatTokens(value: number): string {
   align-items: center;
   align-self: center;
   gap: 10px;
-  border-top: 1px solid rgba(112, 159, 184, 0.2);
-  border-bottom: 1px solid rgba(112, 159, 184, 0.14);
-  color: #b8d2df;
+  border-top: 1px solid rgba(var(--ui-info-rgb), 0.2);
+  border-bottom: 1px solid rgba(var(--ui-info-rgb), 0.14);
+  color: var(--ui-info);
   padding: 9px 4px;
 }
 
@@ -73,8 +73,8 @@ function formatTokens(value: number): string {
   height: 32px;
   place-items: center;
   border-radius: 8px;
-  background: rgba(112, 159, 184, 0.12);
-  color: #8db9cd;
+  background: rgba(var(--ui-info-rgb), 0.12);
+  color: var(--ui-info);
 }
 
 .event-copy {
@@ -84,13 +84,13 @@ function formatTokens(value: number): string {
 }
 
 .event-copy strong {
-  color: #d9e7ed;
+  color: var(--ui-text);
   font-size: 12px;
 }
 
 .event-copy span {
   overflow: hidden;
-  color: #8199a4;
+  color: var(--ui-info);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -101,14 +101,14 @@ function formatTokens(value: number): string {
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  color: #91aab5;
+  color: var(--ui-info);
   font-size: 10px;
   white-space: nowrap;
 }
 
 .event-metrics b {
   margin-left: 4px;
-  color: #b9d9c3;
+  color: var(--ui-text);
   font-weight: 750;
 }
 

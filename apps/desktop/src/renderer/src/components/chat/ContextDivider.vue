@@ -28,19 +28,19 @@ const emit = defineEmits<{
   gap: 10px;
   width: min(640px, 100%);
   align-self: center;
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 12px;
   font-weight: 800;
 }
 
 .context-divider span {
   height: 1px;
-  background: rgba(187, 153, 85, 0.22);
+  background: rgba(var(--ui-accent-rgb), 0.22);
 }
 
 .context-divider strong {
   overflow: hidden;
-  color: #bb9955;
+  color: var(--ui-accent);
   font-size: 12px;
   letter-spacing: 0;
   text-overflow: ellipsis;
@@ -52,16 +52,16 @@ const emit = defineEmits<{
   width: 28px;
   height: 28px;
   place-items: center;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #9d9483;
+  background: rgba(var(--ui-text-rgb), 0.035);
+  color: var(--ui-subtle);
   cursor: pointer;
   padding: 0;
 }
 
 .context-divider button:hover {
-  border-color: rgba(187, 153, 85, 0.44);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  color: var(--ui-text);
 }
 </style>

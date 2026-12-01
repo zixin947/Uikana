@@ -12,11 +12,15 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import ResizeHandle from '../layout/ResizeHandle.vue'
+import { useInterfaceStore } from '../../stores/interface'
 import { useChatStore } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
 import { formatTerminalTranscript, useTerminalJobsStore } from '../../stores/terminalJobs'
 import type { TerminalJob, TerminalJobStatus } from '../../stores/terminalJobs'
 
+const ui = useInterfaceStore()
+const terminalMaxHeight = computed(() => Math.max(160, Math.floor(ui.viewportHeight * 0.48)))
 const chatStore = useChatStore()
 const servicesStore = useServicesStore()
 const terminalJobsStore = useTerminalJobsStore()
@@ -160,11 +164,25 @@ function formatUpdatedAt(value: number): string {
 </script>
 
 <template>
-  <section v-if="isPanelOpen" class="terminal-dock" aria-label="终端任务面板">
+  <section
+    v-if="isPanelOpen"
+    class="terminal-dock"
+    :style="{ height: `${Math.min(ui.preferences.terminalHeight, terminalMaxHeight)}px` }"
+    aria-label="终端任务面板"
+  >
+    <ResizeHandle
+      v-model="ui.preferences.terminalHeight"
+      axis="vertical"
+      :min="160"
+      :max="terminalMaxHeight"
+      :default-value="260"
+      reverse
+      label="调整终端高度"
+    />
     <header class="dock-toolbar">
       <div class="dock-title">
         <Terminal :size="17" />
-        <strong>Terminal 任务</strong>
+        <strong>终端任务</strong>
         <span v-if="runningCount">{{ runningCount }} 个运行中</span>
       </div>
       <div class="dock-status" :class="`status-${streamStatus}`" role="status">
@@ -367,9 +385,9 @@ function formatUpdatedAt(value: number): string {
   height: min(340px, 42vh);
   min-height: 230px;
   grid-template-rows: 42px minmax(0, 1fr);
-  border-top: 1px solid rgba(187, 153, 85, 0.28);
-  background: #111318;
-  color: #e9e0d0;
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.28);
+  background: var(--ui-bg);
+  color: var(--ui-text);
 }
 
 .dock-toolbar {
@@ -378,7 +396,7 @@ function formatUpdatedAt(value: number): string {
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 14px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   padding: 0 12px;
 }
 
@@ -403,13 +421,13 @@ function formatUpdatedAt(value: number): string {
 }
 
 .dock-title > span {
-  color: #c6aa72;
+  color: var(--ui-accent);
   font-size: 11px;
 }
 
 .dock-status {
   gap: 6px;
-  color: #91897b;
+  color: var(--ui-subtle);
   font-size: 11px;
   white-space: nowrap;
 }
@@ -418,21 +436,21 @@ function formatUpdatedAt(value: number): string {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #777268;
+  background: var(--ui-subtle);
 }
 
 .dock-status.status-connected > span {
-  background: #75bd8d;
+  background: var(--ui-success);
 }
 
 .dock-status.status-disconnected > span,
 .dock-status.status-integration_unavailable > span {
-  background: #df7869;
+  background: var(--ui-danger);
 }
 
 .dock-status.status-connecting > span,
 .dock-status.status-reconnecting > span {
-  background: #d4aa58;
+  background: var(--ui-accent);
 }
 
 .dock-actions,
@@ -451,10 +469,10 @@ function formatUpdatedAt(value: number): string {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.25);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.25);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #ded4c3;
+  background: rgba(var(--ui-text-rgb), 0.035);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 11px;
   padding: 0 9px;
@@ -466,8 +484,8 @@ function formatUpdatedAt(value: number): string {
 }
 
 button:hover:not(:disabled) {
-  border-color: rgba(187, 153, 85, 0.55);
-  background: rgba(187, 153, 85, 0.1);
+  border-color: rgba(var(--ui-accent-rgb), 0.55);
+  background: rgba(var(--ui-accent-rgb), 0.1);
 }
 
 button:disabled {
@@ -486,7 +504,7 @@ button:disabled {
   overflow: auto;
   min-width: 0;
   min-height: 0;
-  border-right: 1px solid rgba(187, 153, 85, 0.14);
+  border-right: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   padding: 6px;
 }
 
@@ -508,28 +526,28 @@ button:disabled {
 }
 
 .job-row.selected {
-  border-color: rgba(187, 153, 85, 0.34);
-  background: rgba(187, 153, 85, 0.1);
+  border-color: rgba(var(--ui-accent-rgb), 0.34);
+  background: rgba(var(--ui-accent-rgb), 0.1);
 }
 
 .job-status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #8a8479;
+  background: var(--ui-subtle);
 }
 
 .job-row.status-running .job-status-dot {
-  background: #d4aa58;
+  background: var(--ui-accent);
 }
 
 .job-row.status-succeeded .job-status-dot {
-  background: #75bd8d;
+  background: var(--ui-success);
 }
 
 .job-row.status-failed .job-status-dot,
 .job-row.status-interrupted .job-status-dot {
-  background: #df7869;
+  background: var(--ui-danger);
 }
 
 .job-row-main,
@@ -555,7 +573,7 @@ button:disabled {
 
 .job-row-main small,
 .job-row-meta small {
-  color: #8f887b;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
@@ -598,7 +616,7 @@ button:disabled {
   flex-wrap: wrap;
   gap: 5px 12px;
   margin-top: 4px;
-  color: #91897b;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
@@ -614,18 +632,18 @@ button:disabled {
 }
 
 .inline-error {
-  color: #ffaea3;
+  color: var(--ui-danger);
 }
 
 .degraded-hint,
 .stream-hint,
 .empty-state {
-  color: #9b9386;
+  color: var(--ui-subtle);
 }
 
 .truncated-hint,
 .blocked-reason {
-  color: #d1ad68;
+  color: var(--ui-accent);
 }
 
 .terminal-output {
@@ -633,11 +651,11 @@ button:disabled {
   min-width: 0;
   min-height: 80px;
   margin: 5px 0;
-  border: 1px solid rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(var(--ui-text-rgb), 0.055);
   border-radius: 7px;
   outline: none;
-  background: #0b0d11;
-  color: #dcd5ca;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   font:
     11px/1.55 ui-monospace,
     SFMono-Regular,
@@ -651,7 +669,7 @@ button:disabled {
 }
 
 .terminal-output:focus-visible {
-  border-color: rgba(187, 153, 85, 0.48);
+  border-color: rgba(var(--ui-accent-rgb), 0.48);
 }
 
 .output-footer {
@@ -662,17 +680,17 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: #aaa294;
+  color: var(--ui-muted);
   font-size: 11px;
 }
 
 .follow-toggle input {
-  accent-color: #bb9955;
+  accent-color: var(--ui-accent);
 }
 
 .copy-state {
   min-width: 44px;
-  color: #9ccdab;
+  color: var(--ui-success);
   font-size: 10px;
   text-align: right;
 }
@@ -681,7 +699,7 @@ button:disabled {
   display: grid;
   grid-column: 1;
   height: 100%;
-  color: #777268;
+  color: var(--ui-subtle);
   place-content: center;
   place-items: center;
 }
@@ -705,9 +723,9 @@ button:disabled {
   display: grid;
   width: min(440px, 100%);
   gap: 15px;
-  border: 1px solid rgba(187, 153, 85, 0.4);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.4);
   border-radius: 8px;
-  background: #1b1d22;
+  background: var(--ui-surface);
   box-shadow: 0 22px 68px rgba(0, 0, 0, 0.5);
   padding: 18px;
 }
@@ -730,16 +748,16 @@ button:disabled {
 
 .confirm-dialog header p {
   margin-top: 4px;
-  color: #a59d8f;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 
 .confirm-command {
   overflow: hidden;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 7px;
-  background: #101216;
-  color: #d8cfbf;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   font:
     12px/1.5 ui-monospace,
     SFMono-Regular,
@@ -757,9 +775,9 @@ button:disabled {
 }
 
 .confirm-actions .primary {
-  border-color: #bb9955;
-  background: #bb9955;
-  color: #111318;
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+  color: var(--ui-bg);
   font-weight: 700;
 }
 
@@ -821,7 +839,7 @@ button:disabled {
 
   .job-list {
     border-right: 0;
-    border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+    border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   }
 
   .job-row {
@@ -838,6 +856,21 @@ button:disabled {
 
   .copy-state {
     display: none;
+  }
+}
+.terminal-dock {
+  min-height: 0;
+  grid-template-rows: 6px 36px minmax(0, 1fr);
+  border-color: var(--ui-border);
+  background: var(--ui-surface);
+}
+@media (max-width: 760px) {
+  .terminal-dock {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 90;
+    max-height: 60dvh;
+    box-shadow: var(--ui-shadow);
   }
 }
 </style>

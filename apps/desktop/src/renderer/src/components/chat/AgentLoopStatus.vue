@@ -62,7 +62,8 @@ const runs = computed(() =>
                     : '等待宿主处理'
         }}</strong>
         <span v-if="run.loop"
-          >工具步骤 {{ run.loop.workSteps }} · 模型调用 {{ run.loop.modelCalls }}</span
+          >用时 {{ Math.round((run.loop.activeMs + run.loop.waitMs) / 1000) }} 秒 ·
+          {{ run.loop.workSteps }} 步</span
         >
       </div>
       <p v-if="run.loop?.code">
@@ -113,7 +114,7 @@ const runs = computed(() =>
   display: grid;
   min-width: 0;
   gap: 8px;
-  border-bottom: 1px solid #344048;
+  border-bottom: 1px solid var(--ui-subtle);
   padding: 4px 0 12px;
 }
 .loop-status header,
@@ -129,7 +130,7 @@ const runs = computed(() =>
   justify-content: space-between;
 }
 .loop-status strong {
-  color: #d6e0e4;
+  color: var(--ui-text);
   font-size: 12px;
 }
 .loop-status button {
@@ -138,10 +139,10 @@ const runs = computed(() =>
   justify-content: center;
   gap: 5px;
   min-height: 28px;
-  border: 1px solid #445157;
+  border: 1px solid var(--ui-subtle);
   border-radius: 6px;
   background: transparent;
-  color: #b7cbd4;
+  color: var(--ui-text);
   padding: 4px 8px;
   cursor: pointer;
   font-size: 11px;
@@ -157,20 +158,20 @@ const runs = computed(() =>
   padding: 6px 0;
 }
 .status-line {
-  color: #b7cbd4;
+  color: var(--ui-text);
 }
 .status-line span,
 .loop-run p,
 .error {
   margin: 0;
-  color: #9baeb6;
+  color: var(--ui-muted);
   font-size: 11px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
 .failed strong,
 .error {
-  color: #f1b0a5;
+  color: var(--ui-danger);
 }
 .spin {
   animation: spin 1s linear infinite;
@@ -179,5 +180,27 @@ const runs = computed(() =>
   to {
     transform: rotate(360deg);
   }
+}
+
+.loop-status {
+  gap: 4px;
+  border: 0;
+  padding: 0 0 10px;
+  font-size: 12px;
+  color: var(--ui-muted);
+}
+.loop-status header strong {
+  font-size: 11px;
+  color: var(--ui-subtle);
+  font-weight: 400;
+}
+.loop-run {
+  border: 0;
+  padding: 5px 0;
+  background: transparent;
+}
+.status-line strong {
+  font-weight: 400;
+  color: var(--ui-muted);
 }
 </style>

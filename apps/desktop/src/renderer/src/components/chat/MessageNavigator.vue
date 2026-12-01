@@ -452,9 +452,9 @@ onUnmounted(() => {
   margin-right: 4px;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(var(--ui-text-rgb), 0.08);
   border-radius: 8px;
-  background: rgba(29, 32, 40, 0.98);
+  background: rgba(var(--ui-text-rgb), 0.98);
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.34);
   pointer-events: auto;
   transform-origin: top right;
@@ -469,15 +469,15 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  color: #b9ad99;
+  border-bottom: 1px solid rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 700;
   padding: 8px 12px;
 }
 
 .navigator-panel-header span:last-child {
-  color: #8b887f;
+  color: var(--ui-subtle);
   font-size: 11px;
   font-weight: 500;
 }
@@ -486,8 +486,8 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   align-items: center;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  color: #8b887f;
+  border-bottom: 1px solid rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-subtle);
   padding: 6px 8px;
 }
 
@@ -499,17 +499,17 @@ onUnmounted(() => {
 .navigator-search input {
   width: 100%;
   height: 28px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(var(--ui-text-rgb), 0.08);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.03);
-  color: #ebe4d6;
+  background: rgba(var(--ui-text-rgb), 0.03);
+  color: var(--ui-text);
   font-size: 12px;
   outline: none;
   padding: 0 8px 0 28px;
 }
 
 .navigator-search input:focus {
-  border-color: rgba(187, 153, 85, 0.38);
+  border-color: rgba(var(--ui-accent-rgb), 0.38);
 }
 
 .navigator-list {
@@ -524,7 +524,7 @@ onUnmounted(() => {
 
 .navigator-empty {
   margin: 0;
-  color: #8b887f;
+  color: var(--ui-subtle);
   font-size: 12px;
   padding: 24px 0;
   text-align: center;
@@ -538,7 +538,7 @@ onUnmounted(() => {
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #cfc5b5;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 7px 8px;
   text-align: left;
@@ -546,13 +546,13 @@ onUnmounted(() => {
 
 .navigator-item:hover,
 .navigator-item.visible {
-  background: rgba(187, 153, 85, 0.12);
+  background: rgba(var(--ui-accent-rgb), 0.12);
 }
 
 .navigator-item svg {
   margin-top: 2px;
   flex: 0 0 auto;
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .navigator-item span {
@@ -562,7 +562,7 @@ onUnmounted(() => {
 }
 
 .navigator-item strong {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 10px;
   letter-spacing: 0;
 }
@@ -570,7 +570,7 @@ onUnmounted(() => {
 .navigator-item small {
   display: -webkit-box;
   overflow: hidden;
-  color: #e7ddca;
+  color: var(--ui-text);
   font-size: 12px;
   line-height: 1.35;
   -webkit-box-orient: vertical;
@@ -591,16 +591,16 @@ onUnmounted(() => {
   width: 20px;
   height: 2px;
   border-radius: 999px;
-  background: rgba(187, 153, 85, 0.34);
+  background: rgba(var(--ui-accent-rgb), 0.34);
   transition: background 120ms ease;
 }
 
 .navigator-bar.user {
-  background: rgba(187, 153, 85, 0.22);
+  background: rgba(var(--ui-accent-rgb), 0.22);
 }
 
 .navigator-bar.visible {
-  background: #bb9955;
+  background: var(--ui-accent);
 }
 
 .navigator-progress {
@@ -615,7 +615,7 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(var(--ui-text-rgb), 0.05);
   cursor: pointer;
 }
 
@@ -624,14 +624,14 @@ onUnmounted(() => {
   right: 0;
   left: 0;
   border-radius: 999px;
-  background: rgba(187, 153, 85, 0.5);
+  background: rgba(var(--ui-accent-rgb), 0.5);
   cursor: grab;
   transition: background 120ms ease;
 }
 
 .navigator-thumb:hover,
 .navigator-thumb.dragging {
-  background: #bb9955;
+  background: var(--ui-accent);
 }
 
 .navigator-thumb.dragging {
@@ -660,5 +660,27 @@ onUnmounted(() => {
     opacity: 0;
     transform: scale(0.96);
   }
+}
+
+.message-navigator {
+  right: auto;
+  left: 2px;
+}
+.navigator-panel {
+  transform-origin: top left;
+  margin-left: 15px;
+  margin-right: 0;
+  background: var(--ui-elevated);
+}
+.navigator-progress {
+  width: 10px;
+}
+.navigator-track {
+  border-radius: 0;
+  background: repeating-linear-gradient(to bottom, transparent 0 9px, var(--ui-border) 9px 10px);
+}
+.navigator-thumb {
+  background: var(--ui-subtle);
+  border-radius: 2px;
 }
 </style>
