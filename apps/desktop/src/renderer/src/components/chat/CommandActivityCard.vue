@@ -38,10 +38,10 @@ const emit = defineEmits<{
 .command-activity-card {
   overflow: hidden;
   margin: 6px 0 10px;
-  border: 1px dashed rgba(177, 143, 78, 0.34);
+  border: 1px dashed rgba(var(--ui-accent-rgb), 0.34);
   border-radius: 10px;
-  background: rgba(177, 143, 78, 0.055);
-  color: var(--text-primary, #e9e0d0);
+  background: rgba(var(--ui-accent-rgb), 0.055);
+  color: var(--text-primary, var(--ui-text));
 }
 
 .command-card-header {
@@ -59,7 +59,7 @@ const emit = defineEmits<{
 }
 
 .command-card-header:hover {
-  background: rgba(177, 143, 78, 0.07);
+  background: rgba(var(--ui-accent-rgb), 0.07);
 }
 
 .command-card-icon {
@@ -68,8 +68,8 @@ const emit = defineEmits<{
   height: 24px;
   place-items: center;
   border-radius: 7px;
-  background: rgba(177, 143, 78, 0.14);
-  color: #d8b76f;
+  background: rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-accent);
 }
 
 .command-card-title {
@@ -79,14 +79,14 @@ const emit = defineEmits<{
 }
 
 .command-card-title strong {
-  color: var(--text-secondary, #c9c0b3);
+  color: var(--text-secondary, var(--ui-muted));
   font-size: 12px;
   font-weight: 600;
 }
 
 .command-card-title code {
   overflow: hidden;
-  color: var(--text-primary, #d7d0c5);
+  color: var(--text-primary, var(--ui-text));
   font:
     12px/1.35 ui-monospace,
     SFMono-Regular,
@@ -99,7 +99,7 @@ const emit = defineEmits<{
 .command-card-cwd {
   max-width: 180px;
   overflow: hidden;
-  color: var(--text-tertiary, #8f887e);
+  color: var(--text-tertiary, var(--ui-subtle));
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;

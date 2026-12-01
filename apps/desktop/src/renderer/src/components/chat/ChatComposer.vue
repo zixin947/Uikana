@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   ArrowUp,
+  MoreHorizontal,
+  Mic,
   Check,
   ChevronsUpDown,
   Database,
@@ -31,6 +33,42 @@ import { useRagStore } from '../../stores/rag'
 import { useExtensionsStore } from '../../stores/extensions'
 import { useContextCompressionStore } from '../../stores/contextCompression'
 import type { ContextCompressionStrategy } from '../../stores/contextCompression'
+
+import { parseWorkspaceReference, workspaceReferenceType } from '../../lib/workspaceDrag'
+import { useInterfaceStore } from '../../stores/interface'
+import FloatingPanel from '../layout/FloatingPanel.vue'
+
+const ui = useInterfaceStore()
+function openVoiceSettings(): void {
+  ui.settingsPage = 'voice'
+  settingsStore.openSettings()
+}
+const isToolbarMenuOpen = ref(false)
+const toolbarMoreRef = ref<HTMLElement | null>(null)
+
+const dragOver = ref(false)
+const dropHint = ref('')
+function acceptDrag(event: DragEvent): void {
+  if (event.dataTransfer?.types.includes(workspaceReferenceType)) {
+    event.preventDefault()
+    dragOver.value = true
+  }
+}
+function receiveReference(event: DragEvent): void {
+  dragOver.value = false
+  const raw = event.dataTransfer?.getData(workspaceReferenceType)
+  if (!raw) return
+  event.preventDefault()
+  const entry = parseWorkspaceReference(
+    raw,
+    chatStore.activeConversationId,
+    chatStore.activeWorkspace.workspacePath || ''
+  )
+  if (entry) {
+    chatStore.addWorkspaceReference(entry)
+    dropHint.value = ''
+  } else dropHint.value = '请从当前工作区拖入文件或目录。'
+}
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
@@ -246,7 +284,10 @@ watch(draft, (value) => {
   if (match) {
     if (!skillSlashOpen.value) openSlashSkillPicker()
     skillSlashQuery.value = match[0].slice(1)
-    skillSlashIndex.value = Math.min(skillSlashIndex.value, Math.max(0, skillSlashCandidates.value.length - 1))
+    skillSlashIndex.value = Math.min(
+      skillSlashIndex.value,
+      Math.max(0, skillSlashCandidates.value.length - 1)
+    )
     return
   }
   closeSlashSkillPicker()
@@ -584,11 +625,11 @@ function toggleSkill(skillId: string): void {
 const skillSlashCandidates = computed(() => {
   if (!skillSlashQuery.value) return availableSkills.value.slice(0, 8)
   const q = skillSlashQuery.value.toLowerCase()
-  return availableSkills.value.filter(
-    (skill) =>
-      skill.name.toLowerCase().includes(q) ||
-      skill.description.toLowerCase().includes(q)
-  ).slice(0, 8)
+  return availableSkills.value
+    .filter(
+      (skill) => skill.name.toLowerCase().includes(q) || skill.description.toLowerCase().includes(q)
+    )
+    .slice(0, 8)
 })
 
 function openSlashSkillPicker(): void {
@@ -649,6 +690,9 @@ function setEffortLevel(level: EffortLevel): void {
 // 点击浮层和对应触发按钮之外的区域时，关闭所有工具浮层。
 function handleDocumentPointerDown(event: PointerEvent): void {
   const target = event.target
+  if (target instanceof Element && target.closest('[data-composer-overlay]')) return
+  if (!(target instanceof Node) || !toolbarMoreRef.value?.contains(target))
+    isToolbarMenuOpen.value = false
 
   if (!(target instanceof Node)) {
     return
@@ -689,6 +733,7 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
     return
   }
 
+  isToolbarMenuOpen.value = false
   isCollaborationMenuOpen.value = false
   isContextMenuOpen.value = false
   isModelMenuOpen.value = false
@@ -708,7 +753,14 @@ function stopGenerationTimer(): void {
 </script>
 
 <template>
-  <footer class="composer">
+  <footer
+    class="composer"
+    :class="{ 'drag-over': dragOver }"
+    @dragover="acceptDrag"
+    @dragleave.self="dragOver = false"
+    @drop="receiveReference"
+  >
+    <p v-if="dropHint" class="drop-hint" role="status">{{ dropHint }}</p>
     <section class="composer-panel">
       <div v-if="isGenerating" class="generation-control" role="status" aria-live="polite">
         <span class="singing-pill">
@@ -730,43 +782,32 @@ function stopGenerationTimer(): void {
         </button>
       </div>
 
-      <div
-        v-if="isCollaborationMenuOpen"
-        ref="collaborationPopoverRef"
-        class="collaboration-popover"
-      >
-        <div class="popover-title">协作方式</div>
+      <FloatingPanel :open="isCollaborationMenuOpen" :anchor="collaborationButtonRef"
+        ><div ref="collaborationPopoverRef" class="collaboration-popover">
+          <div class="popover-title">协作方式</div>
 
-        <button
-          class="collaboration-item"
-          type="button"
-          @click="togglePlanMode"
-        >
-          <span class="collaboration-icon" aria-hidden="true">
-            <List :size="20" />
-          </span>
-          <span class="collaboration-copy">
-            <strong>计划</strong>
-            <span>先只读产出计划，确认后再写。</span>
-          </span>
-          <span class="switch" :class="{ on: isPlanModeEnabled }" />
-        </button>
+          <button class="collaboration-item" type="button" @click="togglePlanMode">
+            <span class="collaboration-icon" aria-hidden="true">
+              <List :size="20" />
+            </span>
+            <span class="collaboration-copy">
+              <strong>计划</strong>
+              <span>先只读产出计划，确认后再写。</span>
+            </span>
+            <span class="switch" :class="{ on: isPlanModeEnabled }" />
+          </button>
 
-        <button
-          class="collaboration-item"
-          type="button"
-          @click="toggleGoalMode"
-        >
-          <span class="collaboration-icon" aria-hidden="true">
-            <Target :size="20" />
-          </span>
-          <span class="collaboration-copy">
-            <strong>目标</strong>
-            <span>先输入目标，再点目标启动。</span>
-          </span>
-          <span class="switch" :class="{ on: isGoalModeEnabled }" />
-        </button>
-      </div>
+          <button class="collaboration-item" type="button" @click="toggleGoalMode">
+            <span class="collaboration-icon" aria-hidden="true">
+              <Target :size="20" />
+            </span>
+            <span class="collaboration-copy">
+              <strong>目标</strong>
+              <span>先输入目标，再点目标启动。</span>
+            </span>
+            <span class="switch" :class="{ on: isGoalModeEnabled }" />
+          </button></div
+      ></FloatingPanel>
 
       <div
         v-if="
@@ -809,7 +850,11 @@ function stopGenerationTimer(): void {
           </button>
         </div>
 
-        <div v-if="isGoalModeEnabled" class="context-file mode-chip" title="下一条消息将作为目标启动">
+        <div
+          v-if="isGoalModeEnabled"
+          class="context-file mode-chip"
+          title="下一条消息将作为目标启动"
+        >
           <span class="context-file-icon" aria-hidden="true">
             <Target :size="17" />
           </span>
@@ -835,7 +880,12 @@ function stopGenerationTimer(): void {
             <strong>目标 · {{ goalStatusLabel() }}</strong>
             <small>{{ activeGoalText }}</small>
           </span>
-          <button type="button" class="context-file-remove" aria-label="结束目标" @click="clearGoal">
+          <button
+            type="button"
+            class="context-file-remove"
+            aria-label="结束目标"
+            @click="clearGoal"
+          >
             <X :size="14" />
           </button>
         </div>
@@ -853,12 +903,10 @@ function stopGenerationTimer(): void {
           </div>
           <p v-if="activeGoalState.summary">{{ activeGoalState.summary }}</p>
           <ul v-if="activeGoalState.todos.length">
-            <li
-              v-for="todo in activeGoalState.todos"
-              :key="todo.id"
-              :class="`todo-${todo.status}`"
-            >
-              <span>{{ todo.status === 'completed' ? '✓' : todo.status === 'blocked' ? '!' : '•' }}</span>
+            <li v-for="todo in activeGoalState.todos" :key="todo.id" :class="`todo-${todo.status}`">
+              <span>{{
+                todo.status === 'completed' ? '✓' : todo.status === 'blocked' ? '!' : '•'
+              }}</span>
               <span>{{ todo.text }}</span>
             </li>
           </ul>
@@ -1077,33 +1125,10 @@ function stopGenerationTimer(): void {
           @compositionend="handleCompositionEnd"
           @keydown="handleComposerKeydown"
         />
-
-        <button
-          v-if="!isGenerating"
-          class="send-button"
-          type="button"
-          :disabled="!canSend"
-          aria-label="发送消息"
-          @click="handleSend"
-        >
-          <ArrowUp class="send-icon" :size="20" />
-        </button>
       </div>
 
       <div class="toolbar">
         <div class="toolbar-left">
-          <button
-            class="tool-button icon-only"
-            type="button"
-            title="添加文本文件"
-            aria-label="添加文本文件"
-            :disabled="!canUseAi || isGenerating || isSelectingContextFile"
-            @click="handleSelectContextFile"
-          >
-            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
-            <Paperclip v-else :size="17" />
-          </button>
-
           <button
             ref="collaborationButtonRef"
             class="tool-button icon-only"
@@ -1115,277 +1140,48 @@ function stopGenerationTimer(): void {
           >
             <SlidersHorizontal :size="17" />
           </button>
-
-          <div ref="contextMenuRef" class="tool-popover-anchor context-popover-anchor">
-            <button
-              class="tool-select compact"
-              type="button"
-              aria-haspopup="listbox"
-              :aria-expanded="isContextMenuOpen"
-              :class="{ active: isContextMenuOpen }"
-              :disabled="!canUseAi"
-              @click="toggleContextMenu"
-            >
-              <List class="tool-icon" :size="14" />
-              {{ contextLengthLabel }}
-              <ChevronsUpDown class="chevron" :size="12" />
-            </button>
-
-            <div
-              v-if="isContextMenuOpen"
-              class="context-popover"
-              role="dialog"
-              aria-label="上下文设置"
-            >
-              <div class="context-title">上下文长度</div>
-
-              <button
-                v-for="length in contextLengthOptions"
-                :key="length"
-                class="context-item"
-                type="button"
-                :class="{ active: length === activeContextLength }"
-                @click="setContextLength(length)"
-              >
-                <span>{{ formatContextLength(length) }}</span>
-                <Check v-if="length === activeContextLength" :size="14" />
-              </button>
-
-              <button
-                class="context-clear-button"
-                type="button"
-                :disabled="!canClearContext"
-                @click="handleClearContext"
-              >
-                清除上下文
-              </button>
-
-              <div class="context-section-divider" />
-              <div class="context-title compression-title">
-                <span><Layers3 :size="14" />上下文压缩</span>
-                <small v-if="isSavingCompressionSettings">保存中</small>
-              </div>
-
-              <div class="compression-strategies" role="listbox" aria-label="上下文压缩策略">
-                <button
-                  v-for="option in compressionStrategyOptions"
-                  :key="option"
-                  class="compression-strategy"
-                  type="button"
-                  role="option"
-                  :aria-selected="compressionStrategy === option"
-                  :class="{ active: compressionStrategy === option }"
-                  :disabled="
-                    !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                  "
-                  @click="setCompressionStrategy(option)"
-                >
-                  <span>{{ formatCompressionStrategy(option) }}</span>
-                  <Check v-if="compressionStrategy === option" :size="13" />
-                </button>
-              </div>
-
-              <button
-                class="compression-toggle"
-                type="button"
-                role="switch"
-                :aria-checked="compressionAutoEnabled"
-                :disabled="
-                  !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                "
-                @click="toggleCompressionAuto"
-              >
-                <span><strong>自动压缩</strong><small>达到安全阈值时自动执行</small></span>
-                <span class="switch compact" :class="{ on: compressionAutoEnabled }" />
-              </button>
-
-              <label class="compression-model">
-                <span>摘要模型</span>
-                <select
-                  :value="compressionSummarizerModel ?? ''"
-                  :disabled="
-                    !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                  "
-                  @change="setCompressionModel"
-                >
-                  <option value="">跟随当前模型</option>
-                  <option v-for="model in compressionModelOptions" :key="model" :value="model">
-                    {{ model }}
-                  </option>
-                </select>
-              </label>
-
-              <p v-if="isLoadingCompression" class="compression-state" role="status">
-                <LoaderCircle class="loading-icon" :size="13" />正在读取压缩设置
-              </p>
-              <p v-else-if="activeCompressionActivity" class="compression-state" role="status">
-                <LoaderCircle class="loading-icon" :size="13" />正在压缩当前会话上下文
-              </p>
-              <p
-                v-if="
-                  compressionLoadError ||
-                  compressionSettingsError ||
-                  compressionManualError ||
-                  compressionRecoveryNotice
-                "
-                class="compression-state error"
-                role="alert"
-              >
-                {{
-                  compressionManualError ||
-                  compressionSettingsError ||
-                  compressionRecoveryNotice ||
-                  compressionLoadError
-                }}
-              </p>
-              <button
-                v-if="compressionIntegrationUnavailable || compressionLoadError"
-                class="compression-retry"
-                type="button"
-                :disabled="isLoadingCompression"
-                @click="contextCompressionStore.retryLoad"
-              >
-                重试加载
-              </button>
-            </div>
-          </div>
-
-          <div ref="skillMenuRef" class="tool-popover-anchor">
-            <button
-              class="tool-select compact"
-              type="button"
-              aria-haspopup="listbox"
-              :aria-expanded="isSkillMenuOpen"
-              :class="{ active: isSkillMenuOpen || selectedSkillIds.length > 0 }"
-              :disabled="
-                !canUseAi ||
-                !activeConversationId ||
-                !overridesKnown ||
-                isLoadingOverrides ||
-                isSavingOverrides
-              "
-              @click="toggleSkillMenu"
-            >
-              <Sparkles class="tool-icon" :size="14" />
-              {{ selectedSkillIds.length ? `${selectedSkillIds.length} Skills` : 'Skills' }}
-              <ChevronsUpDown class="chevron" :size="12" />
-            </button>
-
-            <div
-              v-if="isSkillMenuOpen"
-              class="skill-popover"
-              role="listbox"
-              aria-label="选择 Skills"
-            >
-              <div class="skill-popover-title">
-                <span>本轮显式启用</span>
-                <small>空选为自动发现</small>
-              </div>
-              <p v-if="isLoadingExtensions" class="skill-popover-state">
-                <LoaderCircle class="loading-icon" :size="14" /> 正在读取
-              </p>
-              <p
-                v-else-if="extensionsLoadError || extensionsUnavailable"
-                class="skill-popover-error"
-                role="alert"
-              >
-                {{ extensionsLoadError || '集成未就绪，请稍后手动重试。' }}
-              </p>
-              <p v-else-if="!availableSkills.length" class="skill-popover-state">
-                当前会话没有可用 Skill。
-              </p>
-              <button
-                v-for="skill in availableSkills"
-                :key="skill.id"
-                type="button"
-                role="option"
-                class="skill-option"
-                :aria-selected="selectedSkillIds.includes(skill.id)"
-                :class="{ active: selectedSkillIds.includes(skill.id) }"
-                @click="toggleSkill(skill.id)"
-              >
-                <Sparkles :size="14" />
-                <span
-                  ><strong :title="skill.name">{{ skill.name }}</strong
-                  ><small>{{ skill.description || '暂无描述' }}</small></span
-                >
-                <Check v-if="selectedSkillIds.includes(skill.id)" :size="14" />
-              </button>
-            </div>
-          </div>
-
           <button
-            class="tool-button"
-            type="button"
-            :class="{ active: activeToolApprovalMode === 'ask' }"
-            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-            @click="setApprovalMode('ask')"
+            class="tool-button icon-only"
+            title="语音输入（待接入后端）"
+            aria-label="语音输入设置"
+            @click="openVoiceSettings"
           >
-            <Shield class="tool-icon" :size="14" />
-            {{ isSavingToolSettings && activeToolApprovalMode === 'ask' ? '保存中' : '询问' }}
+            <Mic :size="16" />
           </button>
-
           <button
-            class="tool-button"
+            class="tool-button icon-only"
             type="button"
-            :class="{ active: activeToolApprovalMode === 'auto' }"
-            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-            @click="setApprovalMode('auto')"
+            title="添加文本文件"
+            aria-label="添加文本文件"
+            :disabled="!canUseAi || isGenerating || isSelectingContextFile"
+            @click="handleSelectContextFile"
           >
-            <ShieldCheck class="tool-icon" :size="14" />
-            自动
+            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
+            <Paperclip v-else :size="17" />
           </button>
-
           <button
-            class="tool-button danger"
-            type="button"
-            :class="{ active: activeToolApprovalMode === 'yolo' }"
-            :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-            @click="setApprovalMode('yolo')"
+            ref="toolbarMoreRef"
+            class="tool-button toolbar-more"
+            :aria-expanded="isToolbarMenuOpen"
+            aria-label="更多对话选项"
+            title="上下文、Skills、审批与知识检索"
+            @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
-            <ShieldAlert class="tool-icon" :size="14" />
-            YOLO
+            <MoreHorizontal :size="18" />
           </button>
-
           <button
-            class="tool-button"
-            type="button"
-            :class="{ active: activeRagEnabled }"
-            :disabled="
-              !canUseAi ||
-              ragSettings?.enabled === false ||
-              isGenerating ||
-              isSavingConversationSetting
-            "
-            :title="
-              ragSettings?.enabled === false
-                ? '知识检索已在设置中关闭'
-                : activeRagEnabled
-                  ? '关闭当前会话知识检索'
-                  : '启用当前会话知识检索'
-            "
-            @click="toggleConversationRag"
+            class="tool-button current-approval"
+            :class="{ danger: activeToolApprovalMode === 'yolo' }"
+            :title="'当前审批模式 ' + activeToolApprovalMode"
+            :aria-label="'当前审批模式 ' + activeToolApprovalMode + '，打开选项'"
+            @pointerdown.stop
+            @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
-            <Database class="tool-icon" :size="14" />
-            {{
-              isSavingConversationSetting ? '保存中' : activeRagEnabled ? '知识库开' : '知识库关'
-            }}
+            <ShieldAlert v-if="activeToolApprovalMode === 'yolo'" :size="15" /><ShieldCheck
+              v-else
+              :size="15"
+            />
           </button>
-
-          <button
-            class="tool-button"
-            type="button"
-            :class="{ active: disableNextRetrieval }"
-            :disabled="
-              !canUseAi || !activeRagEnabled || ragSettings?.enabled === false || isGenerating
-            "
-            title="只让下一次发送跳过知识检索"
-            @click="toggleDisableNextRetrieval"
-          >
-            <SearchX class="tool-icon" :size="14" />
-            本次不检索
-          </button>
-
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
               class="tool-select"
@@ -1401,75 +1197,344 @@ function stopGenerationTimer(): void {
               <ChevronsUpDown class="chevron" :size="12" />
             </button>
 
-            <div v-if="isModelMenuOpen" class="model-popover" role="listbox" aria-label="选择模型">
-              <div class="model-popover-title">
-                <span>模型</span>
-                <small v-if="availableModels.length">{{ availableModels.length }} available</small>
-              </div>
+            <FloatingPanel :open="isModelMenuOpen" :anchor="modelMenuRef"
+              ><div class="model-popover" role="listbox" aria-label="选择模型">
+                <div class="model-popover-title">
+                  <span>模型</span>
+                  <small v-if="availableModels.length"
+                    >{{ availableModels.length }} available</small
+                  >
+                </div>
 
-              <div class="model-options">
-                <button
-                  v-for="model in modelOptions"
-                  :key="model"
-                  class="model-item"
-                  type="button"
-                  role="option"
-                  :aria-selected="model === settings.model"
-                  :class="{ active: model === settings.model }"
-                  @click="setModel(model)"
-                >
-                  <Gauge :size="14" />
-                  <span>{{ model }}</span>
-                  <Check v-if="model === settings.model" :size="14" />
-                </button>
-              </div>
+                <div class="model-options">
+                  <button
+                    v-for="model in modelOptions"
+                    :key="model"
+                    class="model-item"
+                    type="button"
+                    role="option"
+                    :aria-selected="model === settings.model"
+                    :class="{ active: model === settings.model }"
+                    @click="setModel(model)"
+                  >
+                    <Gauge :size="14" />
+                    <span>{{ model }}</span>
+                    <Check v-if="model === settings.model" :size="14" />
+                  </button>
+                </div>
 
-              <p v-if="!availableModels.length" class="model-popover-empty">
-                在 Settings 中获取模型后，可在这里快速切换。
-              </p>
-            </div>
-          </div>
-
-          <div ref="effortMenuRef" class="tool-popover-anchor">
-            <button
-              class="tool-select compact"
-              type="button"
-              aria-haspopup="listbox"
-              :aria-expanded="isEffortMenuOpen"
-              :class="{ active: isEffortMenuOpen }"
-              :disabled="!canUseAi"
-              @click="toggleEffortMenu"
+                <p v-if="!availableModels.length" class="model-popover-empty">
+                  在设置中获取模型后，可在这里快速切换。
+                </p>
+              </div></FloatingPanel
             >
-              <Gauge class="tool-icon" :size="14" />
-              {{ effortLevel }}
-              <ChevronsUpDown class="chevron" :size="12" />
-            </button>
-
-            <div
-              v-if="isEffortMenuOpen"
-              class="effort-popover"
-              role="listbox"
-              aria-label="推理力度"
-            >
-              <div class="effort-title">推理力度</div>
-
-              <button
-                v-for="level in effortLevels"
-                :key="level"
-                class="effort-item"
-                type="button"
-                role="option"
-                :aria-selected="level === effortLevel"
-                :class="{ active: level === effortLevel }"
-                @click="setEffortLevel(level)"
-              >
-                <Gauge class="effort-icon" :size="14" />
-                <span>{{ level }}</span>
-                <Check v-if="level === effortLevel" class="effort-check" :size="14" />
-              </button>
-            </div>
           </div>
+          <button
+            v-if="!isGenerating"
+            class="send-button"
+            type="button"
+            :disabled="!canSend"
+            aria-label="发送消息"
+            @click="handleSend"
+          >
+            <ArrowUp class="send-icon" :size="20" />
+          </button>
         </div>
+        <FloatingPanel :open="isToolbarMenuOpen" :anchor="toolbarMoreRef" :width="340"
+          ><div class="toolbar-options">
+            <p class="toolbar-options-title">对话选项</p>
+            <div ref="contextMenuRef" class="tool-popover-anchor context-popover-anchor">
+              <button
+                class="tool-select compact"
+                type="button"
+                aria-haspopup="listbox"
+                :aria-expanded="isContextMenuOpen"
+                :class="{ active: isContextMenuOpen }"
+                :disabled="!canUseAi"
+                @click="toggleContextMenu"
+              >
+                <List class="tool-icon" :size="14" />
+                {{ contextLengthLabel }}
+                <ChevronsUpDown class="chevron" :size="12" />
+              </button>
+
+              <FloatingPanel :open="isContextMenuOpen" :anchor="contextMenuRef"
+                ><div class="context-popover" role="dialog" aria-label="上下文设置">
+                  <div class="context-title">上下文长度</div>
+
+                  <button
+                    v-for="length in contextLengthOptions"
+                    :key="length"
+                    class="context-item"
+                    type="button"
+                    :class="{ active: length === activeContextLength }"
+                    @click="setContextLength(length)"
+                  >
+                    <span>{{ formatContextLength(length) }}</span>
+                    <Check v-if="length === activeContextLength" :size="14" />
+                  </button>
+
+                  <button
+                    class="context-clear-button"
+                    type="button"
+                    :disabled="!canClearContext"
+                    @click="handleClearContext"
+                  >
+                    清除上下文
+                  </button>
+
+                  <div class="context-section-divider" />
+                  <div class="context-title compression-title">
+                    <span><Layers3 :size="14" />上下文压缩</span>
+                    <small v-if="isSavingCompressionSettings">保存中</small>
+                  </div>
+
+                  <div class="compression-strategies" role="listbox" aria-label="上下文压缩策略">
+                    <button
+                      v-for="option in compressionStrategyOptions"
+                      :key="option"
+                      class="compression-strategy"
+                      type="button"
+                      role="option"
+                      :aria-selected="compressionStrategy === option"
+                      :class="{ active: compressionStrategy === option }"
+                      :disabled="
+                        !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                      "
+                      @click="setCompressionStrategy(option)"
+                    >
+                      <span>{{ formatCompressionStrategy(option) }}</span>
+                      <Check v-if="compressionStrategy === option" :size="13" />
+                    </button>
+                  </div>
+
+                  <button
+                    class="compression-toggle"
+                    type="button"
+                    role="switch"
+                    :aria-checked="compressionAutoEnabled"
+                    :disabled="
+                      !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                    "
+                    @click="toggleCompressionAuto"
+                  >
+                    <span><strong>自动压缩</strong><small>达到安全阈值时自动执行</small></span>
+                    <span class="switch compact" :class="{ on: compressionAutoEnabled }" />
+                  </button>
+
+                  <label class="compression-model">
+                    <span>摘要模型</span>
+                    <select
+                      :value="compressionSummarizerModel ?? ''"
+                      :disabled="
+                        !compressionSettings || isSavingCompressionSettings || isManualCompressing
+                      "
+                      @change="setCompressionModel"
+                    >
+                      <option value="">跟随当前模型</option>
+                      <option v-for="model in compressionModelOptions" :key="model" :value="model">
+                        {{ model }}
+                      </option>
+                    </select>
+                  </label>
+
+                  <p v-if="isLoadingCompression" class="compression-state" role="status">
+                    <LoaderCircle class="loading-icon" :size="13" />正在读取压缩设置
+                  </p>
+                  <p v-else-if="activeCompressionActivity" class="compression-state" role="status">
+                    <LoaderCircle class="loading-icon" :size="13" />正在压缩当前会话上下文
+                  </p>
+                  <p
+                    v-if="
+                      compressionLoadError ||
+                      compressionSettingsError ||
+                      compressionManualError ||
+                      compressionRecoveryNotice
+                    "
+                    class="compression-state error"
+                    role="alert"
+                  >
+                    {{
+                      compressionManualError ||
+                      compressionSettingsError ||
+                      compressionRecoveryNotice ||
+                      compressionLoadError
+                    }}
+                  </p>
+                  <button
+                    v-if="compressionIntegrationUnavailable || compressionLoadError"
+                    class="compression-retry"
+                    type="button"
+                    :disabled="isLoadingCompression"
+                    @click="contextCompressionStore.retryLoad"
+                  >
+                    重试加载
+                  </button>
+                </div></FloatingPanel
+              >
+            </div>
+            <div ref="skillMenuRef" class="tool-popover-anchor">
+              <button
+                class="tool-select compact"
+                type="button"
+                aria-haspopup="listbox"
+                :aria-expanded="isSkillMenuOpen"
+                :class="{ active: isSkillMenuOpen || selectedSkillIds.length > 0 }"
+                :disabled="
+                  !canUseAi ||
+                  !activeConversationId ||
+                  !overridesKnown ||
+                  isLoadingOverrides ||
+                  isSavingOverrides
+                "
+                @click="toggleSkillMenu"
+              >
+                <Sparkles class="tool-icon" :size="14" />
+                {{ selectedSkillIds.length ? `${selectedSkillIds.length} Skills` : 'Skills' }}
+                <ChevronsUpDown class="chevron" :size="12" />
+              </button>
+
+              <FloatingPanel :open="isSkillMenuOpen" :anchor="skillMenuRef"
+                ><div class="skill-popover" role="listbox" aria-label="选择 Skills">
+                  <div class="skill-popover-title">
+                    <span>本轮显式启用</span>
+                    <small>空选为自动发现</small>
+                  </div>
+                  <p v-if="isLoadingExtensions" class="skill-popover-state">
+                    <LoaderCircle class="loading-icon" :size="14" /> 正在读取
+                  </p>
+                  <p
+                    v-else-if="extensionsLoadError || extensionsUnavailable"
+                    class="skill-popover-error"
+                    role="alert"
+                  >
+                    {{ extensionsLoadError || '集成未就绪，请稍后手动重试。' }}
+                  </p>
+                  <p v-else-if="!availableSkills.length" class="skill-popover-state">
+                    当前会话没有可用 Skill。
+                  </p>
+                  <button
+                    v-for="skill in availableSkills"
+                    :key="skill.id"
+                    type="button"
+                    role="option"
+                    class="skill-option"
+                    :aria-selected="selectedSkillIds.includes(skill.id)"
+                    :class="{ active: selectedSkillIds.includes(skill.id) }"
+                    @click="toggleSkill(skill.id)"
+                  >
+                    <Sparkles :size="14" />
+                    <span
+                      ><strong :title="skill.name">{{ skill.name }}</strong
+                      ><small>{{ skill.description || '暂无描述' }}</small></span
+                    >
+                    <Check v-if="selectedSkillIds.includes(skill.id)" :size="14" />
+                  </button></div
+              ></FloatingPanel>
+            </div>
+            <button
+              class="tool-button"
+              type="button"
+              :class="{ active: activeToolApprovalMode === 'ask' }"
+              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
+              @click="setApprovalMode('ask')"
+            >
+              <Shield class="tool-icon" :size="14" />
+              {{ isSavingToolSettings && activeToolApprovalMode === 'ask' ? '保存中' : '询问' }}
+            </button>
+            <button
+              class="tool-button"
+              type="button"
+              :class="{ active: activeToolApprovalMode === 'auto' }"
+              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
+              @click="setApprovalMode('auto')"
+            >
+              <ShieldCheck class="tool-icon" :size="14" />
+              自动
+            </button>
+            <button
+              class="tool-button danger"
+              type="button"
+              :class="{ active: activeToolApprovalMode === 'yolo' }"
+              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
+              @click="setApprovalMode('yolo')"
+            >
+              <ShieldAlert class="tool-icon" :size="14" />
+              YOLO
+            </button>
+            <button
+              class="tool-button"
+              type="button"
+              :class="{ active: activeRagEnabled }"
+              :disabled="
+                !canUseAi ||
+                ragSettings?.enabled === false ||
+                isGenerating ||
+                isSavingConversationSetting
+              "
+              :title="
+                ragSettings?.enabled === false
+                  ? '知识检索已在设置中关闭'
+                  : activeRagEnabled
+                    ? '关闭当前会话知识检索'
+                    : '启用当前会话知识检索'
+              "
+              @click="toggleConversationRag"
+            >
+              <Database class="tool-icon" :size="14" />
+              {{
+                isSavingConversationSetting ? '保存中' : activeRagEnabled ? '知识库开' : '知识库关'
+              }}
+            </button>
+            <button
+              class="tool-button"
+              type="button"
+              :class="{ active: disableNextRetrieval }"
+              :disabled="
+                !canUseAi || !activeRagEnabled || ragSettings?.enabled === false || isGenerating
+              "
+              title="只让下一次发送跳过知识检索"
+              @click="toggleDisableNextRetrieval"
+            >
+              <SearchX class="tool-icon" :size="14" />
+              本次不检索
+            </button>
+            <div ref="effortMenuRef" class="tool-popover-anchor">
+              <button
+                class="tool-select compact"
+                type="button"
+                aria-haspopup="listbox"
+                :aria-expanded="isEffortMenuOpen"
+                :class="{ active: isEffortMenuOpen }"
+                :disabled="!canUseAi"
+                @click="toggleEffortMenu"
+              >
+                <Gauge class="tool-icon" :size="14" />
+                {{ effortLevel }}
+                <ChevronsUpDown class="chevron" :size="12" />
+              </button>
+
+              <FloatingPanel :open="isEffortMenuOpen" :anchor="effortMenuRef"
+                ><div class="effort-popover" role="listbox" aria-label="推理力度">
+                  <div class="effort-title">推理力度</div>
+
+                  <button
+                    v-for="level in effortLevels"
+                    :key="level"
+                    class="effort-item"
+                    type="button"
+                    role="option"
+                    :aria-selected="level === effortLevel"
+                    :class="{ active: level === effortLevel }"
+                    @click="setEffortLevel(level)"
+                  >
+                    <Gauge class="effort-icon" :size="14" />
+                    <span>{{ level }}</span>
+                    <Check v-if="level === effortLevel" class="effort-check" :size="14" />
+                  </button></div
+              ></FloatingPanel>
+            </div></div
+        ></FloatingPanel>
       </div>
     </section>
   </footer>
@@ -1480,7 +1545,7 @@ function stopGenerationTimer(): void {
   position: relative;
   z-index: 8;
   overflow: visible;
-  border-top: 1px solid rgba(187, 153, 85, 0.16);
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.16);
   padding: clamp(14px, 2vw, 18px) clamp(16px, 2.4vw, 24px);
 }
 
@@ -1491,12 +1556,13 @@ function stopGenerationTimer(): void {
   width: 100%;
   min-width: 0;
   overflow: visible;
-  border: 1px solid rgba(187, 153, 85, 0.26);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.26);
   border-radius: 18px;
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.07), transparent 64px), #111318;
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.07), transparent 64px), var(--ui-bg);
   box-shadow:
     0 18px 48px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    inset 0 1px 0 rgba(var(--ui-text-rgb), 0.04);
 }
 
 .collaboration-popover {
@@ -1508,15 +1574,16 @@ function stopGenerationTimer(): void {
   display: grid;
   width: min(360px, calc(100% - 28px));
   gap: 12px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 16px;
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 120px), #17191f;
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 120px), var(--ui-bg);
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 16px;
 }
 
 .popover-title {
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 13px;
   font-weight: 800;
 }
@@ -1529,14 +1596,14 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 12px;
   background: transparent;
-  color: #f5efe2;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 4px;
   text-align: left;
 }
 
 .collaboration-item:hover {
-  background: rgba(187, 153, 85, 0.08);
+  background: rgba(var(--ui-accent-rgb), 0.08);
 }
 
 .collaboration-icon {
@@ -1544,10 +1611,10 @@ function stopGenerationTimer(): void {
   width: 34px;
   height: 34px;
   place-items: center;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 10px;
-  background: rgba(187, 153, 85, 0.1);
-  color: #bb9955;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
 }
 
 .collaboration-copy {
@@ -1557,13 +1624,13 @@ function stopGenerationTimer(): void {
 }
 
 .collaboration-copy strong {
-  color: #e7dece;
+  color: var(--ui-text);
   font-size: 15px;
 }
 
 .collaboration-copy span {
   overflow: hidden;
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 13px;
   line-height: 1.45;
   text-overflow: ellipsis;
@@ -1574,9 +1641,9 @@ function stopGenerationTimer(): void {
   position: relative;
   width: 46px;
   height: 28px;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--ui-text-rgb), 0.08);
   box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.24);
 }
 
@@ -1587,7 +1654,7 @@ function stopGenerationTimer(): void {
   width: 20px;
   height: 20px;
   border-radius: 999px;
-  background: #f4efe4;
+  background: var(--ui-text);
   content: '';
   transition:
     background 160ms ease,
@@ -1595,12 +1662,12 @@ function stopGenerationTimer(): void {
 }
 
 .switch.on {
-  border-color: rgba(187, 153, 85, 0.54);
-  background: rgba(187, 153, 85, 0.36);
+  border-color: rgba(var(--ui-accent-rgb), 0.54);
+  background: rgba(var(--ui-accent-rgb), 0.36);
 }
 
 .switch.on::after {
-  background: #bb9955;
+  background: var(--ui-accent);
   transform: translateX(18px);
 }
 
@@ -1642,10 +1709,10 @@ function stopGenerationTimer(): void {
   grid-template-columns: 15px minmax(0, 1fr) 22px;
   align-items: center;
   gap: 5px;
-  border: 1px solid rgba(187, 153, 85, 0.28);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.08);
-  color: #d8c489;
+  background: rgba(var(--ui-accent-rgb), 0.08);
+  color: var(--ui-accent);
   padding: 0 3px 0 8px;
 }
 
@@ -1665,7 +1732,7 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #9d9483;
+  color: var(--ui-subtle);
   cursor: pointer;
   padding: 0;
 }
@@ -1678,10 +1745,10 @@ function stopGenerationTimer(): void {
   grid-template-columns: 16px minmax(0, 1fr) 24px;
   align-items: center;
   gap: 6px;
-  border: 1px solid rgba(112, 159, 184, 0.32);
+  border: 1px solid rgba(var(--ui-info-rgb), 0.32);
   border-radius: 8px;
-  background: rgba(112, 159, 184, 0.08);
-  color: #b8d2df;
+  background: rgba(var(--ui-info-rgb), 0.08);
+  color: var(--ui-info);
   padding: 0 4px 0 8px;
 }
 
@@ -1700,14 +1767,14 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #8ba8b7;
+  color: var(--ui-info);
   cursor: pointer;
   padding: 0;
 }
 
 .workspace-reference > button:hover {
-  background: rgba(230, 118, 101, 0.12);
-  color: #ffaaa0;
+  background: rgba(var(--ui-danger-rgb), 0.12);
+  color: var(--ui-danger);
 }
 
 .context-file {
@@ -1717,9 +1784,9 @@ function stopGenerationTimer(): void {
   grid-template-columns: 34px minmax(0, 1fr) 30px;
   align-items: center;
   gap: 10px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.08);
+  background: rgba(var(--ui-accent-rgb), 0.08);
   padding: 8px 9px;
 }
 
@@ -1729,8 +1796,8 @@ function stopGenerationTimer(): void {
   height: 34px;
   place-items: center;
   border-radius: 7px;
-  background: rgba(187, 153, 85, 0.14);
-  color: #bb9955;
+  background: rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-accent);
 }
 
 .context-file-copy {
@@ -1747,12 +1814,12 @@ function stopGenerationTimer(): void {
 }
 
 .context-file-copy strong {
-  color: #e7dece;
+  color: var(--ui-text);
   font-size: 13px;
 }
 
 .context-file-copy small {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 11px;
 }
 
@@ -1764,14 +1831,14 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #9d9483;
+  color: var(--ui-subtle);
   cursor: pointer;
   padding: 0;
 }
 
 .context-file-remove:hover {
-  background: rgba(231, 77, 83, 0.12);
-  color: #ef705d;
+  background: rgba(var(--ui-danger-rgb), 0.12);
+  color: var(--ui-danger);
 }
 
 .mode-actions {
@@ -1782,10 +1849,10 @@ function stopGenerationTimer(): void {
 
 .mode-action {
   min-height: 30px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #d8d0c2;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 12px;
   font-weight: 800;
@@ -1793,25 +1860,25 @@ function stopGenerationTimer(): void {
 }
 
 .mode-action:hover {
-  border-color: rgba(187, 153, 85, 0.44);
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .mode-action.primary {
-  border-color: rgba(82, 168, 111, 0.42);
-  background: rgba(82, 168, 111, 0.12);
-  color: #a8e6b5;
+  border-color: rgba(var(--ui-success-rgb), 0.42);
+  background: rgba(var(--ui-success-rgb), 0.12);
+  color: var(--ui-success);
 }
 
 .goal-state-panel {
   display: grid;
   width: min(520px, 100%);
   gap: 8px;
-  border: 1px solid rgba(82, 168, 111, 0.2);
+  border: 1px solid rgba(var(--ui-success-rgb), 0.2);
   border-radius: 10px;
-  background: rgba(82, 168, 111, 0.07);
-  color: #d8d0c2;
+  background: rgba(var(--ui-success-rgb), 0.07);
+  color: var(--ui-text);
   padding: 10px 12px;
 }
 
@@ -1823,7 +1890,7 @@ function stopGenerationTimer(): void {
 }
 
 .goal-state-header strong {
-  color: #dff1df;
+  color: var(--ui-text);
   font-size: 13px;
 }
 
@@ -1831,7 +1898,7 @@ function stopGenerationTimer(): void {
 .goal-state-panel p,
 .goal-state-panel summary,
 .goal-state-panel li {
-  color: #aeb8a8;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1854,11 +1921,11 @@ function stopGenerationTimer(): void {
 }
 
 .goal-state-panel li.todo-completed {
-  color: #a8e6b5;
+  color: var(--ui-success);
 }
 
 .goal-state-panel li.todo-blocked {
-  color: #ffb1a6;
+  color: var(--ui-danger);
 }
 
 .goal-evidence-list li {
@@ -1869,8 +1936,8 @@ function stopGenerationTimer(): void {
 .goal-evidence-kind {
   width: fit-content;
   border-radius: 999px;
-  background: rgba(187, 153, 85, 0.14);
-  color: #dfc879;
+  background: rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-accent);
   font-size: 11px;
   font-weight: 800;
   padding: 1px 6px;
@@ -1882,7 +1949,7 @@ function stopGenerationTimer(): void {
   overflow: hidden;
   border-radius: 6px;
   background: rgba(0, 0, 0, 0.24);
-  color: #d8d0c2;
+  color: var(--ui-text);
   font-size: 11px;
   padding: 2px 5px;
   text-overflow: ellipsis;
@@ -1890,26 +1957,26 @@ function stopGenerationTimer(): void {
 }
 
 .goal-evidence-list small {
-  color: #879180;
+  color: var(--ui-subtle);
   font-size: 11px;
 }
 
 .context-file-error {
   margin: 0;
-  color: #ef705d;
+  color: var(--ui-danger);
   font-size: 12px;
   line-height: 1.5;
 }
 
 .rag-retrieval-status {
   margin: 0;
-  color: #d6bc82;
+  color: var(--ui-accent);
   font-size: 12px;
   line-height: 1.5;
 }
 
 .rag-retrieval-status.degraded {
-  color: #e1a477;
+  color: var(--ui-accent);
 }
 
 .input-row textarea {
@@ -1921,7 +1988,7 @@ function stopGenerationTimer(): void {
   resize: none;
   border: 0;
   background: transparent;
-  color: #f5efe2;
+  color: var(--ui-text);
   outline: none;
   padding: 2px 0;
   font-size: 16px;
@@ -1929,7 +1996,7 @@ function stopGenerationTimer(): void {
 }
 
 .input-row textarea::placeholder {
-  color: #9d9483;
+  color: var(--ui-subtle);
 }
 .input-row textarea:disabled {
   cursor: not-allowed;
@@ -1944,8 +2011,8 @@ function stopGenerationTimer(): void {
   place-items: center;
   border: 0;
   border-radius: 14px;
-  background: #bb9955;
-  color: #111318;
+  background: var(--ui-accent);
+  color: var(--ui-bg);
   cursor: pointer;
   transition:
     opacity 160ms ease,
@@ -1963,7 +2030,7 @@ function stopGenerationTimer(): void {
 }
 
 .send-button:not(:disabled):hover {
-  background: #d0ad64;
+  background: var(--ui-accent);
   transform: translateY(-1px);
 }
 
@@ -1996,9 +2063,9 @@ function stopGenerationTimer(): void {
 
 .singing-pill {
   min-width: 0;
-  border: 1px solid rgba(142, 123, 255, 0.62);
-  background: rgba(142, 123, 255, 0.1);
-  color: #a89cff;
+  border: 1px solid rgba(var(--ui-info-rgb), 0.62);
+  background: rgba(var(--ui-info-rgb), 0.1);
+  color: var(--ui-info);
   padding: 0 12px;
 }
 
@@ -2007,22 +2074,22 @@ function stopGenerationTimer(): void {
   height: 8px;
   flex: 0 0 auto;
   border-radius: 999px;
-  background: #9a8bff;
-  box-shadow: 0 0 0 4px rgba(154, 139, 255, 0.12);
+  background: var(--ui-info);
+  box-shadow: 0 0 0 4px rgba(var(--ui-info-rgb), 0.12);
 }
 
 .token-count {
   overflow: hidden;
   max-width: 116px;
-  color: #8f86d8;
+  color: var(--ui-info);
   font-size: 12px;
   text-overflow: ellipsis;
 }
 
 .stop-button {
-  border: 1px solid rgba(234, 104, 82, 0.58);
-  background: rgba(234, 104, 82, 0.12);
-  color: #ef705d;
+  border: 1px solid rgba(var(--ui-danger-rgb), 0.58);
+  background: rgba(var(--ui-danger-rgb), 0.12);
+  color: var(--ui-danger);
   cursor: pointer;
   padding: 0 14px;
   transition:
@@ -2032,9 +2099,9 @@ function stopGenerationTimer(): void {
 }
 
 .stop-button:hover {
-  border-color: rgba(255, 154, 134, 0.78);
-  background: rgba(234, 104, 82, 0.2);
-  color: #ff9a86;
+  border-color: rgba(var(--ui-danger-rgb), 0.78);
+  background: rgba(var(--ui-danger-rgb), 0.2);
+  color: var(--ui-danger);
 }
 
 .stop-icon {
@@ -2047,8 +2114,8 @@ function stopGenerationTimer(): void {
   min-width: 0;
   align-items: center;
   justify-content: space-between;
-  border-top: 1px solid rgba(187, 153, 85, 0.14);
-  background: rgba(255, 255, 255, 0.018);
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.14);
+  background: rgba(var(--ui-text-rgb), 0.018);
   padding: 10px 14px 12px;
 }
 
@@ -2066,10 +2133,10 @@ function stopGenerationTimer(): void {
   min-width: 0;
   align-items: center;
   gap: 8px;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #d8d0c2;
+  background: rgba(var(--ui-text-rgb), 0.035);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 14px;
   font-weight: 750;
@@ -2088,29 +2155,29 @@ function stopGenerationTimer(): void {
 
 .tool-button:hover,
 .tool-select:hover {
-  border-color: rgba(187, 153, 85, 0.44);
-  background: rgba(187, 153, 85, 0.1);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-text);
 }
 
 .tool-button.active,
 .tool-select.active {
-  border-color: rgba(187, 153, 85, 0.5);
-  background: rgba(187, 153, 85, 0.16);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.5);
+  background: rgba(var(--ui-accent-rgb), 0.16);
+  color: var(--ui-text);
 }
 
 .tool-button.icon-only {
   width: 42px;
   justify-content: center;
   padding: 0;
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .tool-button.danger {
-  border-color: rgba(231, 77, 83, 0.38);
-  background: rgba(231, 77, 83, 0.1);
-  color: #ffcdcd;
+  border-color: rgba(var(--ui-danger-rgb), 0.38);
+  background: rgba(var(--ui-danger-rgb), 0.1);
+  color: var(--ui-danger);
 }
 
 .tool-button:disabled {
@@ -2119,15 +2186,15 @@ function stopGenerationTimer(): void {
 }
 
 .tool-button.danger:hover {
-  border-color: rgba(255, 170, 170, 0.65);
-  background: rgba(231, 77, 83, 0.18);
+  border-color: rgba(var(--ui-danger-rgb), 0.65);
+  background: rgba(var(--ui-danger-rgb), 0.18);
 }
 
 .tool-button.danger.active {
-  border-color: rgba(255, 170, 170, 0.72);
-  background: #d94f54;
-  color: #fff5f0;
-  box-shadow: 0 8px 22px rgba(217, 79, 84, 0.2);
+  border-color: rgba(var(--ui-danger-rgb), 0.72);
+  background: var(--ui-danger);
+  color: var(--ui-text);
+  box-shadow: 0 8px 22px rgba(var(--ui-danger-rgb), 0.2);
 }
 
 .tool-select {
@@ -2162,9 +2229,10 @@ function stopGenerationTimer(): void {
   display: grid;
   width: 168px;
   gap: 4px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 96px), var(--ui-bg);
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 10px;
 }
@@ -2188,9 +2256,10 @@ function stopGenerationTimer(): void {
   max-height: 300px;
   gap: 4px;
   overflow: auto;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 14px;
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 96px), var(--ui-bg);
   box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
   padding: 10px;
 }
@@ -2200,14 +2269,14 @@ function stopGenerationTimer(): void {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   padding: 2px 8px 6px;
 }
 
 .skill-popover-title small {
-  color: #777168;
+  color: var(--ui-subtle);
   font-size: 9px;
 }
 
@@ -2222,7 +2291,7 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: #cfc8bd;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 6px 8px;
   text-align: left;
@@ -2230,8 +2299,8 @@ function stopGenerationTimer(): void {
 
 .skill-option:hover,
 .skill-option.active {
-  background: rgba(187, 153, 85, 0.11);
-  color: #e4ca88;
+  background: rgba(var(--ui-accent-rgb), 0.11);
+  color: var(--ui-accent);
 }
 
 .skill-option > span {
@@ -2254,7 +2323,7 @@ function stopGenerationTimer(): void {
 .skill-option small,
 .skill-popover-state,
 .skill-popover-error {
-  color: #878177;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
@@ -2268,7 +2337,7 @@ function stopGenerationTimer(): void {
 }
 
 .skill-popover-error {
-  color: #ef9b87;
+  color: var(--ui-danger);
 }
 
 .context-popover {
@@ -2278,7 +2347,7 @@ function stopGenerationTimer(): void {
 }
 
 .context-title {
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   padding: 2px 8px 6px;
@@ -2293,7 +2362,7 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 9px;
   background: transparent;
-  color: #d8d0c2;
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 13px;
   font-weight: 750;
@@ -2303,22 +2372,22 @@ function stopGenerationTimer(): void {
 
 .context-item:hover,
 .context-item.active {
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .context-item.active,
 .context-item svg {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .context-clear-button {
   min-height: 34px;
   margin-top: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 9px;
-  background: rgba(187, 153, 85, 0.1);
-  color: #f0d9a6;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
   cursor: pointer;
   font-size: 13px;
   font-weight: 800;
@@ -2326,8 +2395,8 @@ function stopGenerationTimer(): void {
 }
 
 .context-clear-button:hover:not(:disabled) {
-  border-color: rgba(187, 153, 85, 0.48);
-  background: rgba(187, 153, 85, 0.16);
+  border-color: rgba(var(--ui-accent-rgb), 0.48);
+  background: rgba(var(--ui-accent-rgb), 0.16);
 }
 
 .context-clear-button:disabled {
@@ -2338,7 +2407,7 @@ function stopGenerationTimer(): void {
 .context-section-divider {
   height: 1px;
   margin: 8px 4px 6px;
-  background: rgba(187, 153, 85, 0.16);
+  background: rgba(var(--ui-accent-rgb), 0.16);
 }
 
 .compression-title {
@@ -2355,7 +2424,7 @@ function stopGenerationTimer(): void {
 }
 
 .compression-title small {
-  color: #8f877a;
+  color: var(--ui-subtle);
   font-size: 9px;
 }
 
@@ -2372,10 +2441,10 @@ function stopGenerationTimer(): void {
   grid-template-columns: minmax(0, 1fr) 13px;
   align-items: center;
   gap: 3px;
-  border: 1px solid rgba(187, 153, 85, 0.14);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   border-radius: 8px;
   background: transparent;
-  color: #aaa297;
+  color: var(--ui-muted);
   cursor: pointer;
   padding: 0 6px;
 }
@@ -2389,9 +2458,9 @@ function stopGenerationTimer(): void {
 }
 
 .compression-strategy.active {
-  border-color: rgba(187, 153, 85, 0.4);
-  background: rgba(187, 153, 85, 0.12);
-  color: #f0d9a6;
+  border-color: rgba(var(--ui-accent-rgb), 0.4);
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-accent);
 }
 
 .compression-strategy:disabled,
@@ -2411,14 +2480,14 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: #d8d0c2;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 5px 7px;
   text-align: left;
 }
 
 .compression-toggle:hover:not(:disabled) {
-  background: rgba(187, 153, 85, 0.08);
+  background: rgba(var(--ui-accent-rgb), 0.08);
 }
 
 .compression-toggle > span:first-child {
@@ -2432,7 +2501,7 @@ function stopGenerationTimer(): void {
 }
 
 .compression-toggle small {
-  color: #827b70;
+  color: var(--ui-subtle);
   font-size: 9px;
 }
 
@@ -2454,7 +2523,7 @@ function stopGenerationTimer(): void {
 .compression-model {
   display: grid;
   gap: 5px;
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 10px;
   font-weight: 750;
   padding: 2px 7px;
@@ -2464,10 +2533,10 @@ function stopGenerationTimer(): void {
   width: 100%;
   min-width: 0;
   height: 32px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: #111318;
-  color: #ded5c7;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   font: inherit;
   padding: 0 8px;
 }
@@ -2477,21 +2546,21 @@ function stopGenerationTimer(): void {
   align-items: flex-start;
   gap: 6px;
   margin: 2px 7px;
-  color: #8faebd;
+  color: var(--ui-info);
   font-size: 10px;
   line-height: 1.45;
 }
 
 .compression-state.error {
-  color: #ef9b87;
+  color: var(--ui-danger);
 }
 
 .compression-retry {
   min-height: 30px;
-  border: 1px solid rgba(112, 159, 184, 0.28);
+  border: 1px solid rgba(var(--ui-info-rgb), 0.28);
   border-radius: 8px;
-  background: rgba(112, 159, 184, 0.08);
-  color: #b8d2df;
+  background: rgba(var(--ui-info-rgb), 0.08);
+  color: var(--ui-info);
   cursor: pointer;
   font-size: 10px;
   font-weight: 750;
@@ -2513,14 +2582,14 @@ function stopGenerationTimer(): void {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   padding: 2px 8px 6px;
 }
 
 .model-popover-title small {
-  color: #7f796e;
+  color: var(--ui-subtle);
   font-size: 10px;
   font-weight: 700;
 }
@@ -2542,7 +2611,7 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 9px;
   background: transparent;
-  color: #d8d0c2;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 8px;
   text-align: left;
@@ -2550,13 +2619,13 @@ function stopGenerationTimer(): void {
 
 .model-item:hover,
 .model-item.active {
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .model-item.active,
 .model-item svg {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .model-item span {
@@ -2569,13 +2638,13 @@ function stopGenerationTimer(): void {
 
 .model-popover-empty {
   margin: 6px 8px 2px;
-  color: #8f887c;
+  color: var(--ui-subtle);
   font-size: 11px;
   line-height: 1.5;
 }
 
 .effort-title {
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 12px;
   font-weight: 800;
   padding: 2px 8px 6px;
@@ -2590,7 +2659,7 @@ function stopGenerationTimer(): void {
   border: 0;
   border-radius: 9px;
   background: transparent;
-  color: #d8d0c2;
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 13px;
   font-weight: 750;
@@ -2600,30 +2669,30 @@ function stopGenerationTimer(): void {
 
 .effort-item:hover,
 .effort-item.active {
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .effort-item.active {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .effort-icon,
 .effort-check {
-  color: #bb9955;
+  color: var(--ui-accent);
   stroke-width: 2.2;
 }
 
 .tool-icon,
 .chevron {
   flex: 0 0 auto;
-  color: #bb9955;
+  color: var(--ui-accent);
   stroke-width: 2.2;
 }
 
 .chevron {
   margin-left: auto;
-  color: #9d9483;
+  color: var(--ui-subtle);
 }
 
 @keyframes spin {
@@ -2717,6 +2786,172 @@ function stopGenerationTimer(): void {
     min-height: 34px;
     font-size: 13px;
     padding: 0 10px;
+  }
+}
+
+/* 主行使用容器宽度分配，次要控制保留在可滚动浮层中。 */
+.composer {
+  padding: 12px clamp(12px, 3cqw, 28px) 18px;
+  max-height: 58dvh;
+  overflow-y: auto;
+}
+.composer-panel {
+  max-width: 920px;
+  margin-inline: auto;
+  border-radius: 15px;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  box-shadow: 0 3px 18px rgba(var(--ui-text-rgb), 0.04);
+}
+.input-row {
+  grid-template-columns: minmax(0, 1fr) 38px;
+  align-items: end;
+  gap: 8px;
+  padding: 15px 15px 8px;
+}
+.input-row textarea {
+  min-height: 64px;
+  max-height: 180px;
+  font-family: var(--ui-font);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.send-button {
+  width: 34px;
+  height: 34px;
+  grid-column: auto;
+  justify-self: end;
+  border-radius: 10px;
+  background: var(--ui-accent);
+  color: var(--ui-on-accent);
+}
+.toolbar {
+  display: flex;
+  gap: 8px;
+  padding: 6px 10px 10px;
+  border-top: 0;
+}
+.toolbar-left {
+  display: flex;
+  flex: 1;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.toolbar-left .model-popover-anchor {
+  flex: 1;
+  min-width: 0;
+  max-width: 240px;
+  width: auto;
+}
+.toolbar-left .model-popover-anchor .tool-select {
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+.toolbar-left .model-popover-anchor .tool-select span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toolbar-left .tool-button {
+  flex: 0 0 30px;
+  padding: 6px;
+  height: 30px;
+  border: 0;
+  background: transparent;
+}
+.toolbar-left .tool-select {
+  border: 0;
+  background: transparent;
+  height: 30px;
+}
+.toolbar-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px;
+}
+.toolbar-options-title {
+  grid-column: 1 / -1;
+  color: var(--ui-muted);
+  font-size: 12px;
+  margin: 0 0 4px;
+}
+.toolbar-options .tool-button,
+.toolbar-options .tool-select {
+  width: 100%;
+  justify-content: center;
+}
+.toolbar-options .tool-popover-anchor {
+  min-width: 0;
+  width: auto;
+}
+.drag-over .composer-panel {
+  outline: 2px solid var(--ui-accent);
+}
+.drop-hint {
+  color: var(--ui-warning);
+  font-size: 12px;
+}
+
+.composer {
+  padding: 12px 18px 16px;
+}
+.composer-panel {
+  border-radius: 7px;
+  background: var(--ui-bg);
+  box-shadow: none;
+  max-width: 960px;
+}
+.input-row {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 12px 14px 4px;
+}
+.input-row textarea {
+  min-height: 72px;
+  font-size: 13px;
+}
+.toolbar {
+  padding: 10px 12px;
+}
+.toolbar-left {
+  width: 100%;
+}
+.toolbar-left .model-popover-anchor {
+  margin-left: auto;
+  max-width: 220px;
+}
+.toolbar-left .tool-button {
+  height: 29px;
+  min-height: 29px;
+  flex-basis: 28px;
+  color: var(--ui-muted);
+}
+.toolbar-left .model-popover-anchor .tool-select {
+  font-size: 11px;
+  min-height: 29px;
+  height: 29px;
+}
+.toolbar-left .send-button {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  margin-left: 3px;
+  background: var(--ui-text);
+  color: var(--ui-bg);
+  border-radius: 6px;
+}
+@container (max-width: 420px) {
+  .toolbar-left {
+    gap: 1px;
+  }
+  .toolbar-left .model-popover-anchor {
+    max-width: 145px;
+  }
+  .toolbar-left .current-approval {
+    display: none;
   }
 }
 </style>

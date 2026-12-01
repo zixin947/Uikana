@@ -8,6 +8,30 @@ const props = defineProps<{
   loading: boolean
   error: string
 }>()
+const naturalWidth = ref(0)
+const stage = ref<HTMLElement | null>(null)
+const panning = ref(false)
+let panStart = { x: 0, y: 0, left: 0, top: 0 }
+function loaded(event: Event): void {
+  naturalWidth.value = (event.target as HTMLImageElement).naturalWidth
+}
+function startPan(event: PointerEvent): void {
+  if (event.button !== 0 || fit.value || !stage.value) return
+  panning.value = true
+  panStart = {
+    x: event.clientX,
+    y: event.clientY,
+    left: stage.value.scrollLeft,
+    top: stage.value.scrollTop
+  }
+  stage.value.setPointerCapture(event.pointerId)
+  event.preventDefault()
+}
+function movePan(event: PointerEvent): void {
+  if (!panning.value || !stage.value) return
+  stage.value.scrollLeft = panStart.left + panStart.x - event.clientX
+  stage.value.scrollTop = panStart.top + panStart.y - event.clientY
+}
 const scale = ref(1)
 const fit = ref(true)
 
@@ -43,14 +67,25 @@ function resetZoom(): void {
       <LoaderCircle class="spin" :size="24" />正在加载图片
     </div>
     <div v-else-if="error" class="media-state danger"><ImageOff :size="24" />{{ error }}</div>
-    <div v-else class="image-stage">
+    <div
+      v-else
+      ref="stage"
+      class="image-stage"
+      :class="{ pannable: !fit, panning }"
+      @pointerdown="startPan"
+      @pointermove="movePan"
+      @pointerup="panning = false"
+      @pointercancel="panning = false"
+      @lostpointercapture="panning = false"
+    >
       <img
         v-if="sourceUrl"
         :src="sourceUrl"
         :alt="path"
         :class="{ fit }"
-        :style="fit ? undefined : { width: `${scale * 100}%` }"
+        :style="fit ? undefined : { width: `${naturalWidth * scale}px` }"
         draggable="false"
+        @load="loaded"
       />
     </div>
   </section>
@@ -62,15 +97,15 @@ function resetZoom(): void {
   min-height: 0;
   height: 100%;
   grid-template-rows: auto minmax(0, 1fr);
-  background: #0f1116;
+  background: var(--ui-bg);
 }
 .media-toolbar {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 7px 10px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.12);
-  color: #aaa49a;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .media-toolbar button {
@@ -78,18 +113,18 @@ function resetZoom(): void {
   min-width: 28px;
   height: 28px;
   padding: 0 7px;
-  border: 1px solid rgba(187, 153, 85, 0.16);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.16);
   border-radius: 6px;
-  background: #191b21;
-  color: #d8d2c7;
-  place-items: center;
+  background: var(--ui-bg);
+  color: var(--ui-text);
+  place-items: safe center;
 }
 .image-stage {
   display: grid;
   min-height: 0;
   overflow: auto;
   padding: 18px;
-  place-items: center;
+  place-items: safe center;
 }
 .image-stage img {
   display: block;
@@ -108,10 +143,10 @@ function resetZoom(): void {
   align-content: center;
   justify-items: center;
   gap: 10px;
-  color: #a9a399;
+  color: var(--ui-muted);
 }
 .media-state.danger {
-  color: #db8f83;
+  color: var(--ui-danger);
 }
 .spin {
   animation: spin 1s linear infinite;
@@ -120,5 +155,12 @@ function resetZoom(): void {
   to {
     transform: rotate(360deg);
   }
+}
+.pannable {
+  cursor: grab;
+  touch-action: none;
+}
+.panning {
+  cursor: grabbing;
 }
 </style>

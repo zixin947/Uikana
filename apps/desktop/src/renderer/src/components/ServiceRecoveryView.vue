@@ -71,7 +71,7 @@ const description = computed(() => {
   min-height: 0;
   grid-column: 1 / -1;
   place-items: center;
-  background: #15171d;
+  background: var(--ui-bg);
   padding: 24px;
 }
 .recovery-content {
@@ -79,7 +79,7 @@ const description = computed(() => {
   width: min(520px, 100%);
   justify-items: center;
   gap: 12px;
-  color: #d8d0c2;
+  color: var(--ui-text);
   text-align: center;
 }
 .recovery-icon {
@@ -87,27 +87,27 @@ const description = computed(() => {
   width: 48px;
   height: 48px;
   place-items: center;
-  border: 1px solid rgba(230, 118, 101, 0.32);
+  border: 1px solid rgba(var(--ui-danger-rgb), 0.32);
   border-radius: 8px;
-  background: rgba(230, 118, 101, 0.1);
-  color: #ff9f91;
+  background: rgba(var(--ui-danger-rgb), 0.1);
+  color: var(--ui-danger);
 }
 h1,
 p {
   margin: 0;
 }
 h1 {
-  color: #f4eee2;
+  color: var(--ui-text);
   font-size: 20px;
   letter-spacing: 0;
 }
 p {
-  color: #a9a092;
+  color: var(--ui-muted);
   font-size: 13px;
   line-height: 1.6;
 }
 .action-error {
-  color: #ffb1a5;
+  color: var(--ui-danger);
 }
 .recovery-actions {
   display: flex;
@@ -121,17 +121,17 @@ p {
   min-height: 38px;
   align-items: center;
   gap: 7px;
-  border: 1px solid rgba(187, 153, 85, 0.28);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.06);
-  color: #d8d0c2;
+  background: rgba(var(--ui-accent-rgb), 0.06);
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 13px;
 }
 .recovery-actions button.primary {
-  border-color: rgba(187, 153, 85, 0.5);
-  background: rgba(187, 153, 85, 0.16);
-  color: #f0d38d;
+  border-color: rgba(var(--ui-accent-rgb), 0.5);
+  background: rgba(var(--ui-accent-rgb), 0.16);
+  color: var(--ui-accent);
 }
 .recovery-actions button:disabled {
   cursor: not-allowed;

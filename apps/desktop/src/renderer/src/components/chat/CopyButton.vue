@@ -75,7 +75,7 @@ function clearCopyResetTimer(): void {
 }
 
 .message-action:hover {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .copy-action-label {

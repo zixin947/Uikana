@@ -163,15 +163,15 @@ function dispose(): void {
   min-height: 0;
   height: 100%;
   grid-template-rows: auto minmax(0, 1fr);
-  background: #0d0f13;
+  background: var(--ui-bg);
 }
 .pdf-toolbar {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 7px 10px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.12);
-  color: #aaa49a;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-muted);
   font-size: 12px;
 }
 .pdf-toolbar i {
@@ -182,10 +182,10 @@ function dispose(): void {
   width: 28px;
   height: 28px;
   padding: 0;
-  border: 1px solid rgba(187, 153, 85, 0.16);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.16);
   border-radius: 6px;
-  background: #191b21;
-  color: #d8d2c7;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   place-items: center;
 }
 .pdf-toolbar button:disabled {
@@ -199,7 +199,7 @@ function dispose(): void {
 }
 .pdf-stage canvas {
   display: inline-block;
-  background: #fff;
+  background: #ffffff;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
 }
 .pdf-state {
@@ -207,10 +207,10 @@ function dispose(): void {
   align-content: center;
   justify-items: center;
   gap: 10px;
-  color: #a9a399;
+  color: var(--ui-muted);
 }
 .pdf-state.danger {
-  color: #db8f83;
+  color: var(--ui-danger);
 }
 .spin {
   animation: spin 1s linear infinite;
