@@ -17,12 +17,12 @@ from app.schemas.file_changes import (
     FileChangeSnapshotInternalOut,
 )
 from app.services.agent_runtime import AgentRuntimeService
-from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
 from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
 from app.sse import encode_sse
 from app.store import LocalStore
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 pytestmark = pytest.mark.anyio
 
@@ -42,7 +42,7 @@ class FixedKeychain(ApiKeyStore):
         return None
 
 
-class StreamingSnapshotClient(AiServiceClient):
+class StreamingSnapshotClient(BudgetPassingAiClient):
     def __init__(self, target: Path, *, mismatched: bool = False) -> None:
         self.target = target
         self.mismatched = mismatched

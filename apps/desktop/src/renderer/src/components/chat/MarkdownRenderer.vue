@@ -363,7 +363,7 @@ watch(
 .markdown-body :deep(h3),
 .markdown-body :deep(h4) {
   margin: 1em 0 0.45em;
-  color: #f5efe2;
+  color: var(--ui-text);
   line-height: 1.35;
 }
 
@@ -399,32 +399,32 @@ watch(
 
 .markdown-body :deep(.task-list-item input) {
   margin: 0 7px 0 -1.35em;
-  accent-color: #bb9955;
+  accent-color: var(--ui-accent);
 }
 
 .markdown-body :deep(blockquote) {
   margin: 0.75em 0;
-  border-left: 3px solid rgba(187, 153, 85, 0.62);
-  background: rgba(187, 153, 85, 0.07);
-  color: #cfc5b5;
+  border-left: 3px solid rgba(var(--ui-accent-rgb), 0.62);
+  background: rgba(var(--ui-accent-rgb), 0.07);
+  color: var(--ui-text);
   padding: 0.45em 0.85em;
 }
 
 .markdown-body :deep(a) {
-  color: #d6b76f;
-  text-decoration-color: rgba(214, 183, 111, 0.45);
+  color: var(--ui-accent);
+  text-decoration-color: rgba(var(--ui-accent-rgb), 0.45);
   text-underline-offset: 3px;
 }
 
 .markdown-body :deep(a:hover) {
-  color: #f0d9a6;
+  color: var(--ui-accent);
 }
 
 .markdown-body :deep(code:not(pre code)) {
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 5px;
-  background: rgba(17, 19, 24, 0.64);
-  color: #e8c980;
+  background: rgba(var(--ui-text-rgb), 0.64);
+  color: var(--ui-accent);
   font-family: 'SFMono-Regular', Consolas, monospace;
   font-size: 0.9em;
   padding: 0.12em 0.35em;
@@ -434,9 +434,9 @@ watch(
   min-width: 0;
   overflow: hidden;
   margin: 0.85em 0;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: #111318;
+  background: var(--ui-bg);
 }
 
 .markdown-body :deep(.markdown-code-header) {
@@ -445,8 +445,8 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
-  color: #9d9483;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
+  color: var(--ui-subtle);
   font-size: 11px;
   font-weight: 750;
   padding: 0 10px 0 12px;
@@ -457,15 +457,15 @@ watch(
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #b9b0a2;
+  color: var(--ui-muted);
   cursor: pointer;
   font-size: 11px;
   padding: 0 7px;
 }
 
 .markdown-body :deep(.markdown-code-copy:hover) {
-  background: rgba(187, 153, 85, 0.1);
-  color: #e8c980;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
 }
 
 .markdown-body :deep(.markdown-code-block pre) {
@@ -488,7 +488,7 @@ watch(
   max-width: 100%;
   overflow-x: auto;
   margin: 0.85em 0;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 8px;
 }
 
@@ -496,31 +496,31 @@ watch(
   width: 100%;
   min-width: 420px;
   border-collapse: collapse;
-  background: rgba(17, 19, 24, 0.42);
+  background: rgba(var(--ui-text-rgb), 0.42);
 }
 
 .markdown-body :deep(th),
 .markdown-body :deep(td) {
-  border-bottom: 1px solid rgba(187, 153, 85, 0.14);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   padding: 8px 10px;
   text-align: left;
 }
 
 .markdown-body :deep(th) {
-  background: rgba(187, 153, 85, 0.1);
-  color: #f0d9a6;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
   font-size: 12px;
 }
 
 .markdown-body :deep(td) {
-  color: #d8d0c2;
+  color: var(--ui-text);
   font-size: 12px;
 }
 
 .markdown-body :deep(hr) {
   margin: 1em 0;
   border: 0;
-  border-top: 1px solid rgba(187, 153, 85, 0.2);
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.2);
 }
 
 .markdown-body :deep(img) {
@@ -542,14 +542,14 @@ watch(
   max-width: 100%;
   overflow: auto;
   margin: 0.85em 0;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: #111318;
+  background: var(--ui-bg);
   padding: 12px;
 }
 
 .markdown-body :deep(.markdown-mermaid.rendered) {
-  background: #17191f;
+  background: var(--ui-bg);
 }
 
 .markdown-body :deep(.markdown-mermaid svg) {
@@ -562,7 +562,7 @@ watch(
 .markdown-body :deep(.markdown-mermaid-source > span) {
   display: block;
   margin-bottom: 8px;
-  color: #bb9955;
+  color: var(--ui-accent);
   font-size: 11px;
   font-weight: 800;
 }
@@ -570,13 +570,13 @@ watch(
 .markdown-body :deep(.markdown-mermaid-source pre) {
   margin: 0;
   overflow: auto;
-  color: #cfc5b5;
+  color: var(--ui-text);
   font-family: 'SFMono-Regular', Consolas, monospace;
   font-size: 12px;
   white-space: pre;
 }
 
 .markdown-body :deep(.markdown-mermaid.invalid) {
-  border-color: rgba(231, 77, 83, 0.28);
+  border-color: rgba(var(--ui-danger-rgb), 0.28);
 }
 </style>

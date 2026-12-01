@@ -411,6 +411,7 @@ def test_protocol_and_evidence_are_strict() -> None:
 async def test_keep_running_requires_explicit_once_approval_even_yolo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_loop import RunReadinessCommitInternalIn
     from schemas import ApprovalDecisionInternalIn
 
     runtime, gateway, commands = runtime_with(
@@ -447,14 +448,29 @@ async def test_keep_running_requires_explicit_once_approval_even_yolo(
         checkpoint = next(
             p for _, p in events if p.get("kind") == "_agent_readiness_requested"
         )
+        ready = decision(checkpoint, evidence=user_confirmations(checkpoint))
         runtime.resolve_checkpoint(
             "run-1",
             checkpoint["checkpointId"],
-            decision(checkpoint, evidence=user_confirmations(checkpoint)),
+            ready,
         )
         final = await collect_events(runtime.resume("run-1"))
         assert final[-1][1]["status"] == "completed"
         assert any(k == "delta" and "就绪状态尚未验证" in p["delta"] for k, p in final)
+        runtime.resolve_checkpoint(
+            "run-1",
+            checkpoint["checkpointId"],
+            RunReadinessCommitInternalIn(
+                decision="committed",
+                runtimeInstanceId=ready.runtime_instance_id,
+                runtimeEpoch=ready.runtime_epoch,
+                sequence=ready.sequence,
+                localRevision=ready.local_revision,
+                businessRevision=ready.business_revision,
+            ),
+        )
+        assert "run-1" not in runtime._sessions
+        assert commands.active_job_ids == ["job-1"]
         assert len(gateway.messages) == 2 and not commands.killed
     finally:
         await runtime.close()

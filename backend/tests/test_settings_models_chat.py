@@ -6,10 +6,10 @@ from httpx import ASGITransport, AsyncClient
 
 from app.dependencies import get_ai_service_client, get_settings_service
 from app.main import app
-from app.services.ai_client import AiServiceClient
 from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
 from app.sse import encode_sse
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 
 class FakeKeychain(ApiKeyStore):
@@ -26,7 +26,7 @@ class FakeKeychain(ApiKeyStore):
         self.value = None
 
 
-class FakeAiServiceClient(AiServiceClient):
+class FakeAiServiceClient(BudgetPassingAiClient):
     def __init__(self) -> None:
         self.model_requests: list[dict[str, str]] = []
         self.chat_payloads: list[dict[str, object]] = []

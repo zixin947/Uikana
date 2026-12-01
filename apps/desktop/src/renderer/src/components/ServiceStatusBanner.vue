@@ -75,9 +75,9 @@ const showAiActions = computed(
   grid-template-columns: 18px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid rgba(218, 170, 81, 0.24);
-  background: #1c1b19;
-  color: #e4c779;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.24);
+  background: var(--ui-bg);
+  color: var(--ui-accent);
   padding: 0 14px;
   font-size: 12px;
   line-height: 1.4;
@@ -85,9 +85,9 @@ const showAiActions = computed(
 .service-banner.status-degraded,
 .service-banner.status-failed,
 .service-banner.has-load-error {
-  border-color: rgba(230, 118, 101, 0.28);
-  background: #211a1b;
-  color: #ffb1a5;
+  border-color: rgba(var(--ui-danger-rgb), 0.28);
+  background: var(--ui-bg);
+  color: var(--ui-danger);
 }
 .service-banner > span {
   overflow: hidden;

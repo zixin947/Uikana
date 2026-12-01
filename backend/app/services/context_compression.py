@@ -5,10 +5,12 @@ import base64
 import hashlib
 import heapq
 import json
+import re
 from typing import Any, cast
 from uuid import uuid4
 
 from app.errors import ApiError
+from app.schemas.chat import ChatMessageIn
 from app.schemas.context_compression import (
     ContextCompressionActiveIn,
     ContextCompressionCreateIn,
@@ -21,10 +23,13 @@ from app.schemas.context_compression import (
     ContextCompressionSnapshotOut,
     ContextEstimateInternalIn,
     ContextEstimateInternalOut,
+    ContextMemoryRebuildInternalIn,
     ContextSegmentInternalIn,
     ContextTimelineEventOut,
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.keychain import KeychainError
+from app.services.rag import RagService
 from app.services.settings import SettingsService
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -35,6 +40,129 @@ SNAPSHOT_LIMIT = 256 * 1024
 DEFAULT_STRATEGY = "hybrid"
 DEFAULT_COUNTER_VERSION = "uikana-conservative-v1"
 RETRY_DELAYS_MS = (5_000, 30_000, 120_000)
+MEMORY_MAX_MESSAGES = 2_000
+MEMORY_MAX_BYTES = 8 * 1024 * 1024
+MEMORY_DEADLINE = 60
+MEMORY_DEGRADED = "context_memory_degraded"
+_PRIVATE_BLOCK = re.compile(
+    r"(?is)<(?:think|thinking|reasoning)\b[^>]*>.*?"
+    r"(?:</(?:think|thinking|reasoning)>|$)|"
+    r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|"
+    r"--- BEGIN LOCAL FILE:.*?(?:--- END LOCAL FILE:[^\n]*|$)"
+)
+_PRIVATE_LINE = re.compile(
+    r"""(?ix) (?:api[_-]?key|token|password|passwd|secret|authorization|cookie|"""
+    r"""(?:raw[_-]?)?command|argv|private[_-]?payload|thinking|reasoning|attachments)"""
+    r"""["']?\s*[:=]|\bbearer\s|\b(?:sk-|ghp_|xox[baprs]-)\w|"""
+    r"""(?<!\w)(?:/[^\s/]|[a-z]:[\\/]|\\\\)|"""
+    r"""^\s*(?:\$\s*|sudo\s+|(?:rm|curl|wget|bash|sh|zsh|python|node|npm|uv|git)\s)"""
+)
+_HISTORY_JSON_START = re.compile(r'["\[{]')
+_HISTORY_JSON_DECODER = json.JSONDecoder()
+_HISTORY_JSON_DEPTH = 16
+_HISTORY_JSON_FRAGMENTS = 128
+_HISTORY_JSON_NODES = 4096
+
+
+def _redact_history_secrets(content: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        if secret:
+            content = content.replace(secret, "[凭据已隐藏]")
+    return content
+
+
+def _safe_history_content(content: str, secrets: tuple[str, ...]) -> str:
+    content = _redact_history_secrets(content, secrets)
+    content = _PRIVATE_BLOCK.sub("[私有内容已隐藏]", content)
+    if content.lstrip().startswith(("{", "[")) and _PRIVATE_LINE.search(content):
+        return "[私有内容已隐藏]"
+    return "\n".join(
+        "[私有内容已隐藏]" if _PRIVATE_LINE.search(line) else line
+        for line in content.splitlines()
+    )
+
+
+def _safe_memory_history_content(content: str, secrets: tuple[str, ...]) -> str:
+    work_left = 4 * MEMORY_MAX_BYTES
+    fragments_left = _HISTORY_JSON_FRAGMENTS
+    nodes_left = _HISTORY_JSON_NODES
+
+    def charge(size: int, depth: int) -> None:
+        nonlocal work_left
+        work_left -= size
+        if depth > _HISTORY_JSON_DEPTH or work_left < 0:
+            raise ValueError
+
+    def normalize_value(value: Any, depth: int) -> Any:
+        nonlocal nodes_left
+        nodes_left -= 1
+        if nodes_left < 0:
+            raise ValueError
+        charge(1, depth)
+        if isinstance(value, dict):
+            return {
+                render(normalize_text(key, depth + 1)): normalize_value(item, depth + 1)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [normalize_value(item, depth + 1) for item in value]
+        if isinstance(value, str):
+            return normalize_text(value, depth + 1)
+        literal = json.dumps(value)
+        safe = _redact_history_secrets(literal, secrets)
+        return value if safe == literal else safe
+
+    def render(value: Any) -> str:
+        return (
+            value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        )
+
+    def normalize_text(value: str, depth: int) -> Any:
+        nonlocal fragments_left
+        charge(len(value), depth)
+        try:
+            parsed = _HISTORY_JSON_DECODER.decode(value)
+        except json.JSONDecodeError:
+            pass
+        else:
+            # 将嵌套的 JSON 字符串规范化，避免把第二层转义留给下游。
+            return normalize_value(parsed, depth + 1)
+
+        value = _PRIVATE_BLOCK.sub("[私有内容已隐藏]", value)
+        pieces: list[str] = []
+        position = 0
+        for match in _HISTORY_JSON_START.finditer(value):
+            start = match.start()
+            if start < position:
+                continue
+            fragments_left -= 1
+            if fragments_left < 0:
+                raise ValueError
+            charge(len(value) - start, depth)
+            try:
+                parsed, end = _HISTORY_JSON_DECODER.raw_decode(value, start)
+            except json.JSONDecodeError:
+                continue
+            plain = _redact_history_secrets(value[position:start], secrets)
+            if "\\" in plain:
+                raise ValueError
+            pieces.append(plain)
+            pieces.append(
+                json.dumps(normalize_value(parsed, depth + 1), ensure_ascii=False)
+            )
+            position = end
+        tail = _redact_history_secrets(value[position:], secrets)
+        if "\\" in tail:
+            raise ValueError
+        pieces.append(tail)
+        return _safe_history_content("".join(pieces), secrets)
+
+    try:
+        safe = _safe_history_content(render(normalize_text(content, 0)), secrets)
+        safe.encode("utf-8")
+        return safe
+    except (ValueError, RecursionError):
+        return "[私有内容已隐藏]"
 
 
 def record_context_stage_change(
@@ -108,10 +236,12 @@ class ContextCompressionService:
         store: LocalStore,
         ai_client: AiServiceClient | None = None,
         settings_service: SettingsService | None = None,
+        rag_service: RagService | None = None,
     ) -> None:
         self._store = store
         self._ai = ai_client
         self._settings = settings_service
+        self._rag = rag_service
 
     async def initialize(self) -> None:
         async with self._store.transaction():
@@ -119,6 +249,8 @@ class ContextCompressionService:
             records = self._store.read_items(COMPRESSIONS_INDEX)
             changed = False
             for record in records:
+                if self._recover_memory_job(record):
+                    changed = True
                 if record.get("status") == "running":
                     attempts = max(1, int(record.get("attempt_count", 0)))
                     record["attempt_count"] = attempts
@@ -237,8 +369,7 @@ class ContextCompressionService:
         model: str,
         base_url: str,
         api_key: str,
-        messages: list[dict[str, str]],
-        extension_schema_bytes: int = 0,
+        budget_estimate: ContextEstimateInternalOut | None,
     ) -> tuple[list[JsonObject], JsonObject | None]:
         """在新 run 创建前执行自动压缩，并返回安全公开事件与运行时快照。"""
         if self._ai is None or self._settings is None:
@@ -277,25 +408,8 @@ class ContextCompressionService:
 
         events: list[JsonObject] = []
         if auto_enabled:
-            estimate_request = ContextEstimateInternalIn(
-                conversationId=conversation_id,
-                model=model,
-                segments=[
-                    ContextSegmentInternalIn(
-                        kind="message",
-                        content=message.get("content", ""),
-                    )
-                    for message in messages
-                ],
-                toolSchemaBytes=0,
-                extensionSchemaBytes=extension_schema_bytes,
-                lastProviderUsage=None,
-            )
-            try:
-                estimate = await self._ai.estimate_context_compression(
-                    estimate_request.model_dump(mode="json", by_alias=True)
-                )
-            except (AiServiceError, AttributeError, TypeError):
+            estimate = budget_estimate
+            if estimate is None:
                 return [self._degraded_event(f"ctxc_degraded_{uuid4().hex}")], (
                     await self.active_runtime_payload(conversation_id)
                 )
@@ -413,9 +527,15 @@ class ContextCompressionService:
                 self._store.write_items(CONVERSATIONS_INDEX, conversations)
                 return None
             try:
-                snapshot_payload = ContextCompressionSnapshotOut.model_validate(
-                    snapshot
-                ).model_dump(mode="json", by_alias=True)
+                parsed = ContextCompressionSnapshotOut.model_validate(snapshot)
+                if (
+                    parsed.compression_id != active_id
+                    or parsed.conversation_id != conversation_id
+                    or record.get("conversation_id") != conversation_id
+                    or parsed.coverage.source_sha256 != record.get("source_sha256")
+                ):
+                    return None
+                snapshot_payload = parsed.model_dump(mode="json", by_alias=True)
             except ValueError:
                 self._mark_stale_record(record, conversation)
                 self._store.write_items(COMPRESSIONS_INDEX, records)
@@ -430,6 +550,367 @@ class ContextCompressionService:
                 "memoryMaxContextChars": 4_000 if aggressive else 8_000,
             }
 
+    async def chat_protected_messages(
+        self, conversation_id: str
+    ) -> dict[str, ChatMessageIn]:
+        async with self._store.transaction():
+            source = self._source_messages(conversation_id)
+            ids = set(self._protected_context(conversation_id, source)["keyMessageIds"])
+            return {
+                str(item["id"]): ChatMessageIn.model_validate(
+                    {
+                        "id": item["id"],
+                        "role": item["role"],
+                        "content": item.get("content", ""),
+                    }
+                )
+                for item in source
+                if item["id"] in ids
+            }
+
+    async def consume_memory_degraded(
+        self, conversation_id: str, event: JsonObject
+    ) -> JsonObject | None:
+        snapshot_id = event.get("snapshotId")
+        if (
+            event.get("conversationId") != conversation_id
+            or event.get("code") != MEMORY_DEGRADED
+            or not isinstance(snapshot_id, str)
+            or "memoryGenerationId" not in event
+        ):
+            return None
+        async with self._store.transaction():
+            records = self._store.read_items(COMPRESSIONS_INDEX)
+            record = self._find(records, snapshot_id)
+            if (
+                record is None
+                or not self._memory_fence(record, conversation_id)
+                or record.get("strategy") == "sliding_window"
+                or record.get("memory_generation_id") != event["memoryGenerationId"]
+            ):
+                return None
+            job = record.get("memory_rebuild")
+            requeue = (
+                isinstance(job, dict)
+                and job.get("status") == "succeeded"
+                and int(job.get("attempt_count", 0)) < 3
+            )
+            if not isinstance(job, dict) or requeue:
+                previous = job if isinstance(job, dict) else {}
+                attempts = int(previous.get("attempt_count", 0))
+                record["memory_rebuild"] = {
+                    "request_id": previous.get("request_id") or f"ctxmem_{uuid4().hex}",
+                    "source_sha256": record["source_sha256"],
+                    "status": "pending",
+                    "attempt_count": attempts,
+                    "next_attempt_at": now_ms() + RETRY_DELAYS_MS[attempts],
+                    "error_code": None,
+                }
+                self._store.append_jsonl(
+                    COMPRESSIONS_EVENTS,
+                    self._memory_event("memory_rebuild_pending", record),
+                )
+            if (
+                record.get("memory_status") != "degraded"
+                or not isinstance(job, dict)
+                or requeue
+            ):
+                record.update(memory_status="degraded", updated_at=now_ms())
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+        return {
+            "kind": "context_memory_status",
+            "conversationId": conversation_id,
+            "compressionId": snapshot_id,
+            "memoryStatus": "degraded",
+            "code": MEMORY_DEGRADED,
+            "message": "会话记忆暂不可用，本轮继续使用上下文摘要。",
+        }
+
+    @staticmethod
+    def _memory_event(kind: str, record: JsonObject) -> JsonObject:
+        job = record["memory_rebuild"]
+        return {
+            "kind": kind,
+            "conversationId": record["conversation_id"],
+            "compressionId": record["id"],
+            "requestId": job["request_id"],
+            "status": job["status"],
+            "attemptCount": job["attempt_count"],
+            "errorCode": job.get("error_code"),
+        }
+
+    def _memory_fence(
+        self,
+        record: JsonObject,
+        conversation_id: str,
+        *,
+        check_source: bool = True,
+        revision: int | None = None,
+    ) -> bool:
+        through = record.get("source_through_message_id")
+        if (
+            record.get("conversation_id") != conversation_id
+            or record.get("status") != "succeeded"
+            or not isinstance(through, str)
+        ):
+            return False
+        if not any(
+            row.get("id") == conversation_id
+            and row.get("deleted_at") is None
+            and row.get("active_context_snapshot_id") == record["id"]
+            and (
+                revision is None
+                or int(row.get("context_compression_revision", 1)) == revision
+            )
+            for row in self._store.read_items(CONVERSATIONS_INDEX)
+        ):
+            return False
+        if not check_source:
+            return True
+        snapshot = self._read_snapshot(record["id"])
+        coverage = snapshot.get("coverage") if snapshot else None
+        return bool(
+            snapshot
+            and snapshot.get("compressionId") == record["id"]
+            and snapshot.get("conversationId") == conversation_id
+            and isinstance(coverage, dict)
+            and coverage.get("sourceSha256")
+            == record.get("source_sha256")
+            == self._source_sha256(conversation_id, through_message_id=through)
+        )
+
+    def _memory_source(
+        self, conversation_id: str, through: str, secrets: tuple[str, ...]
+    ) -> list[JsonObject]:
+        source = self._source_messages(conversation_id, through_message_id=through)
+        if len(source) > MEMORY_MAX_MESSAGES:
+            raise AiServiceError("会话记忆超过安全上限。", status_code=400)
+        messages: list[JsonObject] = []
+        byte_count = 2
+        for row in source:
+            if row["role"] == "system":
+                continue
+            raw = str(row.get("content", ""))
+            if len(raw) > MEMORY_MAX_BYTES:
+                raise AiServiceError("会话记忆超过安全上限。", status_code=400)
+            message = {
+                "id": row["id"],
+                "role": row["role"],
+                "createdAt": row["created_at"],
+                "content": _safe_memory_history_content(raw, secrets),
+            }
+            byte_count += len(json.dumps(message, ensure_ascii=False).encode()) + (
+                2 if messages else 0
+            )
+            if byte_count > MEMORY_MAX_BYTES:
+                raise AiServiceError("会话记忆超过安全上限。", status_code=400)
+            messages.append(message)
+        return messages
+
+    def _recover_memory_job(self, record: JsonObject) -> bool:
+        job = record.get("memory_rebuild")
+        if not isinstance(job, dict) or job.get("status") != "running":
+            return False
+        self._finish_memory_attempt(
+            record, generation=None, code=MEMORY_DEGRADED, publish_status=False
+        )
+        return True
+
+    def _finish_memory_attempt(
+        self,
+        record: JsonObject,
+        *,
+        generation: str | None,
+        code: str | None,
+        permanent: bool = False,
+        publish_status: bool = True,
+    ) -> None:
+        job = record["memory_rebuild"]
+        attempts = int(job["attempt_count"])
+        retry = generation is None and not permanent and attempts < 3
+        job.update(
+            status=("pending" if retry else "succeeded" if generation else "failed"),
+            next_attempt_at=(
+                now_ms() + RETRY_DELAYS_MS[min(attempts, 2)] if retry else None
+            ),
+            error_code=code,
+        )
+        record["updated_at"] = now_ms()
+        if publish_status:
+            record["memory_status"] = "ready" if generation else "degraded"
+            if generation:
+                record["memory_generation_id"] = generation
+        self._store.append_jsonl(
+            COMPRESSIONS_EVENTS, self._memory_event("memory_rebuild_finished", record)
+        )
+
+    async def rebuild_memory(self, candidate: JsonObject) -> None:
+        if self._ai is None:
+            return
+        snapshot_id = str(candidate["id"])
+        conversation_id = str(candidate["conversation_id"])
+        epoch = self._store.context_execution_epoch
+        revision: int | None = None
+
+        def eligible(record: JsonObject | None, *, check_source: bool = True) -> bool:
+            return (
+                not self._store.context_execution_stopping
+                and epoch == self._store.context_execution_epoch
+                and record is not None
+                and self._memory_fence(
+                    record,
+                    conversation_id,
+                    check_source=check_source,
+                    revision=revision,
+                )
+            )
+
+        async with self._store.context_execution_lock:
+            embedding = (
+                await self._rag.conversation_memory_embedding() if self._rag else None
+            )
+            try:
+                model_key = (
+                    await self._settings.get_api_key() if self._settings else None
+                )
+            except KeychainError:
+                embedding, model_key = None, None
+            async with self._store.transaction():
+                records = self._store.read_items(COMPRESSIONS_INDEX)
+                record = self._find(records, snapshot_id)
+                if record is None:
+                    return
+                job = record.get("memory_rebuild")
+                if not isinstance(job, dict) or job.get("status") != "pending":
+                    return
+                if not eligible(record):
+                    if not self._store.context_execution_stopping:
+                        self._finish_memory_attempt(
+                            record,
+                            generation=None,
+                            code=MEMORY_DEGRADED,
+                            permanent=True,
+                            publish_status=False,
+                        )
+                        self._store.write_items(COMPRESSIONS_INDEX, records)
+                    return
+                conversation = self._require_conversation(
+                    conversation_id, self._store.read_items(CONVERSATIONS_INDEX)
+                )
+                revision = int(conversation.get("context_compression_revision", 1))
+                if embedding is None or self._busy(conversation_id):
+                    job["next_attempt_at"] = now_ms() + 30_000
+                    self._store.write_items(COMPRESSIONS_INDEX, records)
+                    return
+                request_id = str(job["request_id"])
+                source_sha = str(job["source_sha256"])
+                if source_sha != record.get("source_sha256"):
+                    return
+                try:
+                    messages = self._memory_source(
+                        conversation_id,
+                        str(record["source_through_message_id"]),
+                        (embedding.api_key.get_secret_value(), model_key or ""),
+                    )
+                except AiServiceError:
+                    self._finish_memory_attempt(
+                        record,
+                        generation=None,
+                        code="context_memory_limit_exceeded",
+                        permanent=True,
+                    )
+                    self._store.write_items(COMPRESSIONS_INDEX, records)
+                    return
+                request = ContextMemoryRebuildInternalIn.model_validate(
+                    {
+                        "requestId": request_id,
+                        "conversationId": conversation_id,
+                        "snapshotId": snapshot_id,
+                        "sourceSha256": source_sha,
+                        "messages": messages,
+                        "embedding": embedding,
+                    }
+                )
+                job.update(
+                    status="running", attempt_count=int(job["attempt_count"]) + 1
+                )
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+
+            generation: str | None = None
+            code: str | None = MEMORY_DEGRADED
+            permanent = False
+            task = asyncio.create_task(self._ai.rebuild_context_memory(request))
+            try:
+                async with asyncio.timeout(MEMORY_DEADLINE):
+                    while not task.done():
+                        done, _ = await asyncio.wait({task}, timeout=0.25)
+                        if not done:
+                            async with self._store.transaction():
+                                current = self._find(
+                                    self._store.read_items(COMPRESSIONS_INDEX),
+                                    snapshot_id,
+                                )
+                                if not eligible(current, check_source=False):
+                                    permanent = True
+                                    break
+                    if task.done():
+                        result = task.result()
+                        if (
+                            result.request_id == request_id
+                            and result.snapshot_id == snapshot_id
+                            and result.conversation_id == conversation_id
+                            and result.source_sha256 == source_sha
+                        ):
+                            generation = result.memory_generation_id
+                            code = None
+            except AiServiceError as error:
+                permanent = error.status_code in {400, 409}
+                if permanent:
+                    code = (
+                        "context_memory_limit_exceeded"
+                        if error.status_code == 400
+                        else "context_memory_rebuild_conflict"
+                    )
+            except TimeoutError:
+                pass
+            finally:
+                if not task.done():
+                    task.cancel()
+                    task.add_done_callback(
+                        ContextCompressionRecoveryWorker._consume_result
+                    )
+
+            async with self._store.transaction():
+                records = self._store.read_items(COMPRESSIONS_INDEX)
+                record = self._find(records, snapshot_id)
+                if (
+                    self._store.context_execution_stopping
+                    or epoch != self._store.context_execution_epoch
+                    or record is None
+                ):
+                    return
+                job = record.get("memory_rebuild")
+                if (
+                    not isinstance(job, dict)
+                    or job.get("status") != "running"
+                    or job.get("request_id") != request_id
+                    or job.get("source_sha256") != source_sha
+                ):
+                    return
+                current_source = (
+                    eligible(record) and record.get("source_sha256") == source_sha
+                )
+                if not current_source:
+                    generation, code, permanent = None, MEMORY_DEGRADED, True
+                self._finish_memory_attempt(
+                    record,
+                    generation=generation,
+                    code=code,
+                    permanent=permanent,
+                    publish_status=current_source,
+                )
+                self._store.write_items(COMPRESSIONS_INDEX, records)
+
     async def _create_automatic(
         self,
         conversation_id: str,
@@ -442,7 +923,7 @@ class ContextCompressionService:
         model: str,
         base_url: str,
         api_key: str,
-        estimate: ContextEstimateInternalOut,
+        estimate: ContextEstimateInternalOut | None,
     ) -> ContextCompressionOut | None:
         lock = self._store.context_compression_lock(conversation_id)
         if lock.locked() or self._store.context_execution_lock.locked():
@@ -577,6 +1058,16 @@ class ContextCompressionService:
                 estimate = await self._ai.estimate_context_compression(
                     estimate_request.model_dump(mode="json", by_alias=True)
                 )
+            embedding = (
+                await self._rag.conversation_memory_embedding() if self._rag else None
+            )
+            protected_context = self._protected_context(
+                conversation_id, source_messages
+            )
+            secrets = (
+                api_key,
+                embedding.api_key.get_secret_value() if embedding else "",
+            )
             compact_request = ContextCompressionInternalIn.model_validate(
                 {
                     "requestId": request_id,
@@ -588,25 +1079,36 @@ class ContextCompressionService:
                         {
                             "id": item["id"],
                             "role": item["role"],
-                            "content": item.get("content", ""),
+                            "content": _safe_history_content(
+                                str(item.get("content", "")), secrets
+                            ),
                             "createdAt": item["created_at"],
                         }
                         for item in source_messages
                     ],
-                    "protectedContext": self._protected_context(conversation_id),
+                    "protectedContext": protected_context,
                     "previousSnapshot": self._active_snapshot(conversation_id),
                     "summarizer": {
                         "baseUrl": base_url,
                         "model": running.get("summarizer_model") or model,
                         "apiKey": api_key,
                     },
-                    "embedding": None,
+                    "embedding": embedding,
                     "tokenBudget": estimate.model_dump(mode="json", by_alias=True),
                 }
             )
             result = await self._ai.compact_context(
                 compact_request.model_dump(mode="python", by_alias=True)
             )
+            protected_ids = set(protected_context["keyMessageIds"])
+            if (
+                set(result.key_message_ids) != protected_ids
+                or set(result.snapshot.retention.key_message_ids) != protected_ids
+            ):
+                raise AiServiceError(
+                    "压缩结果未保留关键上下文。",
+                    code="context_compaction_service_unavailable",
+                )
             return await self._publish(
                 conversation_id,
                 compression_id,
@@ -1490,8 +1992,10 @@ class ContextCompressionService:
             return None
         return cast(str | None, valid[-1].get("message_id"))
 
-    def _protected_context(self, conversation_id: str) -> dict[str, list[str]]:
-        return {
+    def _protected_context(
+        self, conversation_id: str, source: list[JsonObject]
+    ) -> dict[str, list[str]]:
+        references = {
             "planIds": self._ids_for("agent/plans/index.json", conversation_id),
             "goalIds": self._ids_for("agent/goals/index.json", conversation_id),
             "operationIds": self._ids_for(
@@ -1499,6 +2003,66 @@ class ContextCompressionService:
             ),
             "approvalIds": self._ids_for("agent/approvals/index.json", conversation_id),
         }
+        ids: set[object] = set()
+        snapshot = self._active_snapshot(conversation_id)
+        if snapshot is not None and snapshot.get("conversationId") == conversation_id:
+            retention = snapshot.get("retention")
+            if isinstance(retention, dict):
+                keys = retention.get("keyMessageIds")
+                if isinstance(keys, list):
+                    ids.update(value for value in keys if isinstance(value, str))
+        run_ids = {
+            row.get("run_id", row.get("runId"))
+            for relative, statuses in (
+                (
+                    "agent/operations/index.json",
+                    {"requested", "running", "waiting_host", "waiting_approval"},
+                ),
+                ("agent/approvals/index.json", {"pending"}),
+                ("agent/command-jobs/index.json", {"running"}),
+                ("agent/file-changes/index.json", {"pending", "preview_ready"}),
+            )
+            for row in self._store.read_items(relative)
+            if row.get("conversation_id", row.get("conversationId")) == conversation_id
+            and row.get("status") in statuses
+        }
+        for relative, statuses, fields in (
+            (
+                "agent/plans/index.json",
+                {"confirmed", "proposed"},
+                ("source_message_id", "assistant_message_id"),
+            ),
+            (
+                "agent/goals/index.json",
+                {"running", "waiting_confirmation", "blocked"},
+                ("source_message_id", "trigger_message_id"),
+            ),
+            (
+                "agent/runs/index.json",
+                {"running", "waiting_host", "waiting_approval"},
+                ("trigger_message_id",),
+            ),
+        ):
+            for row in self._store.read_items(relative):
+                if row.get("conversation_id") == conversation_id and (
+                    row.get("status") in statuses or row.get("id") in run_ids
+                ):
+                    ids.update(row.get(field) for field in fields)
+        protected_ids: list[str] = []
+        turn: list[str] = []
+        for row in source:
+            if row.get("role") in {"system", "user"}:
+                if any(value in ids for value in turn):
+                    protected_ids.extend(turn)
+                turn = []
+            if row.get("role") == "system":
+                protected_ids.append(str(row["id"]))
+            else:
+                turn.append(str(row["id"]))
+        if any(value in ids for value in turn):
+            protected_ids.extend(turn)
+        references["keyMessageIds"] = protected_ids
+        return references
 
     def _ids_for(self, relative: str, conversation_id: str) -> list[str]:
         return [
@@ -1784,6 +2348,8 @@ class ContextCompressionRecoveryWorker:
             records = self._store.read_items(COMPRESSIONS_INDEX)
             changed = False
             for record in records:
+                if self._service._recover_memory_job(record):
+                    changed = True
                 if record.get("status") == "running":
                     record.update(
                         status="queued",
@@ -1825,8 +2391,15 @@ class ContextCompressionRecoveryWorker:
                 (
                     row
                     for row in self._store.read_items(COMPRESSIONS_INDEX)
-                    if row.get("status") == "queued"
-                    and int(row.get("next_attempt_at") or 0) <= now_ms()
+                    if (
+                        row.get("status") == "queued"
+                        and int(row.get("next_attempt_at") or 0) <= now_ms()
+                    )
+                    or (
+                        isinstance(job := row.get("memory_rebuild"), dict)
+                        and job.get("status") == "pending"
+                        and int(job.get("next_attempt_at") or 0) <= now_ms()
+                    )
                 ),
                 key=lambda row: (
                     int(row.get("next_attempt_at") or 0),
@@ -1861,6 +2434,10 @@ class ContextCompressionRecoveryWorker:
                 break
             conversation_id = str(candidate["conversation_id"])
             lock = self._store.context_compression_lock(conversation_id)
+            if candidate.get("status") != "queued":
+                if not lock.locked():
+                    await self._service.rebuild_memory(candidate)
+                continue
             if lock.locked():
                 await self._service.defer_locked_task(str(candidate["id"]))
                 continue

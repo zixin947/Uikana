@@ -158,6 +158,15 @@ class RunReadinessResolveInternalOut(StrictModel):
     status: Literal["resolved"] = "resolved"
 
 
+class RunReadinessCommitInternalIn(StrictModel):
+    decision: Literal["committed"]
+    runtime_instance_id: str = Field(alias="runtimeInstanceId")
+    runtime_epoch: int = Field(alias="runtimeEpoch", ge=1, strict=True)
+    sequence: int = Field(ge=1, strict=True)
+    local_revision: int = Field(alias="localRevision", ge=0, strict=True)
+    business_revision: int = Field(alias="businessRevision", ge=0, strict=True)
+
+
 @dataclass(frozen=True)
 class LoopLimits:
     work_steps: int = 24
@@ -195,6 +204,8 @@ class Checkpoint:
     revision: int
     candidate: str = field(repr=False)
     resolution: RunReadinessResolveInternalIn | None = field(default=None, repr=False)
+    awaiting_commit: bool = False
+    recheck_only: bool = False
 
 
 CONFIRMED_PLAN_PREFIX = (
@@ -394,7 +405,6 @@ class LoopState:
     last_facts: set[str] = field(default_factory=set, repr=False)
     proposed_todos: set[str] = field(default_factory=set)
     remote_pending: dict[str, list[str]] = field(default_factory=dict)
-    settled_changes: set[str] = field(default_factory=set)
     successful_effects: set[str] = field(default_factory=set, repr=False)
     approval_by_call: dict[str, str] = field(default_factory=dict)
     source_requirements: tuple[SourceRequirement, ...] = field(default=(), repr=False)

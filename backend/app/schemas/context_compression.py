@@ -283,6 +283,33 @@ class ContextEstimateInternalOut(BaseModel):
     counter_version: str = Field(alias="counterVersion")
 
 
+class ContextBudgetInternalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    estimate: ContextEstimateInternalOut
+    protected_tokens: int = Field(alias="protectedTokens", ge=0)
+    output_reserve_tokens: int = Field(alias="outputReserveTokens", ge=0)
+    fits: bool
+
+
+class ContextEmbeddingInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    provider: Literal["online"] = "online"
+    base_url: str = Field(alias="baseUrl", repr=False)
+    model: str
+    dimensions: int = Field(ge=1, le=65_536)
+    api_key: SecretStr = Field(alias="apiKey", repr=False)
+    batch_size: int = Field(default=64, alias="batchSize", ge=1, le=256)
+    timeout_seconds: float = Field(default=30, alias="timeoutSeconds", gt=0, le=300)
+
+    def wire(self) -> dict[str, object]:
+        return {
+            **self.model_dump(mode="json", by_alias=True),
+            "apiKey": self.api_key.get_secret_value(),
+        }
+
+
 class ContextSourceMessageInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -299,6 +326,28 @@ class ContextProtectedStateInternalIn(BaseModel):
     goal_ids: list[str] = Field(default_factory=list, alias="goalIds")
     operation_ids: list[str] = Field(default_factory=list, alias="operationIds")
     approval_ids: list[str] = Field(default_factory=list, alias="approvalIds")
+    key_message_ids: list[str] = Field(default_factory=list, alias="keyMessageIds")
+
+
+class ContextMemoryRebuildInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    request_id: str = Field(alias="requestId", min_length=1)
+    conversation_id: str = Field(alias="conversationId", min_length=1)
+    snapshot_id: str = Field(alias="snapshotId", min_length=1)
+    source_sha256: str = Field(alias="sourceSha256", pattern=r"^[0-9a-f]{64}$")
+    messages: list[ContextSourceMessageInternalIn] = Field(repr=False)
+    embedding: ContextEmbeddingInternalIn = Field(repr=False)
+
+
+class ContextMemoryRebuildInternalOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    request_id: str = Field(alias="requestId")
+    conversation_id: str = Field(alias="conversationId")
+    snapshot_id: str = Field(alias="snapshotId")
+    source_sha256: str = Field(alias="sourceSha256")
+    memory_generation_id: str = Field(alias="memoryGenerationId", min_length=1)
 
 
 class ContextSummarizerRuntimeInternalIn(BaseModel):
@@ -363,7 +412,7 @@ class ContextCompressionInternalIn(BaseModel):
         default=None, alias="previousSnapshot", repr=False
     )
     summarizer: ContextSummarizerRuntimeInternalIn = Field(repr=False)
-    embedding: dict[str, object] | None = Field(default=None, repr=False)
+    embedding: ContextEmbeddingInternalIn | None = Field(default=None, repr=False)
     token_budget: ContextEstimateInternalOut = Field(alias="tokenBudget")
 
 

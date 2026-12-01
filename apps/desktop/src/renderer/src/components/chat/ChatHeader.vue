@@ -90,7 +90,7 @@ function handleToggleTerminal(): void {
 <template>
   <header class="chat-header">
     <div class="title-group">
-      <h2>{{ activeConversation?.title ?? 'Uikana Demo' }}</h2>
+      <h2>{{ activeConversation?.title ?? '新会话' }}</h2>
       <p :title="activeWorkspace.workspacePath || '未选择工作区'">
         {{ activeWorkspace.missing ? '工作区缺失：' : '' }}
         {{ activeWorkspace.workspacePath || '未选择工作区' }}
@@ -115,7 +115,7 @@ function handleToggleTerminal(): void {
         @click="handleToggleTerminal"
       >
         <Terminal :size="15" />
-        <span>Terminal</span>
+        <span>终端</span>
         <span v-if="runningCount" class="running-count" aria-label="运行中的任务数">
           {{ runningCount > 99 ? '99+' : runningCount }}
         </span>
@@ -131,7 +131,7 @@ function handleToggleTerminal(): void {
       >
         <LoaderCircle v-if="isCheckingWorkspaceAccess" class="loading-icon" :size="15" />
         <RefreshCcw v-else :size="15" />
-        检测访问
+        <span>检测访问</span>
       </button>
       <button
         class="workspace-button"
@@ -143,7 +143,7 @@ function handleToggleTerminal(): void {
         <FolderOpen v-else :size="15" />
         工作区
       </button>
-      <button class="settings-button" type="button" @click="handleOpenSettings">Settings</button>
+      <button class="settings-button" type="button" @click="handleOpenSettings">设置</button>
     </div>
   </header>
 </template>
@@ -155,7 +155,7 @@ function handleToggleTerminal(): void {
   justify-content: space-between;
   gap: 16px;
   min-width: 0;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.16);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.16);
   padding: clamp(14px, 2vw, 18px) clamp(16px, 2.4vw, 24px);
 }
 
@@ -166,7 +166,7 @@ function handleToggleTerminal(): void {
 .title-group h2 {
   overflow: hidden;
   margin: 0;
-  color: #f5efe2;
+  color: var(--ui-text);
   font-size: 18px;
   font-weight: 750;
   letter-spacing: 0;
@@ -177,14 +177,14 @@ function handleToggleTerminal(): void {
 .title-group p {
   overflow: hidden;
   margin: 4px 0 0;
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .workspace-error {
-  color: #ffb4a8;
+  color: var(--ui-danger);
 }
 
 .workspace-access-row {
@@ -200,37 +200,37 @@ function handleToggleTerminal(): void {
   flex: 0 0 auto;
   align-items: center;
   gap: 4px;
-  border: 1px solid rgba(187, 153, 85, 0.28);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
   border-radius: 999px;
-  background: rgba(187, 153, 85, 0.08);
-  color: #cdbd9d;
+  background: rgba(var(--ui-accent-rgb), 0.08);
+  color: var(--ui-secondary);
   font-size: 11px;
   line-height: 22px;
   padding: 0 8px;
 }
 
 .access-status.status-ok {
-  border-color: rgba(104, 184, 134, 0.36);
-  background: rgba(104, 184, 134, 0.1);
-  color: #9ed5b1;
+  border-color: rgba(var(--ui-success-rgb), 0.36);
+  background: rgba(var(--ui-success-rgb), 0.1);
+  color: var(--ui-success);
 }
 
 .access-status.status-denied,
 .access-status.status-missing {
-  border-color: rgba(230, 118, 101, 0.42);
-  background: rgba(230, 118, 101, 0.1);
-  color: #ffb4a8;
+  border-color: rgba(var(--ui-danger-rgb), 0.42);
+  background: rgba(var(--ui-danger-rgb), 0.1);
+  color: var(--ui-danger);
 }
 
 .access-status.status-partial {
-  border-color: rgba(218, 170, 81, 0.44);
-  background: rgba(218, 170, 81, 0.1);
-  color: #e5c078;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
 }
 
 .access-hint {
   overflow: hidden;
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 11px;
   line-height: 1.4;
   text-overflow: ellipsis;
@@ -254,18 +254,18 @@ function handleToggleTerminal(): void {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.32);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.32);
   border-radius: 8px;
-  background: rgba(187, 153, 85, 0.1);
-  color: #f5efe2;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 12px;
   white-space: nowrap;
 }
 
 .terminal-button[aria-expanded='true'] {
-  border-color: rgba(187, 153, 85, 0.62);
-  background: rgba(187, 153, 85, 0.18);
+  border-color: rgba(var(--ui-accent-rgb), 0.62);
+  background: rgba(var(--ui-accent-rgb), 0.18);
 }
 
 .running-count {
@@ -273,8 +273,8 @@ function handleToggleTerminal(): void {
   min-width: 18px;
   height: 18px;
   border-radius: 9px;
-  background: #bb9955;
-  color: #111318;
+  background: var(--ui-accent);
+  color: var(--ui-bg);
   font-size: 10px;
   font-weight: 760;
   line-height: 1;
@@ -329,5 +329,100 @@ function handleToggleTerminal(): void {
   .access-hint {
     white-space: normal;
   }
+}
+
+.chat-header {
+  padding: 12px 20px;
+  gap: 12px;
+  min-height: 66px;
+  border-bottom: 1px solid var(--ui-border);
+}
+.title-group h2 {
+  font-size: 15px;
+  font-weight: 650;
+}
+.title-group p {
+  font-size: 11px;
+  margin-top: 3px;
+}
+.workspace-access-row {
+  margin-top: 4px;
+}
+.access-hint {
+  display: none;
+}
+.access-status {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.header-actions {
+  gap: 4px;
+  flex-shrink: 0;
+}
+.header-actions button {
+  padding: 6px 8px;
+  min-height: 30px;
+  font-size: 11px;
+  border: 0;
+  background: transparent;
+}
+.header-actions button:hover {
+  background: var(--ui-hover);
+}
+@media (max-width: 680px) {
+  .chat-header {
+    flex-direction: row;
+    align-items: center;
+    padding: 10px 12px;
+  }
+  .header-actions .workspace-check-button span {
+    display: none;
+  }
+  .header-actions .terminal-button > span {
+    display: none;
+  }
+  .header-actions button {
+    padding: 6px;
+  }
+}
+.title-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  align-items: center;
+}
+.title-group h2,
+.title-group .workspace-error {
+  grid-column: 1 / -1;
+}
+.workspace-access-row {
+  margin: 0;
+}
+.title-group p {
+  margin: 0;
+}
+
+.chat-header {
+  min-height: 44px;
+  height: 44px;
+  padding: 7px 18px;
+  border-bottom: 0;
+}
+.title-group h2 {
+  font-size: 12px;
+  font-weight: 500;
+}
+.title-group > p,
+.workspace-access-row {
+  display: none;
+}
+.title-group .workspace-error {
+  display: block;
+  font-size: 10px;
+}
+.header-actions button {
+  font-size: 10px;
+  min-height: 28px;
 }
 </style>

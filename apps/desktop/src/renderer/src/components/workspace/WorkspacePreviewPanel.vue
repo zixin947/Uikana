@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  Columns2,
   Check,
   Copy,
   FileCode2,
@@ -12,6 +13,11 @@ import {
   Save,
   X
 } from '@lucide/vue'
+import ResizeHandle from '../layout/ResizeHandle.vue'
+import PinnedPreview from './PinnedPreview.vue'
+import { useInterfaceStore } from '../../stores/interface'
+import { useChatStore } from '../../stores/chat'
+import type { WorkspaceEntry } from '../../stores/workspaceFiles'
 import hljs from 'highlight.js/lib/common'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -20,6 +26,79 @@ import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
 import WorkspaceOfficePreview from './WorkspaceOfficePreview.vue'
 import WorkspacePdfPreview from './WorkspacePdfPreview.vue'
+
+const ui = useInterfaceStore()
+const chat = useChatStore()
+const openedFiles = ref<WorkspaceEntry[]>([])
+const pinned = ref<{
+  path: string
+  content: string
+  kind: string
+  sourceUrl: string
+  html: string
+} | null>(null)
+const splitRatio = ref(0.5)
+let pinGeneration = 0
+function clearPinned(): void {
+  pinGeneration += 1
+  if (pinned.value?.sourceUrl) URL.revokeObjectURL(pinned.value.sourceUrl)
+  pinned.value = null
+}
+async function pinCurrent(): Promise<void> {
+  if (!preview.value || isPreviewLoading.value || isPreviewDirty.value) return
+  const generation = ++pinGeneration
+  const value = {
+    path: preview.value.path,
+    content: preview.value.content || '',
+    kind: preview.value.previewKind,
+    sourceUrl: '',
+    html: renderHtml.value
+  }
+  try {
+    if (mediaObjectUrl.value) {
+      const blob = await (await fetch(mediaObjectUrl.value)).blob()
+      if (generation !== pinGeneration) return
+      value.sourceUrl = URL.createObjectURL(blob)
+    }
+    if (generation !== pinGeneration) return
+    if (pinned.value?.sourceUrl) URL.revokeObjectURL(pinned.value.sourceUrl)
+    pinned.value = value
+  } catch {
+    pinError.value = '快照读取失败，请刷新文件后重试。'
+  }
+}
+const pinError = ref('')
+async function switchFile(entry: WorkspaceEntry): Promise<void> {
+  await workspaceFilesStore.selectWorkspaceEntry(entry)
+}
+function closeTab(path: string): void {
+  if (previewEntry.value?.path === path) {
+    workspaceFilesStore.closePreview()
+    if (isPreviewOpen.value) return
+  }
+  openedFiles.value = openedFiles.value.filter((item) => item.path !== path)
+}
+function beginTabDrag(event: DragEvent, path: string): void {
+  event.dataTransfer?.setData('application/x-uikana-preview-tab', path)
+}
+async function dropToCompare(event: DragEvent): Promise<void> {
+  const path = event.dataTransfer?.getData('application/x-uikana-preview-tab')
+  const entry = openedFiles.value.find((item) => item.path === path)
+  if (!entry) return
+  const original = previewEntry.value
+  await switchFile(entry)
+  if (previewEntry.value?.path !== entry.path) return
+  await pinCurrent()
+  if (original && original.path !== entry.path && previewEntry.value?.path === entry.path)
+    await switchFile(original)
+}
+watch(
+  () => [chat.activeConversationId, chat.activeWorkspace.workspacePath],
+  () => {
+    openedFiles.value = []
+    clearPinned()
+  }
+)
 
 const workspaceFilesStore = useWorkspaceFilesStore()
 const {
@@ -53,8 +132,33 @@ const width = ref(readStoredWidth())
 const isEditing = ref(false)
 const copied = ref(false)
 let copiedTimer: number | null = null
-let resizeOriginX = 0
-let resizeOriginWidth = 0
+const maximumWidth = computed(() =>
+  Math.max(
+    MIN_WIDTH,
+    Math.min(
+      MAX_WIDTH,
+      ui.workbenchWidth -
+        420 -
+        (ui.explorerOpen && ui.explorerDocked ? ui.preferences.explorerWidth : 44)
+    )
+  )
+)
+const displayedWidth = computed(() => Math.min(width.value, maximumWidth.value))
+const paneWidth = computed(() => (ui.previewDocked ? displayedWidth.value : ui.workbenchWidth))
+watch(width, (value) => {
+  try {
+    localStorage.setItem(STORAGE_KEY, String(value))
+  } catch {
+    /* 保留当前会话尺寸。 */
+  }
+})
+watch(previewEntry, (entry) => {
+  if (entry && !openedFiles.value.some((item) => item.path === entry.path))
+    openedFiles.value.push({ ...entry })
+})
+watch(isPreviewOpen, (opened) => {
+  if (!opened) clearPinned()
+})
 
 const extension = computed(() => {
   const path = previewEntry.value?.path ?? ''
@@ -99,7 +203,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  stopResize()
+  clearPinned()
   if (copiedTimer !== null) window.clearTimeout(copiedTimer)
 })
 
@@ -113,31 +217,6 @@ function readStoredWidth(): number {
 
 function clampWidth(value: number): number {
   return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, value))
-}
-
-function startResize(event: PointerEvent): void {
-  if (event.button !== 0) return
-  event.preventDefault()
-  resizeOriginX = event.clientX
-  resizeOriginWidth = width.value
-  window.addEventListener('pointermove', handleResize)
-  window.addEventListener('pointerup', stopResize, { once: true })
-  document.body.classList.add('workspace-preview-resizing')
-}
-
-function handleResize(event: PointerEvent): void {
-  width.value = clampWidth(resizeOriginWidth + resizeOriginX - event.clientX)
-}
-
-function stopResize(): void {
-  window.removeEventListener('pointermove', handleResize)
-  window.removeEventListener('pointerup', stopResize)
-  document.body.classList.remove('workspace-preview-resizing')
-  try {
-    window.localStorage.setItem(STORAGE_KEY, String(width.value))
-  } catch {
-    // 本地存储不可用时仅保留当前会话宽度。
-  }
 }
 
 function beginEditing(): void {
@@ -257,16 +336,51 @@ function escapeHtml(value: string): string {
   <aside
     v-if="isPreviewOpen && previewEntry"
     class="workspace-preview"
-    :style="{ width: `${width}px` }"
+    :class="{ overlay: !ui.previewDocked }"
+    :style="{ width: ui.previewDocked ? `${displayedWidth}px` : undefined }"
     aria-label="工作区文件预览"
   >
-    <button
+    <ResizeHandle
+      v-if="ui.previewDocked"
+      v-model="width"
       class="preview-resizer"
-      type="button"
-      aria-label="调整文件预览宽度"
-      @pointerdown="startResize"
+      :min="MIN_WIDTH"
+      :max="maximumWidth"
+      :default-value="DEFAULT_WIDTH"
+      label="调整文件预览宽度"
+      reverse
     />
-
+    <nav class="preview-tabs" aria-label="打开的文件">
+      <span
+        v-for="entry in openedFiles"
+        :key="entry.path"
+        class="preview-tab"
+        :class="{ active: entry.path === previewEntry.path }"
+      >
+        <button
+          :title="entry.path"
+          draggable="true"
+          @dragstart="beginTabDrag($event, entry.path)"
+          @click="switchFile(entry)"
+        >
+          {{ entry.name }}
+        </button>
+        <button :aria-label="`关闭文件标签 ${entry.name}`" @click="closeTab(entry.path)">
+          <X :size="11" />
+        </button>
+      </span>
+      <button
+        class="compare-target"
+        title="将当前文件固定为对照，也可拖入文件标签"
+        aria-label="固定文件对照"
+        :disabled="isPreviewLoading || isPreviewDirty"
+        @click="pinCurrent"
+        @dragover.prevent
+        @drop.prevent="dropToCompare"
+      >
+        <Columns2 :size="15" />
+      </button>
+    </nav>
     <header class="preview-header">
       <div class="preview-title-icon" aria-hidden="true">
         <FileImage v-if="preview?.previewKind === 'image'" :size="16" />
@@ -317,81 +431,100 @@ function escapeHtml(value: string): string {
       <span v-if="preview.truncated" class="warning">内容已截断</span>
     </div>
 
-    <main class="preview-content">
-      <div v-if="isPreviewLoading" class="preview-state">
-        <LoaderCircle class="spin" :size="24" />
-        <strong>正在读取文件</strong>
-        <p>内容将在安全校验完成后显示。</p>
-      </div>
+    <p v-if="pinError" role="alert">{{ pinError }}</p>
+    <div class="preview-panes" :class="{ comparing: pinned }">
+      <PinnedPreview
+        v-if="pinned"
+        v-bind="pinned"
+        :style="{ width: `${splitRatio * 100}%` }"
+        @close="clearPinned"
+      />
+      <ResizeHandle
+        v-if="pinned"
+        class="comparison-resizer"
+        :model-value="splitRatio * paneWidth"
+        :min="paneWidth * 0.3"
+        :max="paneWidth * 0.7"
+        :default-value="paneWidth * 0.5"
+        label="调整对照文件宽度"
+        @update:model-value="splitRatio = $event / paneWidth"
+      />
+      <main class="preview-content">
+        <div v-if="isPreviewLoading" class="preview-state">
+          <LoaderCircle class="spin" :size="24" />
+          <strong>正在读取文件</strong>
+          <p>内容将在安全校验完成后显示。</p>
+        </div>
 
-      <div v-else-if="previewError" class="preview-state danger" role="alert">
-        <AlertTriangle :size="24" />
-        <strong>文件预览失败</strong>
-        <p>{{ previewError }}</p>
-      </div>
-
-      <template v-else-if="preview">
-        <WorkspaceImagePreview
-          v-if="preview.previewKind === 'image' && preview.mediaAvailable"
-          :path="preview.path"
-          :source-url="mediaObjectUrl"
-          :loading="isMediaLoading"
-          :error="mediaError"
-        />
-
-        <WorkspacePdfPreview
-          v-else-if="preview.previewKind === 'pdf' && preview.mediaAvailable"
-          :source-url="mediaObjectUrl"
-          :loading="isMediaLoading"
-          :error="mediaError"
-        />
-
-        <WorkspaceOfficePreview
-          v-else-if="preview.renderAvailable"
-          :source="renderHtml"
-          :loading="isRenderLoading"
-          :error="renderError"
-          :kind="preview.previewKind"
-          :slide-index="renderSlideIndex"
-          :slide-count="renderSlideCount"
-          :warnings="renderWarnings"
-          @change-slide="workspaceFilesStore.changePreviewSlide"
-        />
-
-        <div v-else-if="preview.binary" class="preview-state">
+        <div v-else-if="previewError" class="preview-state danger" role="alert">
           <AlertTriangle :size="24" />
-          <strong>当前文件暂不支持内嵌预览</strong>
-          <p>该文件不会被当作文本读取。请使用受支持的图片、PDF、DOCX、XLSX 或 PPTX 文件。</p>
+          <strong>文件预览失败</strong>
+          <p>{{ previewError }}</p>
         </div>
 
-        <textarea
-          v-else-if="isEditing"
-          v-model="previewDraft"
-          class="preview-editor"
-          aria-label="编辑文件内容"
-          spellcheck="false"
-        />
+        <template v-else-if="preview">
+          <WorkspaceImagePreview
+            v-if="preview.previewKind === 'image' && preview.mediaAvailable"
+            :path="preview.path"
+            :source-url="mediaObjectUrl"
+            :loading="isMediaLoading"
+            :error="mediaError"
+          />
 
-        <div v-else-if="isMarkdown && !preview.truncated" class="markdown-preview">
-          <MarkdownRenderer :content="preview.content ?? ''" />
-        </div>
+          <WorkspacePdfPreview
+            v-else-if="preview.previewKind === 'pdf' && preview.mediaAvailable"
+            :source-url="mediaObjectUrl"
+            :loading="isMediaLoading"
+            :error="mediaError"
+          />
 
-        <div v-else class="code-preview" :class="{ truncated: preview.truncated }">
-          <div v-if="preview.truncated" class="truncated-banner">
-            <AlertTriangle :size="15" />
-            文件超过安全预览上限，仅展示前 1 MiB，当前内容不可编辑。
+          <WorkspaceOfficePreview
+            v-else-if="preview.renderAvailable"
+            :source="renderHtml"
+            :loading="isRenderLoading"
+            :error="renderError"
+            :kind="preview.previewKind"
+            :slide-index="renderSlideIndex"
+            :slide-count="renderSlideCount"
+            :warnings="renderWarnings"
+            @change-slide="workspaceFilesStore.changePreviewSlide"
+          />
+
+          <div v-else-if="preview.binary" class="preview-state">
+            <AlertTriangle :size="24" />
+            <strong>当前文件暂不支持内嵌预览</strong>
+            <p>该文件不会被当作文本读取。请使用受支持的图片、PDF、DOCX、XLSX 或 PPTX 文件。</p>
           </div>
-          <div class="code-lines">
-            <div v-for="line in previewLines" :key="line.number" class="code-line">
-              <span class="line-number" aria-hidden="true">{{ line.number }}</span>
-              <!-- highlight.js 只返回经过转义的语法标记；未知语言由 escapeHtml 处理。 -->
-              <!-- eslint-disable-next-line vue/no-v-html -->
-              <code v-html="line.html" />
+
+          <textarea
+            v-else-if="isEditing"
+            v-model="previewDraft"
+            class="preview-editor"
+            aria-label="编辑文件内容"
+            spellcheck="false"
+          />
+
+          <div v-else-if="isMarkdown && !preview.truncated" class="markdown-preview">
+            <MarkdownRenderer :content="preview.content ?? ''" />
+          </div>
+
+          <div v-else class="code-preview" :class="{ truncated: preview.truncated }">
+            <div v-if="preview.truncated" class="truncated-banner">
+              <AlertTriangle :size="15" />
+              文件超过安全预览上限，仅展示前 1 MiB，当前内容不可编辑。
+            </div>
+            <div class="code-lines">
+              <div v-for="line in previewLines" :key="line.number" class="code-line">
+                <span class="line-number" aria-hidden="true">{{ line.number }}</span>
+                <!-- highlight.js 只返回经过转义的语法标记；未知语言由 escapeHtml 处理。 -->
+                <!-- eslint-disable-next-line vue/no-v-html -->
+                <code v-html="line.html" />
+              </div>
             </div>
           </div>
-        </div>
-      </template>
-    </main>
+        </template>
+      </main>
+    </div>
 
     <footer v-if="isEditing" class="preview-footer">
       <span :class="{ dirty: isPreviewDirty }">
@@ -425,8 +558,8 @@ function escapeHtml(value: string): string {
   min-width: 360px;
   min-height: 0;
   grid-template-rows: auto auto minmax(0, 1fr) auto auto;
-  border-left: 1px solid rgba(187, 153, 85, 0.18);
-  background: #13151a;
+  border-left: 1px solid rgba(var(--ui-accent-rgb), 0.18);
+  background: var(--ui-bg);
   box-shadow: -16px 0 34px rgba(0, 0, 0, 0.12);
   overflow: hidden;
 }
@@ -442,7 +575,7 @@ function escapeHtml(value: string): string {
 }
 
 .preview-resizer:hover {
-  background: rgba(187, 153, 85, 0.18);
+  background: rgba(var(--ui-accent-rgb), 0.18);
 }
 
 .preview-header {
@@ -451,7 +584,7 @@ function escapeHtml(value: string): string {
   grid-template-columns: 30px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.12);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.12);
   padding: 9px 10px;
 }
 
@@ -460,8 +593,8 @@ function escapeHtml(value: string): string {
   width: 30px;
   height: 30px;
   border-radius: 7px;
-  background: rgba(187, 153, 85, 0.1);
-  color: #d5b468;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
   place-items: center;
 }
 
@@ -479,13 +612,13 @@ function escapeHtml(value: string): string {
 }
 
 .preview-title strong {
-  color: #eee6d7;
+  color: var(--ui-text);
   font-size: 12px;
   font-weight: 680;
 }
 
 .preview-title span {
-  color: #81796b;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
@@ -502,14 +635,14 @@ function escapeHtml(value: string): string {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #91897b;
+  color: var(--ui-subtle);
   cursor: pointer;
   place-items: center;
 }
 
 .preview-toolbar button:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.05);
-  color: #e7ddca;
+  background: rgba(var(--ui-text-rgb), 0.05);
+  color: var(--ui-text);
 }
 
 .preview-toolbar button:disabled {
@@ -518,7 +651,7 @@ function escapeHtml(value: string): string {
 }
 
 .preview-toolbar .success {
-  color: #8fd0a7;
+  color: var(--ui-success);
 }
 
 .preview-info {
@@ -527,7 +660,7 @@ function escapeHtml(value: string): string {
   align-items: center;
   gap: 6px;
   overflow: auto hidden;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.09);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.09);
   padding: 6px 10px;
   scrollbar-width: none;
 }
@@ -535,15 +668,15 @@ function escapeHtml(value: string): string {
 .preview-info span {
   flex: 0 0 auto;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #91897c;
+  background: rgba(var(--ui-text-rgb), 0.035);
+  color: var(--ui-subtle);
   font-size: 9px;
   padding: 3px 7px;
 }
 
 .preview-info .warning {
-  background: rgba(218, 170, 81, 0.1);
-  color: #d5b567;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
 }
 
 .preview-content {
@@ -559,13 +692,13 @@ function escapeHtml(value: string): string {
   align-content: center;
   justify-items: center;
   gap: 8px;
-  color: #9a9183;
+  color: var(--ui-subtle);
   padding: 30px;
   text-align: center;
 }
 
 .preview-state strong {
-  color: #ded5c6;
+  color: var(--ui-text);
   font-size: 13px;
 }
 
@@ -577,13 +710,13 @@ function escapeHtml(value: string): string {
 }
 
 .preview-state.danger {
-  color: #ef9d92;
+  color: var(--ui-danger);
 }
 
 .markdown-preview {
   height: 100%;
   overflow: auto;
-  color: #d9d1c3;
+  color: var(--ui-text);
   padding: 22px clamp(18px, 4vw, 40px) 50px;
   user-select: text;
 }
@@ -591,8 +724,8 @@ function escapeHtml(value: string): string {
 .code-preview {
   height: 100%;
   overflow: auto;
-  background: #101217;
-  color: #d8d4cc;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   user-select: text;
 }
 
@@ -603,9 +736,9 @@ function escapeHtml(value: string): string {
   display: flex;
   align-items: center;
   gap: 7px;
-  border-bottom: 1px solid rgba(218, 170, 81, 0.2);
-  background: rgba(31, 27, 19, 0.96);
-  color: #d5b567;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.2);
+  background: rgba(var(--ui-text-rgb), 0.96);
+  color: var(--ui-accent);
   font-size: 10px;
   line-height: 1.45;
   padding: 8px 12px;
@@ -629,7 +762,7 @@ function escapeHtml(value: string): string {
 }
 
 .code-line:hover {
-  background: rgba(255, 255, 255, 0.025);
+  background: rgba(var(--ui-text-rgb), 0.025);
 }
 
 .line-number,
@@ -640,8 +773,8 @@ function escapeHtml(value: string): string {
 
 .line-number {
   width: 1%;
-  border-right: 1px solid rgba(255, 255, 255, 0.055);
-  color: #555b66;
+  border-right: 1px solid rgba(var(--ui-text-rgb), 0.055);
+  color: var(--ui-subtle);
   padding: 0 12px 0 14px;
   text-align: right;
   user-select: none;
@@ -658,8 +791,8 @@ function escapeHtml(value: string): string {
   height: 100%;
   resize: none;
   border: 0;
-  background: #101217;
-  color: #e7dfd1;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   outline: none;
   padding: 16px 18px 40px;
   font:
@@ -678,21 +811,21 @@ function escapeHtml(value: string): string {
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 7px;
-  border-top: 1px solid rgba(187, 153, 85, 0.14);
-  background: #17191e;
+  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.14);
+  background: var(--ui-bg);
   padding: 8px 10px;
 }
 
 .preview-footer span {
   overflow: hidden;
-  color: #777165;
+  color: var(--ui-subtle);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .preview-footer span.dirty {
-  color: #d5b567;
+  color: var(--ui-accent);
 }
 
 .preview-footer button {
@@ -700,19 +833,19 @@ function escapeHtml(value: string): string {
   min-height: 30px;
   align-items: center;
   gap: 5px;
-  border: 1px solid rgba(187, 153, 85, 0.18);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.03);
-  color: #cfc6b6;
+  background: rgba(var(--ui-text-rgb), 0.03);
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 10px;
   font-size: 11px;
 }
 
 .preview-footer button.primary {
-  border-color: #bb9955;
-  background: #bb9955;
-  color: #111318;
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+  color: var(--ui-bg);
   font-weight: 700;
 }
 
@@ -723,9 +856,9 @@ function escapeHtml(value: string): string {
 
 .preview-mutation-error {
   margin: 0;
-  border-top: 1px solid rgba(230, 118, 101, 0.2);
-  background: rgba(230, 118, 101, 0.08);
-  color: #ffaaa0;
+  border-top: 1px solid rgba(var(--ui-danger-rgb), 0.2);
+  background: rgba(var(--ui-danger-rgb), 0.08);
+  color: var(--ui-danger);
   font-size: 10px;
   line-height: 1.45;
   padding: 7px 10px;
@@ -741,24 +874,101 @@ function escapeHtml(value: string): string {
   }
 }
 
-@media (max-width: 1500px) {
-  .workspace-preview {
-    position: absolute;
-    z-index: 20;
-    width: 100% !important;
-    min-width: 0;
-    inset: 0;
+.workspace-preview {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  container-type: inline-size;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+}
+.workspace-preview.overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  width: 100%;
+}
+.preview-resizer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+}
+.preview-tabs {
+  display: flex;
+  flex-shrink: 0;
+  overflow-x: auto;
+  min-height: 36px;
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-sidebar);
+}
+.preview-tab {
+  display: flex;
+  flex-shrink: 0;
+  min-width: 80px;
+  max-width: 180px;
+  border-right: 1px solid var(--ui-border);
+}
+.preview-tab.active {
+  background: var(--ui-surface);
+  box-shadow: inset 0 2px var(--ui-accent);
+}
+.preview-tab button {
+  border: 0;
+  padding: 7px;
+  background: transparent;
+  color: var(--ui-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.preview-tab button:last-child {
+  flex-shrink: 0;
+}
+.compare-target {
+  color: var(--ui-accent);
+  border: 0;
+  background: transparent;
+  padding: 8px;
+  margin-left: auto;
+}
+.preview-header,
+.preview-info,
+.edit-footer {
+  flex-shrink: 0;
+}
+.preview-header {
+  padding: 10px 12px;
+}
+.preview-panes {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.preview-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.preview-panes :deep(.pinned-preview) {
+  flex-shrink: 0;
+}
+@container (max-width: 620px) {
+  .preview-panes.comparing {
+    flex-direction: column;
   }
-
-  .preview-resizer {
+  .pinned-preview {
+    width: 100% !important;
+    height: 45%;
+    border-bottom: 1px solid var(--ui-border);
+  }
+  .comparison-resizer {
     display: none;
   }
-}
-</style>
-
-<style>
-body.workspace-preview-resizing {
-  cursor: col-resize;
-  user-select: none;
 }
 </style>

@@ -177,7 +177,18 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 </script>
 
 <template>
-  <section class="review-panel" aria-label="文件修改审查">
+  <section
+    v-if="
+      summary.total ||
+      activeToolSteps.length ||
+      recoveryRequiredRuns.length ||
+      listError ||
+      discoveryError ||
+      integrationStatus === 'not_ready'
+    "
+    class="review-panel"
+    aria-label="文件修改审查"
+  >
     <header class="review-header">
       <button type="button" aria-label="展开或折叠文件修改审查" @click="isOpen = !isOpen">
         <ChevronDown v-if="isOpen" :size="15" />
@@ -346,9 +357,9 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 
 <style scoped>
 .review-panel {
-  border: 1px solid rgba(112, 159, 184, 0.24);
+  border: 1px solid rgba(var(--ui-info-rgb), 0.24);
   border-radius: 8px;
-  background: rgba(112, 159, 184, 0.055);
+  background: rgba(var(--ui-info-rgb), 0.055);
 }
 .review-header {
   display: grid;
@@ -366,12 +377,12 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #9fb9c6;
+  color: var(--ui-info);
   cursor: pointer;
   padding: 0;
 }
 .review-header button:hover {
-  background: rgba(112, 159, 184, 0.12);
+  background: rgba(var(--ui-info-rgb), 0.12);
 }
 .review-header > div {
   display: grid;
@@ -385,17 +396,17 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   white-space: nowrap;
 }
 .review-header strong {
-  color: #dbe7eb;
+  color: var(--ui-text);
   font-size: 13px;
 }
 .review-header span {
-  color: #8297a1;
+  color: var(--ui-muted);
   font-size: 10px;
 }
 .review-content {
   display: grid;
   gap: 9px;
-  border-top: 1px solid rgba(112, 159, 184, 0.16);
+  border-top: 1px solid rgba(var(--ui-info-rgb), 0.16);
   padding: 10px;
 }
 .review-warning,
@@ -410,13 +421,13 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 .review-warning {
   display: flex;
   gap: 7px;
-  background: rgba(218, 170, 81, 0.1);
-  color: #e1c071;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
 }
 .review-error,
 .blocked-note {
-  background: rgba(230, 118, 101, 0.09);
-  color: #ffb1a5;
+  background: rgba(var(--ui-danger-rgb), 0.09);
+  color: var(--ui-danger);
 }
 .review-state-row {
   display: flex;
@@ -459,13 +470,13 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   height: 8px;
   margin-top: 5px;
   border-radius: 50%;
-  background: #d0ad64;
+  background: var(--ui-accent);
 }
 .status-succeeded .step-dot {
-  background: #76b98d;
+  background: var(--ui-success);
 }
 .status-failed .step-dot {
-  background: #e67665;
+  background: var(--ui-danger);
 }
 .step-timeline li > div {
   display: flex;
@@ -482,16 +493,16 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   white-space: nowrap;
 }
 .step-timeline strong {
-  color: #dcd2c1;
+  color: var(--ui-text);
 }
 .step-timeline span,
 .step-timeline small {
-  color: #8f8778;
+  color: var(--ui-subtle);
 }
 .step-timeline p {
   width: 100%;
   margin: 0;
-  color: #ffb1a5;
+  color: var(--ui-danger);
   font-size: 11px;
 }
 .run-group {
@@ -503,7 +514,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  color: #9f9687;
+  color: var(--ui-muted);
   font-size: 11px;
 }
 .run-summary > div {
@@ -513,10 +524,10 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 .run-summary button,
 .change-actions button {
   min-height: 28px;
-  border: 1px solid rgba(187, 153, 85, 0.22);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.22);
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #d8cfbe;
+  background: rgba(var(--ui-text-rgb), 0.035);
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0 8px;
   font-size: 10px;
@@ -529,7 +540,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 .change-item {
   display: grid;
   gap: 7px;
-  border-top: 1px solid rgba(112, 159, 184, 0.14);
+  border-top: 1px solid rgba(var(--ui-info-rgb), 0.14);
   padding-top: 7px;
 }
 .change-heading {
@@ -541,7 +552,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   gap: 5px;
   border: 0;
   background: transparent;
-  color: #cbd9de;
+  color: var(--ui-text);
   cursor: pointer;
   padding: 0;
   text-align: left;
@@ -553,17 +564,17 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 }
 .change-heading small {
   border-radius: 999px;
-  background: rgba(187, 153, 85, 0.1);
-  color: #d4b568;
+  background: rgba(var(--ui-accent-rgb), 0.1);
+  color: var(--ui-accent);
   padding: 3px 7px;
   font-size: 9px;
 }
 .change-heading small.status-accepted {
-  color: #8dc99f;
+  color: var(--ui-success);
 }
 .change-heading small.status-rejected,
 .change-heading small.status-reverted {
-  color: #c99b92;
+  color: var(--ui-danger);
 }
 .change-actions {
   display: flex;
@@ -576,7 +587,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   gap: 4px;
 }
 .change-actions button.danger {
-  color: #ffaaa0;
+  color: var(--ui-danger);
 }
 .change-detail {
   min-width: 0;
@@ -585,7 +596,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   display: flex;
   align-items: center;
   gap: 7px;
-  color: #918878;
+  color: var(--ui-subtle);
   font-size: 11px;
   padding: 12px;
 }
@@ -596,14 +607,14 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 }
 .before-after section {
   min-width: 0;
-  border: 1px solid rgba(187, 153, 85, 0.14);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.14);
   border-radius: 7px;
   overflow: hidden;
 }
 .before-after h4 {
   margin: 0;
-  background: rgba(187, 153, 85, 0.08);
-  color: #b9ad99;
+  background: rgba(var(--ui-accent-rgb), 0.08);
+  color: var(--ui-muted);
   font-size: 10px;
   padding: 6px 8px;
 }
@@ -611,8 +622,8 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   overflow: auto;
   max-height: 300px;
   margin: 0;
-  background: #101217;
-  color: #d8cebc;
+  background: var(--ui-bg);
+  color: var(--ui-text);
   padding: 9px;
   font:
     11px/1.5 ui-monospace,
@@ -626,7 +637,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 }
 .before-after section > p {
   margin: 0;
-  color: #8f8778;
+  color: var(--ui-subtle);
   font-size: 11px;
   padding: 12px;
 }
@@ -634,9 +645,9 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   display: grid;
   justify-items: center;
   gap: 6px;
-  border: 1px dashed rgba(218, 170, 81, 0.3);
+  border: 1px dashed rgba(var(--ui-accent-rgb), 0.3);
   border-radius: 7px;
-  color: #d4b568;
+  color: var(--ui-accent);
   padding: 14px;
   text-align: center;
 }
@@ -646,7 +657,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 .safe-placeholder p,
 .review-empty {
   margin: 0;
-  color: #918878;
+  color: var(--ui-subtle);
   font-size: 11px;
   line-height: 1.5;
 }
@@ -662,7 +673,22 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
     transform: rotate(360deg);
   }
 }
-@media (max-width: 720px) {
+@media (max-width: 0px) {
+  .before-after {
+    grid-template-columns: 1fr;
+  }
+}
+
+.review-panel {
+  container-type: inline-size;
+  width: 100%;
+  max-width: 880px;
+  margin-inline: auto;
+  border-color: var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-surface);
+}
+@container (max-width: 580px) {
   .before-after {
     grid-template-columns: 1fr;
   }

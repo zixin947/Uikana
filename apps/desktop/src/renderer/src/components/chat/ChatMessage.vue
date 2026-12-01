@@ -122,7 +122,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     return 'Uikana'
   }
 
-  return role.toUpperCase()
+  return role === 'user' ? '你' : '系统'
 }
 </script>
 
@@ -148,7 +148,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     </form>
 
     <MarkdownRenderer v-else-if="message.content" :content="message.content" />
-    <p v-else class="message-placeholder">Thinking...</p>
+    <p v-else class="message-placeholder">思考中…</p>
 
     <details
       v-if="message.thinking"
@@ -158,7 +158,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     >
       <summary>
         <span class="thinking-dot" aria-hidden="true" />
-        Thinking
+        思考过程
       </summary>
       <MarkdownRenderer :content="message.thinking" />
     </details>
@@ -326,10 +326,10 @@ function getRoleLabel(role: ChatMessage['role']): string {
   box-sizing: border-box;
   width: fit-content;
   max-width: min(760px, 100%);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(var(--ui-text-rgb), 0.06);
   border-radius: 10px;
-  background: #1d2028;
-  color: #ebe4d6;
+  background: var(--ui-surface);
+  color: var(--ui-text);
   overflow-wrap: anywhere;
   padding: 14px 16px 10px;
   position: relative;
@@ -337,8 +337,8 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .message.user {
   align-self: flex-end;
-  border-color: rgba(187, 153, 85, 0.28);
-  background: rgba(187, 153, 85, 0.12);
+  border-color: rgba(var(--ui-accent-rgb), 0.28);
+  background: rgba(var(--ui-accent-rgb), 0.12);
 }
 
 .message-actions {
@@ -347,7 +347,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
   align-items: center;
   gap: 12px;
   margin-top: 10px;
-  color: #8b887f;
+  color: var(--ui-subtle);
   opacity: 0.68;
   transition:
     color 140ms ease,
@@ -378,7 +378,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .message-action:hover {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .message-action.danger {
@@ -386,12 +386,12 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .message-action.danger:hover {
-  color: #e67665;
+  color: var(--ui-danger);
 }
 
 .message-role {
   margin-bottom: 6px;
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0;
@@ -405,8 +405,8 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .message-thinking {
   margin-top: 10px;
-  border-top: 1px solid rgba(139, 136, 127, 0.2);
-  color: #a9a39a;
+  border-top: 1px solid rgba(var(--ui-text-rgb), 0.2);
+  color: var(--ui-muted);
   padding-top: 8px;
 }
 
@@ -414,7 +414,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: #b8b0a0;
+  color: var(--ui-muted);
   cursor: pointer;
   font-size: 11px;
   font-weight: 700;
@@ -429,18 +429,18 @@ function getRoleLabel(role: ChatMessage['role']): string {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #bb9955;
-  box-shadow: 0 0 0 3px rgba(187, 153, 85, 0.12);
+  background: var(--ui-accent);
+  box-shadow: 0 0 0 3px rgba(var(--ui-accent-rgb), 0.12);
 }
 
 .message-thinking :deep(.markdown-body) {
   margin-top: 8px;
-  color: #aaa49b;
+  color: var(--ui-muted);
   font-size: 12px;
 }
 
 .message.empty .message-placeholder {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-style: italic;
 }
 
@@ -460,15 +460,15 @@ function getRoleLabel(role: ChatMessage['role']): string {
   grid-template-columns: 18px minmax(0, 1fr) auto;
   align-items: center;
   gap: 7px;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 8px;
-  background: rgba(17, 19, 24, 0.34);
-  color: #d8d0c2;
+  background: rgba(var(--ui-text-rgb), 0.34);
+  color: var(--ui-text);
   padding: 0 9px;
 }
 
 .message-attachment svg {
-  color: #bb9955;
+  color: var(--ui-accent);
 }
 
 .message-attachment span {
@@ -480,7 +480,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .message-attachment small {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 10px;
   white-space: nowrap;
 }
@@ -501,10 +501,10 @@ function getRoleLabel(role: ChatMessage['role']): string {
   align-items: center;
   gap: 6px;
   overflow: hidden;
-  border: 1px solid rgba(112, 159, 184, 0.3);
+  border: 1px solid rgba(var(--ui-info-rgb), 0.3);
   border-radius: 7px;
-  background: rgba(112, 159, 184, 0.08);
-  color: #b8d2df;
+  background: rgba(var(--ui-info-rgb), 0.08);
+  color: var(--ui-info);
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -518,7 +518,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .message-citations {
   max-width: 100%;
   margin-top: 10px;
-  border-top: 1px solid rgba(112, 159, 184, 0.2);
+  border-top: 1px solid rgba(var(--ui-info-rgb), 0.2);
   padding-top: 8px;
 }
 
@@ -526,7 +526,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: #b8d2df;
+  color: var(--ui-info);
   cursor: pointer;
   font-size: 11px;
   font-weight: 750;
@@ -547,8 +547,8 @@ function getRoleLabel(role: ChatMessage['role']): string {
   display: grid;
   min-width: 0;
   gap: 5px;
-  border-left: 2px solid rgba(112, 159, 184, 0.42);
-  background: rgba(112, 159, 184, 0.06);
+  border-left: 2px solid rgba(var(--ui-info-rgb), 0.42);
+  background: rgba(var(--ui-info-rgb), 0.06);
   padding: 7px 9px;
 }
 
@@ -562,7 +562,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .citation-item strong {
   overflow: hidden;
-  color: #d8e2e5;
+  color: var(--ui-text);
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -570,7 +570,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .citation-item header span,
 .citation-item small {
-  color: #8fa7b2;
+  color: var(--ui-info);
   font-size: 10px;
 }
 
@@ -587,7 +587,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .citation-item p {
   margin: 0;
-  color: #c7c5bd;
+  color: var(--ui-muted);
   font-size: 11px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -604,10 +604,10 @@ function getRoleLabel(role: ChatMessage['role']): string {
   width: 100%;
   min-height: 92px;
   resize: vertical;
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 10px;
-  background: rgba(17, 19, 24, 0.72);
-  color: #f5efe2;
+  background: rgba(var(--ui-text-rgb), 0.72);
+  color: var(--ui-text);
   font: inherit;
   line-height: 1.6;
   outline: none;
@@ -615,8 +615,8 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .edit-form textarea:focus {
-  border-color: rgba(187, 153, 85, 0.58);
-  box-shadow: 0 0 0 3px rgba(187, 153, 85, 0.1);
+  border-color: rgba(var(--ui-accent-rgb), 0.58);
+  box-shadow: 0 0 0 3px rgba(var(--ui-accent-rgb), 0.1);
 }
 
 .edit-actions {
@@ -629,22 +629,22 @@ function getRoleLabel(role: ChatMessage['role']): string {
   display: grid;
   gap: 12px;
   margin-top: 14px;
-  border: 1px solid rgba(103, 152, 255, 0.24);
+  border: 1px solid rgba(var(--ui-info-rgb), 0.24);
   border-radius: 12px;
-  background: rgba(103, 152, 255, 0.08);
+  background: rgba(var(--ui-info-rgb), 0.08);
   padding: 12px;
 }
 
 .plan-confirm-card strong {
   display: block;
-  color: #dce7ff;
+  color: var(--ui-info);
   font-size: 13px;
 }
 
 .plan-confirm-card small {
   display: block;
   margin-top: 4px;
-  color: #aeb8cb;
+  color: var(--ui-muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -660,10 +660,10 @@ function getRoleLabel(role: ChatMessage['role']): string {
   min-height: 34px;
   align-items: center;
   gap: 6px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #e7dece;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 13px;
   font-weight: 800;
@@ -676,15 +676,15 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .edit-button:hover:not(:disabled) {
-  border-color: rgba(187, 153, 85, 0.44);
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .edit-button.primary {
-  border-color: rgba(187, 153, 85, 0.52);
-  background: rgba(187, 153, 85, 0.18);
-  color: #f0d9a6;
+  border-color: rgba(var(--ui-accent-rgb), 0.52);
+  background: rgba(var(--ui-accent-rgb), 0.18);
+  color: var(--ui-accent);
 }
 
 .edit-button:disabled {
@@ -705,11 +705,12 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .delete-dialog {
   box-sizing: border-box;
   width: min(360px, 100%);
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 12px;
-  background: linear-gradient(180deg, rgba(187, 153, 85, 0.08), transparent 96px), #17191f;
+  background:
+    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 96px), var(--ui-bg);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.42);
-  color: #f5efe2;
+  color: var(--ui-text);
   padding: 18px;
 }
 
@@ -721,7 +722,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .delete-dialog p {
   margin: 10px 0 0;
-  color: #a79e90;
+  color: var(--ui-muted);
   font-size: 13px;
   line-height: 1.6;
 }
@@ -735,10 +736,10 @@ function getRoleLabel(role: ChatMessage['role']): string {
 
 .dialog-button {
   min-height: 36px;
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: #e7dece;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
   cursor: pointer;
   font-size: 13px;
   font-weight: 800;
@@ -750,20 +751,20 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 
 .dialog-button:hover {
-  border-color: rgba(187, 153, 85, 0.44);
-  background: rgba(187, 153, 85, 0.12);
-  color: #f5efe2;
+  border-color: rgba(var(--ui-accent-rgb), 0.44);
+  background: rgba(var(--ui-accent-rgb), 0.12);
+  color: var(--ui-text);
 }
 
 .dialog-button.danger {
-  border-color: rgba(230, 118, 101, 0.52);
-  background: rgba(230, 118, 101, 0.14);
-  color: #ff9b8d;
+  border-color: rgba(var(--ui-danger-rgb), 0.52);
+  background: rgba(var(--ui-danger-rgb), 0.14);
+  color: var(--ui-danger);
 }
 
 .dialog-button.danger:hover {
-  border-color: rgba(230, 118, 101, 0.78);
-  background: rgba(230, 118, 101, 0.22);
+  border-color: rgba(var(--ui-danger-rgb), 0.78);
+  background: rgba(var(--ui-danger-rgb), 0.22);
 }
 
 @media (max-width: 640px) {
@@ -774,5 +775,94 @@ function getRoleLabel(role: ChatMessage['role']): string {
   .message-actions {
     opacity: 1;
   }
+}
+
+.message {
+  width: 100%;
+  max-width: 880px;
+  margin-inline: auto;
+  border: 0;
+  border-radius: 0;
+  padding: 14px 8px;
+  background: transparent;
+  align-self: stretch;
+}
+.message.user {
+  max-width: 880px;
+  width: 100%;
+  border: 0;
+  border-radius: 12px;
+  padding: 18px 20px;
+  background: var(--ui-accent-soft);
+  color: var(--ui-text);
+}
+.message-role {
+  text-transform: none;
+  font-size: 12px;
+  color: var(--ui-muted);
+  margin-bottom: 9px;
+}
+.message-thinking {
+  padding: 8px 0;
+  border-top: 0;
+  color: var(--ui-muted);
+}
+.message-actions {
+  gap: 14px;
+}
+
+.message {
+  max-width: 900px;
+  padding: 10px 4px;
+}
+.message.user {
+  width: fit-content;
+  max-width: min(80%, 720px);
+  margin-left: auto;
+  margin-right: 0;
+  align-self: flex-end;
+  padding: 11px 14px;
+  border-radius: 7px;
+  background: var(--ui-user-bg);
+  color: var(--ui-user-text);
+}
+.message.user .message-role {
+  display: none;
+}
+.message.user :deep(.markdown-body),
+.message.user :deep(p),
+.message.user .message-actions {
+  color: var(--ui-user-text);
+}
+.message.user .message-actions {
+  margin-top: 8px;
+  opacity: 0.55;
+}
+.message.assistant {
+  background: transparent;
+}
+
+.message.user {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ui-text);
+}
+.message.user :deep(.markdown-body) {
+  width: fit-content;
+  margin-left: auto;
+  border-radius: 6px;
+  padding: 11px 14px;
+  background: var(--ui-user-bg);
+  color: var(--ui-user-text);
+}
+.message.user :deep(.markdown-body p) {
+  color: var(--ui-user-text);
+}
+.message.user .message-actions {
+  justify-content: flex-end;
+  color: var(--ui-muted);
+  margin-top: 7px;
+  opacity: 0.7;
 }
 </style>

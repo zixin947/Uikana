@@ -46,7 +46,7 @@ const activities = computed(() => activitiesByConversation.value[activeConversat
 .extension-activities {
   display: grid;
   gap: 8px;
-  border-bottom: 1px solid rgba(187, 153, 85, 0.12);
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.12);
   padding: 12px clamp(18px, 4vw, 52px);
 }
 
@@ -54,13 +54,13 @@ const activities = computed(() => activitiesByConversation.value[activeConversat
   display: flex;
   align-items: center;
   gap: 7px;
-  color: #bca66f;
+  color: var(--ui-accent);
   font-size: 12px;
 }
 
 .extension-activities > header span {
   margin-left: auto;
-  color: #777269;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 
@@ -75,23 +75,23 @@ const activities = computed(() => activitiesByConversation.value[activeConversat
   grid-template-columns: 18px minmax(0, 1fr) 16px;
   align-items: center;
   gap: 8px;
-  border-left: 2px solid rgba(187, 153, 85, 0.38);
-  background: rgba(187, 153, 85, 0.045);
+  border-left: 2px solid rgba(var(--ui-accent-rgb), 0.38);
+  background: rgba(var(--ui-accent-rgb), 0.045);
   padding: 7px 9px;
 }
 
 .activity-list article.status-failed,
 .activity-list article.status-degraded {
-  border-left-color: rgba(224, 137, 100, 0.72);
+  border-left-color: rgba(var(--ui-danger-rgb), 0.72);
 }
 
 .activity-list article > svg {
-  color: #bca66f;
+  color: var(--ui-accent);
 }
 
 .activity-list article.status-failed > svg,
 .activity-list article.status-degraded > svg {
-  color: #e09a72;
+  color: var(--ui-accent);
 }
 
 .activity-list article div {
@@ -107,13 +107,13 @@ const activities = computed(() => activitiesByConversation.value[activeConversat
 
 .activity-list strong {
   display: block;
-  color: #d8d0c2;
+  color: var(--ui-text);
   font-size: 11px;
 }
 
 .activity-list p {
   margin: 2px 0 0;
-  color: #8e887e;
+  color: var(--ui-subtle);
   font-size: 10px;
 }
 

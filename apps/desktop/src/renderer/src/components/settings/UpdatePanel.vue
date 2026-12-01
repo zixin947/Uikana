@@ -190,12 +190,7 @@ function getUpdaterApi(): typeof window.api.updater | null {
         <RefreshCw :class="{ spinning: snapshot.phase === 'checking' }" :size="14" />
         {{ snapshot.phase === 'checking' ? '检查中...' : '检查更新' }}
       </button>
-      <button
-        type="button"
-        class="ghost-button"
-        :disabled="!canDownload"
-        @click="downloadUpdate"
-      >
+      <button type="button" class="ghost-button" :disabled="!canDownload" @click="downloadUpdate">
         <Download :size="14" />
         下载更新
       </button>
@@ -219,41 +214,41 @@ function getUpdaterApi(): typeof window.api.updater | null {
 
 .update-card,
 .release-card {
-  border: 1px solid rgba(187, 153, 85, 0.2);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.2);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgba(var(--ui-text-rgb), 0.04);
   padding: 14px;
 }
 
 .update-card.available,
 .update-card.downloaded {
-  border-color: rgba(187, 153, 85, 0.42);
-  background: rgba(187, 153, 85, 0.1);
+  border-color: rgba(var(--ui-accent-rgb), 0.42);
+  background: rgba(var(--ui-accent-rgb), 0.1);
 }
 
 .update-card.error,
 .update-card.unsupported {
-  border-color: rgba(255, 180, 168, 0.36);
-  background: rgba(255, 180, 168, 0.08);
+  border-color: rgba(var(--ui-danger-rgb), 0.36);
+  background: rgba(var(--ui-danger-rgb), 0.08);
 }
 
 .eyebrow,
 .release-row span,
 .hint {
-  color: #9d9483;
+  color: var(--ui-subtle);
   font-size: 12px;
 }
 
 .update-card h3 {
   margin: 5px 0 0;
-  color: #f5efe2;
+  color: var(--ui-text);
   font-size: 20px;
 }
 
 .update-card p,
 .release-notes {
   margin: 12px 0 0;
-  color: #cfc5b5;
+  color: var(--ui-text);
   font-size: 13px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -268,7 +263,7 @@ function getUpdaterApi(): typeof window.api.updater | null {
 }
 
 .release-row strong {
-  color: #e4ca88;
+  color: var(--ui-accent);
   font-size: 13px;
 }
 
@@ -276,13 +271,13 @@ function getUpdaterApi(): typeof window.api.updater | null {
   height: 8px;
   overflow: hidden;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(var(--ui-text-rgb), 0.08);
 }
 
 .progress-bar {
   height: 100%;
   border-radius: inherit;
-  background: #bb9955;
+  background: var(--ui-accent);
   transition: width 160ms ease;
 }
 
@@ -293,7 +288,7 @@ function getUpdaterApi(): typeof window.api.updater | null {
 }
 
 .error-text {
-  color: #ffb4a8;
+  color: var(--ui-danger);
   font-size: 13px;
 }
 
@@ -316,15 +311,15 @@ function getUpdaterApi(): typeof window.api.updater | null {
 }
 
 .ghost-button {
-  border: 1px solid rgba(187, 153, 85, 0.24);
+  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   background: transparent;
-  color: #f5efe2;
+  color: var(--ui-text);
 }
 
 .primary-button {
   border: 0;
-  background: #bb9955;
-  color: #111318;
+  background: var(--ui-accent);
+  color: var(--ui-bg);
 }
 
 .ghost-button:disabled,

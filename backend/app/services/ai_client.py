@@ -6,9 +6,17 @@ from typing import Any, cast
 import httpx
 from pydantic import SecretStr, ValidationError
 
+from app.schemas.agent_loop import (
+    RunReadinessCommitInternalIn,
+    RunReadinessResolveInternalIn,
+    RunReadinessResolveInternalOut,
+)
 from app.schemas.context_compression import (
+    ContextBudgetInternalOut,
     ContextCompressionInternalOut,
     ContextEstimateInternalOut,
+    ContextMemoryRebuildInternalIn,
+    ContextMemoryRebuildInternalOut,
 )
 from app.schemas.file_changes import (
     FileChangeSnapshotAckInternalIn,
@@ -73,6 +81,11 @@ class AiServiceClient:
         if isinstance(secret, SecretStr):
             summarizer["apiKey"] = secret.get_secret_value()
         wire_payload["summarizer"] = summarizer
+        embedding = payload.get("embedding")
+        if isinstance(embedding, dict) and isinstance(
+            key := embedding.get("apiKey"), SecretStr
+        ):
+            wire_payload["embedding"] = {**embedding, "apiKey": key.get_secret_value()}
         try:
             data = await self._context_compression_json_request(
                 "/internal/v1/context-compression/compact",
@@ -83,12 +96,44 @@ class AiServiceClient:
         except ValidationError as error:
             raise self._invalid_context_compression_response() from error
 
+    async def check_context_budget(
+        self, chat: dict[str, Any]
+    ) -> ContextBudgetInternalOut:
+        try:
+            return ContextBudgetInternalOut.model_validate(
+                await self._context_compression_json_request(
+                    "/internal/v1/context-compression/budget",
+                    {"chat": chat},
+                    read_timeout=15,
+                )
+            )
+        except ValidationError:
+            raise self._invalid_context_compression_response() from None
+
+    async def rebuild_context_memory(
+        self, request: ContextMemoryRebuildInternalIn
+    ) -> ContextMemoryRebuildInternalOut:
+        payload = request.model_dump(mode="json", by_alias=True)
+        payload["embedding"] = request.embedding.wire()
+        try:
+            return ContextMemoryRebuildInternalOut.model_validate(
+                await self._context_compression_json_request(
+                    "/internal/v1/context-compression/memory/rebuild",
+                    payload,
+                    read_timeout=60,
+                    memory_rebuild=True,
+                )
+            )
+        except ValidationError:
+            raise self._invalid_context_compression_response() from None
+
     async def _context_compression_json_request(
         self,
         path: str,
         payload: dict[str, Any],
         *,
         read_timeout: float,
+        memory_rebuild: bool = False,
     ) -> Any:
         try:
             async with httpx.AsyncClient(
@@ -100,6 +145,16 @@ class AiServiceClient:
                     json=payload,
                 )
                 if response.is_error:
+                    if memory_rebuild and response.status_code in {400, 409, 503}:
+                        raise AiServiceError(
+                            "会话记忆暂不可用。",
+                            code={
+                                400: "context_memory_limit_exceeded",
+                                409: "context_memory_rebuild_conflict",
+                                503: "context_memory_degraded",
+                            }[response.status_code],
+                            status_code=response.status_code,
+                        )
                     raise AiServiceError(
                         "上下文压缩服务暂不可用。",
                         code="context_compaction_service_unavailable",
@@ -121,8 +176,8 @@ class AiServiceClient:
                 code="context_compaction_service_unavailable",
                 status_code=503,
             ) from error
-        except (httpx.HTTPError, ValueError) as error:
-            raise self._invalid_context_compression_response() from error
+        except (httpx.HTTPError, ValueError):
+            raise self._invalid_context_compression_response() from None
 
     @staticmethod
     def _invalid_context_compression_response() -> AiServiceError:
@@ -736,6 +791,36 @@ class AiServiceClient:
                     message = raw_message
         return AiServiceError(message, code=code, status_code=response.status_code)
 
+    async def resolve_agent_checkpoint(
+        self,
+        run_id: str,
+        checkpoint_id: str,
+        request: RunReadinessResolveInternalIn | RunReadinessCommitInternalIn,
+    ) -> None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=10, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/agent-runs/{run_id}"
+                    f"/checkpoints/{checkpoint_id}/resolve",
+                    json=request.model_dump(mode="json", by_alias=True),
+                )
+                response.raise_for_status()
+                result = RunReadinessResolveInternalOut.model_validate(response.json())
+                if (result.run_id, result.checkpoint_id, result.sequence) != (
+                    run_id,
+                    checkpoint_id,
+                    request.sequence,
+                ):
+                    raise ValueError("检查点回执不匹配。")
+        except httpx.HTTPStatusError as error:
+            raise AiServiceError(
+                "AI 检查点复核未确认。", status_code=error.response.status_code
+            ) from None
+        except (httpx.HTTPError, ValueError):
+            raise AiServiceError("AI 检查点复核暂不可用。") from None
+
     async def resume_agent_run_stream(self, run_id: str) -> AsyncIterator[bytes]:
         try:
             async with httpx.AsyncClient(
@@ -750,6 +835,10 @@ class AiServiceClient:
                         yield chunk
         except httpx.ConnectError as error:
             raise AiServiceError(self._unavailable_message()) from error
+        except httpx.HTTPStatusError as error:
+            raise AiServiceError(
+                "AI 运行时恢复失败。", status_code=error.response.status_code
+            ) from None
         except httpx.HTTPError as error:
             raise AiServiceError("AI 运行时恢复失败。") from error
 
