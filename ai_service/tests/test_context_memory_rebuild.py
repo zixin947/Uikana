@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import threading
 from collections.abc import Sequence
@@ -8,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
+from starlette.types import Message
 from test_context_compression import embedding_runtime
 
 from context_compression.memory import ConversationMemoryError, ConversationMemoryStore
@@ -437,6 +439,136 @@ async def test_rebuild_http_conflict_and_unavailable_are_safe(tmp_path: Path) ->
             for value in ("fixture-embedding-key", str(tmp_path), "苹果", "计算机"):
                 assert value not in response.text
     finally:
+        app.dependency_overrides.pop(get_context_compression_engine, None)
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["only-waiter", "shared-waiter"])
+async def test_rebuild_http_disconnect_revokes_only_its_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    entered, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    class Provider:
+        async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await release.wait()
+            return [[1.0, 0.0] for _ in texts]
+
+    memory = ConversationMemoryStore(tmp_path, provider_factory=lambda _: Provider())
+    engine = ContextCompressionEngine(memory)
+    original_wait = memory._wait_for_job
+    waiters = 0
+
+    async def record_wait(*args: Any) -> str:
+        nonlocal waiters
+        waiters += 1
+        if waiters == 2:
+            joined.set()
+        return await original_wait(*args)
+
+    monkeypatch.setattr(memory, "_wait_for_job", record_wait)
+    app.dependency_overrides[get_context_compression_engine] = lambda: engine
+    request = rebuild()
+    payload = request.model_dump(mode="json", by_alias=True)
+    payload["embedding"]["apiKey"] = "fixture-embedding-key"
+    path = "/internal/v1/context-compression/memory/rebuild"
+    incoming: asyncio.Queue[Message] = asyncio.Queue()
+    incoming.put_nowait(
+        {
+            "type": "http.request",
+            "body": json.dumps(payload).encode(),
+            "more_body": False,
+        }
+    )
+    sent: list[Message] = []
+    disconnected = asyncio.Event()
+
+    async def receive() -> Message:
+        message = await incoming.get()
+        if message["type"] == "http.disconnect":
+            disconnected.set()
+        return message
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    first = asyncio.create_task(
+        app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": path,
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            },
+            receive,
+            send,
+        )
+    )
+    second: asyncio.Task[httpx.Response] | None = None
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await asyncio.wait_for(entered.wait(), 3)
+            owner = next(iter(memory._jobs))
+            if shared:
+                second = asyncio.create_task(client.post(path, json=payload))
+                await asyncio.wait_for(joined.wait(), 3)
+            incoming.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(disconnected.wait(), 1)
+            await asyncio.wait_for(first, 1)
+            assert [item["status"] for item in sent if "status" in item] == [503]
+            assert memory._write_lock.locked() and not owner.done()
+            if not shared:
+                abandoned = await client.post(path, json=payload)
+                assert abandoned.status_code == 503
+                assert calls == 1 and tuple(memory._jobs) == (owner,)
+            release.set()
+            if second is not None:
+                response = await asyncio.wait_for(second, 3)
+                assert response.status_code == 200
+                generation = response.json()["memoryGenerationId"]
+                repeated = await client.post(path, json=payload)
+                assert repeated.status_code == 200
+                assert repeated.json() == response.json()
+                assert calls == 1
+                hits = await memory.query(
+                    request.conversation_id,
+                    generation,
+                    "水果",
+                    2,
+                    embedding=request.embedding,
+                )
+                assert len(hits) == 2
+            else:
+                await asyncio.gather(owner, return_exceptions=True)
+                assert calls == 1
+                assert not list(tmp_path.rglob("manifest.json"))
+                identity = hashlib.sha256(b"conversation-a:rebuild-a").hexdigest()
+                generation = memory.generation_id(request.conversation_id, identity)
+                with pytest.raises(ConversationMemoryError):
+                    await memory.query(
+                        request.conversation_id,
+                        generation,
+                        "水果",
+                        2,
+                        embedding=request.embedding,
+                    )
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        if second is not None:
+            await asyncio.gather(second, return_exceptions=True)
+        await engine.close()
+        await asyncio.gather(*tuple(memory._jobs), return_exceptions=True)
         app.dependency_overrides.pop(get_context_compression_engine, None)
 
 

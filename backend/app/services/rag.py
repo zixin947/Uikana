@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from app.errors import ApiError
+from app.schemas.context_compression import ContextEmbeddingInternalIn
 from app.schemas.rag import (
     RagCapabilitiesInternalOut,
     RagCitationOut,
@@ -1248,6 +1249,26 @@ class RagService:
                 422, "rag_embedding_not_configured", "Embedding 尚未配置完成。"
             )
         return settings, key
+
+    async def conversation_memory_embedding(self) -> ContextEmbeddingInternalIn | None:
+        async with self._store.transaction():
+            if not self._settings()["enabled"]:
+                return None
+        try:
+            settings, key = await self._runtime_settings()
+        except ApiError:
+            return None
+        if not settings["enabled"]:
+            return None
+        try:
+            return ContextEmbeddingInternalIn(
+                baseUrl=settings["onlineBaseUrl"],
+                model=settings["onlineModel"],
+                dimensions=settings["embeddingDimensions"],
+                apiKey=SecretStr(key),
+            )
+        except ValidationError:
+            return None
 
     async def _internal_task_payload(
         self,

@@ -42,14 +42,6 @@ def get_ai_service_client() -> AiServiceClient:
     return AiServiceClient(get_config().ai_service_url)
 
 
-def get_context_compression_service(
-    store: LocalStore = Depends(get_store),
-    ai_client: AiServiceClient = Depends(get_ai_service_client),
-    settings_service: SettingsService = Depends(get_settings_service),
-) -> ContextCompressionService:
-    return ContextCompressionService(store, ai_client, settings_service)
-
-
 def get_rag_service(
     store: LocalStore = Depends(get_store),
     ai_client: AiServiceClient = Depends(get_ai_service_client),
@@ -61,6 +53,15 @@ def get_rag_service(
         MacOSKeychain(config.keychain_service, config.embedding_keychain_account),
         config.embedding_api_key,
     )
+
+
+def get_context_compression_service(
+    store: LocalStore = Depends(get_store),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+    settings_service: SettingsService = Depends(get_settings_service),
+    rag_service: RagService = Depends(get_rag_service),
+) -> ContextCompressionService:
+    return ContextCompressionService(store, ai_client, settings_service, rag_service)
 
 
 def get_skill_service(store: LocalStore = Depends(get_store)) -> SkillService:

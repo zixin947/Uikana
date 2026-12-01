@@ -22,13 +22,14 @@ from app.schemas.mcp import (
 )
 from app.schemas.skills import SkillCreateIn
 from app.services.agent_runtime import AgentRuntimeService
-from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.ai_client import AiServiceError
 from app.services.chat_history import ChatHistoryService
 from app.services.keychain import ApiKeyStore, McpSecretStore
 from app.services.mcp import McpAiClient, McpService
 from app.services.settings import SettingsFile, SettingsService
 from app.services.skills import SkillService
 from app.store import LocalStore
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 pytestmark = pytest.mark.anyio
 
@@ -109,7 +110,7 @@ async def public_resolver(_host: str, _port: int) -> list[str]:
     return ["93.184.216.34"]
 
 
-class StrictAiAsgiClient(AiServiceClient):
+class StrictAiAsgiClient(BudgetPassingAiClient):
     def __init__(self, data_dir: Path, *, uv_executable: str | None = None) -> None:
         self._data_dir = data_dir
         self._uv_executable = uv_executable or shutil.which("uv")
@@ -202,9 +203,7 @@ async def test_g3_bound_chat_sends_v2_extensions_to_strict_ai(
                 "/api/v1/chat/stream",
                 json={
                     "conversationId": "strict-global",
-                    "messages": [
-                        {"id": "user-1", "role": "user", "content": "普通聊天"}
-                    ],
+                    "messages": [{"id": "user-1", "role": "user", "content": "你好"}],
                     "skillIds": [skill.id],
                 },
             )

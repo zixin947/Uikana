@@ -12,6 +12,7 @@ from app.dependencies import get_ai_service_client, get_settings_service
 from app.main import app
 from app.schemas.chat import ChatStreamIn
 from app.schemas.context_compression import (
+    ContextBudgetInternalOut,
     ContextCompactionCompletedEventOut,
     ContextCompactionDegradedEventOut,
     ContextCompactionStartedEventOut,
@@ -38,16 +39,31 @@ class CompressionAi(AiServiceClient):
         fail_compact_after: int | None = None,
     ) -> None:
         self.estimate_calls: list[dict[str, Any]] = []
+        self.budget_calls: list[dict[str, Any]] = []
         self.compact_calls: list[dict[str, Any]] = []
         self.stream_payloads: list[dict[str, Any]] = []
         self.usage_ratio = usage_ratio
         self.fail_compact_after = fail_compact_after
         self.warning: str | None = None
 
+    async def check_context_budget(
+        self, chat: dict[str, Any]
+    ) -> ContextBudgetInternalOut:
+        self.budget_calls.append({**chat})
+        return ContextBudgetInternalOut(
+            estimate=self._estimate(),
+            protectedTokens=10,
+            outputReserveTokens=3276,
+            fits=True,
+        )
+
     async def estimate_context_compression(
         self, payload: dict[str, Any]
     ) -> ContextEstimateInternalOut:
         self.estimate_calls.append(payload)
+        return self._estimate()
+
+    def _estimate(self) -> ContextEstimateInternalOut:
         return ContextEstimateInternalOut(
             model="test-model",
             contextWindowTokens=32768,
@@ -71,6 +87,7 @@ class CompressionAi(AiServiceClient):
                 status_code=503,
             )
         source_ids = [item["id"] for item in payload["sourceMessages"]]
+        protected_ids = payload["protectedContext"].get("keyMessageIds", [])
         summary = {
             "userGoal": [
                 {
@@ -111,7 +128,7 @@ class CompressionAi(AiServiceClient):
                     },
                     "retention": {
                         "recentRawMessageIds": source_ids[-2:],
-                        "keyMessageIds": [],
+                        "keyMessageIds": protected_ids,
                         "protectedContextSha256": "0" * 64,
                     },
                     "integrity": {
@@ -120,7 +137,7 @@ class CompressionAi(AiServiceClient):
                     },
                 },
                 "recentRawMessageIds": source_ids[-2:],
-                "keyMessageIds": [],
+                "keyMessageIds": protected_ids,
                 "memoryGenerationId": None,
                 "memoryStatus": "unavailable",
                 "tokensAfter": 5000,
@@ -160,6 +177,64 @@ class MemoryApiKeyStore:
 
     async def delete(self) -> None:
         return None
+
+
+async def test_budget_retains_over_twenty_key_turns_before_trimming(
+    api_client: AsyncClient, local_store: LocalStore
+) -> None:
+    await seed_messages(local_store)
+    history = ChatHistoryService(local_store)
+    key_ids = [f"key-{index}" for index in range(24)]
+    for key_id in key_ids:
+        await history.create_message(
+            "conv", MessageCreateIn(id=key_id, role="user", content=key_id)
+        )
+    conversations = local_store.read_items("conversations/index.json")
+    conversations[0]["context_length"] = "0"
+    local_store.write_items("conversations/index.json", conversations)
+    local_store.write_items(
+        "agent/plans/index.json",
+        [
+            {
+                "id": f"plan-{key_id}",
+                "conversation_id": "conv",
+                "status": "confirmed",
+                "source_message_id": key_id,
+            }
+            for key_id in key_ids
+        ],
+    )
+    ai = CompressionAi()
+    install_compression_dependencies(local_store, ai)
+    try:
+        async with api_client as client:
+            compact = await client.post(
+                "/api/v1/conversations/conv/context-compressions",
+                json={"requestId": str(uuid4()), "expectedSettingsRevision": 1},
+            )
+            assert compact.json()["status"] == "succeeded"
+            assert ai.compact_calls[0]["protectedContext"]["keyMessageIds"] == key_ids
+            local_store.write_items("agent/plans/index.json", [])
+            response = await client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "conversationId": "conv",
+                    "messages": [
+                        {"id": key_ids[-1], "role": "user", "content": "本轮完整输入"}
+                    ],
+                },
+            )
+    finally:
+        app.dependency_overrides.pop(get_ai_service_client, None)
+        app.dependency_overrides.pop(get_settings_service, None)
+    assert "event: done" in response.text
+    checked = ai.budget_calls[-1]
+    assert checked == ai.stream_payloads[-1]
+    protected = checked["contextProtection"]["protectedMessageIndexes"]
+    assert [checked["messages"][index]["content"] for index in protected] == [
+        *key_ids,
+        "本轮完整输入",
+    ]
 
 
 def install_compression_dependencies(
@@ -604,8 +679,9 @@ async def test_chat_preflight_compacts_before_delta_and_injects_snapshot(
         app.dependency_overrides.pop(get_settings_service, None)
 
     assert response.status_code == 200
-    assert len(ai.estimate_calls) == len(ai.compact_calls) == 1
-    assert len(ai.stream_payloads) == 1
+    assert len(ai.budget_calls) == 2
+    assert ai.estimate_calls == []
+    assert len(ai.compact_calls) == len(ai.stream_payloads) == 1
     runtime = ai.stream_payloads[0]["contextCompression"]
     assert runtime["snapshot"]["conversationId"] == "conv"
     assert runtime["snapshotId"] == runtime["snapshot"]["compressionId"]

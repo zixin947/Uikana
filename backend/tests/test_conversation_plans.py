@@ -6,10 +6,10 @@ from httpx import AsyncClient
 
 from app.dependencies import get_ai_service_client, get_settings_service
 from app.main import app
-from app.services.ai_client import AiServiceClient
 from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
 from app.sse import encode_sse
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 
 class FakeKeychain(ApiKeyStore):
@@ -23,7 +23,7 @@ class FakeKeychain(ApiKeyStore):
         return None
 
 
-class PlanAwareAiClient(AiServiceClient):
+class PlanAwareAiClient(BudgetPassingAiClient):
     def __init__(self) -> None:
         self.chat_payloads: list[dict[str, object]] = []
 
@@ -115,7 +115,9 @@ async def test_plan_stream_persists_active_plan_and_execute_injects_confirmed_pl
 
         assert plan_response.status_code == 200
         assert "plan_proposed" in plan_response.text
-        active_response = await client.get("/api/v1/conversations/conv-plan/plans/active")
+        active_response = await client.get(
+            "/api/v1/conversations/conv-plan/plans/active"
+        )
         active = active_response.json()["plan"]
         assert active["status"] == "pending"
         assert active["contentMarkdown"] == "计划：先检查，再实现，最后验证。"

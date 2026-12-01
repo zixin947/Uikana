@@ -46,6 +46,7 @@ from app.services.rag import (
 from app.services.settings import SettingsFile, SettingsService
 from app.sse import encode_sse
 from app.store import JsonObject, LocalStore
+from tests.chat_budget_fake import BudgetPassingAiClient
 
 
 class FakeKeychain(ApiKeyStore):
@@ -73,7 +74,7 @@ class FakeKeychain(ApiKeyStore):
         self.value = None
 
 
-class FakeRagAiClient(AiServiceClient):
+class FakeRagAiClient(BudgetPassingAiClient):
     def __init__(self) -> None:
         self.created_payloads: list[dict[str, Any]] = []
         self.staged_sources: list[dict[str, Any]] = []

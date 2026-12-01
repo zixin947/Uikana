@@ -659,7 +659,7 @@ async def test_recovery_occupancy_does_not_block_new_chat(
             model="test",
             base_url="https://model.invalid",
             api_key="test",
-            messages=[{"role": "user", "content": "继续"}],
+            budget_estimate=ai._estimate(),
         ),
         timeout=1,
     )
@@ -751,7 +751,7 @@ async def test_automatic_failed_source_not_recreated_without_manual_request(
             model="test",
             base_url="https://model.invalid",
             api_key="test",
-            messages=[{"role": "user", "content": "继续"}],
+            budget_estimate=ai._estimate(),
         )
     assert len(ai.compact_calls) == 1
     assert len(local_store.read_items("context-compression/index.json")) == 1

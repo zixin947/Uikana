@@ -3,6 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.agent_loop import AgentLoopSummaryOut
 from app.schemas.file_changes import AgentFileChangeSummaryOut
 
 ToolApprovalMode = Literal["ask", "auto", "yolo"]
@@ -155,6 +156,7 @@ class AgentRunOut(BaseModel):
     trigger_message_id: str | None = Field(alias="triggerMessageId")
     status: RunStatus
     workspace_path: str = Field(alias="workspacePath")
+    loop: AgentLoopSummaryOut | None = None
     workspace_platform: str = Field(alias="workspacePlatform")
     tool_approval_mode: ToolApprovalMode = Field(alias="toolApprovalMode")
     model: str
@@ -172,6 +174,7 @@ class ConversationAgentRunOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: UUID
+    loop: AgentLoopSummaryOut | None = None
     conversation_id: str = Field(alias="conversationId")
     trigger_message_id: str | None = Field(alias="triggerMessageId")
     status: RunStatus

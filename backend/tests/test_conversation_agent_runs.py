@@ -234,6 +234,7 @@ async def test_discovery_isolated_filters_summary_and_minimal_http_shape(
     assert payload["conversationId"] == CONVERSATION_A
     assert [item["id"] for item in payload["items"]] == [run_a1, run_a2, run_a3]
     assert set(payload["items"][0]) == {
+        "loop",
         "id",
         "conversationId",
         "triggerMessageId",
@@ -435,6 +436,7 @@ async def test_discovery_openapi_aliases_extra_forbid_and_restart(
     }
     schemas = document["components"]["schemas"]
     assert set(schemas["ConversationAgentRunOut"]["properties"]) == {
+        "loop",
         "id",
         "conversationId",
         "triggerMessageId",

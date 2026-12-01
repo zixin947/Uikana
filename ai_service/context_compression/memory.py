@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import math
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -27,6 +29,15 @@ QUERY_TIMEOUT = 3.0
 MAX_MESSAGES = 2000
 MAX_BYTES = 8 * 1024 * 1024
 _NativeResult = TypeVar("_NativeResult")
+WaitForDisconnect = Callable[[], Awaitable[None]]
+
+
+@dataclass
+class _RebuildJob:
+    task: asyncio.Task[str]
+    guard: GenerationPublishGuard
+    waiters: int = 0
+    abandoned: bool = False
 
 
 class ConversationMemoryError(RuntimeError):
@@ -52,7 +63,7 @@ class ConversationMemoryStore:
         self._guards: set[GenerationPublishGuard] = set()
         self._stopped = False
         self._requests: dict[str, str] = {}
-        self._inflight: dict[str, tuple[asyncio.Task[str], GenerationPublishGuard]] = {}
+        self._inflight: dict[str, _RebuildJob] = {}
 
     @staticmethod
     def generation_id(conversation_id: str, content_key: str = "") -> str:
@@ -89,6 +100,7 @@ class ConversationMemoryStore:
         known_secrets: tuple[str, ...] = (),
         request_id: str | None = None,
         source_key: str = "",
+        wait_for_disconnect: WaitForDisconnect | None = None,
     ) -> str:
         if embedding is None or self._stopped:
             raise ConversationMemoryError()
@@ -117,9 +129,11 @@ class ConversationMemoryStore:
         if known is not None and known != fingerprint:
             raise ConversationMemoryError("context_memory_rebuild_conflict", 409)
         self._requests[identity] = fingerprint
-        if identity in self._inflight:
-            existing, existing_guard = self._inflight[identity]
-            return await self._wait_for_job(existing, existing_guard)
+        existing = self._inflight.get(identity)
+        if existing is not None:
+            if existing.abandoned:
+                raise ConversationMemoryError()
+            return await self._wait_for_job(existing, wait_for_disconnect)
         if self._jobs:
             raise ConversationMemoryError()
         guard = GenerationPublishGuard()
@@ -130,7 +144,8 @@ class ConversationMemoryStore:
             )
         )
         self._jobs.add(job)
-        self._inflight[identity] = (job, guard)
+        inflight = _RebuildJob(job, guard)
+        self._inflight[identity] = inflight
 
         def finished(task: asyncio.Task[str]) -> None:
             self._jobs.discard(task)
@@ -140,22 +155,54 @@ class ConversationMemoryStore:
                 task.exception()
 
         job.add_done_callback(finished)
-        return await self._wait_for_job(job, guard)
+        return await self._wait_for_job(inflight, wait_for_disconnect)
 
     @staticmethod
     async def _wait_for_job(
-        job: asyncio.Task[str], guard: GenerationPublishGuard
+        job: _RebuildJob, wait_for_disconnect: WaitForDisconnect | None
     ) -> str:
+        job.waiters += 1
+        attached = True
+
+        def withdraw() -> None:
+            nonlocal attached
+            if not attached:
+                return
+            attached = False
+            job.waiters -= 1
+            if not job.waiters and not job.task.done():
+                job.abandoned = True
+                job.guard.cancel()
+
+        async def watch_disconnect(wait: WaitForDisconnect) -> None:
+            await wait()
+            # 收到断连时立即撤销资格，不等待 HTTP 请求协程再次获调度。
+            withdraw()
+
+        watcher = (
+            asyncio.create_task(watch_disconnect(wait_for_disconnect))
+            if wait_for_disconnect is not None
+            else None
+        )
         try:
             async with asyncio.timeout(REBUILD_TIMEOUT):
-                return await asyncio.shield(job)
-        except BaseException as error:
-            guard.cancel()
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            if isinstance(error, ConversationMemoryError):
-                raise
+                if watcher is None:
+                    return await asyncio.shield(job.task)
+                done, _ = await asyncio.wait(
+                    {job.task, watcher}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if watcher in done:
+                    raise ConversationMemoryError()
+                return job.task.result()
+        except ConversationMemoryError:
+            raise
+        except Exception:
             raise ConversationMemoryError() from None
+        finally:
+            withdraw()
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
 
     async def _run_owner(
         self,
@@ -347,7 +394,9 @@ class ConversationMemoryStore:
             raise ConversationMemoryError() from None
 
     async def rebuild(
-        self, request: ContextMemoryRebuildInternalIn
+        self,
+        request: ContextMemoryRebuildInternalIn,
+        wait_for_disconnect: WaitForDisconnect | None = None,
     ) -> ContextMemoryRebuildInternalOut:
         generation_id = await self.index(
             request.conversation_id,
@@ -355,6 +404,7 @@ class ConversationMemoryStore:
             embedding=request.embedding,
             request_id=request.request_id,
             source_key=f"{request.snapshot_id}:{request.source_sha256}",
+            wait_for_disconnect=wait_for_disconnect,
         )
         return ContextMemoryRebuildInternalOut(
             requestId=request.request_id,

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     Header,
@@ -19,7 +20,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from agent_loop import RunReadinessResolveInternalIn, RunReadinessResolveInternalOut
+from agent_loop import (
+    RunReadinessCommitInternalIn,
+    RunReadinessResolveInternalIn,
+    RunReadinessResolveInternalOut,
+)
 from context_compression.budget import (
     ContextBudgetInternalIn,
     ContextBudgetInternalOut,
@@ -200,10 +205,15 @@ async def context_budget(request: ContextBudgetInternalIn) -> ContextBudgetInter
 )
 async def rebuild_context_memory(
     request: ContextMemoryRebuildInternalIn,
+    http_request: Request,
     engine: ContextCompressionEngine = Depends(get_context_compression_engine),
 ) -> ContextMemoryRebuildInternalOut:
+    async def wait_for_disconnect() -> None:
+        while (await http_request.receive())["type"] != "http.disconnect":
+            pass
+
     try:
-        return await engine.rebuild_memory(request)
+        return await engine.rebuild_memory(request, wait_for_disconnect)
     except ConversationMemoryError as error:
         raise HTTPException(
             status_code=error.status_code,
@@ -680,7 +690,10 @@ async def resume_agent_run(
 async def resolve_run_readiness(
     run_id: Annotated[str, Path(alias="runId")],
     checkpoint_id: Annotated[str, Path(alias="checkpointId")],
-    request: RunReadinessResolveInternalIn,
+    request: Annotated[
+        RunReadinessResolveInternalIn | RunReadinessCommitInternalIn,
+        Body(discriminator="decision"),
+    ],
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> dict[str, Any]:
     try:

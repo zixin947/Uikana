@@ -41,8 +41,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     store = get_store()
     await store.initialize()
     ai_client = AiServiceClient(config.ai_service_url)
+    rag_service = RagService(
+        store,
+        ai_client,
+        MacOSKeychain(config.keychain_service, config.embedding_keychain_account),
+        config.embedding_api_key,
+    )
     context_service = ContextCompressionService(
-        store, ai_client, get_settings_service()
+        store, ai_client, get_settings_service(), rag_service
     )
     await context_service.initialize()
     mcp_secrets = MacOSMcpSecretStore(config.keychain_service)
@@ -55,12 +61,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     )
     await mcp_service.initialize()
     mcp_cleanup_worker = McpOrphanCleanupWorker(mcp_service)
-    await RagService(
-        store,
-        ai_client,
-        MacOSKeychain(config.keychain_service, config.embedding_keychain_account),
-        config.embedding_api_key,
-    ).initialize()
+    await rag_service.initialize()
     await FileChangeService(store).recover()
     await AgentOperationService(store).recover()
     await AgentRuntimeService(store, ai_client).reconcile_runtime()

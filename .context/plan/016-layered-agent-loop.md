@@ -331,6 +331,7 @@ Business暂存带checkpointId最终delta（上限64KiB），
 让同run下次resume重新检查；不能把未复核的成功文字先展示给用户。
 该边界内最终回答不保证逐token即时显示，以可信终结优先；Thinking/工具输出仍实时。
 同票据重复done不重复flush。等待/失败正文必须与真实outcome一致。
+“丢弃候选”仅指 Business 本次 SSE 缓冲；AI 的候选保留和清理遵循 §14。
 
 ### 8.2 Business状态修复与错误码
 
@@ -625,3 +626,115 @@ Reviewer重点：所有False/None默认分支、bind_sources创建约束时机�
 A1在上述真实行为验收通过前仍REVIEW_FAIL。通过后按原顺序进入016-B。
 Decision Log追加：以三态正向确认替代有限bool执行检测的反面推断；
 命令识别能力不足由pending约束承接，不以模型成功文字填补证据。
+
+## 14. 016-B P1：持久提交后确认
+
+2026-11-07，基线 `951eb01` 加当前 Business 未提交实现。016-B 仍 REVIEW_FAIL；
+已报告的后端 350 项通过不覆盖此缺陷。本节只补 §8.1 的候选生命周期。
+
+`ai_service/runtime.py:_resume_checkpoint` 的 ready 分支发候选及 done 时把 session
+标成 completed；`resume` / `_finalize_stream_session` 随即删除 session。
+`backend/app/services/host_operations.py` 缓冲候选，`agent_readiness.py:commit`
+在事务内二次复核事实版本、实例和待决项。复核拒绝时 Business 正确保留 waiting_host，
+但同 run resume 已找不到 AI session。`backend/tests/test_agent_readiness_contract.py`
+的真实跨 ASGI `race`、`race_aba` 当前误把 interrupted 断言为预期。
+仅增加 Business 预检或重试，不能消除 AI 先清理、Business 后判定的窗口。
+
+### 14.1 内部契约 diff
+
+复用 `POST /internal/v1/agent-runs/{runId}/checkpoints/{checkpointId}/resolve`。
+请求按 `decision` 区分严格联合：现有 `RunReadinessResolveInternalIn`
+（`ready|retry|wait|blocked`）不变，新增以下独立分支：
+
+```text
+RunReadinessCommitInternalIn:
+  decision: Literal["committed"]
+  runtimeInstanceId: string
+  runtimeEpoch: int >= 1
+  sequence: int >= 1
+  localRevision: int >= 0
+  businessRevision: int >= 0
+```
+
+Python snake_case + camelCase alias，`ConfigDict(extra="forbid", populate_by_name=True)`。
+五个身份及版本字段原样取自提交使用的 ready 决议；`localRevision` 不是候选 done 的
+`localRevision + 1`。路径 runId/checkpointId 同样必须匹配。不带证据、正文或待决列表。
+接受后复用 `RunReadinessResolveInternalOut`（`status="resolved"`）。
+只接受当前已发候选、等待提交确认且推进占用已释放的同一 ready 票据。
+身份、版本、序号不匹配或推进占用返回 409 `agent_checkpoint_conflict`，不影响新票据；
+缺失或过期沿用 404/410。提交确认只清理，不覆盖 ready 决议。
+
+### 14.2 生命周期
+
+1. **发候选**：AI 通过现有本地检查后，在首个候选 delta 前设置 checkpoint 内部
+   “等待提交确认”标记，保留原 session、ready 票据和缓存候选。内部候选 delta、
+   terminal 投影、done 保持原格式和 `localRevision + 1`，实际 session 保持可恢复。
+   正常流收尾释放推进占用，不能按 completed/cancelled 清理。显式取消仍走原路径。
+2. **提交成功**：Business 在既有复核事务中写 completed、`finished_at`、terminal ledger
+   和 `readiness.committed`。事务成功退出、AI 内层流收尾释放占用后，才发送 `committed`。
+   网络不持事务锁；事务失败、冲突、重复 done 均不触发新提交确认。
+   对外仍至多一次发布已提交候选和 done。确认沿用现有有界 resolve 调用；失败不回滚
+   Business 已提交终态，也不吞掉已提交结果。不得把清理确认错误交给活跃 run 的失败分支。
+3. **复核冲突**：Business 不确认，丢弃本次缓冲，继续返回 waiting_host /
+   `agent_completion_conflict`，`finished_at=null`。下一次既有 resume 命中等待确认的
+   checkpoint，只用缓存候选生成同 run 的新检查点，递增序号和本地版本，不重发旧 ready。
+   Business 重新读取事实，走既有 ready/wait/blocked；该复核分支不得走会重跑模型或工具的
+   `retry`。Business 用旧的已 resolve、未 committed 的 ready 票据识别首次重查；
+   AI 在该候选重查期间（含后续 wait）禁止 `retry` 推进模型。仍有待决项则等待，
+   事实满足后使用新票据提交。ABA 仍须拒绝旧版本。
+4. **确认与清理**：匹配确认释放 AI session，不重放工具、不停止已授权常驻任务。
+   重复确认若已清理可返回 404/410，Business 仅对自己已持久提交的同一票据将其视为
+   无需再清理，不能重复输出或写 terminal。确认请求丢失时由原 run TTL/关闭流程回收；
+   响应丢失不改变 Business 终态，已完成的 run 仍拒绝公开 resume。
+   未提交的 run 遇真实 epoch 变化、session 确实丢失或过期，仍走原 interrupted 路径；
+   普通冲突及确认超时不等同于实例丢失。不新增 tombstone、补偿队列或回放机制。
+
+公开 HTTP/SSE、window.api、审批语义不变。复用已有 ready 票据及 `committed` 标记，
+不增加持久化 schema，不落盘候选正文，不扩大断线续传承诺。
+
+### 14.3 单域补卡与顺序
+
+```text
+ai_orchestration
+标题   : 保留待提交候选并消费持久提交确认
+影响域  : ai_orchestration
+契约变更: §14.1 内部 resolve 联合；既有 resume 支持待确认检查点重查；公开契约无
+数据结构: Checkpoint 内存标记，沿用版本、TTL 和推进占用
+依赖新增: 无
+验收   : 真实 AI ASGI 候选流收尾后同 run 可重查，模型/工具调用不增加；
+         匹配确认清理，重复/过期确认及旧票据不能清理新检查点
+承接 Agent: backend（ai_orchestration）
+```
+
+范围：`ai_service/agent_loop.py`、`runtime.py`、`main.py` 及对应测试。
+Reviewer 核对候选终态投影与内存状态分离、推进释放与确认顺序、原 TTL 回收。
+
+```text
+business_api
+标题   : 事务成功后确认并验证同 run 冲突恢复
+影响域  : business_api
+契约变更: 消费 §14.1；公开 HTTP/SSE、window.api 无变化
+数据结构: 复用 readiness.committed 和原 ledger/版本复核；无迁移
+依赖新增: 无
+验收   : 真实跨 ASGI race/race_aba、提交确认顺序、丢确认及真实重启回归
+承接 Agent: backend（business_api）
+```
+
+范围：`backend/app/services/{host_operations,agent_readiness,ai_client}.py`、必要的内部模型
+和 resume 接入、`backend/tests/test_agent_readiness_contract.py`。保留现有事务内复核。
+
+- `race`：候选发出后插入待决项；无候选泄漏、无 terminal、无确认。同 run resume
+  仍等待，解决待决项后再 resume，以新票据完成一次。
+- `race_aba`：候选发出后插入再移除待决项；旧票据仍拒绝，下一次同 run resume
+  重新核验后完成。两组均断言无 interrupted、模型及副作用计数不增加，最终公开候选、
+  成功 done 和持久 terminal 各一次。
+- 捕获确认调用时，已能读取持久 completed 和同票据 terminal，且 AI 内层流已结束；
+  事务失败不确认。注入确认请求丢失及确认响应丢失，Business 仍 completed，无重复发布；
+  另保留未提交 run 在真正 AI 重启后 interrupted 的对照。
+
+每卡在各自目录跑 `uv run ruff check .`、`uv run black --check .`、`uv run mypy .`、
+`uv run pytest -q`，另 `git diff --check`。复用现有真实双 ASGI、LocalStore 与假模型；
+替换旧 race 的 interrupted 断言，不能用两侧独立 mock 代替。
+
+顺序：AI consumer → gate/复审 → Business 接通 → gate/跨 ASGI 复审。
+本节不启动 015-C-B2，也不重开 frontend。

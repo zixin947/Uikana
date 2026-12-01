@@ -69,6 +69,7 @@ class LocalStore:
         self._context_compression_locks: dict[str, asyncio.Lock] = {}
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
+        self.active_agent_streams: set[str] = set()
 
     def file_change_lock(self, workspace_id: str) -> asyncio.Lock:
         """同一 workspace 的 ingest/decision/recovery 共用串行化边界。"""
@@ -173,6 +174,30 @@ class LocalStore:
             return default
 
     def write_json(self, relative: str, value: Any) -> None:
+        if self._pending_writes is not None and relative in {
+            "agent/approvals/index.json",
+            "agent/command-jobs/index.json",
+            "agent/operations/index.json",
+            FILE_CHANGES_INDEX,
+        }:
+            before = self._agent_fact_rows(self.read_json(relative))
+            after = self._agent_fact_rows(value)
+            for run_id in before.keys() | after.keys():
+                if before.get(run_id) != after.get(run_id):
+                    try:
+                        path = self.agent_fact_version_path(run_id)
+                    except ValueError:
+                        continue
+                    self.write_json(path, int(self.read_json(path, 0)) + 1)
+        if (
+            self._pending_writes is not None
+            and relative.startswith("agent/file-changes/decisions/")
+            and isinstance(value, dict)
+            and isinstance(value.get("run_id"), str)
+            and self.read_json(relative) != value
+        ):
+            path = self.agent_fact_version_path(value["run_id"])
+            self.write_json(path, int(self.read_json(path, 0)) + 1)
         payload = json.dumps(
             value,
             ensure_ascii=False,
@@ -180,6 +205,46 @@ class LocalStore:
             sort_keys=True,
         ).encode("utf-8")
         self._atomic_write_bytes(relative, payload)
+
+    @staticmethod
+    def agent_fact_version_path(run_id: str) -> str:
+        return f"agent/runs/{UUID(run_id)}/facts-version.json"
+
+    @staticmethod
+    def _agent_fact_rows(value: Any) -> dict[str, dict[str, tuple[Any, ...]]]:
+        facts: dict[str, dict[str, tuple[Any, ...]]] = {}
+        for row in value.get("items", []) if isinstance(value, dict) else []:
+            if not isinstance(row, dict):
+                continue
+            run_id = row.get("run_id", row.get("runId"))
+            run_ids = {run_id} if isinstance(run_id, str) else set()
+            run_ids.update(
+                reference.partition(":")[0]
+                for reference in row.get("verification_calls", [])
+                if isinstance(reference, str)
+            )
+            for owner in run_ids:
+                facts.setdefault(owner, {})[str(row.get("id"))] = tuple(
+                    row.get(key)
+                    for key in (
+                        "conversation_id",
+                        "conversationId",
+                        "status",
+                        "exit_code",
+                        "runtime_instance_id",
+                        "runtime_epoch",
+                        "decision_scope",
+                        "ingest_state",
+                        "revision",
+                        "decision_id",
+                        "subjectId",
+                        "tool_call_id",
+                        "tool_call_hash",
+                        "verification_calls",
+                        "requiresUserAction",
+                    )
+                )
+        return facts
 
     def write_text(self, relative: str, value: str) -> None:
         self._atomic_write_bytes(relative, value.encode("utf-8"))
@@ -284,6 +349,35 @@ class LocalStore:
         if bad:
             self._write_repair_file(path, bad)
             self._rewrite_jsonl(relative, valid)
+            parts = relative.split("/")
+            if (
+                len(parts) == 4
+                and parts[:2] == ["agent", "runs"]
+                and parts[3] == "evidence.jsonl"
+            ):
+                runs = self.read_items("agent/runs/index.json")
+                for run in runs:
+                    if run.get("id") == parts[2] and run.get("status") in {
+                        "running",
+                        "waiting_approval",
+                        "waiting_host",
+                    }:
+                        timestamp = now_ms()
+                        run.update(
+                            status="interrupted",
+                            finished_at=timestamp,
+                            updated_at=timestamp,
+                            interrupted_reason="完成证据需要恢复。",
+                        )
+                        if isinstance(run.get("loop"), dict):
+                            run["loop"].update(
+                                phase="terminal",
+                                outcome="interrupted",
+                                checkpointId=None,
+                                revision=run["loop"]["revision"] + 1,
+                            )
+                        self.write_items("agent/runs/index.json", runs)
+                        break
         return valid
 
     async def repair_all_jsonl(self) -> None:

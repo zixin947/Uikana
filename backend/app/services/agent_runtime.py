@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 
 from app.errors import ApiError, FileChangeApiError
+from app.schemas.agent_loop import AgentLoopSummaryOut
 from app.schemas.agent_runtime import (
     AgentRunOut,
     ApprovalDecisionIn,
@@ -1318,9 +1319,22 @@ class AgentRuntimeService:
                 known_runs = set(self._string_list(health.get("activeRunIds")))
                 known_jobs = set(self._string_list(health.get("activeJobIds")))
                 for item in runs:
-                    if (
-                        item.get("status") in ACTIVE_RUN_STATUSES
-                        and item.get("id") not in known_runs
+                    if item.get("status") in ACTIVE_RUN_STATUSES and (
+                        (
+                            item.get("id") not in known_runs
+                            and item.get("id") not in self._store.active_agent_streams
+                        )
+                        or (
+                            item.get("runtime_instance_id") is not None
+                            and (
+                                item.get("runtime_instance_id"),
+                                item.get("runtime_epoch"),
+                            )
+                            != (
+                                health.get("runtimeInstanceId"),
+                                health.get("runtimeEpoch"),
+                            )
+                        )
                     ):
                         self._finish_record(
                             item, "interrupted", timestamp, "AI 运行时未找到活动 run。"
@@ -1351,11 +1365,12 @@ class AgentRuntimeService:
         *,
         model: str,
         trigger_message_id: str | None = None,
+        run_id: UUID | None = None,
     ) -> UUID:
         async with self._store.transaction():
             conversation = self._require_conversation(conversation_id)
             workspace_path = cast(str | None, conversation.get("workspace_path"))
-            run_id = uuid4()
+            run_id = run_id or uuid4()
             timestamp = now_ms()
             record: JsonObject = {
                 "id": str(run_id),
@@ -1456,6 +1471,8 @@ class AgentRuntimeService:
                         "文件变更事件必须经过持久化处理后再转发。",
                     )
                 if kind in PUBLIC_TOOL_EVENT_KINDS:
+                    if kind == "tool_call_done" and run_id is not None:
+                        self._bind_command_result(data, run_id)
                     data = strip_public_tool_event(data)
                 applied = self._apply_message_event(data, run_id, conversation_id)
                 if kind in {
@@ -1470,14 +1487,27 @@ class AgentRuntimeService:
                         data = self._safe_command_event(kind, data)
             elif event == "done":
                 status = self._read_string(data.get("status"))
-                if status == "waiting_approval":
-                    self._update_run(run_id, "waiting_approval")
-                elif status in ("failed", "cancelled"):
-                    self._finish_run(
-                        run_id, status, self._read_string(data.get("message"))
+                if status in {"waiting_approval", "waiting_host"}:
+                    self._update_run(run_id, status)
+                elif status == "goal_waiting_confirmation":
+                    self._update_run(run_id, "waiting_host")
+                    data["status"] = "waiting_host"
+                elif status in ("failed", "cancelled", "interrupted"):
+                    self._finish_run(run_id, status, "AI 运行未完成。")
+                elif status in {"completed", "plan_ready"} or (
+                    status is None
+                    and "status" not in data
+                    and "loop" not in data
+                    and (
+                        run_id is None
+                        or self._find(self._store.read_items(RUNS_INDEX), str(run_id))
+                        is None
+                        or self._require_run(run_id).get("runtime_instance_id") is None
                     )
-                else:
+                ):
                     self._finish_run(run_id, "completed")
+                else:
+                    raise ApiError(502, "agent_protocol_invalid", "运行终态无效。")
             elif event == "error":
                 self._finish_run(
                     run_id,
@@ -1616,9 +1646,20 @@ class AgentRuntimeService:
         kind = self._read_string(payload.get("kind"))
         if kind in {"tool_call_started", "tool_call_done"}:
             self._append_tool_audit(payload, run_id, conversation_id, kind)
+        if kind == "tool_call_started" and run_id is not None:
+            runs = self._store.read_items(RUNS_INDEX)
+            run = self._find(runs, str(run_id))
+            if run is not None:
+                tool_call_id = self._read_string(payload.get("toolCallId"))
+                run["current_tool_call_hash"] = (
+                    hashlib.sha256(tool_call_id.encode()).hexdigest()
+                    if tool_call_id
+                    else None
+                )
+                self._store.write_items(RUNS_INDEX, runs)
         if kind == "run_status":
             status = self._read_string(payload.get("status"))
-            if status in TERMINAL_RUN_STATUSES:
+            if status in TERMINAL_RUN_STATUSES and status != "completed":
                 self._finish_run(run_id, status)
             elif status in ACTIVE_RUN_STATUSES:
                 self._update_run(run_id, status, payload)
@@ -1635,6 +1676,34 @@ class AgentRuntimeService:
             return self._apply_job_status(payload)
         return None
 
+    def _bind_command_result(self, payload: dict[str, Any], run_id: UUID) -> None:
+        if payload.get("toolName") in {"bash", "wait", "bash_output", "kill_shell"}:
+            result = self._read_dict(payload.get("result"))
+            job_id = self._read_string(result.get("jobId"))
+            call_id = self._read_string(payload.get("toolCallId"))
+            if job_id is not None and call_id is not None:
+                jobs = self._store.read_items(JOBS_INDEX)
+                job = self._find(jobs, job_id)
+                run = self._find(self._store.read_items(RUNS_INDEX), str(run_id))
+                if (
+                    job is not None
+                    and run is not None
+                    and (
+                        job.get("run_id") == str(run_id)
+                        or (
+                            payload.get("toolName") != "bash"
+                            and job.get("conversation_id") == run.get("conversation_id")
+                        )
+                    )
+                ):
+                    checks = self._string_list(job.get("verification_calls"))
+                    call_hash = (
+                        f"{run_id}:" + hashlib.sha256(call_id.encode()).hexdigest()
+                    )
+                    if call_hash not in checks and len(checks) < 128:
+                        job["verification_calls"] = [*checks, call_hash]
+                        self._store.write_items(JOBS_INDEX, jobs)
+
     def _upsert_approval(
         self, payload: dict[str, Any], run_id: UUID | None, conversation_id: str | None
     ) -> None:
@@ -1646,12 +1715,14 @@ class AgentRuntimeService:
         records = self._store.read_items(APPROVALS_INDEX)
         if self._find(records, str(approval_id)) is not None:
             return
+        run = self._find(self._store.read_items(RUNS_INDEX), str(run_id))
         records.append(
             {
                 "id": str(approval_id),
                 "run_id": str(run_id),
                 "conversation_id": conversation_id,
                 "tool_name": self._read_string(payload.get("toolName")) or "bash",
+                "tool_call_hash": run.get("current_tool_call_hash") if run else None,
                 "subject": self._read_string(payload.get("subject")) or "",
                 "args": self._read_dict(payload.get("args")),
                 "status": "pending",
@@ -1737,6 +1808,9 @@ class AgentRuntimeService:
                 rerun_from_job_id=self._read_string(payload.get("rerunFromJobId")),
             )
             records.append(job)
+            run = self._find(self._store.read_items(RUNS_INDEX), str(run_id))
+            if run is not None:
+                job["tool_call_hash"] = run.get("current_tool_call_hash")
         job.update(
             {
                 "pid": self._read_int(payload.get("pid")),
@@ -1996,8 +2070,15 @@ class AgentRuntimeService:
         run = self._find(records, str(run_id))
         if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
             return
-        run.update({"status": status, "updated_at": now_ms()})
+        run.update({"status": status, "updated_at": now_ms(), "finished_at": None})
         if payload:
+            instance = self._read_string(payload.get("runtimeInstanceId"))
+            epoch = self._read_int(payload.get("runtimeEpoch"))
+            if run.get("runtime_instance_id") is not None and (
+                (instance is not None and instance != run["runtime_instance_id"])
+                or (epoch is not None and epoch != run.get("runtime_epoch"))
+            ):
+                raise ApiError(502, "agent_protocol_invalid", "运行实例不匹配。")
             run["runtime_instance_id"] = self._read_string(
                 payload.get("runtimeInstanceId")
             ) or run.get("runtime_instance_id")
@@ -2008,7 +2089,12 @@ class AgentRuntimeService:
         self._append_run_event(run)
 
     def _finish_run(
-        self, run_id: UUID | None, status: str, reason: str | None = None
+        self,
+        run_id: UUID | None,
+        status: str,
+        reason: str | None = None,
+        *,
+        completion_verified: bool = False,
     ) -> None:
         if run_id is None:
             return
@@ -2016,7 +2102,11 @@ class AgentRuntimeService:
         run = self._find(records, str(run_id))
         if run is None or run.get("status") in TERMINAL_RUN_STATUSES:
             return
-        if run.get("status") == "waiting_approval" and status == "completed":
+        if (
+            run.get("status") in {"waiting_approval", "waiting_host"}
+            and status == "completed"
+            and not completion_verified
+        ):
             return
         timestamp = now_ms()
         run.update(
@@ -2026,6 +2116,23 @@ class AgentRuntimeService:
             run["failure_reason"] = reason
         if status == "interrupted":
             run["interrupted_reason"] = reason
+        loop = run.get("loop")
+        if isinstance(loop, dict) and (
+            loop.get("phase") != "terminal"
+            or (
+                loop.get("outcome") != status
+                and not (
+                    status == "failed"
+                    and loop.get("outcome") in {"blocked", "budget_exhausted"}
+                )
+            )
+        ):
+            loop.update(
+                phase="terminal",
+                outcome=status,
+                revision=loop["revision"] + 1,
+                checkpointId=None,
+            )
         self._store.write_items(RUNS_INDEX, records)
         self._append_run_event(run)
 
@@ -2839,6 +2946,11 @@ class AgentRuntimeService:
     ) -> ConversationAgentRunOut:
         return ConversationAgentRunOut(
             id=UUID(cast(str, row["id"])),
+            loop=(
+                AgentLoopSummaryOut.model_validate(row["loop"])
+                if row.get("loop")
+                else None
+            ),
             conversationId=row["conversation_id"],
             triggerMessageId=row.get("trigger_message_id"),
             status=row["status"],
@@ -2853,10 +2965,15 @@ class AgentRuntimeService:
     def _run_out(self, row: JsonObject) -> AgentRunOut:
         return AgentRunOut(
             id=UUID(cast(str, row["id"])),
+            loop=(
+                AgentLoopSummaryOut.model_validate(row["loop"])
+                if row.get("loop")
+                else None
+            ),
             conversationId=row["conversation_id"],
             triggerMessageId=row.get("trigger_message_id"),
             status=row["status"],
-            workspacePath=row["workspace_path"],
+            workspacePath=row["workspace_path"] or "",
             workspacePlatform=row["workspace_platform"],
             toolApprovalMode=row["tool_approval_mode"],
             model=row["model"],
@@ -3410,6 +3527,13 @@ class AgentRuntimeService:
                 "interrupted_reason": reason,
             }
         )
+        if isinstance(record.get("loop"), dict):
+            record["loop"].update(
+                phase="terminal",
+                outcome=status,
+                checkpointId=None,
+                revision=record["loop"]["revision"] + 1,
+            )
 
 
 class CommandJobEventSyncer:

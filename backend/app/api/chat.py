@@ -1,7 +1,7 @@
 import asyncio
-import json
 import logging
 from collections.abc import AsyncIterator
+from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends
@@ -16,7 +16,9 @@ from app.dependencies import (
 )
 from app.errors import ApiError
 from app.schemas.chat import ChatMessageIn, ChatStreamIn
+from app.schemas.context_compression import ContextBudgetInternalOut
 from app.schemas.conversations import ContextLength
+from app.services.agent_readiness import AgentReadiness
 from app.services.agent_runtime import (
     AgentRuntimeService,
     mark_run_terminal_in_store,
@@ -37,6 +39,26 @@ from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
+PROTECTED_BUDGET_MESSAGE = (
+    "关键上下文超过模型容量，请减少附件或输入，或选择更大上下文模型后重试。"
+)
+
+
+async def check_chat_budget(
+    ai_client: AiServiceClient, payload: dict[str, Any]
+) -> ContextBudgetInternalOut | None:
+    try:
+        budget = await ai_client.check_context_budget(payload)
+    except AiServiceError as error:
+        if not error.request_not_sent:
+            raise
+        # 服务尚不可达时，后续请求仍受 AI 最终预算门保护。
+        return None
+    if not budget.fits:
+        raise ApiError(
+            409, "context_protected_budget_exceeded", PROTECTED_BUDGET_MESSAGE
+        )
+    return budget
 
 
 @router.post("/stream", response_class=StreamingResponse)
@@ -56,6 +78,7 @@ async def stream_chat(
 
     async def stream_events() -> AsyncIterator[bytes]:
         run_id = None
+        readiness = None
         rag_enabled_for_request = False
         rag_terminal_seen = False
         rag_completed_pending = False
@@ -65,6 +88,9 @@ async def stream_chat(
         target_user_message_id: str | None = None
         plan_deltas: list[str] = []
         compression_preflight_events: list[dict[str, object]] = []
+        compression_service: ContextCompressionService | None = None
+        protected: dict[str, ChatMessageIn] = {}
+        initial_context: dict[str, Any] | None = None
         try:
             if request.conversation_id is not None:
                 await rag_service.clear_pending_citations(request.conversation_id)
@@ -90,10 +116,20 @@ async def stream_chat(
                 runtime_context = await chat_history.get_agent_runtime_context(
                     request.conversation_id
                 )
-                chat_messages = trim_messages_for_context(
-                    chat_messages,
-                    context_length,
-                    latest_divider_message_id,
+                compression_service = ContextCompressionService(
+                    store, ai_client, settings_service, rag_service
+                )
+                initial_context = await compression_service.active_runtime_payload(
+                    request.conversation_id
+                )
+                protected = await compression_service.chat_protected_messages(
+                    request.conversation_id
+                )
+                original_messages = trim_messages_after_divider(
+                    chat_messages, latest_divider_message_id
+                )
+                chat_messages = trim_messages_by_user_turns(
+                    original_messages, context_length
                 )
 
             messages = [message.model_dump(exclude={"id"}) for message in chat_messages]
@@ -106,9 +142,6 @@ async def stream_chat(
                 attachment_context = await build_attachment_context(
                     AttachmentsService(store),
                     request.attachment_ids,
-                )
-                messages = append_context_to_last_user_message(
-                    messages, attachment_context
                 )
             if (
                 request.conversation_id is not None
@@ -226,22 +259,62 @@ async def stream_chat(
                 conversation_id = request.conversation_id
                 if conversation_id is None:
                     raise ApiError(400, "conversation_required", "会话不存在。")
-                compression_service = ContextCompressionService(
-                    store,
-                    ai_client,
-                    settings_service,
+                assert compression_service is not None
+                has_extensions = extensions_payload is not None and any(
+                    extensions_payload.get(key)
+                    for key in ("skills", "mcpServers", "degradedReasons")
                 )
-                extension_schema_bytes = (
-                    len(
-                        json.dumps(
-                            extensions_payload,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ).encode("utf-8")
+                should_start_run = bool(runtime_context.get("workspacePath")) or (
+                    has_extensions
+                )
+                if should_start_run:
+                    runtime_service = AgentRuntimeService(store, ai_client)
+                    payload["agentLoopProtocol"] = 1
+                    payload["permissionRules"] = (
+                        await runtime_service.runtime_permission_rules(conversation_id)
                     )
-                    if extensions_payload is not None
-                    else 0
+                    if has_extensions:
+                        payload["extensions"] = extensions_payload
+
+                def assemble(
+                    context: dict[str, Any] | None, *, degraded: bool = False
+                ) -> None:
+                    selected = chat_messages
+                    if degraded:
+                        selected = trim_messages_by_user_turns(selected, 10)
+                    elif context is not None:
+                        selected = trim_messages_for_snapshot(selected, context)
+                    wire_messages, indexes = protected_chat_messages(
+                        original_messages, selected, protected
+                    )
+                    if attachment_context is not None:
+                        wire_messages = append_context_to_last_user_message(
+                            wire_messages, attachment_context
+                        )
+                    if plan_system_message is not None:
+                        wire_messages.insert(0, plan_system_message)
+                        indexes = [0, *(index + 1 for index in indexes)]
+                    payload["messages"] = wire_messages
+                    if indexes:
+                        payload["contextProtection"] = {
+                            "protectedMessageIndexes": indexes
+                        }
+                    else:
+                        payload.pop("contextProtection", None)
+                    if context is not None:
+                        payload["contextCompression"] = context
+                    else:
+                        payload.pop("contextCompression", None)
+
+                embedding = (
+                    await rag_service.conversation_memory_embedding()
+                    if initial_context is not None
+                    else None
                 )
+                if initial_context is not None and embedding is not None:
+                    initial_context["embedding"] = embedding.wire()
+                assemble(initial_context)
+                budget = await check_chat_budget(ai_client, payload)
                 try:
                     (
                         compression_preflight_events,
@@ -251,8 +324,7 @@ async def stream_chat(
                         model=settings.model,
                         base_url=settings.base_url,
                         api_key=api_key,
-                        messages=messages,
-                        extension_schema_bytes=extension_schema_bytes,
+                        budget_estimate=budget.estimate if budget else None,
                     )
                 except (ApiError, AiServiceError):
                     context_compression_payload = (
@@ -275,60 +347,37 @@ async def stream_chat(
                     event.get("kind") == "context_compaction_degraded"
                     for event in compression_preflight_events
                 )
-                if context_compression_payload is not None or compression_degraded:
-                    if compression_degraded:
-                        window = trim_messages_by_user_turns(chat_messages, 10)
-                        compressed_chat_messages = [
-                            message
-                            for message in chat_messages
-                            if message.role == "system"
-                        ] + [message for message in window if message.role != "system"]
-                    else:
-                        assert context_compression_payload is not None
-                        compressed_chat_messages = trim_messages_for_snapshot(
-                            chat_messages,
-                            context_compression_payload,
-                        )
-                    messages = [
-                        message.model_dump(exclude={"id"})
-                        for message in compressed_chat_messages
-                    ]
-                    if attachment_context is not None:
-                        messages = append_context_to_last_user_message(
-                            messages,
-                            attachment_context,
-                        )
-                    if plan_system_message is not None:
-                        messages = [plan_system_message, *messages]
-                    payload["messages"] = messages
-                    if context_compression_payload is not None:
-                        payload["contextCompression"] = context_compression_payload
-                should_start_run = bool(runtime_context.get("workspacePath")) or (
-                    extensions_payload is not None
-                    and (
-                        bool(extensions_payload.get("skills"))
-                        or bool(extensions_payload.get("mcpServers"))
-                        or bool(extensions_payload.get("degradedReasons"))
+                if context_compression_payload is not None:
+                    if initial_context is None:
+                        embedding = await rag_service.conversation_memory_embedding()
+                    if embedding is not None:
+                        context_compression_payload["embedding"] = embedding.wire()
+                if (
+                    context_compression_payload != initial_context
+                    or compression_degraded
+                ):
+                    protected = await compression_service.chat_protected_messages(
+                        conversation_id
                     )
-                )
+                    assemble(context_compression_payload, degraded=compression_degraded)
+                    await check_chat_budget(ai_client, payload)
                 if should_start_run:
-                    runtime_service = AgentRuntimeService(store, ai_client)
-                    run_id = await runtime_service.create_agent_run_record(
+                    run_id = uuid4()
+                    store.active_agent_streams.add(str(run_id))
+                    await runtime_service.create_agent_run_record(
                         conversation_id,
                         model=settings.model,
                         trigger_message_id=last_user_message_id(chat_messages),
+                        run_id=run_id,
                     )
                     payload["runId"] = str(run_id)
-                    payload["permissionRules"] = (
-                        await runtime_service.runtime_permission_rules(conversation_id)
+                    readiness = AgentReadiness(store, str(run_id), conversation_id)
+            else:
+                if attachment_context is not None:
+                    payload["messages"] = append_context_to_last_user_message(
+                        messages, attachment_context
                     )
-                    if extensions_payload is not None:
-                        if (
-                            bool(extensions_payload.get("skills"))
-                            or bool(extensions_payload.get("mcpServers"))
-                            or bool(extensions_payload.get("degradedReasons"))
-                        ):
-                            payload["extensions"] = extensions_payload
+                await check_chat_budget(ai_client, payload)
 
             for compression_event in compression_preflight_events:
                 yield encode_sse("message", compression_event)
@@ -342,8 +391,17 @@ async def stream_chat(
                 store=store,
                 mcp_service=mcp_service,
                 selected_skill_ids=request.skill_ids,
+                readiness=readiness,
             ):
                 rag_kind = ai_payload.get("kind") if event == "message" else None
+                if rag_kind == "_context_memory_degraded":
+                    if compression_service is not None and request.conversation_id:
+                        public = await compression_service.consume_memory_degraded(
+                            request.conversation_id, ai_payload
+                        )
+                        if public is not None:
+                            yield encode_sse("message", public)
+                    continue
                 if (
                     event == "message"
                     and ai_payload.get("kind") == "extension_install_requested"
@@ -473,6 +531,17 @@ async def stream_chat(
                 {"code": "settings_storage_error", "message": str(error)},
             )
         except AiServiceError as error:
+            if readiness is not None and await readiness.ticket() is not None:
+                if error.status_code in {404, 410}:
+                    await mark_run_terminal_in_store(store, run_id, "interrupted")
+                yield encode_sse(
+                    "error",
+                    {
+                        "code": "agent_completion_conflict",
+                        "message": "完成复核未确认。",
+                    },
+                )
+                return
             if run_id is not None:
                 await AgentRuntimeService(store).mark_run_failed(
                     run_id,
@@ -486,9 +555,11 @@ async def stream_chat(
                     "message": str(error),
                 },
             )
-        except ValueError as error:
+        except ValueError:
             if run_id is not None:
-                await AgentRuntimeService(store).mark_run_failed(run_id, str(error))
+                await AgentRuntimeService(store).mark_run_failed(
+                    run_id, "AI 返回了无效事件。"
+                )
             yield encode_sse("message", {"role": "assistant"})
             yield encode_sse(
                 "error",
@@ -500,7 +571,11 @@ async def stream_chat(
                     mark_run_terminal_in_store(
                         store,
                         run_id,
-                        "failed",
+                        (
+                            "interrupted"
+                            if error.code == "agent_run_interrupted"
+                            else "failed"
+                        ),
                         reason=error.message,
                     )
                 )
@@ -524,7 +599,7 @@ async def stream_chat(
                     },
                 )
         except Exception as error:
-            logger.exception("聊天流处理失败（类型=%s）", type(error).__name__)
+            logger.error("聊天流处理失败（类型=%s）", type(error).__name__)
             if run_id is not None:
                 await asyncio.shield(
                     mark_run_terminal_in_store(
@@ -540,6 +615,8 @@ async def stream_chat(
                 {"code": "chat_stream_failed", "message": "聊天运行失败。"},
             )
         finally:
+            if run_id is not None:
+                store.active_agent_streams.discard(str(run_id))
             if request.conversation_id is not None and not (
                 stream_done and rag_completed_pending
             ):
@@ -551,6 +628,44 @@ async def stream_chat(
         stream_events(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def protected_chat_messages(
+    originals: list[ChatMessageIn],
+    selected: list[ChatMessageIn],
+    protected: dict[str, ChatMessageIn],
+) -> tuple[list[dict[str, str]], list[int]]:
+    selected_objects = {id(item) for item in selected}
+    latest_user = next(
+        (item for item in reversed(originals) if item.role == "user"), None
+    )
+    request_ids = {
+        item.id
+        for item in originals
+        if item is not latest_user or item.id is None or protected.get(item.id) == item
+    }
+    # 客户端上下文窗口可能已经省略了关键原文，从事实记录补回。
+    retained = [item for key, item in protected.items() if key not in request_ids]
+    for item in originals:
+        if (
+            id(item) in selected_objects
+            or item is latest_user
+            or item.role == "system"
+            or item.id in protected
+        ):
+            retained.append(
+                protected.get(item.id, item)
+                if item.id is not None and item is not latest_user
+                else item
+            )
+    return (
+        [item.model_dump(exclude={"id"}) for item in retained],
+        [
+            index
+            for index, item in enumerate(retained)
+            if item.id in protected or item.role == "system" or item is latest_user
+        ],
     )
 
 
