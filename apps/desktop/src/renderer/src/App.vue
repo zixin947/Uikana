@@ -17,6 +17,10 @@ import CommandPalette from './components/layout/CommandPalette.vue'
 import { useTerminalJobsStore } from './stores/terminalJobs'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
 import IconRail from './components/layout/IconRail.vue'
+import BrowserWorkspace from './components/browser/BrowserWorkspace.vue'
+import { useBrowserStore } from './stores/browser'
+import ArchivedConversations from './components/layout/ArchivedConversations.vue'
+import { CircleCheck, AlertCircle, X } from '@lucide/vue'
 
 const ui = useInterfaceStore()
 const terminal = useTerminalJobsStore()
@@ -24,36 +28,42 @@ const settingsStore = useSettingsStore()
 const chatStore = useChatStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
+const browser = useBrowserStore()
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
 
-function shortcut(event: KeyboardEvent): void {
-  if (event.isComposing || !businessDataReady.value) return
-  if (event.key === 'Escape' && ui.sidebarOpen) {
-    ui.sidebarOpen = false
-    return
+function applyShortcut(key: string): boolean {
+  if (!businessDataReady.value) return false
+  if (key === 'escape') {
+    if (ui.paletteOpen) ui.paletteOpen = false
+    else if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
+    else if (document.querySelector('[aria-modal="true"], [role="menu"]')) return false
+    else if (ui.compact && ui.sidebarOpen) ui.sidebarOpen = false
+    else return false
+    return true
   }
-  if (!event.metaKey && !event.ctrlKey) return
-  const key = event.key.toLowerCase()
-  if (document.querySelector('[aria-modal="true"]') && !['k', ','].includes(key)) return
+  if (document.querySelector('[aria-modal="true"]') && !['k', ','].includes(key)) return false
   if (key === 'k') {
-    event.preventDefault()
     if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
     ui.paletteOpen = !ui.paletteOpen
   } else if (key === 'n') {
-    event.preventDefault()
     ui.showPage('chat')
     chatStore.createConversation()
   } else if (key === ',') {
-    event.preventDefault()
     ui.paletteOpen = false
-    settingsStore.openSettings()
+    if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
+    else settingsStore.openSettings()
   } else if (key === 'b') {
-    event.preventDefault()
     ui.toggleSidebar()
   } else if (key === 'j') {
-    event.preventDefault()
     terminal.togglePanel()
-  }
+  } else return false
+  return true
+}
+
+function shortcut(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey) return
+  if (event.key !== 'Escape' && !event.metaKey && !event.ctrlKey) return
+  if (applyShortcut(event.key.toLowerCase())) event.preventDefault()
 }
 
 const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (reason) => {
@@ -75,6 +85,23 @@ watch(businessReady, (ready) => {
   }
 })
 
+// 网页获得原生焦点后，由宿主把应用级快捷键转回可信 Renderer。
+watch(
+  () => browser.shortcut,
+  (value) => {
+    if (!value) return
+    const keys: Record<string, string> = {
+      palette: 'k',
+      settings: ',',
+      sidebar: 'b',
+      terminal: 'j',
+      'new-chat': 'n',
+      escape: 'escape'
+    }
+    if (keys[value.kind]) applyShortcut(keys[value.kind])
+  }
+)
+
 // 先注册 ready loader，再由 services store 订阅状态事件并读取当前快照。
 onMounted(() => {
   ui.initialize()
@@ -92,7 +119,27 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="app-shell">
+  <main
+    class="app-shell"
+    :class="{
+      'mac-window': ui.hasWindowInset,
+      'no-window-drag':
+        settingsStore.isSettingsOpen || ui.paletteOpen || (ui.compact && ui.sidebarOpen)
+    }"
+    :style="{
+      '--window-leading-inset':
+        ui.hasWindowInset && (ui.compact || !ui.sidebarVisible) ? '36px' : '0px'
+    }"
+  >
+    <div
+      v-if="ui.hasWindowInset"
+      class="window-drag-zone"
+      data-window-drag
+      aria-hidden="true"
+      :style="{
+        width: `${!ui.compact && ui.sidebarVisible ? 52 + ui.preferences.sidebarWidth : 88}px`
+      }"
+    />
     <div class="service-status"><ServiceStatusBanner /></div>
     <div v-if="businessReady && businessDataReady" class="app-workspace">
       <IconRail />
@@ -121,7 +168,16 @@ onBeforeUnmount(() => {
       <div class="workspace-area" :class="{ 'with-tabs': ui.preferences.showSessionTabs }">
         <SessionTabs v-if="ui.preferences.showSessionTabs" /><ChatView
           v-show="ui.activePage === 'chat'"
-        /><IntegrationPage v-if="ui.activePage !== 'chat'" :page-id="ui.activePage" />
+        />
+        <BrowserWorkspace
+          v-show="ui.activePage === 'browser'"
+          :active="ui.activePage === 'browser'"
+        />
+        <ArchivedConversations v-if="ui.activePage === 'archived'" />
+        <IntegrationPage
+          v-if="!['chat', 'browser', 'archived'].includes(ui.activePage)"
+          :page-id="ui.activePage"
+        />
       </div>
     </div>
     <ServiceRecoveryView v-else-if="showBlockingRecovery" />
@@ -131,11 +187,63 @@ onBeforeUnmount(() => {
     </section>
     <SettingsPanel />
     <CommandPalette />
+    <Teleport to="body">
+      <div class="workbench-toasts" aria-live="polite">
+        <div v-for="toast in ui.toasts" :key="toast.id" class="workbench-toast" :class="toast.kind">
+          <AlertCircle v-if="toast.kind === 'error'" :size="16" />
+          <CircleCheck v-else :size="16" />
+          <span>{{ toast.text }}</span>
+          <button aria-label="关闭通知" @click="ui.dismissToast(toast.id)"><X :size="14" /></button>
+        </div>
+      </div>
+    </Teleport>
   </main>
 </template>
 
 <style scoped>
+.workbench-toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 850;
+  display: grid;
+  gap: 7px;
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.workbench-toast {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+  pointer-events: auto;
+}
+.workbench-toast > svg {
+  color: var(--ui-success);
+  flex: 0 0 auto;
+}
+.workbench-toast.error > svg {
+  color: var(--ui-danger);
+}
+.workbench-toast button {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border-radius: 4px;
+  margin-left: auto;
+}
+.workbench-toast button:hover {
+  background: var(--ui-hover);
+}
 .app-shell {
+  --window-titlebar-inset: 0px;
+  --window-controls-width: 0px;
+  --window-content-leading-inset: var(--window-leading-inset, 0px);
   position: fixed;
   inset: 0;
   display: grid;
@@ -145,6 +253,31 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: var(--ui-bg);
   color: var(--ui-text);
+}
+.app-shell.mac-window {
+  --window-titlebar-inset: var(--ui-header-height);
+  --window-controls-width: 88px;
+}
+.window-drag-zone {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: var(--window-titlebar-inset);
+  background: var(--ui-rail);
+  z-index: 20;
+}
+.mac-window .service-status :deep(.service-banner) {
+  min-height: var(--ui-header-height);
+  padding-left: calc(var(--window-controls-width) + 12px);
+}
+.app-shell:has(.service-banner) .window-drag-zone {
+  width: var(--window-controls-width) !important;
+  background: transparent;
+}
+.app-shell:has(.service-banner) .app-workspace {
+  --window-titlebar-inset: 0px;
+  --window-leading-inset: 0px;
+  --window-content-leading-inset: 0px;
 }
 .app-workspace {
   display: flex;
@@ -178,8 +311,12 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  border-top-left-radius: 10px;
+  background: var(--ui-bg);
 }
 .workspace-area.with-tabs {
+  --window-content-leading-inset: 0px;
   grid-template-rows: auto minmax(0, 1fr);
 }
 .sidebar-backdrop {

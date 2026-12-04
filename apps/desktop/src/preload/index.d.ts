@@ -1,3 +1,6 @@
+import type { BrowserAPI } from './browserTypes'
+import type { WindowChromeAPI } from './windowChromeTypes'
+
 export interface SelectedTextFile {
   path: string
   name: string
@@ -110,8 +113,12 @@ export interface UikanaUpdaterActionOut {
 }
 
 export interface UikanaAPI {
+  browser: BrowserAPI
+  windowChrome: WindowChromeAPI
   fileContext: {
     selectTextFile: () => Promise<SelectedTextFile | null>
+    selectImageFiles: () => Promise<{ name: string; mediaType: string; data: Uint8Array }[]>
+    saveMarkdown: (name: string, content: string) => Promise<boolean>
   }
   workspace: {
     selectDirectory: () => Promise<WorkspaceSelection | null>
@@ -139,6 +146,7 @@ export interface UikanaAPI {
 
 export interface UikanaElectronInfo {
   process: {
+    platform: string
     versions: NodeJS.ProcessVersions
   }
 }

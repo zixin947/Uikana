@@ -1,4 +1,6 @@
 from collections.abc import AsyncIterator
+from math import ceil
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
@@ -80,13 +82,30 @@ def to_langchain_messages(request: ChatStreamInternalIn) -> list[BaseMessage]:
     )
     original_index = 0
     for message in request.messages:
+        content: str | list[str | dict[str, Any]] = message.content
+        image_tokens = 0
+        if message.images:
+            content = [{"type": "text", "text": message.content}]
+            for image in message.images:
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{image.media_type};base64,{image.data}"
+                        },
+                    }
+                )
+                image_tokens += 85 + 170 * ceil(image.width / 512) * ceil(
+                    image.height / 512
+                )
         output.append(
             message_types[message.role](
-                content=message.content,
+                content=content,
                 response_metadata={
                     "uikana_retrieval": message._retrieval,
                     "uikana_protected": not message._retrieval
                     and original_index in protected,
+                    **({"uikana_image_tokens": image_tokens} if image_tokens else {}),
                 },
             )
         )

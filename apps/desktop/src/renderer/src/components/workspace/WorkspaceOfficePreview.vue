@@ -22,6 +22,14 @@ const props = defineProps<{
 const emit = defineEmits<{ changeSlide: [slide: number] }>()
 
 const scale = ref(1)
+const frameLoading = ref(false)
+watch(
+  () => props.source,
+  (source) => {
+    frameLoading.value = Boolean(source)
+  },
+  { immediate: true }
+)
 const isPptx = computed(() => props.kind === 'pptx')
 const frameShellStyle = computed(() => ({
   width: `${scale.value * 100}%`,
@@ -92,13 +100,23 @@ function zoom(delta: number): void {
       <div v-else-if="error" class="office-state danger">
         <AlertTriangle :size="24" />{{ error }}
       </div>
-      <div v-else-if="source" class="office-frame-shell" :style="frameShellStyle">
+      <div
+        v-else-if="source"
+        class="office-frame-shell"
+        :style="frameShellStyle"
+        :aria-busy="frameLoading"
+      >
+        <div v-if="frameLoading" class="frame-progress" role="status">
+          <LoaderCircle class="spin" :size="15" />正在显示文档…
+        </div>
         <iframe
+          :key="source"
           title="Office 文档安全预览"
           sandbox=""
           referrerpolicy="no-referrer"
           :srcdoc="source"
           :style="iframeStyle"
+          @load="frameLoading = false"
         />
       </div>
     </div>
@@ -106,6 +124,21 @@ function zoom(delta: number): void {
 </template>
 
 <style scoped>
+.office-frame-shell {
+  position: relative;
+}
+.frame-progress {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-muted);
+  background: var(--ui-bg);
+  font-size: 12px;
+}
 .office-preview {
   display: grid;
   min-height: 0;

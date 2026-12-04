@@ -128,11 +128,13 @@ class ContextCompressionEngine:
         memory_status: Literal["ready", "degraded", "unavailable"] = "unavailable"
         memory_generation_id: str | None = None
         summarizer_model = request.summarizer.model
-        if request.strategy == "sliding_window":
+        if request.strategy == "sliding_window" and not request.selected_range:
             summary = self._empty_summary()
             recent_ids = self._recent_message_ids_for_turns(request, 10)
         else:
-            recent_ids = self._recent_message_ids(request)
+            recent_ids = (
+                [] if request.selected_range else self._recent_message_ids(request)
+            )
             try:
                 async with asyncio.timeout(SUMMARY_TIMEOUT_SECONDS):
                     summary, summarizer_model = await self._build_summary(
@@ -143,7 +145,11 @@ class ContextCompressionEngine:
                 recent_ids = self._recent_message_ids_for_turns(request, 10)
                 warnings.append("summary_degraded_sliding_window")
                 memory_status = "degraded"
-        if not warnings and request.strategy != "sliding_window":
+        if (
+            not warnings
+            and request.strategy != "sliding_window"
+            and not request.selected_range
+        ):
             historical = [
                 {
                     "id": item.id,

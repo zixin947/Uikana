@@ -5,6 +5,11 @@ import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
 import { agentLoopErrorMessage, agentLoopStatusLabel } from '../../stores/agentLoop'
+import {
+  canResumeClarification,
+  clarificationTicket,
+  inputStateLabels
+} from '../../stores/agentHarness'
 
 const emit = defineEmits<{ showChanges: [] }>()
 const chatStore = useChatStore()
@@ -14,7 +19,11 @@ const { activeAgentRuns, agentRunsError, isLoadingAgentRuns, isGenerating, resum
 const { canLoadBusinessData, canUseAi } = storeToRefs(servicesStore)
 const runs = computed(() =>
   activeAgentRuns.value.filter(
-    (run) => run.loop || ['waiting_host', 'waiting_approval'].includes(run.status)
+    (run) =>
+      run.parentRunId ||
+      run.loop ||
+      run.inputs?.length ||
+      ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
   )
 )
 </script>
@@ -59,8 +68,15 @@ const runs = computed(() =>
                   ? agentLoopStatusLabel(run.loop)
                   : run.status === 'waiting_approval'
                     ? '等待审批'
-                    : '等待宿主处理'
+                    : run.status === 'waiting_host'
+                      ? '等待宿主处理'
+                      : '运行记录'
         }}</strong>
+        <span v-if="run.parentRunId">
+          {{ run.subtaskWritable ? '隔离编辑子任务' : '只读子任务' }}
+          {{ run.subtaskProfile ? ` · ${run.subtaskProfile}` : '' }}
+        </span>
+        <span v-if="run.teamProjectTitle">{{ run.teamProjectTitle }}</span>
         <span v-if="run.loop"
           >用时 {{ Math.round((run.loop.activeMs + run.loop.waitMs) / 1000) }} 秒 ·
           {{ run.loop.workSteps }} 步</span
@@ -69,13 +85,17 @@ const runs = computed(() =>
       <p v-if="run.loop?.code">
         {{ agentLoopErrorMessage(run.loop.code) || '执行状态已变化，请检查已完成的进度后继续。' }}
       </p>
+      <p v-if="run.projectChecks?.length">
+        项目验收 · {{ run.projectChecks.filter((status) => status === 'passed').length }} /
+        {{ run.projectChecks.length }} 项通过
+      </p>
       <p v-if="run.cancelRequested">
         已停止本轮继续生成。后台任务是否停止请在 Terminal 中确认，可刷新运行状态对账。
       </p>
       <p v-else-if="run.loop?.phase === 'waiting_job'">
         正在等待关联任务的真实结果，输出会继续更新。后台任务启动不代表任务验收通过。
       </p>
-      <p v-else-if="run.loop?.phase === 'waiting_input'">
+      <p v-else-if="run.loop?.phase === 'waiting_input' && !clarificationTicket(run)">
         请先处理关联的文件修改或人工验收，再继续原任务。
       </p>
       <p v-else-if="run.loop?.phase === 'waiting_host'">
@@ -85,17 +105,40 @@ const runs = computed(() =>
         请在审批窗口中允许或拒绝，决定后继续同一任务。
       </p>
       <div class="actions">
+        <button
+          v-if="run.teamSessionId && run.status === 'completed'"
+          type="button"
+          :disabled="!canUseAi || isGenerating"
+          @click="chatStore.setRunChoice('teamSession', run)"
+        >
+          续接子会话
+        </button>
         <button v-if="run.loop?.pendingChangeIds.length" type="button" @click="emit('showChanges')">
           查看文件决定
         </button>
         <button
-          v-if="run.status === 'waiting_host'"
+          v-if="
+            !run.parentRunId &&
+            run.status === 'waiting_host' &&
+            (!clarificationTicket(run) || canResumeClarification(run))
+          "
           type="button"
           :disabled="!canUseAi || isGenerating || resumingRunIds.includes(run.id)"
           @click="chatStore.resumeAgentRun(run.id)"
         >
           <LoaderCircle v-if="resumingRunIds.includes(run.id)" class="spin" :size="14" />
           <Play v-else :size="14" />继续原任务
+        </button>
+        <button
+          v-if="
+            (run.parentRunId || !isGenerating) &&
+            ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
+          "
+          type="button"
+          :disabled="chatStore.cancellingRuns.includes(run.id)"
+          @click="chatStore.cancelAgentRun(run.id)"
+        >
+          {{ run.parentRunId ? '取消子任务' : '取消本轮' }}
         </button>
         <button
           type="button"
@@ -105,6 +148,15 @@ const runs = computed(() =>
           <RefreshCcw :size="14" />刷新状态
         </button>
       </div>
+      <p
+        v-for="receipt in run.inputs?.filter(
+          (r) => !chatStore.activeMessages.some((m) => m.id === r.messageId)
+        )"
+        :key="receipt.inputId"
+      >
+        第 {{ receipt.sequence }} 条补充 · {{ inputStateLabels[receipt.state] }}
+        <template v-if="!run.parentRunId"> · 原文未读回，可刷新状态</template>
+      </p>
     </div>
   </section>
 </template>

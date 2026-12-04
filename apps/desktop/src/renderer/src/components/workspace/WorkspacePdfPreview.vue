@@ -19,6 +19,7 @@ const props = defineProps<{
 }>()
 const canvas = ref<HTMLCanvasElement | null>(null)
 const localLoading = ref(false)
+const pageRendering = ref(false)
 const localError = ref('')
 const pageNumber = ref(1)
 const pageCount = ref(0)
@@ -72,6 +73,7 @@ async function renderPage(): Promise<void> {
   if (!pdf || !target || localError.value) return
   const owner = generation
   const renderOwner = ++renderGeneration
+  pageRendering.value = true
   renderTask?.cancel()
   let currentTask: RenderTask | null = null
   try {
@@ -104,6 +106,7 @@ async function renderPage(): Promise<void> {
     }
   } finally {
     if (renderTask === currentTask) renderTask = null
+    if (renderOwner === renderGeneration) pageRendering.value = false
   }
 }
 
@@ -114,6 +117,7 @@ function changeScale(delta: number): void {
 function disposeDocument(): void {
   generation += 1
   renderGeneration += 1
+  pageRendering.value = false
   void loadingTask?.destroy()
   loadingTask = null
   renderTask?.cancel()
@@ -153,11 +157,34 @@ function dispose(): void {
     <div v-else-if="error || localError" class="pdf-state danger">
       <AlertTriangle :size="24" />{{ error || localError }}
     </div>
-    <div v-else class="pdf-stage"><canvas ref="canvas" /></div>
+    <div v-else class="pdf-stage" :aria-busy="pageRendering">
+      <div v-if="pageRendering" class="page-progress" role="status">
+        <LoaderCircle class="spin" :size="14" />正在绘制第 {{ pageNumber }} 页…
+      </div>
+      <canvas ref="canvas" />
+    </div>
   </section>
 </template>
 
 <style scoped>
+.pdf-stage {
+  position: relative;
+}
+.page-progress {
+  position: sticky;
+  top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-elevated);
+  color: var(--ui-muted);
+  font-size: 11px;
+  z-index: 1;
+}
 .pdf-preview {
   display: grid;
   min-height: 0;

@@ -1,4 +1,23 @@
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { useComposerDraftsStore } from './composerDrafts'
+import { useRunOptionsStore } from './runOptions'
+import type { ProjectCheckStatus, RunOptionsIn } from './runOptions'
+import type { ComposerDraft, ImageDraft } from './composerDrafts'
+import {
+  ComposerMaterialError,
+  composerTextMaterials,
+  textAttachmentSize
+} from '../lib/composerContext'
+import {
+  acceptsRunInput,
+  canResumeClarification,
+  clarificationTicket,
+  isUuid,
+  mergeInputReceipt,
+  parseInputReceipt,
+  validRunInputText
+} from './agentHarness'
+import type { RunInputDraft, RunInputIn, RunInputReceiptOut } from './agentHarness'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useFileChangesStore } from './fileChanges'
@@ -51,6 +70,7 @@ export interface TextFileAttachment {
   id?: string
   name: string
   size: number
+  content?: string
 }
 
 export interface WorkspaceContextReference {
@@ -79,10 +99,12 @@ export interface ChatMessage {
   thinking?: string
   createdAt: number
   attachments?: TextFileAttachment[]
+  imageAttachmentIds?: string[]
   workspaceReferences?: WorkspaceContextReference[]
   ragCitations?: RagCitation[]
   planStatus?: PlanStatus
   planId?: string
+  completedRunId?: string
 }
 
 export interface PlanOut {
@@ -93,6 +115,7 @@ export interface PlanOut {
   status: PersistedPlanStatus
   revision: number
   contentMarkdown: string
+  managedGoal?: boolean
   createdAt: number
   updatedAt: number
   confirmedAt?: number | null
@@ -189,8 +212,14 @@ interface AgentRuntimeOwner {
 }
 
 interface SendDraftOptions {
+  skillIds?: string[]
   collaborationMode?: CollaborationMode
   planId?: string
+  followUpMessageId?: string
+  admitted?: RunOptionsIn
+  goalPlanning?: boolean
+  goalPlannerModel?: string
+  renewal?: { requestId: string; expectedRevision: number }
 }
 
 interface ConversationsOut {
@@ -220,8 +249,10 @@ interface MessagePayload {
   role: MessageRole
   content: string
   thinking?: string
+  completedRunId?: string
   createdAt: number
-  attachments?: TextFileAttachment[]
+  attachments?: { name: string; size: number; content: string }[]
+  imageAttachmentIds?: string[]
 }
 
 interface ApiErrorPayload {
@@ -269,6 +300,8 @@ export interface AgentApproval {
   tool: string
   subject: string
   args?: Record<string, unknown>
+  approvalScope?: 'once'
+  teamProjectId?: string
   provider?: 'builtin' | 'mcp'
   mcpServerId?: string
   mcpServerName?: string
@@ -288,6 +321,18 @@ export interface AgentRun {
   loop?: AgentLoopSummaryOut | null
   finishedAt?: number | null
   cancelRequested?: boolean
+  triggerMessageId?: string | null
+  inputs?: RunInputReceiptOut[] | null
+  projectChecks?: ProjectCheckStatus[] | null
+  parentRunId?: string
+  turnEnd?: { messageId: string; ordinal: number }
+  turnStartMessageId?: string
+  subtaskProfile?: string
+  subtaskWritable?: boolean
+  teamSessionId?: string
+  teamProjectId?: string
+  teamProjectTitle?: string
+  inputEnabled?: boolean
 }
 
 export type AgentOperationStatus =
@@ -309,6 +354,7 @@ export interface AgentOperation {
   status: AgentOperationStatus
   subjectType?: string | null
   subjectId?: string | null
+  childRunIds?: string[]
   approvalId?: string | null
   publicSummary: string
   errorCode?: string | null
@@ -382,16 +428,6 @@ function createId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`
 }
 
-// 创建每个新会话里默认显示的第一条助手欢迎消息。
-function createWelcomeMessage(): ChatMessage {
-  return {
-    id: createId('msg'),
-    role: 'assistant',
-    content: '你好，我是 Uikana。第一版我会先完成聊天、会话保存和文件上下文问答。',
-    createdAt: Date.now()
-  }
-}
-
 function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachment[] | undefined {
   if (!attachments?.length) {
     return undefined
@@ -399,6 +435,7 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 
   return attachments.map((attachment) => ({
     ...(attachment.id ? { id: attachment.id } : {}),
+    ...(typeof attachment.content === 'string' ? { content: attachment.content } : {}),
     name: attachment.name,
     size: attachment.size
   }))
@@ -406,6 +443,7 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 
 export const useChatStore = defineStore('chat', () => {
   const servicesStore = useServicesStore()
+  const runOptions = useRunOptionsStore()
   const ragStore = useRagStore()
   const extensionsStore = useExtensionsStore()
   const terminalJobsStore = useTerminalJobsStore()
@@ -432,6 +470,14 @@ export const useChatStore = defineStore('chat', () => {
   const pendingAssistantMessageIdsByRun = ref<Record<string, string>>({})
   const plans = ref<Record<string, PlanOut | null>>({})
   const goalStates = ref<Record<string, GoalRuntimeState | null>>({})
+  const goalIds = ref<Record<string, string | null>>({})
+  const admitting = ref(false)
+  const confirming = ref(false)
+  const confirmedRun = ref<{ runId: string; checkpointId: string; tag: string } | null>(null)
+  const committedGoalMessages = new Map<string, { conversationId: string; messageId: string }>()
+  const cancellingRuns = ref<string[]>([])
+  let anchorSupport: { generation: number; supported: boolean } | undefined
+  let goalReadNumber = 0
   const fileToolActivities = ref<Record<string, FileToolActivity>>({})
   const commandJobs = ref<Record<string, CommandJob>>({})
   const commandJobOrder = ref<Record<string, string[]>>({})
@@ -451,6 +497,17 @@ export const useChatStore = defineStore('chat', () => {
   const agentRunsError = ref('')
   const resumingRunIds = ref<string[]>([])
   let runListRequest: Promise<void> | null = null
+  let historyReadNumber = 0
+  const runDetailReads = new Map<string, Promise<boolean>>()
+  const inputErrors = ref(new Map<string, string>())
+  const postingInputKeys = ref(new Set<string>())
+  const sentFollowUps = ref(new Set<string>())
+  const inputHistoryPending = ref(false)
+  const attachmentPreparation = shallowRef<AbortController | null>(null)
+  const isPreparingAttachments = computed(() => Boolean(attachmentPreparation.value))
+  let inputBodyRead: { ids: Set<string>; promise: Promise<void> } | null = null
+  const clarificationResumes = new Map<string, RunInputReceiptOut>()
+  const autoResumedTickets = new Set<string>()
 
   function captureRuntimeOwner(): AgentRuntimeOwner {
     return { conversationId: activeConversationId.value, generation: agentRuntimeGeneration }
@@ -465,14 +522,29 @@ export const useChatStore = defineStore('chat', () => {
 
   function invalidateRuntimeReads(): void {
     agentRuntimeGeneration += 1
+    runOptions.setContext(activeConversationId.value)
+    admitting.value = false
+    confirming.value = false
+    confirmedRun.value = null
+    goalReadNumber++
     for (const controller of runtimeReadControllers) controller.abort()
     runtimeReadControllers.clear()
+    attachmentPreparation.value?.abort()
+    attachmentPreparation.value = null
     runListRequest = null
+    runDetailReads.clear()
+    inputBodyRead = null
+    clarificationResumes.clear()
+    autoResumedTickets.clear()
+    postingInputKeys.value.clear()
+    inputErrors.value.clear()
+    inputHistoryPending.value = false
     isLoadingAgentRuns.value = false
     agentRunsError.value = ''
     resumingRunIds.value = []
     // 切换上下文只解除当前界面的归属，不向旧 run 发送取消。
     activeChatStreamController = null
+    activeChatRunId = null
     isGenerating.value = false
     generationStartedAt.value = null
   }
@@ -488,14 +560,29 @@ export const useChatStore = defineStore('chat', () => {
   )
   onScopeDispose(invalidateRuntimeReads)
 
-  // 用户当前在输入框里输入的草稿内容。
-  const draft = ref('')
-
-  // 用户准备随下一条消息发送的本地文本文件快照。
-  const selectedContextFile = ref<TextFileAttachment | null>(null)
-
-  // 待发送的工作区 @引用只保存相对路径；后端聊天契约冻结前不拼接进 prompt。
-  const pendingWorkspaceReferences = ref<WorkspaceContextReference[]>([])
+  const composerDrafts = useComposerDraftsStore()
+  const draft = computed({
+    get: () => composerDrafts.get(activeConversationId.value).text,
+    set: (value: string) => {
+      composerDrafts.get(activeConversationId.value).text = value
+    }
+  })
+  const selectedContextFiles = computed(
+    () => composerDrafts.get(activeConversationId.value).attachments
+  )
+  // 保留原有单附件消费者的兼容访问，发送采用完整附件列表。
+  const selectedContextFile = computed({
+    get: () => selectedContextFiles.value[0] ?? null,
+    set: (value: TextFileAttachment | null) => {
+      composerDrafts.get(activeConversationId.value).attachments = value ? [value] : []
+    }
+  })
+  const pendingWorkspaceReferences = computed({
+    get: () => composerDrafts.get(activeConversationId.value).references,
+    set: (value: WorkspaceContextReference[]) => {
+      composerDrafts.get(activeConversationId.value).references = value
+    }
+  })
 
   // 标记系统文件选择器是否正在读取文件。
   const isSelectingContextFile = ref(false)
@@ -555,6 +642,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 当前流式请求的控制器，用于用户主动停止或组件触发取消。
   let activeChatStreamController: AbortController | null = null
+  let activeChatRunId: string | null = null
 
   // 根据当前会话 ID 找到当前会话对象。
   const activeConversation = computed(() => {
@@ -576,6 +664,64 @@ export const useChatStore = defineStore('chat', () => {
       .filter((run) => run.conversationId === activeConversationId.value)
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
   )
+  const optionsRun = computed(() =>
+    activeAgentRuns.value.find((r) => r.id === runOptions.current?.currentRunId)
+  )
+  const restorableTurns = computed(
+    () =>
+      new Map(
+        activeAgentRuns.value.flatMap((run) => {
+          if (run.parentRunId) return []
+          return [
+            ...(run.status === 'completed' && run.turnEnd
+              ? [[run.turnEnd.messageId, run.id] as const]
+              : []),
+            ...(run.finishedAt && run.turnStartMessageId
+              ? [[run.turnStartMessageId, run.id] as const]
+              : [])
+          ]
+        })
+      )
+  )
+  const activeGoalId = computed(() => goalIds.value[activeConversationId.value] ?? null)
+  const managedGoal = computed(
+    () =>
+      !!runOptions.current?.autoContinue &&
+      (!activeGoalId.value || activeGoalId.value === runOptions.current.goalId)
+  )
+  const managedConfirmation = computed(() => {
+    const run = optionsRun.value
+    return (
+      managedGoal.value &&
+      !!run &&
+      run.status === 'waiting_host' &&
+      run.loop?.phase === 'waiting_input' &&
+      !!run.loop.checkpointId &&
+      !clarificationTicket(run) &&
+      !run.loop.pendingApprovalIds.length &&
+      !run.loop.pendingJobIds.length &&
+      !run.loop.pendingChangeIds.length &&
+      !run.loop.pendingOperationIds.length &&
+      !run.projectChecks?.some((status) => status !== 'passed') &&
+      !!runOptions.current &&
+      ['waiting', 'paused'].includes(runOptions.current.state) &&
+      runOptions.current.goalId === activeGoalId.value &&
+      !!runOptions.etag &&
+      runOptions.state === 'ready'
+    )
+  })
+  const inputReceiptsByMessage = computed(() => {
+    const receipts = new Map<string, RunInputReceiptOut>()
+    for (const run of activeAgentRuns.value.filter((entry) => !entry.parentRunId))
+      for (const receipt of run.inputs ?? []) receipts.set(receipt.messageId, receipt)
+    return receipts
+  })
+  const activeInputRuns = computed(() => {
+    const drafts = composerDrafts.get(activeConversationId.value).runInputs
+    return activeAgentRuns.value.filter(
+      (run) => acceptsRunInput(run) || drafts.some((item) => item.runId === run.id)
+    )
+  })
   const hasPendingAgentRun = computed(() =>
     activeAgentRuns.value.some((run) =>
       ['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status)
@@ -708,10 +854,9 @@ export const useChatStore = defineStore('chat', () => {
       contextLength: defaultContextLength,
       folderId
     }
-    const welcomeMessage = createWelcomeMessage()
 
     conversations.value.unshift(conversation)
-    messages.value[conversation.id] = [welcomeMessage]
+    messages.value[conversation.id] = []
     contextDividers.value[conversation.id] = []
     activeConversationId.value = conversation.id
     pendingWorkspaceReferences.value = []
@@ -719,7 +864,6 @@ export const useChatStore = defineStore('chat', () => {
     queueChatHistoryMutation(async () => {
       const savedConversation = await createConversationRemote(conversation)
       upsertConversation(normalizeConversation(savedConversation))
-      await createMessageRemote(conversation.id, welcomeMessage)
       await saveDesktopStateRemote(conversation.id)
     }, '创建会话失败')
   }
@@ -727,7 +871,6 @@ export const useChatStore = defineStore('chat', () => {
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
     activeConversationId.value = conversationId
-    pendingWorkspaceReferences.value = []
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
@@ -782,6 +925,7 @@ export const useChatStore = defineStore('chat', () => {
 
       if (activeConversationId.value) {
         void loadMessagesForConversation(activeConversationId.value)
+        void loadRuntimeStateForConversation(activeConversationId.value)
       }
     } catch (error) {
       if (
@@ -816,6 +960,7 @@ export const useChatStore = defineStore('chat', () => {
     conversations.value = conversations.value.filter(
       (conversation) => conversation.id !== conversationId
     )
+    composerDrafts.remove(conversationId)
     delete messages.value[conversationId]
     delete contextDividers.value[conversationId]
     delete workspaces.value[conversationId]
@@ -837,7 +982,11 @@ export const useChatStore = defineStore('chat', () => {
     role: MessageRole,
     content: string,
     attachments?: TextFileAttachment[],
-    options: { persist?: boolean; workspaceReferences?: WorkspaceContextReference[] } = {}
+    options: {
+      persist?: boolean
+      workspaceReferences?: WorkspaceContextReference[]
+      imageAttachmentIds?: string[]
+    } = {}
   ): ChatMessage {
     if (!activeConversationId.value) {
       createConversation()
@@ -850,6 +999,9 @@ export const useChatStore = defineStore('chat', () => {
       content,
       createdAt: Date.now(),
       ...(attachments?.length ? { attachments: cloneAttachments(attachments) } : {}),
+      ...(options.imageAttachmentIds?.length
+        ? { imageAttachmentIds: [...options.imageAttachmentIds] }
+        : {}),
       ...(options.workspaceReferences?.length
         ? {
             workspaceReferences: options.workspaceReferences.map((reference) => ({ ...reference }))
@@ -983,6 +1135,8 @@ export const useChatStore = defineStore('chat', () => {
   // 从 Python 业务 API 读取会话列表与当前会话消息。
   async function loadChatHistory(): Promise<void> {
     if (!servicesStore.canLoadBusinessData) return
+    const requestNumber = ++historyReadNumber
+    const previousOwner = captureRuntimeOwner()
     isLoadingChatHistory.value = true
     chatHistoryError.value = ''
 
@@ -992,6 +1146,7 @@ export const useChatStore = defineStore('chat', () => {
         undefined,
         '读取聊天记录失败'
       )
+      if (!ownsRuntime(previousOwner) || requestNumber !== historyReadNumber) return
       const loadedConversations = data.conversations.map(normalizeConversation)
       const loadedFolders = (data.folders ?? []).map(normalizeFolder)
       const activeId = data.activeConversationId ?? loadedConversations[0]?.id ?? ''
@@ -1011,20 +1166,27 @@ export const useChatStore = defineStore('chat', () => {
       messages.value = nextMessages
       contextDividers.value = nextContextDividers
 
-      if (activeConversationId.value) {
-        await loadMessagesForConversation(activeConversationId.value, true)
-        await loadRuntimeStateForConversation(activeConversationId.value)
-        await loadActivePlanForConversation(activeConversationId.value)
-        await loadActiveGoalForConversation(activeConversationId.value)
+      const owner = captureRuntimeOwner()
+      if (owner.conversationId) {
+        await loadMessagesForConversation(owner.conversationId, true)
+        if (!ownsRuntime(owner)) return
+        await loadRuntimeStateForConversation(owner.conversationId)
+        if (!ownsRuntime(owner)) return
+        await loadActivePlanForConversation(owner.conversationId)
+        if (ownsRuntime(owner)) await loadActiveGoalForConversation(owner.conversationId)
       }
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取聊天记录失败')
     } finally {
-      isLoadingChatHistory.value = false
+      if (requestNumber === historyReadNumber) isLoadingChatHistory.value = false
     }
   }
 
-  async function loadMessagesForConversation(conversationId: string, force = false): Promise<void> {
+  async function loadMessagesForConversation(
+    conversationId: string,
+    force = false,
+    initializeInputs = true
+  ): Promise<void> {
     if (!conversationId || (!force && messages.value[conversationId]?.length)) {
       return
     }
@@ -1032,6 +1194,11 @@ export const useChatStore = defineStore('chat', () => {
     const compressionGeneration = contextCompressionStore.contextGeneration
     const owner = captureRuntimeOwner()
     const revision = replyRevision
+    const pendingIds = new Set(Object.values(pendingAssistantMessageIdsByRun.value))
+    const streamingMessage =
+      isGenerating.value && activeMessages.value.findLast((m) => m.role === 'assistant')
+    if (streamingMessage) pendingIds.add(streamingMessage.id)
+    if (initializeInputs) inputHistoryPending.value = true
     try {
       const data = await requestJson<MessagesOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -1039,7 +1206,12 @@ export const useChatStore = defineStore('chat', () => {
         '读取会话消息失败'
       )
       if (!ownsRuntime(owner) || revision !== replyRevision) return
-      messages.value[conversationId] = data.messages.map(normalizeMessage)
+      const persisted = data.messages.map(normalizeMessage)
+      const ids = new Set(persisted.map((m) => m.id))
+      const live = activeMessages.value.filter((m) => pendingIds.has(m.id) && !ids.has(m.id))
+      messages.value[conversationId] = [...persisted, ...live]
+      reconcileInputDrafts()
+      void hydrateInputMessages()
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
       if (activeConversationId.value !== conversationId) return
       if (contextCompressionStore.contextGeneration !== compressionGeneration) return
@@ -1079,11 +1251,15 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function loadActiveGoalForConversation(conversationId: string): Promise<void> {
+  async function loadActiveGoalForConversation(
+    conversationId: string
+  ): Promise<GoalOut | null | undefined> {
     if (!conversationId || !servicesStore.canLoadBusinessData) {
       return
     }
 
+    const owner = captureRuntimeOwner()
+    const number = ++goalReadNumber
     try {
       const data = await requestJson<{ goal: GoalOut | null }>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/goal`,
@@ -1091,12 +1267,25 @@ export const useChatStore = defineStore('chat', () => {
         '读取目标失败'
       )
       const goal = data.goal ? normalizeGoalOut(data.goal) : null
+      if (
+        !ownsRuntime(owner) ||
+        number !== goalReadNumber ||
+        conversationId !== owner.conversationId
+      )
+        return
+      if (goal && (goal.conversationId !== conversationId || !data.goal?.id))
+        throw new Error('目标归属无效。')
+      goalIds.value[conversationId] =
+        goal && goal.status !== 'completed' && !goal.stoppedAt ? goal.id : null
       goalStates.value[conversationId] = goal ? goalToRuntimeState(goal) : null
       if (goal) {
         syncConversationGoal(conversationId, goal)
       }
+      return goal
     } catch (error) {
-      chatHistoryError.value = getReadableErrorMessage(error, '读取目标失败')
+      if (ownsRuntime(owner) && number === goalReadNumber)
+        chatHistoryError.value = getReadableErrorMessage(error, '读取目标失败')
+      return undefined
     }
   }
 
@@ -1106,6 +1295,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     await Promise.all([
+      runOptions.refresh(),
       loadWorkspace(conversationId),
       loadToolSettings(conversationId),
       loadCommandJobs(conversationId),
@@ -1152,11 +1342,23 @@ export const useChatStore = defineStore('chat', () => {
             if (item.conversationId === conversationId && item.id)
               upsertAgentRun(normalizeAgentRun(item))
           }
+          // 列表只负责定位。终态 run 也可能有待下轮发送的文字，回执须逐个读详情。
+          const ids = data.items
+            .filter((item) => item.conversationId === conversationId && isUuid(item.id))
+            .map((item) => item.id)
+          for (let offset = 0; offset < ids.length && ownsRuntime(owner); offset += 4) {
+            const results = await Promise.all(ids.slice(offset, offset + 4).map(readRunDetail))
+            if (results.includes(false)) throw new Error('部分运行回执尚未读回，请刷新执行状态。')
+          }
           cursor = typeof data.nextCursor === 'string' ? data.nextCursor : null
           if (cursor !== null && seen.has(cursor))
             throw new Error('Agent 运行状态分页未完成，请稍后刷新。')
           if (cursor !== null) seen.add(cursor)
         } while (cursor !== null && ownsRuntime(owner))
+        if (ownsRuntime(owner)) {
+          inputHistoryPending.value = false
+          await hydrateInputMessages()
+        }
       } catch (error) {
         if (!ownsRuntime(owner) || controller.signal.aborted) return
         agentRunsError.value = getAgentRuntimeError(error, '读取 Agent 运行状态失败，请手动刷新。')
@@ -1172,14 +1374,24 @@ export const useChatStore = defineStore('chat', () => {
     await loading
   }
 
-  async function refreshAgentRun(runId: string): Promise<void> {
+  function readRunDetail(runId: string): Promise<boolean> {
+    const existing = runDetailReads.get(runId)
+    if (existing) return existing
+    const reading = fetchRunDetail(runId).finally(() => {
+      if (runDetailReads.get(runId) === reading) runDetailReads.delete(runId)
+    })
+    runDetailReads.set(runId, reading)
+    return reading
+  }
+
+  async function fetchRunDetail(runId: string): Promise<boolean> {
     const run = agentRuns.value[runId]
     if (
       !run ||
       run.conversationId !== activeConversationId.value ||
       !servicesStore.canLoadBusinessData
     )
-      return
+      return false
     const owner = captureRuntimeOwner()
     const controller = new AbortController()
     runtimeReadControllers.add(controller)
@@ -1191,14 +1403,309 @@ export const useChatStore = defineStore('chat', () => {
         },
         '刷新 Agent 运行状态失败'
       )
-      if (ownsRuntime(owner) && data.id === runId && data.conversationId === run.conversationId)
-        upsertAgentRun(normalizeAgentRun(data))
+      if (!ownsRuntime(owner) || data.id !== runId || data.conversationId !== owner.conversationId)
+        return false
+      upsertAgentRun(normalizeAgentRun(data))
+      const current = agentRuns.value[runId]
+      if (!data.loop || compareAgentLoop(current.loop, data.loop) !== 'stale') {
+        if (
+          data.projectChecks != null &&
+          (!Array.isArray(data.projectChecks) ||
+            data.projectChecks.length > 12 ||
+            !data.projectChecks.every((v) => ['pending', 'passed', 'failed'].includes(v)))
+        ) {
+          current.projectChecks = null
+          throw new Error('项目检查投影无效，请重新核对。')
+        }
+        current.projectChecks = data.projectChecks ?? null
+      }
+      if (data.inputs == null) {
+        current.inputs ??= null
+      } else {
+        if (!Array.isArray(data.inputs) || data.inputs.length > 32)
+          throw new Error('运行回执无效，请刷新状态。')
+        let inputs = current.inputs ?? []
+        for (const raw of data.inputs) {
+          const receipt = parseInputReceipt(raw, owner.conversationId, runId)
+          if (!receipt) throw new Error('运行回执归属或格式无效，请刷新状态。')
+          inputs = mergeInputReceipt(inputs, receipt)
+        }
+        current.inputs = inputs
+      }
+      reconcileInputDrafts()
+      return true
     } catch (error) {
       if (ownsRuntime(owner) && !controller.signal.aborted)
         runtimeError.value = getAgentRuntimeError(error, '刷新状态失败，请手动重试。')
+      return false
     } finally {
       runtimeReadControllers.delete(controller)
     }
+  }
+
+  async function refreshAgentRun(runId: string): Promise<void> {
+    const owner = captureRuntimeOwner()
+    if ((await readRunDetail(runId)) && ownsRuntime(owner)) await hydrateInputMessages(runId)
+  }
+
+  function reconcileInputDrafts(): void {
+    const draft = composerDrafts.get(activeConversationId.value)
+    if (!draft.runInputs.some((item) => item.inputId)) return
+    // GET/SSE 没有正文。只在历史原文、票据和 ID 都吻合时清理未确认草稿。
+    draft.runInputs = draft.runInputs.filter((item) => {
+      const receipt = agentRuns.value[item.runId]?.inputs?.find((r) => r.inputId === item.inputId)
+      return !(
+        receipt &&
+        receipt.conversationId === activeConversationId.value &&
+        receipt.replyToCheckpointId === item.replyToCheckpointId &&
+        activeMessages.value.some(
+          (m) => m.id === receipt.messageId && m.role === 'user' && m.content === item.text
+        )
+      )
+    })
+  }
+
+  // 只合并缺失的受理消息，不能用全量历史覆盖正在增长的助手正文和 Thinking。
+  async function hydrateInputMessages(refreshRunId?: string): Promise<void> {
+    const owner = captureRuntimeOwner()
+    const ids = new Set(inputReceiptsByMessage.value.keys())
+    const reread = new Map<string, ChatMessage>()
+    for (const message of activeMessages.value) {
+      if (refreshRunId && inputReceiptsByMessage.value.get(message.id)?.runId === refreshRunId)
+        reread.set(message.id, message)
+      else ids.delete(message.id)
+    }
+    if (!ids.size) return
+    if (inputBodyRead) {
+      const covered = [...ids].every((id) => inputBodyRead!.ids.has(id))
+      await inputBodyRead.promise
+      if (!covered && ownsRuntime(owner)) await hydrateInputMessages(refreshRunId)
+      return
+    }
+    const controller = new AbortController()
+    runtimeReadControllers.add(controller)
+    const reading = (async () => {
+      try {
+        const data = await requestJson<MessagesOut>(
+          `/api/v1/conversations/${encodeURIComponent(owner.conversationId)}/messages`,
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
+          '读取补充原文失败'
+        )
+        if (!ownsRuntime(owner)) return
+        const local = activeMessages.value
+        const remote = new Map(data.messages.map((m) => [m.id, m]))
+        for (const [id, previous] of reread) {
+          ids.delete(id)
+          const at = local.indexOf(previous)
+          if (at < 0) continue
+          const saved = remote.get(id)
+          if (!saved) local.splice(at, 1)
+          else if (saved.role === 'user' && typeof saved.content === 'string')
+            local[at] = normalizeMessage(saved)
+        }
+        const byId = new Set(local.map((m) => m.id))
+        let nextId: string | undefined
+        for (const message of [...data.messages].reverse()) {
+          if (byId.has(message.id)) {
+            nextId = message.id
+            continue
+          }
+          if (
+            !ids.has(message.id) ||
+            message.role !== 'user' ||
+            typeof message.content !== 'string'
+          )
+            continue
+          const receipt = inputReceiptsByMessage.value.get(message.id)
+          const before = nextId ?? (receipt && pendingAssistantMessageIdsByRun.value[receipt.runId])
+          const at = local.findIndex((m) => m.id === before)
+          local.splice(at < 0 ? local.length : at, 0, normalizeMessage(message))
+          byId.add(message.id)
+          nextId = message.id
+        }
+        reconcileInputDrafts()
+      } catch {
+        if (ownsRuntime(owner)) runtimeError.value = '补充原文尚未读回，可刷新运行状态。'
+      } finally {
+        runtimeReadControllers.delete(controller)
+      }
+    })()
+    const read = { ids, promise: reading }
+    inputBodyRead = read
+    try {
+      await reading
+    } finally {
+      if (inputBodyRead === read) inputBodyRead = null
+    }
+  }
+
+  function runInputDraft(runId: string, ticket: string | null): RunInputDraft | undefined {
+    return composerDrafts
+      .get(activeConversationId.value)
+      .runInputs.find((item) => item.runId === runId && item.replyToCheckpointId === ticket)
+  }
+
+  function isPostingRunInput(runId: string, inputId: string | null): boolean {
+    return postingInputKeys.value.has(JSON.stringify([activeConversationId.value, runId, inputId]))
+  }
+
+  function setRunInputText(runId: string, ticket: string | null, text: string): void {
+    const run = agentRuns.value[runId]
+    if (!run || run.conversationId !== activeConversationId.value) return
+    const draft = runInputDraft(runId, ticket)
+    if (draft?.inputId) return
+    const current = composerDrafts.get(run.conversationId)
+    if (draft) {
+      if (text) draft.text = text
+      else current.runInputs = current.runInputs.filter((item) => item !== draft)
+    } else if (text && acceptsRunInput(run) && ticket === clarificationTicket(run)) {
+      current.runInputs.push({ runId, replyToCheckpointId: ticket, text, inputId: null })
+    }
+    inputErrors.value.delete(`${runId}/${ticket ?? ''}`)
+  }
+
+  function scheduleClarificationResume(receipt: RunInputReceiptOut): void {
+    const run = agentRuns.value[receipt.runId]
+    if (
+      !receipt.replyToCheckpointId ||
+      !run ||
+      clarificationTicket(run) !== receipt.replyToCheckpointId ||
+      !['queued', 'consumed'].includes(receipt.state)
+    )
+      return
+    const key = `${run.id}/${receipt.replyToCheckpointId}`
+    if (autoResumedTickets.has(key)) return
+    clarificationResumes.set(run.id, receipt)
+    resumeAfterInput()
+  }
+
+  function resumeAfterInput(): void {
+    if (isGenerating.value) return
+    for (const [id, receipt] of clarificationResumes) {
+      clarificationResumes.delete(id)
+      const run = agentRuns.value[id]
+      if (
+        run?.conversationId === activeConversationId.value &&
+        clarificationTicket(run) === receipt.replyToCheckpointId &&
+        run.inputs?.some(
+          (r) => r.inputId === receipt.inputId && ['queued', 'consumed'].includes(r.state)
+        )
+      ) {
+        void resumeAgentRun(id)
+        break
+      }
+    }
+  }
+
+  async function submitRunInput(runId: string, ticket: string | null): Promise<void> {
+    const owner = captureRuntimeOwner()
+    const run = agentRuns.value[runId]
+    const draft = runInputDraft(runId, ticket)
+    if (
+      !run ||
+      run.conversationId !== owner.conversationId ||
+      !draft ||
+      !servicesStore.canLoadBusinessData ||
+      isPostingRunInput(runId, draft.inputId)
+    )
+      return
+    const key = `${runId}/${ticket ?? ''}`
+    if (!validRunInputText(draft.text)) {
+      inputErrors.value.set(key, '请输入 1 至 4096 个字符的非空白文字，最多 16 KiB。')
+      return
+    }
+    draft.inputId ??= crypto.randomUUID()
+    const body: RunInputIn = {
+      conversationId: owner.conversationId,
+      inputId: draft.inputId,
+      text: draft.text,
+      replyToCheckpointId: ticket
+    }
+    const requestKey = JSON.stringify([owner.conversationId, runId, body.inputId])
+    postingInputKeys.value.add(requestKey)
+    inputErrors.value.delete(key)
+    const controller = new AbortController()
+    runtimeReadControllers.add(controller)
+    try {
+      const raw = await requestJson<RunInputReceiptOut>(
+        `/api/v1/agent-runs/${encodeURIComponent(runId)}/inputs`,
+        {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(body),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+        },
+        '提交补充失败',
+        [200, 201]
+      )
+      if (!ownsRuntime(owner)) return
+      const receipt = parseInputReceipt(raw, owner.conversationId, runId)
+      if (!receipt || receipt.inputId !== body.inputId || receipt.replyToCheckpointId !== ticket)
+        throw new Error('回执不匹配')
+      const current = agentRuns.value[runId]
+      current.inputs = mergeInputReceipt(current.inputs ?? [], receipt)
+      const accepted = current.inputs.find((item) => item.inputId === receipt.inputId)
+      if (
+        !accepted ||
+        accepted.messageId !== receipt.messageId ||
+        accepted.sequence !== receipt.sequence ||
+        accepted.replyToCheckpointId !== ticket ||
+        (accepted.revision === receipt.revision && accepted.state !== receipt.state)
+      )
+        throw new Error('回执身份冲突')
+      const original = composerDrafts.get(owner.conversationId)
+      original.runInputs = original.runInputs.filter((item) => item !== draft)
+      scheduleClarificationResume(accepted)
+      if (!run.parentRunId) await hydrateInputMessages()
+    } catch (error) {
+      if (!ownsRuntime(owner) || runInputDraft(runId, ticket)?.inputId !== body.inputId) return
+      // 只有确定未受理的 4xx 才解锁原文。未知错误绝不回显服务端正文。
+      const rejections: Record<string, string> = {
+        agent_run_not_found: '找不到属于当前会话的运行。',
+        agent_input_unsupported: '该运行不支持文字补充。',
+        agent_input_conflict: '输入编号与原请求冲突，请核对原文。',
+        agent_input_limit: '该运行已达到 32 条补充上限。',
+        agent_input_invalid: '补充文字或澄清票据无效。'
+      }
+      const rejected =
+        error instanceof ApiRequestError && error.status >= 400 && error.status < 500
+          ? rejections[error.code]
+          : undefined
+      if (rejected) draft.inputId = null
+      inputErrors.value.set(key, rejected ?? '受理结果尚未确认。可刷新状态或重试原请求。')
+    } finally {
+      runtimeReadControllers.delete(controller)
+      if (ownsRuntime(owner)) postingInputKeys.value.delete(requestKey)
+    }
+  }
+
+  function followUpSent(receipt: RunInputReceiptOut): boolean {
+    return (
+      sentFollowUps.value.has(
+        JSON.stringify([receipt.conversationId, receipt.runId, receipt.inputId])
+      ) || activeAgentRuns.value.some((run) => run.triggerMessageId === receipt.messageId)
+    )
+  }
+
+  async function sendFollowUp(runId: string, inputId: string): Promise<void> {
+    const run = agentRuns.value[runId]
+    const receipt = run?.inputs?.find((item) => item.inputId === inputId)
+    if (
+      !receipt ||
+      run.conversationId !== activeConversationId.value ||
+      receipt.state !== 'follow_up' ||
+      followUpSent(receipt) ||
+      !canStartGeneration()
+    )
+      return
+    const original = activeMessages.value.find(
+      (m) => m.id === receipt.messageId && m.role === 'user'
+    )
+    if (!original || !servicesStore.canUseAi) return
+    // 原消息已由 Business 持久化。仅以其原 ID 和文字触发普通聊天，不复制上轮操作。
+    await generateAssistantReply({ followUpMessageId: original.id }, [original], () => {
+      sentFollowUps.value.add(JSON.stringify([run.conversationId, runId, inputId]))
+    })
   }
 
   async function continueAgentRunAfterFileDecision(runId: string): Promise<void> {
@@ -1206,6 +1713,7 @@ export const useChatStore = defineStore('chat', () => {
     if (
       run?.conversationId === activeConversationId.value &&
       run.status === 'waiting_host' &&
+      !clarificationTicket(run) &&
       (!run.loop || run.loop.phase === 'waiting_input')
     )
       await resumeAgentRun(runId)
@@ -1638,6 +2146,52 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  async function openRestoredBranch(source: string, branchId: string): Promise<boolean> {
+    const owner = captureRuntimeOwner()
+    if (owner.conversationId !== source) return false
+    const result = await requestJson<ConversationsOut>(
+      '/api/v1/conversations',
+      { signal: AbortSignal.timeout(30_000) },
+      '读取恢复分支失败'
+    )
+    const branch = result.conversations.find((conversation) => conversation.id === branchId)
+    if (!ownsRuntime(owner) || !branch) return false
+    const folder = result.folders?.find((item) => item.id === branch.folderId)
+    if (folder) upsertFolder(normalizeFolder(folder))
+    upsertConversation(normalizeConversation(branch))
+    selectConversation(branchId)
+    return true
+  }
+
+  async function finishTurnRewind(
+    source: string,
+    archiveId: string,
+    text: string
+  ): Promise<boolean> {
+    const owner = captureRuntimeOwner()
+    if (owner.conversationId !== source) return false
+    const result = await requestJson<ConversationsOut>(
+      '/api/v1/conversations',
+      { signal: AbortSignal.timeout(30_000) },
+      '读取回退备份失败'
+    )
+    const archive = result.conversations.find((row) => row.id === archiveId)
+    if (!archive || !ownsRuntime(owner)) return false
+    const folder = result.folders?.find((row) => row.id === archive.folderId)
+    const original = result.conversations.find((row) => row.id === source)
+    if (folder) upsertFolder(normalizeFolder(folder))
+    if (original) upsertConversation(normalizeConversation(original))
+    upsertConversation(normalizeConversation(archive))
+    chatHistoryError.value = ''
+    await loadMessagesForConversation(source, true, false)
+    if (!ownsRuntime(owner) || chatHistoryError.value) return false
+    const draft = composerDrafts.get(source)
+    if (!draft.text.trim()) draft.text = text
+    else if (draft.text !== text && !draft.text.startsWith(`${text}\n\n`))
+      draft.text = `${text}\n\n${draft.text}`
+    return true
+  }
+
   async function createFolder(name: string): Promise<void> {
     const normalizedName = name.trim()
 
@@ -1795,15 +2349,23 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     isStopRequested.value = true
+    if (runOptions.current?.autoContinue && runOptions.occupied) void revokeRunOptions()
+    // 请求服务端取消整个任务树，客户端停止读取不代替取消回执。
+    if (activeChatRunId) void cancelAgentRun(activeChatRunId)
     activeChatStreamController?.abort()
   }
 
   // 打开系统文件选择器，并把文件元数据上传到业务 API 获取附件引用。
   async function selectContextFile(): Promise<void> {
+    if (selectedContextFiles.value.length >= 20) {
+      contextFileError.value = '每轮最多添加 20 个文本附件。'
+      return
+    }
     if (isSelectingContextFile.value || isGenerating.value) {
       return
     }
 
+    const owner = activeConversationId.value
     isSelectingContextFile.value = true
     contextFileError.value = ''
 
@@ -1811,18 +2373,24 @@ export const useChatStore = defineStore('chat', () => {
       const file = await window.api.fileContext.selectTextFile()
 
       if (file) {
-        selectedContextFile.value = await uploadAttachment(file)
+        const attachment = await uploadAttachment(file, owner)
+        if (conversations.value.some((item) => item.id === owner)) {
+          const attachments = composerDrafts.get(owner).attachments
+          if (attachments.length < 20) attachments.push(attachment)
+        }
       }
     } catch (error) {
-      contextFileError.value = getReadableErrorMessage(error, '上传上下文文件失败')
+      if (activeConversationId.value === owner)
+        contextFileError.value = getReadableErrorMessage(error, '上传上下文文件失败')
     } finally {
       isSelectingContextFile.value = false
     }
   }
 
   // 从下一条待发送消息中移除文件，不会删除磁盘上的原文件。
-  function removeContextFile(): void {
-    selectedContextFile.value = null
+  function removeContextFile(id?: string): void {
+    const draft = composerDrafts.get(activeConversationId.value)
+    draft.attachments = id ? draft.attachments.filter((item) => item.id !== id) : []
     contextFileError.value = ''
   }
 
@@ -1842,6 +2410,10 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    if (pendingWorkspaceReferences.value.length >= 50) {
+      contextFileError.value = '每轮最多引用 50 个工作区路径。'
+      return
+    }
     pendingWorkspaceReferences.value = [
       ...pendingWorkspaceReferences.value,
       {
@@ -2033,6 +2605,8 @@ export const useChatStore = defineStore('chat', () => {
     if (runId) {
       delete pendingAssistantMessageIdsByRun.value[runId]
       finalMessageIdsByRun.set(runId, assistantMessage.id)
+      if (done.status === 'completed' && loop?.phase === 'terminal' && isUuid(runId))
+        assistantMessage.completedRunId = runId
     }
     delete assistantMessage.thinking
     return true
@@ -2062,15 +2636,20 @@ export const useChatStore = defineStore('chat', () => {
     isStopRequested.value = false
     activeThinkingCommandId.value = ''
 
-    const requestMessages = sourceMessages.map((message) => ({
+    const eligibleMessages = sourceMessages.filter((message) => {
+      const receipt = inputReceiptsByMessage.value.get(message.id)
+      return !receipt || receipt.state === 'consumed' || message.id === options.followUpMessageId
+    })
+    const requestMessages = eligibleMessages.map((message) => ({
       id: message.id,
       role: message.role,
-      content: createRequestMessageContent(message)
+      content: createRequestMessageContent(message),
+      ...(message.imageAttachmentIds ? { imageAttachmentIds: message.imageAttachmentIds } : {})
     }))
-    const attachmentIds = collectAttachmentIds(sourceMessages)
     const conversationId = activeConversationId.value
-    const collaborationMode =
-      options.collaborationMode === 'plan'
+    const collaborationMode = options.followUpMessageId
+      ? 'chat'
+      : options.collaborationMode === 'plan'
         ? 'plan'
         : options.collaborationMode === 'goal' || activeCollaborationMode.value === 'goal'
           ? 'goal'
@@ -2080,15 +2659,48 @@ export const useChatStore = defineStore('chat', () => {
         ? activeGoalText.value || latestUserContent(requestMessages)
         : undefined
     const ragMode = ragStore.consumeNextRagMode()
-    const skillIds = extensionsStore.selectedSkillIds(conversationId)
+    const skillIds = [
+      ...new Set([...extensionsStore.selectedSkillIds(conversationId), ...(options.skillIds ?? [])])
+    ]
     const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     const owner = captureRuntimeOwner()
     activeChatStreamController = streamController
+    activeChatRunId = null
     let budgetBlocked = false
     let persistFinal = false
 
     try {
+      // 历史 GET 可能只有 name/size/content。显式重发这条消息时恢复附件，普通历史读取不上传。
+      const trigger = eligibleMessages.findLast((m) => m.role === 'user')
+      const missing = options.followUpMessageId
+        ? []
+        : (trigger?.attachments?.filter((a) => !a.id) ?? [])
+      if (missing.length) {
+        try {
+          for (const file of missing) {
+            const content = file.content ?? ''
+            const size = textAttachmentSize(content)
+            const saved = await uploadTextMaterial(
+              { name: file.name, content, mimeType: 'text/plain', size },
+              conversationId,
+              streamController.signal
+            )
+            if (!ownsRuntime(owner) || streamController.signal.aborted)
+              throw new Error('请求已结束')
+            file.id = saved
+          }
+        } catch {
+          if (ownsRuntime(owner))
+            contextFileError.value = '原消息的附件尚未就绪，已保留历史，可重试。'
+          if (messages.value[conversationId])
+            messages.value[conversationId] = messages.value[conversationId].filter(
+              (m) => m.id !== assistantMessage.id
+            )
+          return false
+        }
+      }
+      const attachmentIds = options.followUpMessageId ? [] : collectAttachmentIds(eligibleMessages)
       const donePayload = await streamAssistantReply(
         {
           conversationId,
@@ -2098,7 +2710,9 @@ export const useChatStore = defineStore('chat', () => {
           ...(collaborationMode !== 'chat' ? { collaborationMode } : {}),
           ...(goalText ? { goalText } : {}),
           ...(options.planId ? { planId: options.planId } : {}),
-          ...createSkillIdsRequest(skillIds)
+          ...(options.goalPlanning
+            ? { goalPlanning: true, goalPlannerModel: options.goalPlannerModel }
+            : createSkillIdsRequest(skillIds))
         },
         streamController.signal,
         (delta) => {
@@ -2106,10 +2720,15 @@ export const useChatStore = defineStore('chat', () => {
         },
         (data) => {
           if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
-        }
+        },
+        options.admitted?.autoContinue === true || Boolean(options.renewal),
+        options.renewal
       )
       if (!ownsRuntime(owner)) return false
       persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage)
+      removeCommittedGoalPlaceholder(donePayload, conversationId, assistantMessage)
+      if (options.followUpMessageId && donePayload.runId && agentRuns.value[donePayload.runId])
+        agentRuns.value[donePayload.runId].triggerMessageId = options.followUpMessageId
       if (!persistFinal && beforePersist && donePayload.runId)
         pendingHistoryCommitsByRun.set(donePayload.runId, beforePersist)
       if (donePayload.status === 'plan_ready') {
@@ -2167,7 +2786,19 @@ export const useChatStore = defineStore('chat', () => {
         }
         if (runId) {
           assistantMessage.content = ''
+          if (
+            isUuid(runId) &&
+            !(error instanceof ChatStreamError && error.code === 'agent_protocol_invalid')
+          )
+            void refreshAgentRun(runId)
           return true
+        }
+        if (options.followUpMessageId || options.admitted || options.renewal) {
+          messages.value[conversationId] = activeMessages.value.filter(
+            (m) => m.id !== assistantMessage.id
+          )
+          void loadAgentRuns(conversationId)
+          return false
         }
         const message = error instanceof Error ? error.message : '模型调用失败'
         replaceMessageContent(
@@ -2207,6 +2838,8 @@ export const useChatStore = defineStore('chat', () => {
         isStopRequested.value = false
         if (persistFinal) activeThinkingCommandId.value = ''
         activeChatStreamController = null
+        activeChatRunId = null
+        resumeAfterInput()
       }
     }
     return !budgetBlocked
@@ -2214,12 +2847,39 @@ export const useChatStore = defineStore('chat', () => {
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
-    const content = draft.value.trim()
-    const originalDraft = draft.value
-
-    if (isCompactCommand(content)) {
+    const conversationId = activeConversationId.value
+    const originalDraft = composerDrafts.capture(conversationId)
+    if (isCompactCommand(draft.value.trim())) {
       draft.value = ''
       await requestManualContextCompression()
+      return
+    }
+    if (admitting.value || confirming.value || runOptions.writing || isGenerating.value) return
+    const ownsDifferentRegistration = (): boolean =>
+      runOptions.current?.state === 'armed' &&
+      originalDraft.runChoice?.triggerMessageId !== runOptions.current.triggerMessageId
+    if (runOptions.occupied || ownsDifferentRegistration()) {
+      const owner = captureRuntimeOwner()
+      // 回合可能刚结束，发送前从业务服务核对旧登记是否已结算。
+      if (!(await runOptions.refresh()) || !ownsRuntime(owner)) return
+      if (
+        runOptions.occupied ||
+        runOptions.writing ||
+        admitting.value ||
+        confirming.value ||
+        isGenerating.value ||
+        composerDrafts.get(conversationId).text !== originalDraft.text
+      )
+        return
+    }
+    if (ownsDifferentRegistration()) {
+      runtimeError.value = '当前会话另有待发送的登记，请先核对或撤销。'
+      return
+    }
+    const content = originalDraft.text
+    const imageAttachmentIds = originalDraft.images.map((image) => image.id)
+    if (imageAttachmentIds.some((id) => !isUuid(id))) {
+      contextFileError.value = '图片尚不能发送，请移除后重新添加。'
       return
     }
 
@@ -2227,20 +2887,44 @@ export const useChatStore = defineStore('chat', () => {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
     }
-    const contextFile = selectedContextFile.value
-    const conversationId = activeConversationId.value
+    const hasFiles =
+      originalDraft.attachments.length ||
+      originalDraft.snapshots.length ||
+      originalDraft.tools.length
     const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
       ...reference
     }))
 
-    if ((!content && !contextFile && workspaceReferences.length === 0) || !canStartGeneration()) {
+    if (
+      (!content.trim() && !hasFiles && !imageAttachmentIds.length && !workspaceReferences.length) ||
+      isPreparingAttachments.value ||
+      !canStartGeneration()
+    ) {
       return
     }
 
+    const owner = captureRuntimeOwner()
+    const contextFiles = hasFiles ? await prepareDraftAttachments(originalDraft) : []
+    if (!contextFiles || !ownsRuntime(owner) || !canStartGeneration()) return
+    const independentPlanning =
+      originalDraft.runChoice?.autoContinue &&
+      !options.planId &&
+      (Boolean(options.goalPlannerModel) ||
+        !content
+          .trim()
+          .split('\n')
+          .every(
+            (line) =>
+              !line.trim() ||
+              /^\s*(?:(?:\d+[.)、]|[-*])\s*)?(运行|执行|run|execute)\s+.+$/i.test(line)
+          ))
+    if (originalDraft.runChoice && !independentPlanning) {
+      await sendSelectedDraft(owner, originalDraft, contextFiles, options)
+      return
+    }
     const messageContent =
-      content ||
-      (contextFile ? `请阅读并总结文件“${contextFile.name}”。` : '请结合我选择的工作区上下文回答。')
-    const collaborationMode = options.collaborationMode ?? 'chat'
+      content.trim() || !imageAttachmentIds.length ? content : '请描述这张图片。'
+    const collaborationMode = independentPlanning ? 'plan' : (options.collaborationMode ?? 'chat')
 
     renameActiveConversationFromFirstMessage(messageContent)
     if (collaborationMode === 'goal') {
@@ -2251,7 +2935,7 @@ export const useChatStore = defineStore('chat', () => {
         goalStatus: 'running'
       })
       queueChatHistoryMutation(async () => {
-        await updateConversationRemote(activeConversationId.value, {
+        await updateConversationRemote(conversationId, {
           collaborationMode: 'goal',
           goalText: nextGoalText,
           goalStatus: 'running',
@@ -2267,22 +2951,34 @@ export const useChatStore = defineStore('chat', () => {
       ? {
           ...pendingMessage,
           content: messageContent,
-          attachments: contextFile ? [contextFile] : [],
+          attachments: contextFiles,
+          ...(imageAttachmentIds.length || pendingMessage.imageAttachmentIds?.length
+            ? { imageAttachmentIds }
+            : {}),
           workspaceReferences
         }
-      : addMessage('user', messageContent, contextFile ? [contextFile] : undefined, {
-          workspaceReferences
+      : addMessage('user', messageContent, contextFiles.length ? contextFiles : undefined, {
+          workspaceReferences,
+          imageAttachmentIds
         })
     const requestMessages = activeMessages.value.map((message) =>
       message.id === pendingMessage?.id ? userMessage : message
     )
-    draft.value = ''
-    selectedContextFile.value = null
-    pendingWorkspaceReferences.value = []
+    if (independentPlanning) {
+      await chatHistoryMutationQueue
+      if (!ownsRuntime(owner) || !canStartGeneration()) return
+    }
+    composerDrafts.clear(conversationId)
     contextFileError.value = ''
 
     const completed = await generateAssistantReply(
-      { collaborationMode },
+      {
+        collaborationMode,
+        skillIds: originalDraft.skillIds,
+        planId: options.planId,
+        goalPlanning: independentPlanning,
+        goalPlannerModel: independentPlanning ? options.goalPlannerModel : undefined
+      },
       requestMessages,
       () => {
         budgetPendingMessageIds.delete(conversationId)
@@ -2293,18 +2989,274 @@ export const useChatStore = defineStore('chat', () => {
         queueChatHistoryMutation(async () => {
           await updateMessageRemote(conversationId, userMessage.id, {
             content: userMessage.content,
-            attachments: cloneAttachments(userMessage.attachments) ?? []
+            attachments: cloneAttachments(userMessage.attachments) ?? [],
+            ...(userMessage.imageAttachmentIds ? { imageAttachmentIds } : {})
           })
         }, '保存修改后的待发送消息失败')
       },
       () => budgetPendingMessageIds.set(conversationId, userMessage.id)
     )
-    if (!completed && activeConversationId.value === conversationId && !draft.value) {
-      draft.value = originalDraft
-      if (!selectedContextFile.value) selectedContextFile.value = contextFile
-      if (!pendingWorkspaceReferences.value.length) {
-        pendingWorkspaceReferences.value = workspaceReferences
+    if (!completed && conversations.value.some((item) => item.id === conversationId))
+      composerDrafts.restoreIfEmpty(conversationId, originalDraft)
+  }
+
+  async function refreshRunOptions(): Promise<void> {
+    const owner = captureRuntimeOwner()
+    await runOptions.refresh()
+    if (!ownsRuntime(owner)) return
+    await Promise.all([loadAgentRuns(), loadActiveGoalForConversation(owner.conversationId)])
+    if (ownsRuntime(owner)) await recoverGoalMessages(owner)
+  }
+
+  async function recoverGoalMessages(owner: AgentRuntimeOwner): Promise<void> {
+    const receipts = [...committedGoalMessages.entries()].filter(
+      ([, receipt]) => receipt.conversationId === owner.conversationId
+    )
+    if (!receipts.length && !runOptions.current?.autoContinue) return
+    await loadMessagesForConversation(owner.conversationId, true, false)
+    if (!ownsRuntime(owner)) return
+    for (const [runId, receipt] of receipts) {
+      if (activeMessages.value.some((m) => m.id === receipt.messageId && m.role === 'assistant'))
+        committedGoalMessages.delete(runId)
+    }
+  }
+
+  function removeCommittedGoalPlaceholder(
+    done: ChatStreamDonePayload,
+    conversationId: string,
+    message: ChatMessage
+  ): void {
+    const expected = done.runId && finalMessageIdsByRun.get(done.runId)
+    if (done.status !== 'completed' || expected !== `goal-${done.runId}`) return
+    messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
+      (m) => m.id !== message.id
+    )
+  }
+
+  async function revokeRunOptions(): Promise<boolean> {
+    if (admitting.value || confirming.value || runOptions.writing) return false
+    const owner = captureRuntimeOwner()
+    const draft = composerDrafts.get(owner.conversationId)
+    const id = runOptions.current?.triggerMessageId ?? draft.runChoice?.triggerMessageId
+    if (id && !(await runOptions.revoke(id))) return false
+    if (!ownsRuntime(owner)) return false
+    if (!id || draft.runChoice?.triggerMessageId === id) delete draft.runChoice
+    await runOptions.refresh()
+    return true
+  }
+
+  async function setRunChoice(
+    ...[key, value]:
+      | [key: 'autoContinue' | 'projectChecks' | 'readOnlySubtasks', enabled: boolean]
+      | [key: 'teamMode', mode: 'read' | 'write' | undefined]
+      | [key: 'teamProjectIds', ids: string[]]
+      | [key: 'teamSession', target: AgentRun | undefined]
+  ): Promise<void> {
+    if (!activeConversationId.value || admitting.value || runOptions.writing || isGenerating.value)
+      return
+    const owner = captureRuntimeOwner()
+    const draft = composerDrafts.get(owner.conversationId)
+    const previous = draft.runChoice
+    if (
+      key !== 'teamProjectIds' &&
+      key !== 'teamSession' &&
+      (key === 'teamMode' ? previous?.teamMode : !!previous?.[key]) === value
+    )
+      return
+    if (
+      key === 'teamSession' &&
+      value &&
+      (value.conversationId !== owner.conversationId || !value.teamSessionId)
+    )
+      return
+    if (previous?.triggerMessageId && runOptions.state !== 'unsupported') {
+      // 对结果不明的 PUT 先读回再改选。撤销始终指向草稿的消息编号。
+      const known = await runOptions.refresh()
+      if (!ownsRuntime(owner) || !known) return
+      if (
+        runOptions.current?.triggerMessageId === previous.triggerMessageId &&
+        runOptions.current.state === 'armed' &&
+        !(await runOptions.revoke(previous.triggerMessageId))
+      )
+        return
+    }
+    if (!ownsRuntime(owner)) return
+    const next = {
+      autoContinue: previous?.autoContinue ?? false,
+      projectChecks: previous?.projectChecks ?? false,
+      readOnlySubtasks: previous?.readOnlySubtasks ?? false,
+      teamMode: previous?.teamMode,
+      teamProjectIds: previous?.teamProjectIds,
+      continueSubtaskId: previous?.continueSubtaskId,
+      goalId: null as string | null,
+      triggerMessageId: null
+    }
+    if (key === 'teamMode') {
+      next.teamMode = value
+      next.continueSubtaskId = undefined
+    } else if (key === 'teamProjectIds') {
+      next.teamProjectIds = [...new Set(value)].slice(0, 4)
+      next.autoContinue = false
+    } else if (key === 'teamSession') {
+      next.continueSubtaskId = value?.teamSessionId
+      if (value) {
+        next.teamMode = value.subtaskWritable ? 'write' : 'read'
+        next.teamProjectIds = value.teamProjectId ? [value.teamProjectId] : undefined
+        next.autoContinue = false
       }
+    } else next[key] = value
+    if (!next.teamMode || next.autoContinue) {
+      next.teamProjectIds = undefined
+      next.continueSubtaskId = undefined
+    }
+    if (next.autoContinue) next.goalId = previous?.goalId ?? activeGoalId.value
+    if (next.autoContinue || next.projectChecks || next.readOnlySubtasks || next.teamMode)
+      draft.runChoice = next
+    else delete draft.runChoice
+    runtimeError.value = ''
+  }
+
+  async function sendSelectedDraft(
+    owner: AgentRuntimeOwner,
+    draft: ComposerDraft,
+    files: TextFileAttachment[],
+    options: SendDraftOptions
+  ): Promise<void> {
+    const cid = owner.conversationId
+    const imageAttachmentIds = draft.images.map((image) => image.id)
+    const messageContent =
+      draft.text.trim() || !imageAttachmentIds.length ? draft.text : '请描述这张图片。'
+    const live = composerDrafts.get(cid)
+    if (!draft.runChoice || !live.runChoice || admitting.value) return
+    const choice = live.runChoice
+    choice.triggerMessageId ??= createId('msg')
+    draft.runChoice.triggerMessageId = choice.triggerMessageId
+    const trigger = choice.triggerMessageId
+    const sameDraft = (): boolean =>
+      ownsRuntime(owner) &&
+      live === composerDrafts.get(cid) &&
+      JSON.stringify({ ...live, runInputs: [] }) === JSON.stringify({ ...draft, runInputs: [] })
+    admitting.value = true
+    runtimeError.value = ''
+    try {
+      if (!useSettingsStore().isModelReady) {
+        runtimeError.value = '请先配置可用的模型。'
+        return
+      }
+      if (choice.autoContinue && options.collaborationMode === 'plan') {
+        runtimeError.value = '请先退出计划模式，再启动持续目标。'
+        return
+      }
+      if (choice.autoContinue) {
+        let goal = await loadActiveGoalForConversation(cid)
+        if (!sameDraft() || goal === undefined) return
+        if (choice.goalId && choice.goalId !== goal?.id) {
+          runtimeError.value = '活动目标已变化，请重新选择。'
+          return
+        }
+        if (!goal) {
+          if (!draft.text.trim()) {
+            runtimeError.value = '请填写要建立的持续目标。'
+            return
+          }
+          if (!(await runOptions.refresh()) || !sameDraft()) {
+            if (ownsRuntime(owner)) runtimeError.value = '当前服务尚不能登记持续目标，已保留草稿。'
+            return
+          }
+          await updateConversationRemote(cid, {
+            collaborationMode: 'goal',
+            goalText: draft.text,
+            goalStatus: 'running'
+          })
+          if (!sameDraft()) return
+          goal = await loadActiveGoalForConversation(cid)
+        }
+        if (!sameDraft()) return
+        if (!goal || !activeGoalId.value || goal.id !== activeGoalId.value) {
+          runtimeError.value = '活动目标尚未核实，草稿已保留。'
+          return
+        }
+        choice.goalId = draft.runChoice.goalId = goal.id
+      }
+      const request: RunOptionsIn = {
+        triggerMessageId: trigger,
+        autoContinue: choice.autoContinue,
+        goalId: choice.autoContinue ? choice.goalId : null,
+        projectChecks: choice.projectChecks,
+        ...(choice.readOnlySubtasks ? { readOnlySubtasks: true } : {}),
+        ...(choice.teamMode ? { teamMode: choice.teamMode } : {}),
+        ...(choice.teamProjectIds?.length ? { teamProjectIds: choice.teamProjectIds } : {}),
+        ...(choice.continueSubtaskId ? { continueSubtaskId: choice.continueSubtaskId } : {})
+      }
+      if (!(await runOptions.arm(request)) || !sameDraft()) return
+      await chatHistoryMutationQueue
+      if (!sameDraft()) return
+      let user = activeMessages.value.find((m) => m.id === trigger)
+      if (!user) {
+        const message: ChatMessage = {
+          id: trigger,
+          role: 'user',
+          content: messageContent,
+          createdAt: Date.now(),
+          ...(files.length ? { attachments: files } : {}),
+          ...(imageAttachmentIds.length ? { imageAttachmentIds } : {}),
+          ...(draft.references.length ? { workspaceReferences: draft.references } : {})
+        }
+        try {
+          await createMessageRemote(cid, message)
+          user = message
+        } catch (error) {
+          if (!(error instanceof ApiRequestError && error.code === 'message_exists')) throw error
+          const data = await requestJson<MessagesOut>(
+            `/api/v1/conversations/${encodeURIComponent(cid)}/messages`,
+            undefined,
+            '核对原消息失败'
+          )
+          user = data.messages.find((m) => m.id === trigger)
+        }
+      }
+      if (!sameDraft()) return
+      if (
+        !user ||
+        user.role !== 'user' ||
+        user.content !== messageContent ||
+        (user.imageAttachmentIds?.length ?? 0) !== imageAttachmentIds.length ||
+        imageAttachmentIds.some((id, i) => id !== user?.imageAttachmentIds?.[i]) ||
+        (user.attachments?.length ?? 0) !== files.length ||
+        files.some(
+          (f, i) =>
+            f.name !== user!.attachments?.[i]?.name || f.content !== user!.attachments?.[i]?.content
+        )
+      ) {
+        runtimeError.value = '此消息编号已经绑定其他内容，请撤销原登记后重新发送。'
+        return
+      }
+      if (!activeMessages.value.some((m) => m.id === trigger))
+        messages.value[cid] = [...activeMessages.value, user]
+      // 从历史 GET 恢复的材料仍使用草稿中已取得的附件 ID。
+      const source = [
+        ...activeMessages.value.filter((m) => m.id !== trigger),
+        { ...user, attachments: files }
+      ]
+      admitting.value = false
+      composerDrafts.clear(cid)
+      const accepted = await generateAssistantReply(
+        {
+          ...options,
+          collaborationMode: choice.autoContinue ? 'goal' : options.collaborationMode,
+          skillIds: draft.skillIds,
+          admitted: request
+        },
+        source
+      )
+      if (!accepted && conversations.value.some((c) => c.id === cid))
+        composerDrafts.restoreIfEmpty(cid, draft)
+      if (ownsRuntime(owner)) await refreshRunOptions()
+    } catch {
+      if (ownsRuntime(owner))
+        runtimeError.value = '本次发送尚未确认，草稿已保留。请刷新后核对原消息。'
+    } finally {
+      if (ownsRuntime(owner)) admitting.value = false
     }
   }
 
@@ -2345,6 +3297,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function executePlan(messageId: string): Promise<void> {
+    const owner = captureRuntimeOwner()
     const { message } = findMessage(messageId)
     const planId = message?.planId ?? activePlan.value?.id
     if (!planId) {
@@ -2355,12 +3308,30 @@ export const useChatStore = defineStore('chat', () => {
       decision: 'start',
       assistantMessageId: messageId
     })
+    if (!ownsRuntime(owner)) return
     plans.value[activeConversationId.value] =
       normalizePlan(plan).status === 'confirmed' ? null : normalizePlan(plan)
     markPlanStatus(messageId, 'accepted')
+    if (plan.managedGoal) {
+      const goal = await updateConversationRemote(owner.conversationId, {
+        collaborationMode: 'goal',
+        goalText: plan.contentMarkdown,
+        goalStatus: 'running'
+      })
+      if (!ownsRuntime(owner)) return
+      upsertConversation(normalizeConversation(goal))
+      const draftState = composerDrafts.get(owner.conversationId)
+      draftState.runChoice = {
+        ...(draftState.runChoice ?? { projectChecks: false }),
+        autoContinue: true,
+        goalId: null,
+        triggerMessageId: null
+      }
+    }
     draft.value = '我确认这个计划，请按计划开始执行。'
     await sendDraft({
-      collaborationMode: activeCollaborationMode.value === 'goal' ? 'goal' : 'chat',
+      collaborationMode:
+        plan.managedGoal || activeCollaborationMode.value === 'goal' ? 'goal' : 'chat',
       planId
     })
   }
@@ -2397,6 +3368,9 @@ export const useChatStore = defineStore('chat', () => {
   async function clearGoal(): Promise<void> {
     const conversationId = activeConversationId.value
     if (!conversationId) return
+    if (managedGoal.value && runOptions.current?.state !== 'closed') {
+      if (!(await revokeRunOptions()) || conversationId !== activeConversationId.value) return
+    }
     updateConversationCollaborationLocal(conversationId, {
       collaborationMode: 'chat',
       goalText: null,
@@ -2415,6 +3389,51 @@ export const useChatStore = defineStore('chat', () => {
   async function confirmGoalCompleted(): Promise<void> {
     const conversationId = activeConversationId.value
     if (!conversationId) return
+    if (managedGoal.value) {
+      const run = optionsRun.value
+      const tag = runOptions.etag
+      const checkpoint = run?.loop?.checkpointId
+      if (
+        confirming.value ||
+        isGenerating.value ||
+        !managedConfirmation.value ||
+        !run ||
+        !tag ||
+        !checkpoint
+      )
+        return
+      const owner = captureRuntimeOwner()
+      confirming.value = true
+      try {
+        if (
+          confirmedRun.value?.tag !== tag ||
+          confirmedRun.value?.runId !== run.id ||
+          confirmedRun.value?.checkpointId !== checkpoint
+        ) {
+          await requestJson<Conversation>(
+            `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+            {
+              method: 'PATCH',
+              headers: { ...jsonHeaders(), 'If-Match': tag },
+              body: JSON.stringify({ goalStatus: 'completed' })
+            },
+            '确认目标验收失败'
+          )
+          if (!ownsRuntime(owner)) return
+          confirmedRun.value = { runId: run.id, checkpointId: checkpoint, tag }
+        }
+        await resumeAgentRun(run.id)
+        if (ownsRuntime(owner)) await refreshRunOptions()
+      } catch (error) {
+        if (ownsRuntime(owner)) {
+          runtimeError.value = getReadableErrorMessage(error, '验收状态已变化，请重新核对。')
+          await runOptions.refresh()
+        }
+      } finally {
+        if (ownsRuntime(owner)) confirming.value = false
+      }
+      return
+    }
     updateConversationCollaborationLocal(conversationId, {
       collaborationMode: 'chat',
       goalText: activeGoalText.value,
@@ -2434,6 +3453,12 @@ export const useChatStore = defineStore('chat', () => {
     const conversationId = activeConversationId.value
     const goalText = activeGoalText.value
     if (!conversationId || !goalText) return
+    if (managedGoal.value && runOptions.current?.state !== 'closed') {
+      const run = optionsRun.value
+      if (run?.status === 'waiting_host' && !managedConfirmation.value) await resumeAgentRun(run.id)
+      else await refreshRunOptions()
+      return
+    }
     updateConversationCollaborationLocal(conversationId, {
       collaborationMode: 'goal',
       goalText,
@@ -2451,6 +3476,27 @@ export const useChatStore = defineStore('chat', () => {
       '继续推进当前目标。请基于上方已持久化的 Todo 和 Evidence，只处理尚未完成或阻塞的步骤；每完成一步必须调用 complete_step 写入证据，全部完成后再请求我确认。'
     await sendDraft({ collaborationMode: 'goal' })
   }
+
+  async function renewGoalBudget(): Promise<void> {
+    const owner = captureRuntimeOwner()
+    const option = runOptions.current
+    if (!owner.conversationId || !option || !canRenewGoal.value) return
+    const renewal =
+      option.pendingRenewal ??
+      (option.canRenew
+        ? { requestId: crypto.randomUUID(), expectedRevision: option.revision }
+        : null)
+    if (!renewal) return
+    await generateAssistantReply({ collaborationMode: 'goal', renewal })
+    if (ownsRuntime(owner)) await refreshRunOptions()
+  }
+
+  const canRenewGoal = computed(
+    () =>
+      servicesStore.canUseAi &&
+      canStartGeneration() &&
+      Boolean(runOptions.current?.canRenew || runOptions.current?.pendingRenewal)
+  )
 
   // 删除最后一条助手回复，并基于剩余上下文重新生成。
   async function retryLastAssistantMessage(): Promise<void> {
@@ -2473,6 +3519,15 @@ export const useChatStore = defineStore('chat', () => {
     if (!latestMessage || latestMessage.role !== 'assistant' || !hasUserBeforeAssistant) {
       return
     }
+    const trigger = conversationMessages
+      .slice(0, -1)
+      .findLast(
+        (m) =>
+          m.role === 'user' &&
+          (!inputReceiptsByMessage.value.has(m.id) ||
+            inputReceiptsByMessage.value.get(m.id)?.state === 'consumed')
+      )
+    if (!trigger) return
 
     await generateAssistantReply({}, conversationMessages.slice(0, latestAssistantIndex), () => {
       messages.value[conversationId] = messages.value[conversationId].filter(
@@ -2511,6 +3566,17 @@ export const useChatStore = defineStore('chat', () => {
       ...conversationMessages[targetMessageIndex],
       content: normalizedContent
     }
+    if (inputReceiptsByMessage.value.has(messageId)) {
+      runtimeError.value = '请通过补充回执核对原文或显式发送待下轮消息。'
+      return
+    }
+    if (
+      conversationMessages[targetMessageIndex].content.includes('<uikana-context') &&
+      !normalizedContent.includes('<uikana-context')
+    ) {
+      runtimeError.value = '这条历史消息含旧格式资料，请在输入框单独填写新的要求。原文已保留。'
+      return
+    }
     const requestMessages = [...conversationMessages.slice(0, targetMessageIndex), targetMessage]
     const oldIds = new Set(conversationMessages.map((message) => message.id))
     const completed = await generateAssistantReply({}, requestMessages, () => {
@@ -2538,7 +3604,11 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function canStartGeneration(): boolean {
-    if (extensionsStore.isSavingOverrides || hasPendingAgentRun.value) {
+    if (
+      extensionsStore.isSavingOverrides ||
+      hasPendingAgentRun.value ||
+      inputHistoryPending.value
+    ) {
       return false
     }
     return canStartChatGeneration({
@@ -2556,34 +3626,43 @@ export const useChatStore = defineStore('chat', () => {
   async function streamAssistantReply(
     request: {
       conversationId: string
-      messages: { id: string; role: MessageRole; content: string }[]
+      messages: { id: string; role: MessageRole; content: string; imageAttachmentIds?: string[] }[]
       attachmentIds?: string[]
       ragMode?: 'disabled'
       skillIds?: string[]
       collaborationMode?: CollaborationMode
       goalText?: string
       planId?: string
+      goalPlanning?: boolean
+      goalPlannerModel?: string
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
-    onMessage: (data: unknown) => void
+    onMessage: (data: unknown) => void,
+    allowManaged = false,
+    renewal?: SendDraftOptions['renewal']
   ): Promise<ChatStreamDonePayload> {
     servicesStore.assertAiReady()
-    const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream'
-      },
-      body: JSON.stringify(request),
-      signal
-    })
+    const response = await fetch(
+      `${businessApiBaseUrl}/api/v1/chat/${renewal ? 'goal/renew' : 'stream'}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream'
+        },
+        body: JSON.stringify(
+          renewal ? { conversationId: request.conversationId, ...renewal } : request
+        ),
+        signal
+      }
+    )
 
     if (!response.ok || !response.body) {
       throw await readHttpError(response)
     }
 
-    return readAssistantStream(response, signal, onDelta, onMessage)
+    return readAssistantStream(response, signal, onDelta, onMessage, '', allowManaged)
   }
 
   async function readAssistantStream(
@@ -2591,7 +3670,8 @@ export const useChatStore = defineStore('chat', () => {
     signal: AbortSignal,
     onDelta: (delta: string) => void,
     onMessage: (data: unknown) => void,
-    expectedRunId = ''
+    expectedRunId = '',
+    allowManaged = false
   ): Promise<ChatStreamDonePayload> {
     if (!response.body) throw new Error('执行连接未返回数据，请刷新状态后重试。')
 
@@ -2604,13 +3684,51 @@ export const useChatStore = defineStore('chat', () => {
     let buffer = ''
     let donePayload: ChatStreamDonePayload | undefined
     let streamRunId = expectedRunId
+    let committed = false
     const checkpointDeltas = new Map<string, string>()
     let finalCandidate = ''
     const handleMessage = (data: unknown): void => {
       if (!isPlainRecord(data)) return
       if (data.conversationId && data.conversationId !== activeConversationId.value) return
       const runId = typeof data.runId === 'string' ? data.runId : ''
-      if (streamRunId && runId && runId !== streamRunId) return
+      if (
+        ['agent_loop_state', 'agent_input_status'].includes(String(data.kind)) &&
+        isUuid(data.parentRunId)
+      ) {
+        if (
+          (data.rootRunId ?? data.parentRunId) === streamRunId &&
+          isUuid(runId) &&
+          runId !== streamRunId
+        )
+          onMessage(data)
+        return
+      }
+      if (data.kind === 'goal_turn_committed') {
+        if (
+          !allowManaged ||
+          !isUuid(runId) ||
+          runId !== streamRunId ||
+          data.messageId !== `goal-${runId}`
+        )
+          return
+        committed = true
+        checkpointDeltas.clear()
+        finalCandidate = ''
+        onMessage(data)
+        return
+      }
+      if (data.kind === 'agent_input_status' && (!streamRunId || runId !== streamRunId)) return
+      if (streamRunId && runId && runId !== streamRunId) {
+        if (
+          !allowManaged ||
+          !committed ||
+          data.kind !== 'assistant_start' ||
+          !isUuid(runId) ||
+          finalMessageIdsByRun.has(runId)
+        )
+          return
+        committed = false
+      }
       if (runId) streamRunId = runId
       onMessage(data)
     }
@@ -2827,6 +3945,9 @@ export const useChatStore = defineStore('chat', () => {
       isGenerating.value ||
       finalMessageIdsByRun.has(runId) ||
       agentRuns.value[runId]?.loop?.phase === 'terminal' ||
+      (agentRuns.value[runId] &&
+        clarificationTicket(agentRuns.value[runId]) &&
+        !canResumeClarification(agentRuns.value[runId])) ||
       ['completed', 'failed', 'cancelled', 'interrupted'].includes(agentRuns.value[runId]?.status)
     ) {
       return
@@ -2838,6 +3959,12 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const owner = captureRuntimeOwner()
+    const run = agentRuns.value[runId]
+    const ticket = run && clarificationTicket(run)
+    if (ticket) {
+      autoResumedTickets.add(`${runId}/${ticket}`)
+      clarificationResumes.delete(runId)
+    }
     resumeOwners.set(runId, owner)
     resumingRunIds.value = [...resumingRunIds.value, runId]
     replyRevision += 1
@@ -2851,6 +3978,7 @@ export const useChatStore = defineStore('chat', () => {
       pendingMessage ?? addMessage('assistant', '', undefined, { persist: false })
     const streamController = new AbortController()
     activeChatStreamController = streamController
+    activeChatRunId = runId
     let persistFinal = false
 
     try {
@@ -2877,10 +4005,12 @@ export const useChatStore = defineStore('chat', () => {
         (data) => {
           if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
         },
-        runId
+        runId,
+        managedGoal.value && runOptions.current?.currentRunId === runId
       )
       if (!ownsRuntime(owner)) return
       persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage, runId)
+      removeCommittedGoalPlaceholder(donePayload, conversationId, assistantMessage)
       if (persistFinal) {
         pendingHistoryCommitsByRun.get(runId)?.()
         pendingHistoryCommitsByRun.delete(runId)
@@ -2895,6 +4025,12 @@ export const useChatStore = defineStore('chat', () => {
         if (activeConversationId.value === conversationId) {
           runtimeError.value = getAgentRuntimeError(error, '恢复执行失败，请刷新后手动重试。')
         }
+        if (
+          (isUuid(runId) &&
+            !(error instanceof ChatStreamError && error.code === 'agent_protocol_invalid')) ||
+          (error instanceof ChatStreamError && error.code === 'agent_checkpoint_conflict')
+        )
+          void refreshAgentRun(runId)
         if (!pendingMessage) {
           messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
             (item) => item.id !== assistantMessage.id
@@ -2923,6 +4059,8 @@ export const useChatStore = defineStore('chat', () => {
         isStopRequested.value = false
         if (persistFinal) activeThinkingCommandId.value = ''
         activeChatStreamController = null
+        activeChatRunId = null
+        resumeAfterInput()
       }
     }
   }
@@ -2952,6 +4090,54 @@ export const useChatStore = defineStore('chat', () => {
       agentRuns.value[runId].conversationId !== conversationId
     )
       return
+    if (kind === 'agent_input_status') {
+      const run = agentRuns.value[runId]
+      const receipt = parseInputReceipt(payload, conversationId, runId)
+      if (!receipt || !run) return
+      run.inputs = mergeInputReceipt(run.inputs ?? [], receipt)
+      // SSE 仅确认控制状态。由同载荷的 POST 回执触发推进，原文冲突仍可安全对账。
+      reconcileInputDrafts()
+      if (!run.parentRunId) void hydrateInputMessages()
+      return
+    }
+    if (kind === 'agent_loop_state' && isUuid(payload.parentRunId)) {
+      const operation = Object.values(agentOperations.value).find(
+        (item) =>
+          item.conversationId === conversationId &&
+          item.runId === payload.parentRunId &&
+          ((item.subjectType === 'agent_run' && item.subjectId === runId) ||
+            (item.subjectType === 'agent_run_group' && item.childRunIds?.includes(runId ?? '')))
+      )
+      const loop = normalizeAgentLoop(payload.loop)
+      if (operation && loop && isUuid(runId))
+        upsertAgentRun({
+          id: runId,
+          conversationId,
+          parentRunId: operation.runId,
+          ...teamRunMetadata(payload),
+          ...(typeof payload.subtaskProfile === 'string'
+            ? { subtaskProfile: payload.subtaskProfile }
+            : {}),
+          ...(payload.subtaskWritable === true ? { subtaskWritable: true } : {}),
+          loop,
+          status: agentLoopRunStatus(loop),
+          updatedAt: Date.now()
+        })
+      return
+    }
+    if (kind === 'goal_turn_committed' && isUuid(runId) && payload.messageId === `goal-${runId}`) {
+      finalMessageIdsByRun.set(runId, payload.messageId)
+      committedGoalMessages.set(runId, { conversationId, messageId: payload.messageId })
+      delete pendingAssistantMessageIdsByRun.value[runId]
+      const message = assistantMessageId ? findMessage(assistantMessageId).message : undefined
+      if (message) {
+        delete message.thinking
+        message.content = ''
+      }
+      void recoverGoalMessages(captureRuntimeOwner())
+      void refreshAgentRun(runId)
+      return
+    }
     if (runId && assistantMessageId && !finalMessageIdsByRun.has(runId)) {
       pendingAssistantMessageIdsByRun.value[runId] = assistantMessageId
     }
@@ -3036,6 +4222,7 @@ export const useChatStore = defineStore('chat', () => {
 
     if (kind === 'agent_operation_status' && isPlainRecord(payload.operation)) {
       const operation = normalizeAgentOperation(payload.operation)
+      if (operation.conversationId !== conversationId) return
       const previous = agentOperations.value[operation.id]
       agentOperations.value[operation.id] = operation
       if (assistantMessageId && previous?.status !== operation.status) {
@@ -3068,6 +4255,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     if (kind === 'assistant_start' && runId) {
+      if (isGenerating.value && isUuid(runId)) activeChatRunId = runId
       upsertAgentRun({
         id: runId,
         conversationId,
@@ -3508,28 +4696,36 @@ export const useChatStore = defineStore('chat', () => {
     conversationId: string,
     message: ChatMessage
   ): Promise<ChatMessage> {
-    return requestJson<ChatMessage>(
+    const stored = await requestJson<ChatMessage>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       {
         method: 'POST',
         headers: jsonHeaders(),
-        body: JSON.stringify(createMessagePayload(message))
+        body: JSON.stringify(await createMessagePayload(message))
       },
       '保存消息失败'
     )
+    if (message.completedRunId && conversationId === activeConversationId.value)
+      void refreshAgentRun(message.completedRunId)
+    return stored
   }
 
   async function updateMessageRemote(
     conversationId: string,
     messageId: string,
-    payload: { content?: string; attachments?: TextFileAttachment[] }
+    payload: { content?: string; attachments?: TextFileAttachment[]; imageAttachmentIds?: string[] }
   ): Promise<ChatMessage> {
     return requestJson<ChatMessage>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'PATCH',
         headers: jsonHeaders(),
-        body: JSON.stringify(payload)
+        body: JSON.stringify({
+          ...payload,
+          ...(payload.attachments
+            ? { attachments: await historyAttachments(payload.attachments) }
+            : {})
+        })
       },
       '更新消息失败'
     )
@@ -3604,19 +4800,100 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  async function uploadAttachment(file: SelectedTextFile): Promise<TextFileAttachment> {
+  async function prepareDraftAttachments(
+    original: ComposerDraft
+  ): Promise<TextFileAttachment[] | null> {
+    const owner = captureRuntimeOwner()
+    const generation = servicesStore.snapshot?.generation
+    const cycle = servicesStore.readyCycle
+    const current = composerDrafts.get(owner.conversationId)
+    const entries = [...current.snapshots, ...current.tools]
+    const controller = new AbortController()
+    attachmentPreparation.value = controller
+    try {
+      const materials = composerTextMaterials(original)
+      const native = await historyAttachments(original.attachments, controller.signal)
+      const files: TextFileAttachment[] = native.map((file, index) => ({
+        ...file,
+        id: original.attachments[index].id
+      }))
+      for (const [index, material] of materials.entries()) {
+        if (!ownsRuntime(owner)) return null
+        const { name, content, mimeType, size, entry } = material
+        if (!isUuid(entry.attachmentId)) {
+          const id = await uploadTextMaterial(
+            { name, content, mimeType, size },
+            owner.conversationId,
+            controller.signal
+          )
+          if (
+            generation !== servicesStore.snapshot?.generation ||
+            cycle !== servicesStore.readyCycle
+          )
+            return null
+          // 只写请求发起时的材料对象，即使切换会话也不会污染新草稿或重新添加已移除的材料。
+          entry.attachmentId = id
+          entries[index].attachmentId = id
+        }
+        files.push({ id: entry.attachmentId, name, size, content })
+      }
+      if (
+        !ownsRuntime(owner) ||
+        !canStartGeneration() ||
+        current !== composerDrafts.get(owner.conversationId) ||
+        JSON.stringify({ ...original, runInputs: [] }) !==
+          JSON.stringify({ ...current, runInputs: [] })
+      )
+        return null
+      return files
+    } catch (error) {
+      if (ownsRuntime(owner)) {
+        const reason =
+          error instanceof ComposerMaterialError
+            ? error.message
+            : error instanceof ApiRequestError && error.status === 422
+              ? '当前服务拒绝了附件格式。'
+              : '附件读取或上传失败。'
+        contextFileError.value = reason + '已保留草稿和已取得的附件编号，可重试。'
+      }
+      return null
+    } finally {
+      if (attachmentPreparation.value === controller) attachmentPreparation.value = null
+    }
+  }
+
+  async function uploadTextMaterial(
+    file: { name: string; content: string; mimeType: string; size: number },
+    conversationId: string,
+    signal: AbortSignal
+  ): Promise<string> {
+    const uploaded = await uploadAttachment(file, conversationId, signal)
+    if (!isUuid(uploaded.id) || uploaded.size !== file.size)
+      throw new ComposerMaterialError('文本附件回执无效。')
+    return uploaded.id
+  }
+
+  async function uploadAttachment(
+    file: SelectedTextFile | { name: string; content: string; mimeType: string },
+    conversationId: string,
+    signal?: AbortSignal
+  ): Promise<TextFileAttachment> {
     const attachment = await requestJson<AttachmentOut>(
       '/api/v1/attachments',
       {
         method: 'POST',
         headers: jsonHeaders(),
-        body: JSON.stringify({
-          path: file.path,
-          name: file.name,
-          size: file.size
-        })
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+          : AbortSignal.timeout(30_000),
+        body: JSON.stringify(
+          'content' in file
+            ? { name: file.name, content: file.content, mimeType: file.mimeType, conversationId }
+            : { path: file.path, name: file.name, size: file.size, conversationId }
+        )
       },
-      '上传上下文文件失败'
+      '上传上下文文件失败',
+      [200]
     )
 
     return {
@@ -3626,14 +4903,68 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function createMessagePayload(message: ChatMessage): MessagePayload {
+  // 聊天接口接收 attachmentIds，历史接口接收独立的 {name,size,content}。
+  // 按已上传的 ID 读业务快照，避免向历史写入无效字段或把资料拼入用户正文。
+  async function historyAttachments(
+    attachments: TextFileAttachment[],
+    signal?: AbortSignal
+  ): Promise<NonNullable<MessagePayload['attachments']>> {
+    return Promise.all(
+      attachments.map(async (item) => {
+        if (typeof item.content === 'string')
+          return { name: item.name, size: item.size, content: item.content }
+        if (!item.id) throw new Error('缺少原附件，无法保存这条消息的资料。')
+        const detail = await requestJson<AttachmentOut & { content: string }>(
+          `/api/v1/attachments/${encodeURIComponent(item.id)}`,
+          {
+            signal: signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+              : AbortSignal.timeout(30_000)
+          },
+          '读取已上传的附件失败'
+        )
+        if (detail.id !== item.id || typeof detail.content !== 'string')
+          throw new Error('附件详情无效，请检查历史保存状态。')
+        return { name: detail.name, size: detail.size, content: detail.content }
+      })
+    )
+  }
+
+  async function createMessagePayload(message: ChatMessage): Promise<MessagePayload> {
+    const completedRunId = message.completedRunId
+    if (completedRunId && anchorSupport?.generation !== servicesStore.readyCycle) {
+      const cycle = servicesStore.readyCycle
+      try {
+        const spec = await requestJson<unknown>('/openapi.json', undefined, '读取回合锚点能力失败')
+        const components = isPlainRecord(spec) && spec.components
+        const schemas = isPlainRecord(components) && components.schemas
+        const schema = isPlainRecord(schemas) && schemas.MessageCreateIn
+        const fields = isPlainRecord(schema) && schema.properties
+        anchorSupport = {
+          generation: cycle,
+          supported: isPlainRecord(fields) && 'completedRunId' in fields
+        }
+      } catch {
+        anchorSupport = undefined
+      }
+    }
     return {
       id: message.id,
       role: message.role,
       content: message.content,
       createdAt: message.createdAt,
       ...(message.thinking ? { thinking: message.thinking } : {}),
-      ...(message.attachments?.length ? { attachments: cloneAttachments(message.attachments) } : {})
+      ...(message.imageAttachmentIds?.length
+        ? { imageAttachmentIds: message.imageAttachmentIds }
+        : {}),
+      ...(completedRunId &&
+      anchorSupport?.supported &&
+      anchorSupport.generation === servicesStore.readyCycle
+        ? { completedRunId }
+        : {}),
+      ...(message.attachments?.length
+        ? { attachments: await historyAttachments(message.attachments) }
+        : {})
     }
   }
 
@@ -3669,6 +5000,7 @@ export const useChatStore = defineStore('chat', () => {
       status: normalizePersistedPlanStatus(plan.status),
       revision: Number(plan.revision) || 1,
       contentMarkdown: String(plan.contentMarkdown ?? ''),
+      managedGoal: plan.managedGoal === true,
       createdAt: Number(plan.createdAt) || Date.now(),
       updatedAt: Number(plan.updatedAt) || Date.now(),
       confirmedAt: plan.confirmedAt === null ? null : numberOrUndefined(plan.confirmedAt),
@@ -3923,6 +5255,8 @@ export const useChatStore = defineStore('chat', () => {
       tool: String(source.toolName ?? source.tool ?? 'bash'),
       subject: String(source.subject ?? source.command ?? source.description ?? '待审批命令'),
       args: isPlainRecord(source.args) ? source.args : undefined,
+      ...(source.approvalScope === 'once' ? { approvalScope: 'once' } : {}),
+      ...(typeof source.teamProjectId === 'string' ? { teamProjectId: source.teamProjectId } : {}),
       provider: source.provider === 'mcp' ? 'mcp' : 'builtin',
       mcpServerId: typeof source.mcpServerId === 'string' ? source.mcpServerId : undefined,
       mcpServerName: typeof source.mcpServerName === 'string' ? source.mcpServerName : undefined,
@@ -3958,12 +5292,42 @@ export const useChatStore = defineStore('chat', () => {
     return {
       id: String(source.id ?? source.runId ?? createId('run')),
       conversationId: String(source.conversationId ?? activeConversationId.value),
+      ...(typeof source.triggerMessageId === 'string'
+        ? { triggerMessageId: source.triggerMessageId }
+        : {}),
+      ...(isUuid(source.parentRunId) ? { parentRunId: source.parentRunId } : {}),
+      ...teamRunMetadata(source),
+      ...(typeof source.turnStartMessageId === 'string'
+        ? { turnStartMessageId: source.turnStartMessageId }
+        : {}),
+      ...(typeof source.subtaskProfile === 'string'
+        ? { subtaskProfile: source.subtaskProfile }
+        : {}),
+      ...(source.subtaskWritable === true ? { subtaskWritable: true } : {}),
+      ...(isPlainRecord(source.turnEnd) &&
+      typeof source.turnEnd.messageId === 'string' &&
+      typeof source.turnEnd.ordinal === 'number' &&
+      Number.isSafeInteger(source.turnEnd.ordinal) &&
+      source.turnEnd.ordinal > 0
+        ? { turnEnd: { messageId: source.turnEnd.messageId, ordinal: source.turnEnd.ordinal } }
+        : {}),
       status: normalizeAgentRunStatus(source.status),
       error: typeof source.error === 'string' ? source.error : undefined,
       createdAt: numberOrUndefined(source.createdAt),
       updatedAt: numberOrUndefined(source.updatedAt),
       loop,
       finishedAt: source.finishedAt === null ? null : numberOrUndefined(source.finishedAt)
+    }
+  }
+
+  function teamRunMetadata(source: Record<string, unknown>): Partial<AgentRun> {
+    return {
+      ...(isUuid(source.teamSessionId) ? { teamSessionId: source.teamSessionId } : {}),
+      ...(typeof source.teamProjectId === 'string' ? { teamProjectId: source.teamProjectId } : {}),
+      ...(typeof source.teamProjectTitle === 'string'
+        ? { teamProjectTitle: source.teamProjectTitle }
+        : {}),
+      ...(source.inputEnabled === true ? { inputEnabled: true } : {})
     }
   }
 
@@ -3978,6 +5342,11 @@ export const useChatStore = defineStore('chat', () => {
       status: normalizeAgentOperationStatus(source.status),
       subjectType: typeof source.subjectType === 'string' ? source.subjectType : null,
       subjectId: typeof source.subjectId === 'string' ? source.subjectId : null,
+      ...(Array.isArray(source.childRunIds) &&
+      source.childRunIds.length <= 4 &&
+      source.childRunIds.every(isUuid)
+        ? { childRunIds: source.childRunIds as string[] }
+        : {}),
       approvalId: typeof source.approvalId === 'string' ? source.approvalId : null,
       publicSummary: String(source.publicSummary ?? '正在执行宿主事务'),
       errorCode: typeof source.errorCode === 'string' ? source.errorCode : null,
@@ -4009,6 +5378,16 @@ export const useChatStore = defineStore('chat', () => {
   function upsertAgentRun(run: AgentRun): void {
     const previous = agentRuns.value[run.id]
     if (previous && previous.conversationId !== run.conversationId) return
+    if (previous && run.triggerMessageId) previous.triggerMessageId = run.triggerMessageId
+    if (
+      previous &&
+      !previous.cancelRequested &&
+      !previous.error &&
+      !run.loop &&
+      ['completed', 'failed', 'cancelled', 'interrupted'].includes(previous.status) &&
+      ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
+    )
+      return
     if (run.loop) {
       const relation = compareAgentLoop(previous?.loop, run.loop)
       if (relation === 'stale') return
@@ -4017,7 +5396,13 @@ export const useChatStore = defineStore('chat', () => {
           'agent_protocol_invalid',
           agentLoopErrorMessage('agent_protocol_invalid')
         )
-      if (relation === 'duplicate') return
+      if (relation === 'duplicate') {
+        if (previous && run.turnEnd) previous.turnEnd = run.turnEnd
+        if (previous && run.turnStartMessageId) previous.turnStartMessageId = run.turnStartMessageId
+        if (previous && run.parentRunId) previous.parentRunId = run.parentRunId
+        if (previous) Object.assign(previous, teamRunMetadata({ ...run }))
+        return
+      }
     }
     const loop = run.loop ?? previous?.loop
     const cancellationConfirmed =
@@ -4042,6 +5427,7 @@ export const useChatStore = defineStore('chat', () => {
         ? { finishedAt: null }
         : {})
     }
+    if (!previous && isGenerating.value && isUuid(run.id)) void refreshAgentRun(run.id)
   }
 
   function upsertCommandJob(job: CommandJob): void {
@@ -4178,6 +5564,9 @@ export const useChatStore = defineStore('chat', () => {
       ...(message.attachments?.length
         ? { attachments: cloneAttachments(message.attachments) }
         : {}),
+      ...(Array.isArray(message.imageAttachmentIds) && message.imageAttachmentIds.length
+        ? { imageAttachmentIds: message.imageAttachmentIds.filter(isUuid).slice(0, 4) }
+        : {}),
       ...(ragCitations.length ? { ragCitations } : {})
     }
   }
@@ -4195,7 +5584,8 @@ export const useChatStore = defineStore('chat', () => {
   async function requestJson<T>(
     path: string,
     init: RequestInit | undefined,
-    fallback: string
+    fallback: string,
+    expectedStatuses?: readonly number[]
   ): Promise<T> {
     servicesStore.assertBusinessReady()
     let response: Response
@@ -4214,12 +5604,38 @@ export const useChatStore = defineStore('chat', () => {
       const apiError = await readApiError(response, fallback)
       throw new ApiRequestError(apiError.message, response.status, apiError.code)
     }
+    if (expectedStatuses && !expectedStatuses.includes(response.status))
+      throw new ApiRequestError('服务未返回约定的受理状态。', response.status, 'invalid_response')
 
     if (response.status === 204) {
       return {} as T
     }
 
     return (await response.json()) as T
+  }
+
+  async function uploadComposerImage(
+    conversationId: string,
+    file: File,
+    name: string,
+    mediaType: ImageDraft['mediaType']
+  ): Promise<ImageDraft> {
+    // 新会话的历史记录可能尚在保存队列中。
+    await chatHistoryMutationQueue
+    const image = await requestJson<ImageDraft>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/images?name=${encodeURIComponent(name.slice(0, 200))}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': mediaType },
+        body: file,
+        signal: AbortSignal.timeout(30_000)
+      },
+      '上传图片失败',
+      [201]
+    )
+    if (!isUuid(image.id) || image.size !== file.size || image.mediaType !== mediaType)
+      throw new Error('图片上传回执无效。')
+    return image
   }
 
   function getAgentRuntimeError(error: unknown, fallback: string): string {
@@ -4399,6 +5815,58 @@ export const useChatStore = defineStore('chat', () => {
     createConversation()
   }
 
+  async function cancelAgentRun(runId: string): Promise<void> {
+    const run = agentRuns.value[runId]
+    if (
+      !run ||
+      run.conversationId !== activeConversationId.value ||
+      run.finishedAt ||
+      cancellingRuns.value.includes(runId)
+    )
+      return
+    const owner = captureRuntimeOwner()
+    cancellingRuns.value = [...cancellingRuns.value, runId]
+    try {
+      const result = await requestJson<AgentRun>(
+        `/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`,
+        {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ conversationId: owner.conversationId })
+        },
+        '取消运行失败',
+        [200, 202]
+      )
+      if (
+        !ownsRuntime(owner) ||
+        result.id !== runId ||
+        result.conversationId !== owner.conversationId
+      )
+        return
+      upsertAgentRun(normalizeAgentRun(result))
+      if (!result.finishedAt) void refreshAgentRun(runId)
+      if (runListRequest) await runListRequest
+      if (ownsRuntime(owner)) await loadAgentRuns(owner.conversationId)
+    } catch (error) {
+      if (ownsRuntime(owner))
+        runtimeError.value = getReadableErrorMessage(error, '取消尚未确认，请刷新运行状态。')
+    } finally {
+      cancellingRuns.value = cancellingRuns.value.filter((id) => id !== runId)
+    }
+  }
+
+  watch(
+    [activeConversationId, () => activeWorkspace.value.workspacePath],
+    ([id, path]) => {
+      const current = composerDrafts.get(id)
+      if (current.workspacePath !== null && current.workspacePath !== (path || ''))
+        current.references = []
+      current.workspacePath = path || ''
+      contextFileError.value = ''
+    },
+    { flush: 'sync' }
+  )
+
   return {
     folders,
     conversations,
@@ -4408,8 +5876,10 @@ export const useChatStore = defineStore('chat', () => {
     activeConversationId,
     draft,
     selectedContextFile,
+    selectedContextFiles,
     pendingWorkspaceReferences,
     isSelectingContextFile,
+    isPreparingAttachments,
     contextFileError,
     isGenerating,
     generationStartedAt,
@@ -4427,6 +5897,15 @@ export const useChatStore = defineStore('chat', () => {
     activeConversation,
     activeMessages,
     activeAgentRuns,
+    restorableTurns,
+    managedGoal,
+    managedConfirmation,
+    cancellingRuns,
+    activeInputRuns,
+    inputReceiptsByMessage,
+    inputHistoryPending,
+    inputErrors,
+    isPostingRunInput,
     hasPendingAgentRun,
     isLoadingAgentRuns,
     agentRunsError,
@@ -4461,6 +5940,8 @@ export const useChatStore = defineStore('chat', () => {
     loadActivePlanForConversation,
     loadActiveGoalForConversation,
     branchConversationFromMessage,
+    openRestoredBranch,
+    finishTurnRewind,
     createFolder,
     renameFolder,
     deleteFolder,
@@ -4473,12 +5954,15 @@ export const useChatStore = defineStore('chat', () => {
     clearContextAfterLatestMessage,
     removeContextDivider,
     sendDraft,
+    uploadComposerImage,
     executePlan,
     revisePlan,
     dismissPlan,
     clearGoal,
     confirmGoalCompleted,
     resumeGoal,
+    renewGoalBudget,
+    canRenewGoal,
     sendDraftOnce,
     selectContextFile,
     removeContextFile,
@@ -4492,8 +5976,16 @@ export const useChatStore = defineStore('chat', () => {
     killCommandJob,
     resolveApproval,
     resumeAgentRun,
+    cancelAgentRun,
+    refreshRunOptions,
+    revokeRunOptions,
+    setRunChoice,
     loadAgentRuns,
     refreshAgentRun,
+    setRunInputText,
+    submitRunInput,
+    followUpSent,
+    sendFollowUp,
     continueAgentRunAfterFileDecision,
     setDraft,
     initializeChat

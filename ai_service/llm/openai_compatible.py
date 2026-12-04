@@ -364,6 +364,22 @@ class OpenAICompatibleGateway:
             if chunk.content:
                 yield chunk.content
 
+    @staticmethod
+    def _has_images(messages: Sequence[BaseMessage]) -> bool:
+        return any(
+            message.response_metadata.get("uikana_image_tokens") for message in messages
+        )
+
+    @classmethod
+    def _invalid_request(
+        cls, messages: Sequence[BaseMessage], status: int
+    ) -> ModelError:
+        if cls._has_images(messages):
+            return ModelError(
+                f"模型服务拒绝了图文请求（{status}），请确认模型和网关支持图片输入。"
+            )
+        return ModelError("模型请求不被上游服务接受（422），请检查模型配置与消息内容。")
+
     async def stream_chat_with_reasoning(
         self,
         *,
@@ -392,12 +408,12 @@ class OpenAICompatibleGateway:
                 if content or thinking:
                     yield ChatModelChunk(content=content, thinking=thinking)
         except openai.UnprocessableEntityError as error:
-            raise ModelError(
-                "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"
-            ) from error
+            raise self._invalid_request(messages, 422) from error
         except openai.RateLimitError as error:
             raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
         except openai.APIStatusError as error:
+            if error.status_code in (400, 415) and self._has_images(messages):
+                raise self._invalid_request(messages, error.status_code) from error
             if error.status_code in (502, 503, 504):
                 raise ModelError(
                     f"模型网关暂时不可用（{error.status_code}），请换一个可用模型或稍后重试。"
@@ -464,10 +480,12 @@ class OpenAICompatibleGateway:
             max_retries=5,
             **self._model_options(model),
         )
-        bind_tools = getattr(chat_model, "bind_tools", None)
-        if not callable(bind_tools):
-            raise ModelError("当前模型网关不支持工具调用。")
-        bound_model: StreamingChatModel = bind_tools(tools)
+        bound_model = chat_model
+        if tools:
+            bind_tools = getattr(chat_model, "bind_tools", None)
+            if not callable(bind_tools):
+                raise ModelError("当前模型网关不支持工具调用。")
+            bound_model = bind_tools(tools)
         dsml_decoder = _DsmlToolCallDecoder()
         saw_structured_tool_calls = False
         try:
@@ -508,12 +526,12 @@ class OpenAICompatibleGateway:
             if trailing_content or dsml_tool_calls:
                 yield AgentModelChunk(trailing_content, dsml_tool_calls)
         except openai.UnprocessableEntityError as error:
-            raise ModelError(
-                "模型请求不被上游服务接受（422），请检查模型配置与消息内容。"
-            ) from error
+            raise self._invalid_request(messages, 422) from error
         except openai.RateLimitError as error:
             raise ModelError("DeepSeek API 限流（429），请稍后重试。") from error
         except openai.APIStatusError as error:
+            if error.status_code in (400, 415) and self._has_images(messages):
+                raise self._invalid_request(messages, error.status_code) from error
             if error.status_code in (502, 503, 504):
                 raise ModelError(
                     f"模型网关暂时不可用（{error.status_code}），请换一个可用模型或稍后重试。"

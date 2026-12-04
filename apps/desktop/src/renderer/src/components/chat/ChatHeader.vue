@@ -5,6 +5,7 @@ import {
   RefreshCcw,
   ShieldAlert,
   ShieldCheck,
+  Settings,
   Terminal
 } from '@lucide/vue'
 import { computed } from 'vue'
@@ -88,341 +89,209 @@ function handleToggleTerminal(): void {
 </script>
 
 <template>
-  <header class="chat-header">
-    <div class="title-group">
-      <h2>{{ activeConversation?.title ?? '新会话' }}</h2>
-      <p :title="activeWorkspace.workspacePath || '未选择工作区'">
-        {{ activeWorkspace.missing ? '工作区缺失：' : '' }}
-        {{ activeWorkspace.workspacePath || '未选择工作区' }}
-      </p>
-      <div v-if="activeWorkspace.workspacePath" class="workspace-access-row">
-        <span class="access-status" :class="`status-${accessStatus}`">
+  <div class="chat-header-wrap">
+    <header class="chat-header" data-window-drag>
+      <div class="title-group">
+        <h2 :title="activeConversation?.title ?? '新会话'">
+          {{ activeConversation?.title ?? '新会话' }}
+        </h2>
+        <span
+          v-if="activeWorkspace.workspacePath"
+          class="access-status"
+          :class="`status-${accessStatus}`"
+          :title="`${activeWorkspace.workspacePath} · ${accessStatusLabel} · ${accessRecoveryHint}`"
+          :aria-label="`${accessStatusLabel}：${accessRecoveryHint}`"
+        >
           <ShieldCheck v-if="accessStatus === 'ok'" :size="13" />
           <ShieldAlert v-else :size="13" />
-          {{ accessStatusLabel }}
+          <span v-if="['missing', 'denied', 'partial'].includes(accessStatus)">{{
+            accessStatusLabel
+          }}</span>
         </span>
-        <span class="access-hint">{{ accessRecoveryHint }}</span>
       </div>
-      <p v-if="workspaceError" class="workspace-error" role="alert">{{ workspaceError }}</p>
-    </div>
-    <div class="header-actions">
-      <button
-        class="terminal-button"
-        type="button"
-        title="终端任务"
-        aria-label="打开终端任务面板"
-        :aria-expanded="isTerminalOpen"
-        @click="handleToggleTerminal"
-      >
-        <Terminal :size="15" />
-        <span>终端</span>
-        <span v-if="runningCount" class="running-count" aria-label="运行中的任务数">
-          {{ runningCount > 99 ? '99+' : runningCount }}
-        </span>
-      </button>
-      <button
-        class="workspace-check-button"
-        type="button"
-        title="重新检测 Agent 工作区访问权限"
-        :disabled="
-          !activeWorkspace.workspacePath || isSelectingWorkspace || isCheckingWorkspaceAccess
-        "
-        @click="handleCheckWorkspaceAccess"
-      >
-        <LoaderCircle v-if="isCheckingWorkspaceAccess" class="loading-icon" :size="15" />
-        <RefreshCcw v-else :size="15" />
-        <span>检测访问</span>
-      </button>
-      <button
-        class="workspace-button"
-        type="button"
-        :disabled="isSelectingWorkspace"
-        @click="handleSelectWorkspace"
-      >
-        <LoaderCircle v-if="isSelectingWorkspace" class="loading-icon" :size="15" />
-        <FolderOpen v-else :size="15" />
-        工作区
-      </button>
-      <button class="settings-button" type="button" @click="handleOpenSettings">设置</button>
-    </div>
-  </header>
+      <div class="header-actions" aria-label="会话操作">
+        <button
+          class="terminal-button"
+          type="button"
+          title="终端任务"
+          aria-label="打开终端任务面板"
+          :aria-expanded="isTerminalOpen"
+          @click="handleToggleTerminal"
+        >
+          <Terminal :size="16" />
+          <span v-if="runningCount" class="running-count" aria-label="运行中的任务数">{{
+            runningCount > 99 ? '99+' : runningCount
+          }}</span>
+        </button>
+        <button
+          class="workspace-check-button"
+          type="button"
+          title="重新检测工作区访问权限"
+          aria-label="重新检测工作区访问权限"
+          :disabled="
+            !activeWorkspace.workspacePath || isSelectingWorkspace || isCheckingWorkspaceAccess
+          "
+          @click="handleCheckWorkspaceAccess"
+        >
+          <LoaderCircle
+            v-if="isCheckingWorkspaceAccess"
+            class="loading-icon"
+            :size="16"
+          /><RefreshCcw v-else :size="16" />
+        </button>
+        <button
+          class="workspace-button"
+          type="button"
+          title="选择工作区"
+          aria-label="选择工作区"
+          :disabled="isSelectingWorkspace"
+          @click="handleSelectWorkspace"
+        >
+          <LoaderCircle v-if="isSelectingWorkspace" class="loading-icon" :size="16" /><FolderOpen
+            v-else
+            :size="16"
+          />
+        </button>
+        <button
+          class="settings-button"
+          type="button"
+          title="模型设置"
+          aria-label="打开模型设置"
+          @click="handleOpenSettings"
+        >
+          <Settings :size="15" />
+        </button>
+      </div>
+    </header>
+    <p v-if="workspaceError" class="workspace-error" role="alert">{{ workspaceError }}</p>
+  </div>
 </template>
 
 <style scoped>
+.chat-header-wrap {
+  min-width: 0;
+}
 .chat-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 10px;
   min-width: 0;
-  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.16);
-  padding: clamp(14px, 2vw, 18px) clamp(16px, 2.4vw, 24px);
+  height: var(--ui-header-height);
+  padding: 0 12px 0 calc(14px + var(--window-content-leading-inset, 0px));
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-bg);
 }
-
 .title-group {
-  min-width: 0;
-}
-
-.title-group h2 {
-  overflow: hidden;
-  margin: 0;
-  color: var(--ui-text);
-  font-size: 18px;
-  font-weight: 750;
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.title-group p {
-  overflow: hidden;
-  margin: 4px 0 0;
-  color: var(--ui-subtle);
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.workspace-error {
-  color: var(--ui-danger);
-}
-
-.workspace-access-row {
   display: flex;
-  min-width: 0;
   align-items: center;
   gap: 8px;
-  margin-top: 6px;
+  min-width: 0;
+  flex: 1;
 }
-
+h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
 .access-status {
   display: inline-flex;
-  flex: 0 0 auto;
   align-items: center;
   gap: 4px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
-  border-radius: 999px;
-  background: rgba(var(--ui-accent-rgb), 0.08);
-  color: var(--ui-secondary);
-  font-size: 11px;
-  line-height: 22px;
-  padding: 0 8px;
+  flex-shrink: 0;
+  color: var(--ui-subtle);
+  font-size: 10px;
+  white-space: nowrap;
 }
-
 .access-status.status-ok {
-  border-color: rgba(var(--ui-success-rgb), 0.36);
-  background: rgba(var(--ui-success-rgb), 0.1);
   color: var(--ui-success);
 }
-
 .access-status.status-denied,
 .access-status.status-missing {
-  border-color: rgba(var(--ui-danger-rgb), 0.42);
-  background: rgba(var(--ui-danger-rgb), 0.1);
   color: var(--ui-danger);
 }
-
 .access-status.status-partial {
-  border-color: rgba(var(--ui-accent-rgb), 0.44);
-  background: rgba(var(--ui-accent-rgb), 0.1);
-  color: var(--ui-accent);
+  color: var(--ui-warning);
 }
-
-.access-hint {
-  overflow: hidden;
-  color: var(--ui-subtle);
-  font-size: 11px;
-  line-height: 1.4;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .header-actions {
-  display: inline-flex;
-  flex: 0 0 auto;
+  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 3px;
+  flex-shrink: 0;
 }
-
-.workspace-button,
-.workspace-check-button,
-.terminal-button,
-.settings-button {
-  display: inline-flex;
-  flex: 0 0 auto;
-  height: 34px;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.32);
-  border-radius: 8px;
-  background: rgba(var(--ui-accent-rgb), 0.1);
-  color: var(--ui-text);
-  cursor: pointer;
-  padding: 0 12px;
-  white-space: nowrap;
-}
-
-.terminal-button[aria-expanded='true'] {
-  border-color: rgba(var(--ui-accent-rgb), 0.62);
-  background: rgba(var(--ui-accent-rgb), 0.18);
-}
-
-.running-count {
-  display: inline-grid;
-  min-width: 18px;
-  height: 18px;
-  border-radius: 9px;
-  background: var(--ui-accent);
-  color: var(--ui-bg);
-  font-size: 10px;
-  font-weight: 760;
-  line-height: 1;
-  padding: 0 5px;
+.header-actions button {
+  position: relative;
+  display: grid;
   place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--ui-muted);
+  background: transparent;
+  cursor: pointer;
 }
-
-.workspace-check-button:disabled,
-.workspace-button:disabled {
-  cursor: wait;
-  opacity: 0.62;
+.header-actions button:hover:not(:disabled),
+.terminal-button[aria-expanded='true'] {
+  background: var(--ui-hover);
+  color: var(--ui-text);
 }
-
+.header-actions button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.running-count {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  display: grid;
+  place-items: center;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--ui-accent);
+  color: var(--ui-on-accent);
+  font-size: 8px;
+  line-height: 1;
+}
+.workspace-error {
+  margin: 0;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--ui-border);
+  color: var(--ui-danger);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .loading-icon {
   animation: spin 900ms linear infinite;
 }
-
 @keyframes spin {
   to {
     transform: rotate(360deg);
   }
 }
-
-@media (max-width: 640px) {
-  .chat-header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .header-actions,
-  .settings-button {
-    width: 100%;
-  }
-
-  .workspace-button,
-  .workspace-check-button,
-  .terminal-button,
-  .settings-button {
-    flex: 1 1 0;
-  }
-}
-
-@media (max-width: 520px) {
-  .title-group p {
-    display: none;
-  }
-
-  .workspace-access-row {
-    display: flex;
-  }
-
-  .access-hint {
-    white-space: normal;
-  }
-}
-
-.chat-header {
-  padding: 12px 20px;
-  gap: 12px;
-  min-height: 66px;
-  border-bottom: 1px solid var(--ui-border);
-}
-.title-group h2 {
-  font-size: 15px;
-  font-weight: 650;
-}
-.title-group p {
-  font-size: 11px;
-  margin-top: 3px;
-}
-.workspace-access-row {
-  margin-top: 4px;
-}
-.access-hint {
-  display: none;
-}
-.access-status {
-  border: 0;
-  padding: 0;
-  background: transparent;
-}
-.header-actions {
-  gap: 4px;
-  flex-shrink: 0;
-}
-.header-actions button {
-  padding: 6px 8px;
-  min-height: 30px;
-  font-size: 11px;
-  border: 0;
-  background: transparent;
-}
-.header-actions button:hover {
-  background: var(--ui-hover);
-}
 @media (max-width: 680px) {
   .chat-header {
-    flex-direction: row;
-    align-items: center;
-    padding: 10px 12px;
+    gap: 6px;
+    padding-right: 8px;
   }
-  .header-actions .workspace-check-button span {
+  .header-actions {
+    gap: 1px;
+  }
+  .access-status span {
     display: none;
   }
-  .header-actions .terminal-button > span {
-    display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-icon {
+    animation: none;
   }
-  .header-actions button {
-    padding: 6px;
-  }
-}
-.title-group {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2px 10px;
-  align-items: center;
-}
-.title-group h2,
-.title-group .workspace-error {
-  grid-column: 1 / -1;
-}
-.workspace-access-row {
-  margin: 0;
-}
-.title-group p {
-  margin: 0;
-}
-
-.chat-header {
-  min-height: 44px;
-  height: 44px;
-  padding: 7px 18px;
-  border-bottom: 0;
-}
-.title-group h2 {
-  font-size: 12px;
-  font-weight: 500;
-}
-.title-group > p,
-.workspace-access-row {
-  display: none;
-}
-.title-group .workspace-error {
-  display: block;
-  font-size: 10px;
-}
-.header-actions button {
-  font-size: 10px;
-  min-height: 28px;
 }
 </style>

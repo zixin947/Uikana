@@ -3,8 +3,9 @@ import {
   AlertTriangle,
   AtSign,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
+  Copy,
+  FileDiff,
   Eye,
   EyeOff,
   File,
@@ -12,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitBranch,
   LoaderCircle,
   Pencil,
   Plus,
@@ -20,9 +22,10 @@ import {
   Trash2,
   X
 } from '@lucide/vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import FileChangeReview from '../chat/FileChangeReview.vue'
+import GitWorkspacePanel from './GitWorkspacePanel.vue'
 import { useFileChangesStore } from '../../stores/fileChanges'
 import ResizeHandle from '../layout/ResizeHandle.vue'
 import { useInterfaceStore } from '../../stores/interface'
@@ -78,6 +81,78 @@ const isOpen = computed({
   set: (value) => {
     ui.explorerOpen = value
   }
+})
+watch([() => ui.explorerTab, isOpen], ([tab, open]) => {
+  if (open && tab === 'changes') void fileChanges.refreshActiveRuns()
+})
+const menu = ref<{ x: number; y: number; entry: WorkspaceEntry } | null>(null)
+const menuRef = ref<HTMLElement | null>(null)
+const menuNotice = ref('')
+function openMenu(event: MouseEvent | KeyboardEvent, entry: WorkspaceEntry): void {
+  event.preventDefault()
+  selectedEntry.value = entry
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = event instanceof MouseEvent ? event.clientX : rect.left + 20
+  const y = event instanceof MouseEvent ? event.clientY : rect.bottom
+  menu.value = {
+    x: Math.max(8, Math.min(x, window.innerWidth - 224)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 310)),
+    entry
+  }
+  void nextTick(() => menuRef.value?.querySelector<HTMLButtonElement>('button')?.focus())
+}
+function runMenu(
+  action: 'reference' | 'file' | 'directory' | 'rename' | 'refresh' | 'delete'
+): void {
+  const entry = menu.value?.entry
+  if (!entry) return
+  closeMenu()
+  if (action === 'reference') handleInsertReference(entry)
+  else if (action === 'file' || action === 'directory') openCreateForm(action)
+  else if (action === 'rename') openRenameForm()
+  else if (action === 'refresh') void workspaceFilesStore.refreshTree()
+  else requestDelete(entry)
+}
+function closeMenu(): void {
+  menu.value = null
+}
+function menuKey(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeMenu()
+    return
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const buttons = [
+    ...(menuRef.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+  ]
+  const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? buttons.length - 1
+        : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
+  buttons[next]?.focus()
+}
+async function copyRelativePath(entry: WorkspaceEntry): Promise<void> {
+  closeMenu()
+  try {
+    await navigator.clipboard.writeText(entry.path)
+    menuNotice.value = '已复制相对路径'
+  } catch {
+    menuNotice.value = '复制失败，请重试。'
+  }
+}
+function locateDiff(path: string): void {
+  closeMenu()
+  fileChanges.focusPath = path
+  ui.explorerTab = 'changes'
+}
+watch(activeConversationId, () => {
+  closeMenu()
+  menuNotice.value = ''
 })
 const createKind = ref<WorkspaceEntryKind>('file')
 const isCreateFormOpen = ref(false)
@@ -284,11 +359,10 @@ function parentPath(path: string): string {
       @click="togglePanel"
     >
       <FolderOpen :size="18" />
-      <ChevronLeft :size="14" />
     </button>
 
     <template v-else>
-      <header class="explorer-header">
+      <header class="explorer-header" data-window-drag>
         <nav class="file-view-tabs" aria-label="工作区面板">
           <button :class="{ active: ui.explorerTab === 'files' }" @click="ui.explorerTab = 'files'">
             <FolderOpen :size="14" />文件</button
@@ -299,6 +373,9 @@ function parentPath(path: string): string {
             文件改动<span v-if="fileChanges.summary.pending">{{
               fileChanges.summary.pending
             }}</span>
+          </button>
+          <button :class="{ active: ui.explorerTab === 'git' }" @click="ui.explorerTab = 'git'">
+            <GitBranch :size="14" />Git
           </button>
         </nav>
         <button
@@ -475,6 +552,8 @@ function parentPath(path: string): string {
                 class="entry-row search-result"
                 role="button"
                 tabindex="0"
+                @contextmenu="openMenu($event, entry)"
+                @keydown.shift.f10="openMenu($event, entry)"
                 @click="handleTreeEntry(entry)"
                 @keydown.enter.prevent="handleTreeEntry(entry)"
                 @keydown.space.prevent="handleTreeEntry(entry)"
@@ -518,6 +597,8 @@ function parentPath(path: string): string {
                 :aria-expanded="row.kind === 'directory' ? row.expanded : undefined"
                 :style="{ paddingLeft: rowPadding(row) }"
                 @dragstart="dragReference($event, row)"
+                @contextmenu="openMenu($event, row)"
+                @keydown.shift.f10="openMenu($event, row)"
                 @click="handleTreeEntry(row)"
                 @keydown.enter.prevent="handleTreeEntry(row)"
                 @keydown.space.prevent="handleTreeEntry(row)"
@@ -574,7 +655,59 @@ function parentPath(path: string): string {
       </template>
     </template>
 
+    <p v-if="menuNotice" class="menu-notice" role="status">{{ menuNotice }}</p>
     <Teleport to="body">
+      <div
+        v-if="menu"
+        class="tree-menu-scrim"
+        @click.self="closeMenu"
+        @contextmenu.prevent="closeMenu"
+      >
+        <div
+          ref="menuRef"
+          class="tree-context-menu"
+          role="menu"
+          aria-label="文件操作"
+          :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
+          @keydown="menuKey"
+        >
+          <header :title="menu.entry.path">{{ menu.entry.name }}</header>
+          <button type="button" role="menuitem" @click="copyRelativePath(menu.entry)">
+            <Copy :size="14" />复制相对路径
+          </button>
+          <button type="button" role="menuitem" @click="runMenu('reference')">
+            <AtSign :size="14" />引用到输入框
+          </button>
+          <button
+            v-if="
+              fileChanges.activeChanges.some(
+                (change) => !change.projectTitle && change.relativePath === menu?.entry.path
+              )
+            "
+            type="button"
+            role="menuitem"
+            @click="locateDiff(menu.entry.path)"
+          >
+            <FileDiff :size="14" />查看文件改动
+          </button>
+          <hr />
+          <button type="button" role="menuitem" @click="runMenu('file')">
+            <FilePlus2 :size="14" />新建文件
+          </button>
+          <button type="button" role="menuitem" @click="runMenu('directory')">
+            <FolderPlus :size="14" />新建文件夹
+          </button>
+          <button type="button" role="menuitem" @click="runMenu('rename')">
+            <Pencil :size="14" />重命名
+          </button>
+          <button type="button" role="menuitem" @click="runMenu('refresh')">
+            <RefreshCcw :size="14" />刷新文件树
+          </button>
+          <button class="danger" type="button" role="menuitem" @click="runMenu('delete')">
+            <Trash2 :size="14" />删除…
+          </button>
+        </div>
+      </div>
       <div v-if="pendingDeleteEntry" class="confirm-backdrop">
         <section
           role="dialog"
@@ -609,10 +742,73 @@ function parentPath(path: string): string {
         暂无文件改动
       </p>
     </section>
+    <GitWorkspacePanel
+      v-if="isOpen && ui.explorerTab === 'git'"
+      :key="`${activeConversationId}:${activeWorkspace.workspacePath ?? ''}`"
+      :conversation-id="activeConversationId"
+      :workspace="hasWorkspace"
+    />
   </aside>
 </template>
 
 <style scoped>
+.tree-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 350;
+}
+.tree-context-menu {
+  position: absolute;
+  width: 216px;
+  padding: 5px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+  color: var(--ui-text);
+}
+.tree-context-menu header {
+  font-size: 11px;
+  color: var(--ui-subtle);
+  padding: 7px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.tree-context-menu button:hover,
+.tree-context-menu button:focus-visible {
+  background: var(--ui-hover);
+}
+.tree-context-menu button.danger {
+  color: var(--ui-danger);
+}
+.tree-context-menu hr {
+  margin: 4px;
+  border: 0;
+  border-top: 1px solid var(--ui-border);
+}
+.menu-notice {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--ui-muted);
+  font-size: 11px;
+}
+
 .workspace-explorer {
   display: grid;
   width: 300px;
@@ -626,9 +822,9 @@ function parentPath(path: string): string {
 .workspace-explorer.collapsed {
   width: 44px;
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 10px;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 7px;
 }
 .explorer-header {
   display: flex;
@@ -958,16 +1154,17 @@ button {
 .explorer-header {
   display: flex;
   align-items: center;
-  padding: 0 8px;
-  height: 40px;
-  min-height: 40px;
-  gap: 7px;
+  padding: 0 10px;
+  height: var(--ui-header-height);
+  min-height: var(--ui-header-height);
+  gap: 4px;
   border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-sidebar);
 }
 .file-view-tabs {
   display: flex;
-  align-items: stretch;
-  gap: 8px;
+  align-items: center;
+  gap: 3px;
   flex: 1;
   height: 100%;
   min-width: 0;
@@ -976,24 +1173,35 @@ button {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 0 7px;
+  height: 28px;
+  padding: 0 8px;
   color: var(--ui-muted);
   border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
+  border-radius: 6px;
   background: transparent;
   font-size: 12px;
   white-space: nowrap;
 }
 .file-view-tabs button.active {
   color: var(--ui-text);
-  border-bottom-color: var(--ui-text);
+  background: var(--ui-bg);
 }
 .explorer-header > button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
   border: 0;
   background: transparent;
   color: var(--ui-muted);
   padding: 5px;
+}
+.explorer-header > button:hover:not(:disabled),
+.file-view-tabs button:hover {
+  background: var(--ui-hover);
+  color: var(--ui-text);
 }
 .explorer-toolbar {
   padding: 6px 10px;

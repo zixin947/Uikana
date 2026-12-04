@@ -62,40 +62,54 @@ class AgentOperationService:
         request: AgentOperationPrivateIn,
     ) -> tuple[AgentOperationOut, bool]:
         async with self._store.transaction():
-            records = self._records()
-            existing = next(
-                (
-                    item
-                    for item in records
-                    if item.get("idempotencyKey") == request.idempotency_key
-                ),
-                None,
-            )
-            if existing is not None:
-                return self._public(existing), False
-            now = now_ms()
-            record: JsonObject = {
-                "id": str(request.operation_id),
-                "runId": str(request.run_id),
-                "conversationId": request.conversation_id,
-                "operationType": request.operation_type,
-                "executor": "business_api",
-                "status": "requested",
-                "subjectType": "tool_call",
-                "subjectId": request.tool_call_id,
-                "approvalId": None,
-                "publicSummary": self._summary(request.operation_type),
-                "errorCode": None,
-                "requiresUserAction": False,
-                "createdAt": now,
-                "updatedAt": now,
-                "finishedAt": None,
-                "idempotencyKey": request.idempotency_key,
-            }
-            records.append(record)
-            self._write(records)
-            self._append_event(record)
-            return self._public(record), True
+            return self.claim_in_transaction(request)
+
+    def claim_in_transaction(
+        self,
+        request: AgentOperationPrivateIn,
+        *,
+        child_id: str | None = None,
+        team_ids: list[str] | None = None,
+    ) -> tuple[AgentOperationOut, bool]:
+        records = self._records()
+        existing = next(
+            (
+                item
+                for item in records
+                if item.get("idempotencyKey") == request.idempotency_key
+            ),
+            None,
+        )
+        if existing is not None:
+            return self._public(existing), False
+        now = now_ms()
+        record: JsonObject = {
+            "id": str(request.operation_id),
+            "runId": str(request.run_id),
+            "conversationId": request.conversation_id,
+            "operationType": request.operation_type,
+            "executor": "business_api",
+            "status": "requested",
+            "subjectType": (
+                "agent_run_group"
+                if team_ids
+                else "agent_run" if child_id else "tool_call"
+            ),
+            "subjectId": child_id or request.tool_call_id,
+            "approvalId": None,
+            "publicSummary": self._summary(request.operation_type),
+            "errorCode": None,
+            "requiresUserAction": False,
+            "createdAt": now,
+            "updatedAt": now,
+            "finishedAt": None,
+            "idempotencyKey": request.idempotency_key,
+            **({"childRunIds": team_ids} if team_ids else {}),
+        }
+        records.append(record)
+        self._write(records)
+        self._append_event(record)
+        return self._public(record), True
 
     async def transition(
         self,
@@ -262,6 +276,8 @@ class AgentOperationService:
     @staticmethod
     def _summary(operation_type: str) -> str:
         labels = {
+            "readonly_subtask": "委派只读子任务",
+            "delegate_tasks": "正在执行并行子任务",
             "skill_install_local": "正在导入 Skill",
             "skill_install_url": "正在下载并校验 Skill",
             "mcp_register": "正在注册 MCP 服务",

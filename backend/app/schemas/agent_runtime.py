@@ -1,7 +1,7 @@
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.agent_loop import AgentLoopSummaryOut
 from app.schemas.file_changes import AgentFileChangeSummaryOut
@@ -148,7 +148,58 @@ class ToolAuditEventsOut(BaseModel):
     next_cursor: str | None = Field(default=None, alias="nextCursor")
 
 
+class RunInputIn(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", populate_by_name=True, hide_input_in_errors=True
+    )
+    conversation_id: str = Field(alias="conversationId", min_length=1)
+    input_id: UUID = Field(alias="inputId")
+    text: str = Field(min_length=1, max_length=4096, repr=False)
+    reply_to_checkpoint_id: UUID | None = Field(
+        default=None, alias="replyToCheckpointId"
+    )
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        if not value.strip() or len(value.encode("utf-8")) > 16 * 1024:
+            raise ValueError("补充文字无效。")
+        return value
+
+
+class RunInputReceiptOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    conversation_id: str = Field(alias="conversationId")
+    run_id: UUID = Field(alias="runId")
+    input_id: UUID = Field(alias="inputId")
+    message_id: str = Field(alias="messageId")
+    sequence: int = Field(strict=True, ge=1)
+    revision: int = Field(strict=True, ge=1)
+    state: Literal["queued", "consumed", "follow_up", "unconfirmed"]
+    reply_to_checkpoint_id: UUID | None = Field(alias="replyToCheckpointId")
+
+
+class TurnEndOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    message_id: str = Field(alias="messageId")
+    ordinal: int = Field(ge=1)
+
+
+class CancelAgentRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    conversation_id: str = Field(alias="conversationId", min_length=1, max_length=160)
+
+
 class AgentRunOut(BaseModel):
+    turn_end: TurnEndOut | None = Field(default=None, alias="turnEnd")
+    parent_run_id: UUID | None = Field(default=None, alias="parentRunId")
+    team_session_id: UUID | None = Field(default=None, alias="teamSessionId")
+    team_project_id: str | None = Field(default=None, alias="teamProjectId")
+    team_project_title: str | None = Field(default=None, alias="teamProjectTitle")
+    inputs: list[RunInputReceiptOut] | None = None
+    project_checks: list[Literal["pending", "passed", "failed"]] | None = Field(
+        default=None, alias="projectChecks"
+    )
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: UUID
@@ -171,6 +222,15 @@ class AgentRunOut(BaseModel):
 
 
 class ConversationAgentRunOut(BaseModel):
+    turn_end: TurnEndOut | None = Field(default=None, alias="turnEnd")
+    turn_start_message_id: str | None = Field(default=None, alias="turnStartMessageId")
+    subtask_profile: str | None = Field(default=None, alias="subtaskProfile")
+    subtask_writable: bool | None = Field(default=None, alias="subtaskWritable")
+    parent_run_id: UUID | None = Field(default=None, alias="parentRunId")
+    team_session_id: UUID | None = Field(default=None, alias="teamSessionId")
+    team_project_id: str | None = Field(default=None, alias="teamProjectId")
+    team_project_title: str | None = Field(default=None, alias="teamProjectTitle")
+    input_enabled: bool | None = Field(default=None, alias="inputEnabled")
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: UUID
@@ -203,6 +263,8 @@ class ApprovalDecisionIn(BaseModel):
 
 
 class ApprovalOut(BaseModel):
+    approval_scope: Literal["once"] | None = Field(default=None, alias="approvalScope")
+    team_project_id: str | None = Field(default=None, alias="teamProjectId")
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: UUID

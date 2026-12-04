@@ -43,6 +43,43 @@ def register_error_handlers(app: FastAPI) -> None:
     async def handle_request_validation_error(
         request: Request, error: RequestValidationError
     ) -> JSONResponse:
+        if (
+            request.url.path == "/api/v1/attachments"
+            and isinstance(error.body, dict)
+            and "content" in error.body
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "code": "invalid_attachment",
+                    "message": "附件来源参数无效。",
+                    "detail": None,
+                },
+            )
+        if (
+            request.url.path == "/api/v1/chat/stream"
+            and isinstance(error.body, dict)
+            and "sourceInput" in error.body
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "code": "agent_input_invalid",
+                    "message": "聊天请求来源参数无效。",
+                    "detail": None,
+                },
+            )
+        if request.url.path.startswith(
+            "/api/v1/agent-runs/"
+        ) and request.url.path.endswith("/inputs"):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "code": "agent_input_invalid",
+                    "message": "运行补充参数无效。",
+                    "detail": None,
+                },
+            )
         if "/mcp-servers" in request.url.path and any(
             item.get("loc", ())[:1] == ("body",) for item in error.errors()
         ):

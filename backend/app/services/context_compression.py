@@ -518,9 +518,8 @@ class ContextCompressionService:
             ):
                 return None
             through_message_id = record.get("source_through_message_id")
-            if not isinstance(through_message_id, str) or self._source_sha256(
-                conversation_id,
-                through_message_id=through_message_id,
+            if not isinstance(through_message_id, str) or self._record_source_sha(
+                conversation_id, record
             ) != record.get("source_sha256"):
                 self._mark_stale_record(record, conversation)
                 self._store.write_items(COMPRESSIONS_INDEX, records)
@@ -548,6 +547,7 @@ class ContextCompressionService:
                 "memoryGenerationId": record.get("memory_generation_id"),
                 "memoryTopK": 6 if aggressive else 12,
                 "memoryMaxContextChars": 4_000 if aggressive else 8_000,
+                **({"selectedRange": True} if record.get("selected_range") else {}),
             }
 
     async def chat_protected_messages(
@@ -651,6 +651,7 @@ class ContextCompressionService:
         if (
             record.get("conversation_id") != conversation_id
             or record.get("status") != "succeeded"
+            or record.get("selected_range")
             or not isinstance(through, str)
         ):
             return False
@@ -1038,6 +1039,11 @@ class ContextCompressionService:
                     str,
                     running["source_through_message_id"],
                 ),
+                from_message_id=(
+                    running.get("source_from_message_id")
+                    if running.get("selected_range")
+                    else None
+                ),
             )
             estimate_request = ContextEstimateInternalIn(
                 conversationId=conversation_id,
@@ -1059,7 +1065,9 @@ class ContextCompressionService:
                     estimate_request.model_dump(mode="json", by_alias=True)
                 )
             embedding = (
-                await self._rag.conversation_memory_embedding() if self._rag else None
+                await self._rag.conversation_memory_embedding()
+                if self._rag and not running.get("selected_range")
+                else None
             )
             protected_context = self._protected_context(
                 conversation_id, source_messages
@@ -1087,7 +1095,11 @@ class ContextCompressionService:
                         for item in source_messages
                     ],
                     "protectedContext": protected_context,
-                    "previousSnapshot": self._active_snapshot(conversation_id),
+                    "previousSnapshot": (
+                        None
+                        if running.get("selected_range")
+                        else self._active_snapshot(conversation_id)
+                    ),
                     "summarizer": {
                         "baseUrl": base_url,
                         "model": running.get("summarizer_model") or model,
@@ -1095,11 +1107,13 @@ class ContextCompressionService:
                     },
                     "embedding": embedding,
                     "tokenBudget": estimate.model_dump(mode="json", by_alias=True),
+                    "selectedRange": bool(running.get("selected_range")),
                 }
             )
-            result = await self._ai.compact_context(
-                compact_request.model_dump(mode="python", by_alias=True)
-            )
+            wire = compact_request.model_dump(mode="python", by_alias=True)
+            if not running.get("selected_range"):
+                wire.pop("selectedRange")
+            result = await self._ai.compact_context(wire)
             protected_ids = set(protected_context["keyMessageIds"])
             if (
                 set(result.key_message_ids) != protected_ids
@@ -1195,13 +1209,9 @@ class ContextCompressionService:
                             "context_compaction_stale",
                             "该压缩快照已失效。",
                         )
-                    if self._source_sha256(
-                        conversation_id,
-                        through_message_id=cast(
-                            str,
-                            record["source_through_message_id"],
-                        ),
-                    ) != record.get("source_sha256"):
+                    if self._record_source_sha(conversation_id, record) != record.get(
+                        "source_sha256"
+                    ):
                         self._mark_stale_record(record, conversation)
                         self._store.write_items(
                             COMPRESSIONS_INDEX,
@@ -1362,6 +1372,13 @@ class ContextCompressionService:
                 None,
             )
             if same_request is not None:
+                scope = (request.from_message_id, request.through_message_id)
+                if scope != tuple(same_request.get("requested_range", [None, None])):
+                    raise ApiError(
+                        409,
+                        "context_compaction_revision_conflict",
+                        "请求编号已绑定其他摘要范围。",
+                    )
                 return same_request
             if self._busy(conversation_id) or self._store.context_execution_stopping:
                 raise ApiError(
@@ -1394,15 +1411,41 @@ class ContextCompressionService:
                     "context_compaction_busy",
                     "当前会话仍有未完成事务，暂不能压缩上下文。",
                 )
-            source = self._source_messages(conversation_id)
-            if sum(1 for item in source if item.get("role") == "user") < 2:
+            selected = bool(request.from_message_id or request.through_message_id)
+            source = self._source_messages(
+                conversation_id,
+                from_message_id=request.from_message_id,
+                through_message_id=request.through_message_id,
+                strict_range=selected,
+            )
+            if selected and (
+                not source
+                or not any(item.get("role") == "assistant" for item in source)
+            ):
+                raise ApiError(
+                    400,
+                    "context_compaction_insufficient_context",
+                    "选择当前上下文中的完整对话范围。",
+                )
+            if (
+                not selected
+                and sum(1 for item in source if item.get("role") == "user") < 2
+            ):
                 raise ApiError(
                     400,
                     "context_compaction_insufficient_context",
                     "当前会话内容不足，至少需要两个完整轮次。",
                 )
-            source_sha = self._source_sha256(conversation_id)
-            strategy = cast(str, conversation["context_compression_strategy"])
+            source_sha = self._source_sha256(
+                conversation_id,
+                from_message_id=source[0]["id"] if selected else None,
+                through_message_id=source[-1]["id"] if selected else None,
+            )
+            strategy = (
+                "hierarchical"
+                if selected
+                else cast(str, conversation["context_compression_strategy"])
+            )
             strength = "standard"
             summarizer_model = conversation.get("context_compression_summarizer_model")
             idempotency = hashlib.sha256(
@@ -1412,6 +1455,7 @@ class ContextCompressionService:
                     + strategy
                     + strength
                     + "uikana-context-summary-v1"
+                    + ("selected" if selected else "")
                     + str(summarizer_model or "")
                 ).encode()
             ).hexdigest()
@@ -1436,6 +1480,17 @@ class ContextCompressionService:
                 "status": "queued",
                 "strategy": strategy,
                 "trigger": "manual",
+                **(
+                    {
+                        "selected_range": True,
+                        "requested_range": [
+                            request.from_message_id,
+                            request.through_message_id,
+                        ],
+                    }
+                    if selected
+                    else {}
+                ),
                 "strength": strength,
                 "revision": 1,
                 "source_from_message_id": source[0].get("id"),
@@ -1579,10 +1634,7 @@ class ContextCompressionService:
                 self._store.write_items(COMPRESSIONS_INDEX, records)
                 self._store.delete(self._journal_relative(compression_id))
                 return record
-            current_sha = self._source_sha256(
-                conversation_id,
-                through_message_id=cast(str, record["source_through_message_id"]),
-            )
+            current_sha = self._record_source_sha(conversation_id, record)
             if current_sha != record.get("source_sha256"):
                 conversations = self._store.read_items(CONVERSATIONS_INDEX)
                 conversation = self._require_conversation(
@@ -1661,10 +1713,7 @@ class ContextCompressionService:
                 )
                 self._defer_busy_record(record, records)
                 return self._out(record)
-            current_sha = self._source_sha256(
-                conversation_id,
-                through_message_id=cast(str, record["source_through_message_id"]),
-            )
+            current_sha = self._record_source_sha(conversation_id, record)
             if current_sha != record.get("source_sha256") or not self._fence_matches(
                 record, conversation
             ):
@@ -1921,6 +1970,8 @@ class ContextCompressionService:
         conversation_id: str,
         *,
         through_message_id: str | None = None,
+        from_message_id: str | None = None,
+        strict_range: bool = False,
     ) -> list[JsonObject]:
         safe = self._store.opaque_component(conversation_id)
         current: dict[str, JsonObject] = {}
@@ -1942,18 +1993,38 @@ class ContextCompressionService:
                 if message.get("id") == divider_id:
                     messages = messages[index + 1 :]
                     break
+        if from_message_id is not None:
+            start = next(
+                (i for i, row in enumerate(messages) if row["id"] == from_message_id),
+                None,
+            )
+            if start is None:
+                return []
+            messages = messages[start:]
         if through_message_id is None:
             return messages
         for index, message in enumerate(messages):
             if message.get("id") == through_message_id:
                 return messages[: index + 1]
-        return messages
+        return [] if strict_range or from_message_id is not None else messages
+
+    def _record_source_sha(self, conversation_id: str, record: JsonObject) -> str:
+        return self._source_sha256(
+            conversation_id,
+            through_message_id=record["source_through_message_id"],
+            from_message_id=(
+                record.get("source_from_message_id")
+                if record.get("selected_range")
+                else None
+            ),
+        )
 
     def _source_sha256(
         self,
         conversation_id: str,
         *,
         through_message_id: str | None = None,
+        from_message_id: str | None = None,
     ) -> str:
         canonical = [
             {
@@ -1970,6 +2041,7 @@ class ContextCompressionService:
             for item in self._source_messages(
                 conversation_id,
                 through_message_id=through_message_id,
+                from_message_id=from_message_id,
             )
         ]
         return hashlib.sha256(
@@ -2470,9 +2542,8 @@ def invalidate_active_context_snapshot(store: LocalStore, conversation_id: str) 
     if record is not None and record.get("status") == "succeeded":
         through_message_id = record.get("source_through_message_id")
         if isinstance(through_message_id, str):
-            current_sha = ContextCompressionService(store)._source_sha256(
-                conversation_id,
-                through_message_id=through_message_id,
+            current_sha = ContextCompressionService(store)._record_source_sha(
+                conversation_id, record
             )
             if current_sha == record.get("source_sha256"):
                 return

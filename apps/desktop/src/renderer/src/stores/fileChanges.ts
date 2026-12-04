@@ -32,6 +32,7 @@ export interface AgentFileChange {
   toolCallId: string
   toolName: 'write_file' | 'edit_file'
   relativePath: string
+  projectTitle?: string
   sequence: number
   previousChangeId: string | null
   status: FileChangeStatus
@@ -144,6 +145,7 @@ const publicKinds = new Set([
 ])
 
 export const useFileChangesStore = defineStore('file-changes', () => {
+  const focusPath = ref('')
   const servicesStore = useServicesStore()
   const activeConversationId = ref('')
   const knownRunIdsByConversation = ref<Record<string, string[]>>({})
@@ -223,6 +225,7 @@ export const useFileChangesStore = defineStore('file-changes', () => {
     integrationStatus.value = 'unknown'
 
     if (conversationChanged) {
+      focusPath.value = ''
       changesById.value = {}
       changeOrder.value = []
       toolStepsById.value = {}
@@ -619,6 +622,7 @@ export const useFileChangesStore = defineStore('file-changes', () => {
     if (kind === 'file_change_detected') {
       next.status = normalizeStatus(payload.status)
       next.relativePath = normalizeRelativePath(payload.relativePath)
+      next.projectTitle = stringOrNull(payload.projectTitle) ?? next.projectTitle
       next.sequence = Number(payload.sequence ?? next.sequence) || next.sequence
       next.createdAt = Number(payload.createdAt ?? next.createdAt) || next.createdAt
     } else if (kind === 'file_change_snapshot') {
@@ -711,6 +715,7 @@ export const useFileChangesStore = defineStore('file-changes', () => {
   }
 
   return {
+    focusPath,
     activeConversationId,
     knownRunIdsByConversation,
     activeChanges,
@@ -784,6 +789,7 @@ function normalizeChange(value: unknown): AgentFileChange | null {
     toolCallId: String(value.toolCallId ?? ''),
     toolName: value.toolName === 'edit_file' ? 'edit_file' : 'write_file',
     relativePath,
+    ...(typeof value.projectTitle === 'string' ? { projectTitle: value.projectTitle } : {}),
     sequence: Number(value.sequence ?? 0) || 0,
     previousChangeId: stringOrNull(value.previousChangeId),
     status: normalizeStatus(value.status),

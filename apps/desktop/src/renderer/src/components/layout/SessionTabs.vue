@@ -53,7 +53,7 @@ function drop(event: DragEvent, target: string): void {
 </script>
 
 <template>
-  <nav class="session-tabs" aria-label="已打开的会话">
+  <nav class="session-tabs" aria-label="已打开的会话" data-window-drag>
     <div
       v-for="tab in tabs"
       :key="tab.id"
@@ -93,7 +93,8 @@ function drop(event: DragEvent, target: string): void {
   align-items: stretch;
   min-width: 0;
   overflow-x: auto;
-  height: 38px;
+  height: var(--ui-header-height);
+  padding-left: var(--window-leading-inset, 0px);
   flex-shrink: 0;
   background: var(--ui-sidebar);
   border-bottom: 1px solid var(--ui-border);

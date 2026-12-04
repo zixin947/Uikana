@@ -91,6 +91,7 @@ class CommandJob:
     process_group_id: int | None
     request_id: str | None = None
     rerun_from_job_id: str | None = None
+    project_origin: tuple[str, int] | None = None
     output: str = ""
     output_start_offset: int = 0
     output_end_offset: int = 0
@@ -210,6 +211,7 @@ class CommandManager:
         timeout_seconds: float = FOREGROUND_TIMEOUT_SECONDS,
         request_id: str | None = None,
         rerun_from_job_id: str | None = None,
+        project_origin: tuple[str, int] | None = None,
     ) -> AsyncIterator[CommandUpdate]:
         await self.ensure_sandbox()
         canonical_workspace = os.path.realpath(workspace_path)
@@ -238,6 +240,7 @@ class CommandManager:
                 run_in_background=run_in_background,
                 request_id=request_id,
                 rerun_from_job_id=rerun_from_job_id,
+                project_origin=project_origin,
             )
         started = await self._publish_event(self._started_event(job))
         yield CommandUpdate(event=started)
@@ -398,6 +401,7 @@ class CommandManager:
         run_in_background: bool,
         request_id: str | None,
         rerun_from_job_id: str | None,
+        project_origin: tuple[str, int] | None = None,
     ) -> CommandJob:
         env = self._command_environment(workspace_path)
         if DISABLE_SANDBOX:
@@ -441,6 +445,7 @@ class CommandManager:
             process_group_id=process_group_id,
             request_id=request_id,
             rerun_from_job_id=rerun_from_job_id,
+            project_origin=project_origin,
         )
         self._jobs[job_id] = job
         return job
@@ -542,6 +547,11 @@ class CommandManager:
             "runtimeEpoch": self.runtime_epoch,
         }
         self._add_rerun_metadata(event, job)
+        if job.project_origin is not None:
+            event["projectOrigin"] = {
+                "toolCallId": job.project_origin[0],
+                "effectRevision": job.project_origin[1],
+            }
         return event
 
     @staticmethod

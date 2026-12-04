@@ -1,4 +1,5 @@
 :root {
+  --ui-header-height: 44px;
   --ui-bg: #fafafa;
   --ui-surface: #ffffff;
   --ui-sidebar: #f1f1f1;
@@ -10,13 +11,13 @@
   --ui-text: #232323;
   --ui-text-rgb: 35, 35, 35;
   --ui-secondary: #484848;
-  --ui-muted: #747474;
-  --ui-subtle: #999999;
+  --ui-muted: #616161;
+  --ui-subtle: #686868;
   --ui-accent: #343434;
   --ui-accent-rgb: 52, 52, 52;
   --ui-accent-soft: #e8e8e8;
   --ui-on-accent: #ffffff;
-  --ui-border: #dedede;
+  --ui-border: #d8d8d8;
   --ui-success: #27764e;
   --ui-success-rgb: 39, 118, 78;
   --ui-danger: #b93c46;
@@ -26,8 +27,8 @@
   --ui-info: #356ea4;
   --ui-info-rgb: 53, 110, 164;
   --ui-code: #f0f0f0;
-  --ui-overlay: rgba(24, 35, 29, 0.3);
-  --ui-shadow: 0 16px 60px rgba(26, 48, 36, 0.16);
+  --ui-overlay: rgba(16, 16, 16, 0.34);
+  --ui-shadow: 0 16px 60px rgba(12, 12, 12, 0.18);
   --ui-radius: 10px;
   --ui-font: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --color-background: var(--ui-bg);
@@ -48,7 +49,7 @@
   --ui-text-rgb: 222, 222, 222;
   --ui-secondary: #bdbdbd;
   --ui-muted: #8d8d8d;
-  --ui-subtle: #666666;
+  --ui-subtle: #969696;
   --ui-accent: #e5e5e5;
   --ui-accent-rgb: 229, 229, 229;
   --ui-accent-soft: #292929;
@@ -86,6 +87,31 @@ select,
 textarea {
   font: inherit;
 }
+
+/* 拖动仅属于窗口空白栏头；交互控件必须从原生拖拽区域中排除。 */
+[data-window-drag] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+button,
+a,
+input,
+select,
+textarea,
+summary,
+[contenteditable='true'],
+[role='button'],
+[role='tab'],
+[role='menu'],
+[role='separator'],
+[draggable='true'],
+[data-window-no-drag] {
+  -webkit-app-region: no-drag;
+}
+.no-window-drag [data-window-drag],
+body:has([aria-modal='true']) [data-window-drag] {
+  -webkit-app-region: no-drag;
+}
 button {
   cursor: pointer;
 }
@@ -111,4 +137,30 @@ button:disabled {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* 浅色预览沿用同一高亮器，颜色随产品主题切换。 */
+:root[data-theme='light'] .hljs {
+  color: #24292f;
+  background: transparent;
+}
+:root[data-theme='light'] .hljs-keyword,
+:root[data-theme='light'] .hljs-selector-tag {
+  color: #a62637;
+}
+:root[data-theme='light'] .hljs-string,
+:root[data-theme='light'] .hljs-regexp {
+  color: #16623b;
+}
+:root[data-theme='light'] .hljs-number,
+:root[data-theme='light'] .hljs-literal,
+:root[data-theme='light'] .hljs-attr {
+  color: #075ca8;
+}
+:root[data-theme='light'] .hljs-title,
+:root[data-theme='light'] .hljs-type {
+  color: #7049a6;
+}
+:root[data-theme='light'] .hljs-comment {
+  color: #687379;
 }

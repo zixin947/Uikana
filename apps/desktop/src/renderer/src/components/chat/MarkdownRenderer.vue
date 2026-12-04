@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Maximize2, Minus, Plus, X } from '@lucide/vue'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/common'
 import katex from 'katex'
@@ -14,6 +16,42 @@ const props = defineProps<{
 }>()
 
 const rootRef = ref<HTMLElement | null>(null)
+const lightbox = ref<{ src: string; label: string; owned: boolean } | null>(null)
+const lightboxRef = ref<HTMLElement | null>(null)
+const zoom = ref(1)
+const lightboxOpen = computed(() => Boolean(lightbox.value))
+function closeLightbox(): void {
+  if (lightbox.value?.owned) URL.revokeObjectURL(lightbox.value.src)
+  lightbox.value = null
+  zoom.value = 1
+}
+useDialogFocus(lightboxRef, lightboxOpen, closeLightbox)
+function openMedia(target: Element): boolean {
+  const graph = target.closest<HTMLElement>('.markdown-mermaid.rendered')
+  const svg = graph?.querySelector('svg')
+  const image = target.closest<HTMLImageElement>('img')
+  if (!svg && !image) return false
+  closeLightbox()
+  if (svg)
+    lightbox.value = {
+      src: URL.createObjectURL(
+        new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' })
+      ),
+      label: 'Mermaid 图表',
+      owned: true
+    }
+  else if (image)
+    lightbox.value = {
+      src: image.currentSrc || image.src,
+      label: image.alt || '图片',
+      owned: false
+    }
+  return true
+}
+function mediaKey(event: KeyboardEvent): void {
+  if (event.key === 'Enter' && event.target instanceof Element && openMedia(event.target))
+    event.preventDefault()
+}
 let mermaidRenderVersion = 0
 let mermaidId = 0
 let mermaidRenderTimer: number | null = null
@@ -148,7 +186,7 @@ function createMarkdownRenderer(): MarkdownIt {
       '<div class="markdown-code-block">',
       '<div class="markdown-code-header">',
       `<span>${escapedLanguage}</span>`,
-      '<button class="markdown-code-copy" type="button">复制</button>',
+      '<div class="markdown-code-actions"><button class="markdown-code-wrap" type="button" aria-pressed="false">折行</button><button class="markdown-code-copy" type="button">复制</button></div>',
       '</div>',
       `<pre><code class="hljs language-${escapedLanguage}">${highlightedCode}</code></pre>`,
       '</div>'
@@ -258,6 +296,9 @@ async function renderMermaidBlocks(): Promise<void> {
 function applyMermaidResult(block: HTMLElement, result: CachedMermaidResult): void {
   block.innerHTML = result.svg
   block.classList.add('rendered')
+  block.tabIndex = 0
+  block.setAttribute('role', 'button')
+  block.setAttribute('aria-label', '放大 Mermaid 图表')
   result.bindFunctions?.(block)
 }
 
@@ -282,6 +323,15 @@ async function handleMarkdownClick(event: MouseEvent): Promise<void> {
     return
   }
 
+  const wrapButton = target.closest<HTMLButtonElement>('.markdown-code-wrap')
+  if (wrapButton) {
+    const wrapped =
+      wrapButton.closest('.markdown-code-block')?.classList.toggle('code-wrapped') ?? false
+    wrapButton.setAttribute('aria-pressed', String(wrapped))
+    wrapButton.textContent = wrapped ? '取消折行' : '折行'
+    return
+  }
+  if (!target.closest('a') && openMedia(target)) return
   const copyButton = target.closest<HTMLButtonElement>('.markdown-code-copy')
 
   if (!copyButton) {
@@ -309,6 +359,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  closeLightbox()
   mermaidRenderVersion += 1
 
   if (mermaidRenderTimer !== null) {
@@ -333,11 +384,134 @@ watch(
 
 <template>
   <!-- MarkdownIt 已禁用原始 HTML，动态内容会在进入 v-html 前完成转义或安全渲染。 -->
-  <!-- eslint-disable-next-line vue/no-v-html -->
-  <div ref="rootRef" class="markdown-body" @click="handleMarkdownClick" v-html="renderedHtml" />
+  <!-- eslint-disable vue/no-v-html -->
+  <div
+    ref="rootRef"
+    class="markdown-body"
+    @click="handleMarkdownClick"
+    @keydown="mediaKey"
+    v-html="renderedHtml"
+  />
+  <!-- eslint-enable vue/no-v-html -->
+  <Teleport to="body">
+    <div v-if="lightbox" class="media-lightbox" @click.self="closeLightbox">
+      <section
+        ref="lightboxRef"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="lightbox.label"
+        class="lightbox-dialog"
+      >
+        <header>
+          <span>{{ lightbox.label }}</span
+          ><button type="button" aria-label="缩小预览" @click="zoom = Math.max(0.25, zoom - 0.25)">
+            <Minus :size="16" /></button
+          ><small>{{ Math.round(zoom * 100) }}%</small
+          ><button type="button" aria-label="放大预览" @click="zoom = Math.min(4, zoom + 0.25)">
+            <Plus :size="16" /></button
+          ><button type="button" aria-label="适应窗口" @click="zoom = 1">
+            <Maximize2 :size="16" /></button
+          ><button type="button" aria-label="关闭放大预览" @click="closeLightbox">
+            <X :size="18" />
+          </button>
+        </header>
+        <div class="lightbox-scroll">
+          <img
+            :src="lightbox.src"
+            :alt="lightbox.label"
+            :style="{ width: `${zoom * 100}%`, maxWidth: zoom === 1 ? '100%' : 'none' }"
+          />
+        </div>
+      </section>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
+.markdown-body :deep(.markdown-code-actions) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.markdown-body :deep(.markdown-code-wrap) {
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.markdown-body :deep(.code-wrapped pre),
+.markdown-body :deep(.code-wrapped code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.markdown-body :deep(img),
+.markdown-body :deep(.markdown-mermaid.rendered) {
+  cursor: zoom-in;
+}
+.media-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.72);
+}
+.lightbox-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 100%);
+  max-height: calc(100vh - 48px);
+  min-height: 0;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--ui-shadow);
+}
+.lightbox-dialog header {
+  display: flex;
+  align-items: center;
+  padding: 10px;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.lightbox-dialog header span {
+  flex: 1;
+  font-size: 12px;
+  color: var(--ui-muted);
+}
+.lightbox-dialog button {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--ui-text);
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.lightbox-dialog button:hover {
+  background: var(--ui-hover);
+}
+.lightbox-dialog small {
+  font-size: 11px;
+  color: var(--ui-muted);
+}
+.lightbox-scroll {
+  overflow: auto;
+  min-height: 0;
+  padding: 16px;
+}
+.lightbox-scroll img {
+  display: block;
+  height: auto;
+  margin: auto;
+}
+
 .markdown-body {
   min-width: 0;
   color: inherit;

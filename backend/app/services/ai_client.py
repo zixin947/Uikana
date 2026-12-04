@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, cast
 
 import httpx
@@ -55,6 +55,7 @@ class AiServiceClient:
 
     def __init__(self, base_url: str) -> None:
         self._base_url = base_url.rstrip("/")
+        self._harness_peer: tuple[str, int, frozenset[str]] | None = None
 
     def _unavailable_message(self) -> str:
         return "AI 编排服务暂不可用，请稍后重试。"
@@ -463,7 +464,9 @@ class AiServiceClient:
             raise AiServiceError("AI 编排服务返回了无效的模型列表。")
         return models
 
-    async def stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[bytes]:
+    async def stream_chat(
+        self, payload: dict[str, Any], *, harness_inputs: bool = False
+    ) -> AsyncGenerator[bytes, None]:
         for attempt in range(2):
             try:
                 async with httpx.AsyncClient(
@@ -473,6 +476,9 @@ class AiServiceClient:
                         "POST",
                         f"{self._base_url}/internal/v1/chat/stream",
                         json=payload,
+                        headers=(
+                            {"Uikana-Harness": "inputs-v1"} if harness_inputs else {}
+                        ),
                     ) as response:
                         try:
                             response.raise_for_status()
@@ -546,6 +552,21 @@ class AiServiceClient:
                         )
                     )
                 data: Any = response.json()
+                features = frozenset(
+                    item.strip()
+                    for item in response.headers.get("Uikana-Harness", "").split(",")
+                    if item.strip()
+                    in {
+                        "source-v1",
+                        "inputs-v1",
+                        "project-checks-v1",
+                        "goal-turn-v1",
+                        "readonly-subtask-v1",
+                        "agent-team-v1",
+                        "agent-team-tree-v1",
+                        "goal-planner-v1",
+                    }
+                )
         except httpx.ConnectError as error:
             raise AiServiceError(self._unavailable_message()) from error
         except httpx.HTTPError as error:
@@ -555,7 +576,61 @@ class AiServiceClient:
 
         if not isinstance(data, dict):
             raise AiServiceError("AI 运行时返回了无效响应。")
+        instance, epoch = data.get("runtimeInstanceId"), data.get("runtimeEpoch")
+        if isinstance(instance, str) and type(epoch) is int:
+            self._harness_peer = (instance, epoch, features)
+        else:
+            self._harness_peer = None
         return cast(dict[str, Any], data)
+
+    async def negotiate_harness(self) -> tuple[str, int, frozenset[str]] | None:
+        """旧 AI、无法协商或运行实例已变化时沿用旧请求。"""
+        if not getattr(self, "_base_url", None):
+            return None
+        try:
+            health = await self.get_runtime_health()
+        except AiServiceError:
+            return None
+        peer = getattr(self, "_harness_peer", None)
+        if peer and peer[:2] == (
+            health.get("runtimeInstanceId"),
+            health.get("runtimeEpoch"),
+        ):
+            return self._harness_peer
+        return None
+
+    async def register_run_input(
+        self, run_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            async with httpx.AsyncClient(
+                timeout=2, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/agent-runs/{run_id}/inputs",
+                    json=payload,
+                )
+                if response.is_error:
+                    raise AiServiceError(
+                        "运行补充暂未确认。",
+                        code="agent_input_delivery_pending",
+                        status_code=response.status_code,
+                    )
+                data = response.json()
+                if (
+                    not isinstance(data, dict)
+                    or data.get("inputId") != payload["inputId"]
+                    or data.get("sequence") != payload["sequence"]
+                    or data.get("state") not in {"buffered", "consumed", "late"}
+                ):
+                    raise ValueError("输入回执无效")
+                return data
+        except (httpx.HTTPError, ValueError) as error:
+            raise AiServiceError(
+                "运行补充暂未确认。",
+                code="agent_input_delivery_pending",
+                status_code=503,
+            ) from error
 
     async def preflight_workspace(
         self,
@@ -717,6 +792,23 @@ class AiServiceClient:
             raise AiServiceError(self._unavailable_message()) from error
         except httpx.HTTPError as error:
             raise AiServiceError("AI 运行时审批失败。") from error
+
+    async def cancel_agent_run(self, run_id: str, payload: dict[str, Any]) -> bool:
+        try:
+            async with httpx.AsyncClient(
+                timeout=10, trust_env=self._TRUST_ENV
+            ) as client:
+                response = await client.post(
+                    f"{self._base_url}/internal/v1/agent-runs/{run_id}/cancel",
+                    json=payload,
+                )
+                if response.status_code == 404:
+                    return False
+                response.raise_for_status()
+                body: object = response.json()
+                return body == {"status": "cancelled"}
+        except (httpx.HTTPError, ValueError) as error:
+            raise AiServiceError("取消运行暂未确认。") from error
 
     async def resolve_host_operation(
         self,

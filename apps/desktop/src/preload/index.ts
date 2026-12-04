@@ -7,12 +7,56 @@ import type {
 } from '../main/services'
 import type { UikanaUpdaterActionOut, UikanaUpdaterSnapshot } from '../main/updater'
 import type { KnowledgeSourceSelection } from '../main/knowledgeSelection'
+import type { BrowserAPI, BrowserShortcut, BrowserSnapshot } from './browserTypes'
+import type { WindowChromeAPI, WindowChromeState } from './windowChromeTypes'
+
+const windowChrome: WindowChromeAPI = {
+  getState: () => ipcRenderer.invoke('window:get-chrome-state'),
+  setTheme: (theme) => ipcRenderer.invoke('window:set-theme', theme),
+  onStateChanged: (listener) => {
+    const wrapped = (_event: IpcRendererEvent, state: WindowChromeState): void => listener(state)
+    ipcRenderer.on('window:chrome-state-changed', wrapped)
+    return () => ipcRenderer.removeListener('window:chrome-state-changed', wrapped)
+  }
+}
+
+const browser: BrowserAPI = {
+  getState: () => ipcRenderer.invoke('browser:get-state'),
+  createTab: (url) => ipcRenderer.invoke('browser:create-tab', url),
+  restoreTabs: (tabs, selected) => ipcRenderer.invoke('browser:restore-tabs', tabs, selected),
+  selectTab: (id) => ipcRenderer.invoke('browser:select-tab', id),
+  closeTab: (id) => ipcRenderer.invoke('browser:close-tab', id),
+  navigate: (id, url) => ipcRenderer.invoke('browser:navigate', id, url),
+  back: (id) => ipcRenderer.invoke('browser:back', id),
+  forward: (id) => ipcRenderer.invoke('browser:forward', id),
+  reload: (id) => ipcRenderer.invoke('browser:reload', id),
+  stop: (id) => ipcRenderer.invoke('browser:stop', id),
+  openExternal: (id) => ipcRenderer.invoke('browser:open-external', id),
+  setZoom: (id, factor) => ipcRenderer.invoke('browser:set-zoom', id, factor),
+  find: (id, query, direction) => ipcRenderer.invoke('browser:find', id, query, direction),
+  setSurface: (surface) => ipcRenderer.invoke('browser:set-surface', surface),
+  onStateChanged: (listener) => {
+    const wrapped = (_event: IpcRendererEvent, state: BrowserSnapshot): void => listener(state)
+    ipcRenderer.on('browser:state-changed', wrapped)
+    return () => ipcRenderer.removeListener('browser:state-changed', wrapped)
+  },
+  onShortcut: (listener) => {
+    const wrapped = (_event: IpcRendererEvent, value: BrowserShortcut): void => listener(value)
+    ipcRenderer.on('browser:shortcut', wrapped)
+    return () => ipcRenderer.removeListener('browser:shortcut', wrapped)
+  }
+}
 
 // Custom APIs for renderer
 const api = {
+  browser,
+  windowChrome,
   fileContext: {
     // 通过系统文件选择器选择单个文本文件，只返回路径、名称和大小。
-    selectTextFile: () => ipcRenderer.invoke('file-context:select')
+    selectTextFile: () => ipcRenderer.invoke('file-context:select'),
+    selectImageFiles: () => ipcRenderer.invoke('file-context:select-images'),
+    saveMarkdown: (name: string, content: string) =>
+      ipcRenderer.invoke('file-context:save-markdown', name, content)
   },
   workspace: {
     // 通过系统目录选择器返回工作区路径和显示名称。
@@ -58,6 +102,7 @@ const api = {
 
 const electron = {
   process: {
+    platform: process.platform,
     versions: process.versions
   }
 }

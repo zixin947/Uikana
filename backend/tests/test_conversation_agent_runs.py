@@ -436,6 +436,15 @@ async def test_discovery_openapi_aliases_extra_forbid_and_restart(
     }
     schemas = document["components"]["schemas"]
     assert set(schemas["ConversationAgentRunOut"]["properties"]) == {
+        "turnEnd",
+        "turnStartMessageId",
+        "subtaskProfile",
+        "subtaskWritable",
+        "parentRunId",
+        "teamSessionId",
+        "teamProjectId",
+        "teamProjectTitle",
+        "inputEnabled",
         "loop",
         "id",
         "conversationId",
@@ -448,6 +457,14 @@ async def test_discovery_openapi_aliases_extra_forbid_and_restart(
         "updatedAt",
         "finishedAt",
     }
+    assert {
+        "turnEnd",
+        "parentRunId",
+        "teamSessionId",
+        "teamProjectId",
+        "teamProjectTitle",
+        "inputEnabled",
+    }.isdisjoint(schemas["ConversationAgentRunOut"]["required"])
     assert schemas["ConversationAgentRunOut"]["additionalProperties"] is False
     assert set(schemas["ConversationAgentRunsOut"]["properties"]) == {
         "conversationId",

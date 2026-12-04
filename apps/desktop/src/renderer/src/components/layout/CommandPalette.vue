@@ -1,51 +1,235 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Search, MessageSquare, Plus, Settings, Terminal, X } from '@lucide/vue'
+import { FileText, Globe, Search, MessageSquare, Plus, Settings, Terminal, X } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
 import { useTerminalJobsStore } from '../../stores/terminalJobs'
+import { useWorkspaceFilesStore, type WorkspaceEntry } from '../../stores/workspaceFiles'
 import { useDialogFocus } from '../../lib/useDialogFocus'
+import { integrationPages } from '../../lib/integrationPages'
+
+interface Match {
+  id: string
+  title: string
+  detail?: string
+  icon: typeof Search
+  activate: () => void
+}
+interface MessageHit {
+  conversationId: string
+  messageId: string
+  title: string
+  excerpt: string
+}
 
 const ui = useInterfaceStore()
 const chat = useChatStore()
 const settings = useSettingsStore()
 const terminal = useTerminalJobsStore()
+const workspace = useWorkspaceFilesStore()
 const { paletteOpen } = storeToRefs(ui)
 const dialog = ref<HTMLElement | null>(null)
 const query = ref('')
-const results = computed(() =>
-  chat.conversations
-    .filter((item) =>
-      item.title.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase())
-    )
-    .slice(0, 40)
-)
-watch(paletteOpen, () => {
-  query.value = ''
-})
+const selected = ref(0)
+const messageHits = ref<MessageHit[]>([])
+const fileHits = ref<WorkspaceEntry[]>([])
+const searching = ref(false)
+const partialError = ref(false)
+const keyword = computed(() => query.value.trim().toLocaleLowerCase())
+const base = 'http://127.0.0.1:8000/api/v1'
+const sectionIndex = [
+  { id: 'model', title: '模型设置', keywords: '模型 API Key 上下文 温度' },
+  { id: 'extensions', title: 'Skills 与 MCP', keywords: '技能 扩展 工具' },
+  { id: 'permissions', title: '权限与审计', keywords: '允许 规则 审批' },
+  { id: 'rag', title: '知识库', keywords: 'RAG 嵌入 检索' },
+  { id: 'browser', title: '浏览器设置', keywords: '书签 网页 浏览' },
+  { id: 'appearance', title: '外观', keywords: '主题 浅色 深色 系统' },
+  { id: 'shortcuts', title: '快捷键', keywords: '键盘 命令' },
+  { id: 'updates', title: '关于与更新', keywords: '版本 下载' },
+  ...integrationPages.map(({ id, title, description }) => ({ id, title, keywords: description }))
+]
+
 function close(): void {
   ui.paletteOpen = false
 }
-function open(id: string): void {
+function open(id: string, messageId?: string): void {
+  if (messageId) ui.messageTarget = { conversationId: id, messageId }
+  else ui.messageTarget = null
   ui.showPage('chat')
   chat.selectConversation(id)
   close()
 }
-function create(): void {
-  ui.showPage('chat')
-  chat.createConversation()
-  close()
-}
-function configure(): void {
+function configure(page: string): void {
+  ui.settingsPage = page
   close()
   settings.openSettings()
 }
-function showTerminal(): void {
+function openFile(entry: WorkspaceEntry): void {
+  workspace.activateConversation(chat.activeConversationId)
   ui.showPage('chat')
-  terminal.openPanel()
+  ui.explorerOpen = true
+  ui.explorerTab = 'files'
   close()
+  void workspace.selectWorkspaceEntry(entry)
+}
+const actions: Match[] = [
+  {
+    id: 'new',
+    title: '新建会话',
+    detail: '⌘ N',
+    icon: Plus,
+    activate: () => {
+      ui.showPage('chat')
+      chat.createConversation()
+      close()
+    }
+  },
+  {
+    id: 'settings',
+    title: '打开设置',
+    detail: '⌘ ,',
+    icon: Settings,
+    activate: () => configure('model')
+  },
+  {
+    id: 'terminal',
+    title: '打开终端任务',
+    detail: '⌘ J',
+    icon: Terminal,
+    activate: () => {
+      ui.showPage('chat')
+      terminal.openPanel()
+      close()
+    }
+  },
+  {
+    id: 'browser',
+    title: '打开内置浏览器',
+    icon: Globe,
+    activate: () => {
+      ui.showPage('browser')
+      close()
+    }
+  }
+]
+
+const groups = computed(() => {
+  const term = keyword.value
+  const matches = (value: string): boolean => !term || value.toLocaleLowerCase().includes(term)
+  return [
+    { name: '快捷动作', items: actions.filter((item) => matches(item.title)) },
+    {
+      name: '会话',
+      items: chat.conversations
+        .filter((item) => matches(item.title))
+        .slice(0, 20)
+        .map((item): Match => ({
+          id: 'conversation-' + item.id,
+          title: item.title,
+          icon: MessageSquare,
+          activate: () => open(item.id)
+        }))
+    },
+    {
+      name: '历史消息',
+      items: messageHits.value.map((hit): Match => ({
+        id: 'message-' + hit.conversationId + '-' + hit.messageId,
+        title: hit.excerpt,
+        detail: hit.title,
+        icon: MessageSquare,
+        activate: () => open(hit.conversationId, hit.messageId)
+      }))
+    },
+    {
+      name: '工作区文件',
+      items: fileHits.value.map((entry): Match => ({
+        id: 'file-' + entry.path,
+        title: entry.name,
+        detail: entry.path,
+        icon: FileText,
+        activate: () => openFile(entry)
+      }))
+    },
+    {
+      name: '设置项',
+      items: term
+        ? sectionIndex
+            .filter((item) => matches(item.title + ' ' + item.keywords))
+            .map((item): Match => ({
+              id: 'settings-' + item.id,
+              title: item.title,
+              icon: Settings,
+              activate: () => configure(item.id)
+            }))
+        : []
+    }
+  ].filter((group) => group.items.length)
+})
+const results = computed(() => groups.value.flatMap((group) => group.items))
+
+async function get<T>(url: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(url, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(6000)])
+  })
+  if (!response.ok) throw new Error('检索失败')
+  return response.json() as Promise<T>
+}
+
+watch(paletteOpen, () => {
+  query.value = ''
+  selected.value = 0
+})
+watch(
+  [paletteOpen, keyword, () => chat.activeConversationId],
+  ([visible, term, id], _, onCleanup) => {
+    messageHits.value = []
+    fileHits.value = []
+    partialError.value = false
+    selected.value = 0
+    searching.value = Boolean(visible && term)
+    if (!visible || !term) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      const scope = base + '/conversations/' + encodeURIComponent(id) + '/workspace/search'
+      const q = encodeURIComponent(term)
+      const [messages, files] = await Promise.allSettled([
+        get<MessageHit[]>(base + '/workbench/search?q=' + q, controller.signal),
+        chat.activeWorkspace.workspacePath
+          ? get<{ items: WorkspaceEntry[] }>(
+              scope + '?kind=file&limit=20&q=' + q,
+              controller.signal
+            )
+          : Promise.resolve({ items: [] as WorkspaceEntry[] })
+      ])
+      if (controller.signal.aborted) return
+      if (messages.status === 'fulfilled') messageHits.value = messages.value
+      if (files.status === 'fulfilled') fileHits.value = files.value.items
+      partialError.value = messages.status === 'rejected' || files.status === 'rejected'
+      searching.value = false
+    }, 170)
+    onCleanup(() => {
+      clearTimeout(timer)
+      controller.abort()
+    })
+  }
+)
+
+function keydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+    event.preventDefault()
+    results.value[selected.value]?.activate()
+  }
+  if (!['ArrowDown', 'ArrowUp'].includes(event.key) || !results.value.length) return
+  event.preventDefault()
+  selected.value =
+    (selected.value + (event.key === 'ArrowDown' ? 1 : -1) + results.value.length) %
+    results.value.length
+  dialog.value
+    ?.querySelectorAll('[data-palette-result]')
+    [selected.value]?.scrollIntoView({ block: 'nearest' })
 }
 useDialogFocus(dialog, paletteOpen, close)
 </script>
@@ -60,33 +244,64 @@ useDialogFocus(dialog, paletteOpen, close)
         aria-modal="true"
         aria-label="搜索与命令"
         tabindex="-1"
+        @keydown="keydown"
       >
         <div class="search-field">
           <Search :size="19" /><input
             v-model="query"
-            placeholder="搜索会话…"
-            aria-label="搜索会话"
-          /><button aria-label="关闭搜索" @click="close"><X :size="17" /></button>
+            maxlength="160"
+            placeholder="搜索会话、消息、文件和命令…"
+            aria-label="搜索会话、消息、文件和命令"
+          />
+          <button aria-label="关闭搜索" @click="close"><X :size="17" /></button>
         </div>
         <div class="palette-content">
-          <div v-if="!query" class="quick-actions">
-            <button @click="create"><Plus :size="16" />新建会话<kbd>⌘ N</kbd></button>
-            <button @click="configure"><Settings :size="16" />打开设置<kbd>⌘ ,</kbd></button>
-            <button @click="showTerminal"><Terminal :size="16" />终端任务<kbd>⌘ J</kbd></button>
-          </div>
-          <p class="results-label">已加载的会话 · {{ results.length }}</p>
-          <button v-for="item in results" :key="item.id" class="result" @click="open(item.id)">
-            <MessageSquare :size="16" /><span>{{ item.title }}</span>
-          </button>
-          <p v-if="!results.length" class="empty-search">没有找到匹配的会话</p>
+          <section v-for="group in groups" :key="group.name" class="result-group">
+            <h2 class="results-label">{{ group.name }}</h2>
+            <button
+              v-for="item in group.items"
+              :key="item.id"
+              data-palette-result
+              class="result"
+              :class="{ chosen: results[selected]?.id === item.id }"
+              @click="item.activate"
+              @pointermove="selected = results.indexOf(item)"
+            >
+              <component :is="item.icon" :size="16" />
+              <span>{{ item.title }}</span
+              ><small v-if="item.detail" :title="item.detail">{{ item.detail }}</small>
+            </button>
+          </section>
+          <p v-if="searching" class="empty-search" role="status">正在检索…</p>
+          <p v-else-if="partialError" class="empty-search" role="status">部分结果暂不可用。</p>
+          <p v-else-if="!results.length" class="empty-search">没有匹配的结果</p>
         </div>
-        <footer>使用 Tab 选择，Enter 打开，Esc 关闭</footer>
+        <footer>↑ ↓ 选择 · Enter 打开 · Esc 关闭</footer>
       </section>
     </div>
   </Teleport>
 </template>
 
 <style scoped>
+.result.chosen {
+  background: var(--ui-hover);
+}
+.result small {
+  color: var(--ui-muted);
+  min-width: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.result span {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.results-label {
+  margin: 5px 0 2px;
+}
 .palette-layer {
   position: fixed;
   inset: 0;

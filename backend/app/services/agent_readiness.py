@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import json
 import re
+import shlex
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -23,6 +25,7 @@ from app.services.agent_runtime import (
     AgentRuntimeService,
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
+from app.services.turn_anchors import anchor_run
 from app.store import FILE_CHANGES_INDEX, JsonObject, LocalStore, now_ms
 
 FACTS = {
@@ -39,6 +42,10 @@ LOOP_CODES = {
     "agent_permission_blocked",
     "agent_acceptance_failed",
     "agent_evidence_missing",
+    "agent_clarification_required",
+    "agent_project_checks_invalid",
+    "agent_project_checks_pending",
+    "agent_goal_confirmation_required",
     "agent_completion_conflict",
     "agent_loop_integration_not_ready",
     "agent_protocol_invalid",
@@ -131,6 +138,60 @@ class AgentReadiness:
             int,
             self.store.read_json(self.store.agent_fact_version_path(self.run_id), 0),
         )
+
+    @staticmethod
+    def _valid_project_evidence(
+        item: EvidenceInternalOut,
+        expected_key: str,
+        expected_exit: int,
+        effect_revision: int,
+        facts: dict[str, dict[str, JsonObject]],
+        run: JsonObject,
+    ) -> bool:
+        job = facts["pendingJobIds"].get(item.subject_id)
+        workspace = run.get("workspace_path")
+        if (
+            job is None
+            or item.source != "command_manager"
+            or item.kind != "command_exit"
+            or job.get("run_id") != run["id"]
+            or not workspace
+            or item.effect_revision != effect_revision
+            or (job.get("runtime_instance_id"), job.get("runtime_epoch"))
+            != (run.get("runtime_instance_id"), run.get("runtime_epoch"))
+            or job.get("status") != ("succeeded" if expected_exit == 0 else "failed")
+            or job.get("exit_code") != expected_exit
+            or item.exit_code != expected_exit
+        ):
+            return False
+        call_hash = hashlib.sha256((item.tool_call_id or "").encode()).hexdigest()
+        origin = job.get("project_origin") or {}
+        start_call_hash = origin.get("call_hash")
+        if (
+            origin.get("effect_revision") != effect_revision
+            or run.get("project_call_revisions", {}).get(start_call_hash)
+            != effect_revision
+            or (
+                start_call_hash != call_hash
+                and f"{run['id']}:{call_hash}" not in job.get("verification_calls", [])
+            )
+        ):
+            return False
+        command = job.get("command", "")
+        if any(char in command for char in "\n\r;|&<>`$*?{}"):
+            return False
+        try:
+            root = Path(workspace).resolve()
+            cwd = (root / job["cwd"]).resolve()
+            encoded = json.dumps(
+                [shlex.split(command), str(cwd)], ensure_ascii=False
+            ).encode()
+            return (
+                cwd.is_relative_to(root)
+                and hashlib.sha256(encoded).hexdigest() == expected_key
+            )
+        except (KeyError, OSError, ValueError, RuntimeError):
+            return False
 
     def _append(self, events: list[JsonObject]) -> None:
         raw = self.store.read_bytes(self.ledger) or b""
@@ -362,6 +423,59 @@ class AgentReadiness:
             if any(len(ids) > 128 for ids in pending.values()):
                 raise protocol_error()
             invalid = False
+            project = request.project_checks
+            bound_projects = run.get("project_check_keys", {})
+            bound_exits = run.get("project_check_exits", {})
+            verified_project: dict[str, set[str]] = {}
+            if project is None and bound_projects:
+                raise protocol_error()
+            if project is not None:
+                if (
+                    not run.get("project_checks_enabled")
+                    or (run.get("project_seen_manifest") and not project.seen_manifest)
+                    or any(
+                        not re.fullmatch(r"project-[0-9a-f]{32}", key)
+                        or not re.fullmatch(r"[0-9a-f]{64}", value)
+                        for key, value in project.keys.items()
+                    )
+                    or any(
+                        project.keys.get(key) != value
+                        for key, value in bound_projects.items()
+                    )
+                ):
+                    raise protocol_error()
+                run["project_check_keys"] = project.keys
+                run["project_seen_manifest"] = project.seen_manifest
+                invalid |= project.status == "invalid"
+                by_id = {check.id: check for check in request.required_checks}
+                for key, command_key in project.keys.items():
+                    check = by_id.get(key)
+                    if (
+                        check is None
+                        or check.origin != "project"
+                        or check.kind != "command_exit"
+                        or type(check.expected) is not int
+                        or not 0 <= check.expected <= 255
+                        or bound_exits.get(key, check.expected) != check.expected
+                    ):
+                        raise protocol_error()
+                    bound_exits[key] = check.expected
+                    if check.status == "passed":
+                        verified_project[key] = {
+                            id_
+                            for id_ in check.evidence_ids
+                            if id_ in evidence
+                            and self._valid_project_evidence(
+                                evidence[id_],
+                                command_key,
+                                check.expected,
+                                project.effect_revision,
+                                facts,
+                                run,
+                            )
+                        }
+                        invalid |= not verified_project[key]
+                run["project_check_exits"] = bound_exits
             failed_command = False
             for check in request.required_checks:
                 if check.status != "passed":
@@ -370,8 +484,9 @@ class AgentReadiness:
                     # AI 已正向确认的纯答疑来源没有工具验收证据。
                     invalid |= check.origin != "user"
                     continue
+                linked_ids = verified_project.get(check.id, verified)
                 linked = [
-                    evidence[key] for key in check.evidence_ids if key in verified
+                    evidence[key] for key in check.evidence_ids if key in linked_ids
                 ]
                 invalid |= not any(
                     item.kind == check.kind
@@ -381,13 +496,37 @@ class AgentReadiness:
                     )
                     for item in linked
                 )
-                if check.kind == "command_exit":
+                if check.kind == "command_exit" and check.id not in verified_project:
                     job = facts["pendingJobIds"].get(check.subject_id or "")
                     failed_command |= bool(
                         job
                         and job.get("status") == "failed"
                         and job.get("exit_code") not in {None, 0}
                     )
+            goal_file = run.get("goal_file_path")
+            goal_proven = any(
+                check.origin == "user"
+                and check.kind == ("artifact" if goal_file else "command_exit")
+                and check.status == "passed"
+                and any(
+                    key in verified
+                    and (
+                        not goal_file
+                        or (
+                            (
+                                facts["pendingChangeIds"].get(evidence[key].subject_id)
+                                or {}
+                            ).get("relative_path")
+                            == goal_file
+                        )
+                    )
+                    for key in check.evidence_ids
+                )
+                for check in request.required_checks
+            )
+            if run.get("managed_goal_scope"):
+                run["goal_step_proven"] = goal_proven
+                invalid |= not goal_proven
             retry = failed_command and not run.get("readiness_retry_used")
             rechecking = (
                 isinstance(previous, dict)
@@ -445,9 +584,42 @@ class AgentReadiness:
                     "facts_version": version,
                     "resolved": False,
                     "exempt_jobs": sorted(exempt_jobs),
-                    "source_pending": loop.phase == "waiting_input",
+                    "source_pending": (
+                        loop.phase == "waiting_input"
+                        and loop.code != "agent_goal_confirmation_required"
+                    ),
                 },
             )
+            if loop.code == "agent_goal_confirmation_required" and not (
+                goal_file and pending["pendingChangeIds"] and not goal_proven
+            ):
+                if (
+                    run.get("managed_goal_scope") != "final"
+                    or not run.get("goal_step_proven")
+                    or invalid
+                    or any(pending.values())
+                    or [
+                        check.id
+                        for check in request.required_checks
+                        if check.status != "passed"
+                    ]
+                    != ["todo:goal-confirmation"]
+                ):
+                    raise protocol_error()
+                run["readiness"]["goal_confirmation"] = max(
+                    (item.effect_revision for item in request.evidence), default=0
+                )
+            project_checks = [
+                (
+                    "failed"
+                    if check.status == "passed" and not verified_project.get(check.id)
+                    else check.status
+                )
+                for check in request.required_checks
+                if check.origin == "project"
+            ]
+            if project_checks:
+                run["project_checks"] = project_checks
             events: list[JsonObject] = []
             for key in verified:
                 item = evidence[key]
@@ -561,9 +733,11 @@ class AgentReadiness:
             self.store.write_items(RUNS_INDEX, runs)
             return {"status": "waiting_host", "runId": self.run_id, "loop": loop}
 
-    async def check_direct_completion(self, *, commit: bool) -> None:
+    async def check_direct_completion(
+        self, *, commit: bool, assistant_text: str | None = None
+    ) -> None:
         async with self.store.transaction():
-            _, run = self._run()
+            rows, run = self._run()
             facts = self._facts()
             if (
                 run.get("readiness")
@@ -580,12 +754,19 @@ class AgentReadiness:
             ):
                 raise protocol_error()
             if commit:
+                if assistant_text:
+                    anchor_run(self.store, run, rows, assistant_text)
+                    self.store.write_items(RUNS_INDEX, rows)
                 AgentRuntimeService(self.store)._finish_run(
                     UUID(self.run_id), "completed"
                 )
 
     async def commit(
-        self, checkpoint_id: str, done: dict[str, Any]
+        self,
+        checkpoint_id: str,
+        done: dict[str, Any],
+        *,
+        assistant_text: str | None = None,
     ) -> tuple[JsonObject, RunReadinessCommitInternalIn] | None:
         self.scope(done)
         if done.get("runId") != self.run_id:
@@ -634,6 +815,8 @@ class AgentReadiness:
                 businessRevision=decision["businessRevision"],
             )
             run["loop"] = safe
+            if assistant_text:
+                anchor_run(self.store, run, runs, assistant_text)
             ticket["committed"] = True
             self._append(
                 [
@@ -653,6 +836,29 @@ class AgentReadiness:
             AgentRuntimeService(self.store)._finish_run(
                 UUID(self.run_id), "completed", completion_verified=True
             )
+            if run.get("managed_goal_scope") is not None and assistant_text:
+                from app.schemas.conversations import MessageCreateIn
+                from app.services.chat_history import ChatHistoryService
+
+                history = ChatHistoryService(self.store)
+                history.append_message_in_transaction(
+                    self.conversation_id,
+                    MessageCreateIn(
+                        id=f"goal-{self.run_id}",
+                        role="assistant",
+                        content=assistant_text,
+                        completedRunId=UUID(self.run_id),
+                    ),
+                )
+                if run.get("managed_goal_scope") == "final":
+                    history.set_goal_status_in_transaction(
+                        self.conversation_id, "completed"
+                    )
+                from app.services.run_options import RunOptions
+
+                RunOptions(self.store, self.conversation_id).settle_in_transaction(
+                    self.run_id
+                )
         return {"status": "completed", "runId": self.run_id, "loop": safe}, confirmation
 
     async def confirm_commit(

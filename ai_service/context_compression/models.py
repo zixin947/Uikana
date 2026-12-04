@@ -230,6 +230,7 @@ class ContextCompressionInternalIn(_StrictModel):
     summarizer: ContextSummarizerRuntimeInternalIn = Field(repr=False)
     embedding: EmbeddingRuntimeInternalIn | None = Field(default=None, repr=False)
     token_budget: ContextEstimateInternalOut = Field(alias="tokenBudget")
+    selected_range: bool = Field(default=False, alias="selectedRange", strict=True)
 
     @model_validator(mode="after")
     def validate_key_sources(self) -> ContextCompressionInternalIn:

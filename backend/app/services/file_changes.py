@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
-from app.errors import FileChangeApiError
+from app.errors import ApiError, FileChangeApiError
 from app.schemas.file_changes import (
     PRIVATE_FILE_CHANGE_EVENT_ADAPTER,
     PUBLIC_FILE_CHANGE_EVENT_ADAPTER,
@@ -42,6 +42,8 @@ from app.schemas.file_changes import (
     validate_relative_path,
 )
 from app.services.ai_client import AiServiceClient
+from app.services.team_projects import verify_project
+from app.services.turn_anchors import RUNS, append_workspace_change
 from app.store import FILE_CHANGES_INDEX, JsonObject, LocalStore, now_ms
 
 PRIVATE_FILE_CHANGE_KINDS = {
@@ -69,6 +71,28 @@ SAFE_TOOL_RESULT_FIELDS = {
     "replacements",
     "status",
 }
+
+
+def _record_project(run: JsonObject, workspace_id: str) -> JsonObject | None:
+    return next(
+        (
+            grant
+            for grant in run.get("team_projects", [])
+            if grant["workspaceId"] == workspace_id
+        ),
+        None,
+    )
+
+
+def _record_project_title(
+    store: LocalStore, record: FileChangeIndexRecord
+) -> str | None:
+    run = next(
+        (row for row in store.read_items(RUNS) if row["id"] == str(record.run_id)),
+        {},
+    )
+    grant = _record_project(run, record.workspace_id)
+    return str(grant["title"]) if grant else None
 
 
 def parse_private_file_change_event(payload: dict[str, Any]) -> PrivateFileChangeEvent:
@@ -206,6 +230,19 @@ class FileChangeLedger:
                     ledger_event.model_dump(mode="json"),
                 )
                 self._apply_event(index, ledger_event)
+                if ledger_event.event == "committed" and ledger_event.after is not None:
+                    change = next(
+                        item
+                        for item in index.items
+                        if item.id == ledger_event.change_id
+                    )
+                    append_workspace_change(
+                        self._store,
+                        change,
+                        ledger_event.event_id,
+                        change.before,
+                        ledger_event.after,
+                    )
                 self._write_index(index)
 
         await self._ack_private_snapshot(ai_client, event)
@@ -280,6 +317,7 @@ class FileChangeLedger:
         revision = 1
         before = self._public_snapshot(record.before)
         after = self._public_snapshot(record.after)
+        project_title = _record_project_title(self._store, record)
         payloads = [
             {
                 "kind": "file_change_detected",
@@ -290,6 +328,7 @@ class FileChangeLedger:
                 "toolCallId": record.tool_call_id,
                 "toolName": record.tool_name,
                 "relativePath": record.relative_path,
+                **({"projectTitle": project_title} if project_title else {}),
                 "sequence": record.sequence,
                 "status": "pending",
                 "revision": revision,
@@ -1124,6 +1163,10 @@ class FileChangeService:
                     event.model_dump(mode="json"),
                 )
                 self._ledger._apply_event(index, event)
+                if record.after is not None:
+                    append_workspace_change(
+                        self._store, record, event.event_id, record.after, record.before
+                    )
                 self._ledger._write_index(index)
             self._store.delete(
                 self._store.file_change_decision_relative(journal.decision_id)
@@ -1209,6 +1252,9 @@ class FileChangeService:
                 event.model_dump(mode="json"),
             )
             self._ledger._apply_event(index, event)
+            append_workspace_change(
+                self._store, current, event.event_id, current.before, after
+            )
             self._ledger._write_index(index)
 
     async def _recover_decision_journal_unlocked(
@@ -1362,14 +1408,15 @@ class FileChangeService:
             if item.ingest_state == "complete"
             and item.status in {"pending", "accepted"}
         ]
-        latest_by_path: dict[str, FileChangeIndexRecord] = {}
+        latest_by_path: dict[tuple[str, str], FileChangeIndexRecord] = {}
         for item in active:
-            latest = latest_by_path.get(item.relative_path)
+            path_key = (item.workspace_id, item.relative_path)
+            latest = latest_by_path.get(path_key)
             if latest is None or item.sequence > latest.sequence:
-                latest_by_path[item.relative_path] = item
+                latest_by_path[path_key] = item
         output: dict[UUID, tuple[bool, UUID | None]] = {}
         for item in records:
-            latest = latest_by_path.get(item.relative_path)
+            latest = latest_by_path.get((item.workspace_id, item.relative_path))
             blocked = (
                 latest.id
                 if latest is not None and latest.sequence > item.sequence
@@ -1381,8 +1428,12 @@ class FileChangeService:
                 and item.after is not None
                 and item.after.sha256 is not None
             ):
-                state = self._workspace_state_sync(run, item)
-                actionable = state[0] and state[1] == item.after.sha256
+                try:
+                    state = self._workspace_state_sync(run, item)
+                    actionable = state[0] and state[1] == item.after.sha256
+                except FileChangeApiError as error:
+                    if error.code != "agent_team_project_conflict":
+                        raise
             output[item.id] = actionable, blocked
         return output
 
@@ -1392,7 +1443,7 @@ class FileChangeService:
         record: FileChangeIndexRecord,
     ) -> tuple[bool, str | None, int]:
         target = self._resolve_target_sync(
-            run,
+            self._record_workspace(run, record),
             record.relative_path,
             allow_missing=True,
         )
@@ -1416,7 +1467,9 @@ class FileChangeService:
         run: JsonObject,
         record: FileChangeIndexRecord,
     ) -> str:
-        target = self._resolve_target_sync(run, record.relative_path)
+        target = self._resolve_target_sync(
+            self._record_workspace(run, record), record.relative_path
+        )
         try:
             payload = target.read_bytes()
         except OSError as error:
@@ -1440,7 +1493,9 @@ class FileChangeService:
         journal: FileChangeDecisionJournal,
         before_content: str | None,
     ) -> None:
-        target = self._resolve_target_sync(run, record.relative_path)
+        target = self._resolve_target_sync(
+            self._record_workspace(run, record), record.relative_path
+        )
         try:
             payload = target.read_bytes()
         except OSError as error:
@@ -1455,6 +1510,58 @@ class FileChangeService:
         else:
             target.unlink()
             self._fsync_directory(target.parent)
+
+    def apply_turn_snapshot(
+        self,
+        run: JsonObject,
+        record: FileChangeIndexRecord,
+        target_state: StoredFileSnapshotMeta,
+        expected: StoredFileSnapshotMeta,
+    ) -> None:
+        current = self._workspace_state_sync(run, record)
+        if current != (expected.exists, expected.sha256, expected.size):
+            self._raise_conflict(record, expected.sha256, current[1])
+        target = self._resolve_target_sync(
+            self._record_workspace(run, record),
+            record.relative_path,
+            allow_missing=not expected.exists,
+        )
+        content = self._snapshot_content(target_state)
+        if not target_state.exists:
+            target.unlink()
+            self._fsync_directory(target.parent)
+        elif content is not None and expected.exists:
+            self._atomic_workspace_write(target, content.encode("utf-8"))
+        elif content is not None:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix=".uikana-restore-", delete=False
+            ) as file:
+                temporary = Path(file.name)
+                try:
+                    file.write(content.encode("utf-8"))
+                    file.flush()
+                    os.fsync(file.fileno())
+                    os.link(temporary, target)
+                    self._fsync_directory(target.parent)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        observed = self._workspace_state_sync(run, record)
+        if observed != (target_state.exists, target_state.sha256, target_state.size):
+            self._raise_conflict(record, target_state.sha256, observed[1])
+
+    def _record_workspace(
+        self, run: JsonObject, record: FileChangeIndexRecord
+    ) -> JsonObject:
+        grant = _record_project(run, record.workspace_id)
+        if grant is None:
+            return run
+        try:
+            verify_project(self._store, grant, permissions=False)
+        except ApiError as error:
+            raise FileChangeApiError(
+                409, "agent_team_project_conflict", "此改动的目标工作区已变化。"
+            ) from error
+        return {**run, "workspace_path": grant["workspacePath"]}
 
     def _resolve_target_sync(
         self,
@@ -1769,6 +1876,7 @@ class FileChangeService:
             toolCallId=record.tool_call_id,
             toolName=record.tool_name,
             relativePath=record.relative_path,
+            projectTitle=_record_project_title(self._store, record),
             sequence=record.sequence,
             previousChangeId=record.previous_change_id,
             status=record.status,
