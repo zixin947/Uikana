@@ -2,15 +2,28 @@
 
 import hashlib
 import json
-import re
-import shlex
 import time
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from harness.intent import (
+    SourceIntent,
+    SourceRequirement,
+    requirements_from_messages,
+    source_requirement,
+)
+from harness.intent import (
+    classify_source_intent as classify_source_intent,
+)
+from harness.intent import (
+    command_identity as command_identity,
+)
+from harness.project_checks import ProjectCheck
+from harness.protocol import SourceInputInternalIn
 
 
 class StrictModel(BaseModel):
@@ -77,7 +90,7 @@ class RequiredCheckInternalOut(StrictModel):
         "host_registration",
         "user_confirmation",
     ]
-    origin: Literal["user", "confirmed_plan", "runtime", "model_proposed"]
+    origin: Literal["user", "confirmed_plan", "runtime", "model_proposed", "project"]
     source_id: str = Field(alias="sourceId")
     subject_id: str | None = Field(alias="subjectId")
     expected: int | bool | None
@@ -208,163 +221,6 @@ class Checkpoint:
     recheck_only: bool = False
 
 
-CONFIRMED_PLAN_PREFIX = (
-    "用户已经确认以下计划。本轮必须按该计划执行；如计划与当前上下文冲突，"
-    "先说明冲突并请求用户确认，不要擅自扩大范围。\n\n"
-)
-
-
-SourceIntent = Literal["confirmed_answer", "execution", "unknown"]
-
-
-def requests_execution(content: str) -> bool:
-    """只作正向执行检测；False 不授予答疑豁免，也不解析或授权命令。"""
-    chinese = re.compile(
-        r"^(?:(?:然后|接着|首先|最后|现在|立即|立刻|马上|先|再|请你|请|你|"
-        r"务必|实际|真正|直接|我希望你|我需要你|帮我|帮忙|麻烦你|麻烦|劳驾|"
-        r"能否|能不能|可以|可否|可不可以)\s*)*"
-        r"(?:运行|执行|启动|安装|修复|修改|写入|删除|构建|编译|部署)\s*(?P<target>.*)$"
-    )
-    english = re.compile(
-        r"^(?:(?:please|kindly|now|first|then|next|also|actually|directly)\s+|"
-        r"(?:can|could|would|will)\s+you\s+|"
-        r"i\s+(?:want|need)\s+you\s+to\s+|"
-        r"i(?:'d|\s+would)?\s+like\s+you\s+to\s+|"
-        r"(?:go\s+ahead\s+and|make\s+sure\s+to|help\s+me)\s+)*"
-        r"(?:run|execute|start|install|fix|edit|write|delete|build|compile|deploy|test)"
-        r"\b\s*(?P<target>.*)$",
-        re.IGNORECASE,
-    )
-    for clause in re.split(r"[\n。！？!?；;，,]|\.(?=\s|$)", content):
-        clause = re.sub(r"^\s*(?:[-*]|\d+[.)、])?\s*", "", clause).strip()
-        match = chinese.match(clause) or english.match(clause)
-        if match is None:
-            continue
-        target = match["target"].strip()
-        if re.match(r"(?:nothing\b|no\s+commands?\b)", target, re.IGNORECASE):
-            continue
-        # “运行某命令的语法是什么”是答疑，不是请宿主实际执行。
-        if re.search(
-            r"的(?:语法|含义|作用|用法|方法|步骤)(?:是|有)?(?:什么|哪些)|是什么意思",
-            target,
-        ):
-            continue
-        return True
-    return False
-
-
-def _quoted_scope(content: str) -> str | None:
-    pairs = {"“": "”", "‘": "’", '"': '"', "'": "'", "`": "`"}
-    result: list[str] = []
-    index = 0
-    while index < len(content):
-        char = content[index]
-        if char not in pairs or (
-            char == "'" and index > 0 and content[index - 1].isalnum()
-        ):
-            result.append(char)
-            index += 1
-            continue
-        delimiter = "```" if content.startswith("```", index) else char
-        closing = "```" if delimiter == "```" else pairs[char]
-        end = content.find(closing, index + len(delimiter))
-        if end == -1:
-            return None
-        result.append(" __quoted__ ")
-        index = end + len(closing)
-    return "".join(result)
-
-
-def _answer_clause(clause: str) -> bool:
-    # 只接受完整的有界信息请求。未覆盖的复杂答疑保留 unknown，而非猜测。
-    topic = (
-        r"(?:[A-Za-z_][A-Za-z0-9_./:-]*(?:\s+--?[A-Za-z0-9_.=-]+)*|"
-        r"这个错误|这段代码|测试错误|输出|代码|测试|命令)"
-    )
-    english_topic = (
-        rf"(?:(?:this|the|that)\s+)?{topic}"
-        r"(?:\s+(?:error|errors|options|syntax|usage|meaning))?"
-    )
-    patterns = (
-        r"(?:你好|您好|嗨|谢谢|多谢|再见|早上好|晚上好|hello|hi|thanks|thank you)",
-        rf"(?:请)?(?:只)?(?:解释|说明)\s*(?:运行\s*)?{topic}"
-        r"\s*(?:(?:的)?(?:作用|含义|用法|语法|选项|错误|报错|测试错误|工作原理))?"
-        r"(?:会做什么)?(?:[：:]\s*为什么这个测试失败)?",
-        rf"{topic}\s*(?:是|有)(?:什么|哪些)(?:作用|含义|用法)?",
-        rf"(?:如何|怎么)(?:运行|使用)\s*{topic}",
-        rf"如何把\s*{topic}\s*跑一遍",
-        rf"(?:运行|执行)\s*{topic}\s*的(?:语法|含义|用法|作用)是什么",
-        rf"(?:请)?(?:只给|只要|给我|提供)(?:我)?\s*(?:运行\s*)?(?:{topic}\s*的?)?命令",
-        rf"(?:请)?(?:不要|别|不|无需|不必)(?:真的|实际)?(?:执行|运行|跑)"
-        rf"\s*(?:{topic}|任何命令)?",
-        rf"(?:please\s+)?(?:just\s+)?(?:explain|describe)\s+"
-        rf"(?:{english_topic}|its options)",
-        rf"how\s+(?:do|can)\s+i\s+(?:run|use)\s+{topic}",
-        rf"(?:please\s+)?explain how to get\s+{topic}\s+passing",
-        rf"(?:please\s+)?show me (?:the|a) command to run\s+{topic}",
-        r"(?:please\s+)?give me a command(?: without executing it)?",
-        rf"(?:please\s+)?(?:do not|don't|never)\s+(?:run|execute)\s+"
-        rf"(?:anything|it|any commands?|{topic})",
-        r"(?:please\s+)?run nothing",
-        r"without (?:running|executing) (?:anything|it|any commands?)",
-        rf"(?:请)?翻译(?:这句话)?[：:]?\s*{topic}",
-        rf"(?:please\s+)?translate(?: this sentence)?[：:]?\s*{topic}",
-    )
-    return any(re.fullmatch(pattern, clause, re.IGNORECASE) for pattern in patterns)
-
-
-def classify_source_intent(
-    content: str, origin: Literal["user", "confirmed_plan"]
-) -> SourceIntent:
-    if origin == "confirmed_plan":
-        return "execution"
-    scoped = _quoted_scope(content)
-    if scoped is None:
-        return "unknown"
-    clauses = [
-        part.strip()
-        for part in re.split(
-            r"[\n。！？!?；;，,]|\.(?=\s|$)|但是?|\bbut\b|\band\b",
-            scoped,
-            flags=re.IGNORECASE,
-        )
-        if part.strip()
-    ]
-    if clauses and all(_answer_clause(clause) for clause in clauses):
-        return "confirmed_answer"
-    if requests_execution(scoped):
-        return "execution"
-    return "unknown"
-
-
-def command_identity(command: object, workspace: str, cwd: object = None) -> str | None:
-    """仅匹配无 shell 组合语义的字面 argv，不推断命令含义或输出文本。"""
-    if not isinstance(command, str) or any(c in command for c in "\n\r;|&<>`$*?{}"):
-        return None
-    try:
-        argv = shlex.split(command)
-        if not argv or (cwd is not None and not isinstance(cwd, str)):
-            return None
-        directory = Path(workspace)
-        if isinstance(cwd, str):
-            directory = directory / cwd
-        value = [argv, str(directory.resolve())]
-        return hashlib.sha256(
-            json.dumps(value, ensure_ascii=False).encode()
-        ).hexdigest()
-    except (ValueError, OSError, RuntimeError):
-        return None
-
-
-@dataclass(frozen=True)
-class SourceRequirement:
-    id: str
-    origin: Literal["user", "confirmed_plan"]
-    source_id: str
-    command_key: str | None = field(repr=False)
-    intent: SourceIntent
-
-
 @dataclass
 class LoopState:
     limits: LoopLimits = field(default_factory=LoopLimits)
@@ -411,6 +267,7 @@ class LoopState:
     call_start_revisions: dict[str, int] = field(default_factory=dict, repr=False)
     command_keys: dict[str, str] = field(default_factory=dict, repr=False)
     check_command_keys: dict[str, str] = field(default_factory=dict, repr=False)
+    project_check_ids: set[str] = field(default_factory=set)
     confirmation_revisions: dict[str, int] = field(default_factory=dict, repr=False)
 
     @property
@@ -429,55 +286,64 @@ class LoopState:
             for source in self.source_requirements
         )
 
-    def bind_sources(self, messages: list[tuple[str, str]], workspace: str) -> None:
-        sources: list[SourceRequirement] = []
-        last_user = max(
-            (index for index, (role, _) in enumerate(messages) if role == "user"),
-            default=-1,
+    def bind_sources(
+        self,
+        messages: list[tuple[str, str]],
+        workspace: str,
+        source: SourceInputInternalIn | None = None,
+    ) -> None:
+        self.source_requirements = requirements_from_messages(
+            messages, workspace, source
         )
-        for index, (role, text) in enumerate(messages):
-            origin: Literal["user", "confirmed_plan"]
-            if role == "system" and text.startswith(CONFIRMED_PLAN_PREFIX):
-                origin = "confirmed_plan"
-                content = text[len(CONFIRMED_PLAN_PREFIX) :].strip()
-            elif index == last_user:
-                origin, content = "user", text.strip()
-            else:
-                continue
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            source_id = f"input:{index}:{digest}"
-            intent = classify_source_intent(content, origin)
-            match = re.fullmatch(
-                r"(?:运行|执行|run|execute)\s*(?:`([^`]+)`|([^，。\n]+))"
-                r"(?:[，,]\s*只有真正通过(?:后)?才(?:能)?完成)?[。.]?",
-                content,
-                flags=re.IGNORECASE,
-            )
-            literal = (
-                match[1] or match[2]
-                if match and (match[1] or re.match(r"[A-Za-z0-9_./-]", match[2]))
-                else None
-            )
-            key = (
-                command_identity(literal, workspace) if intent == "execution" else None
-            )
-            requirement = SourceRequirement(
-                f"requirement:{index}:{digest[:24]}",
-                origin,
-                source_id,
-                key,
-                intent,
-            )
-            sources.append(requirement)
-            # 是否保护与 argv 是否可映射无关，未调用工具也不能降级为普通问答。
-            if requirement.intent == "execution":
-                self.task_kind = "execution"
-        self.source_requirements = tuple(sources) or (
-            SourceRequirement(
-                "requirement:missing", "user", "input:missing", None, "unknown"
-            ),
-        )
+        if self.source_intent == "execution":
+            self.task_kind = "execution"
         self.activate_source_checks()
+
+    def completion_action(
+        self, *, has_text: bool, todo_ids: list[str], goal_mode: bool
+    ) -> Literal[
+        "publish",
+        "checkpoint",
+        "agent_evidence_missing",
+        "agent_acceptance_failed",
+        "agent_project_checks_invalid",
+    ]:
+        """所有推进入口共用的发布决定，正文只能成为候选。"""
+        if not has_text and self.task_kind == "execution":
+            return "agent_evidence_missing"
+        if any(check.status == "failed" for check in self.checks.values()):
+            if self.checks.get("project-manifest") is not None:
+                return "agent_project_checks_invalid"
+            return "agent_acceptance_failed"
+        self.proposed_todos.update(todo_ids)
+        if goal_mode:
+            self.proposed_todos.add("goal-confirmation")
+        for todo_id in self.proposed_todos:
+            key = "todo:" + todo_id
+            if key not in self.checks:
+                self.checks[key] = RequiredCheckInternalOut.model_validate(
+                    {
+                        "id": key,
+                        "kind": "user_confirmation",
+                        "origin": "model_proposed",
+                        "sourceId": todo_id,
+                        "subjectId": todo_id,
+                        "expected": True,
+                        "status": "pending",
+                        "evidenceIds": [],
+                    }
+                )
+        if self.task_kind == "execution" or self.proposed_todos:
+            return "checkpoint"
+        if self.task_kind == "plan":
+            return "publish"
+        if (
+            self.source_intent == "confirmed_answer"
+            and not self.source_pending
+            and all(check.status == "passed" for check in self.checks.values())
+        ):
+            return "publish"
+        return "checkpoint"
 
     def activate_source_checks(self) -> None:
         for source in self.source_requirements:
@@ -495,9 +361,44 @@ class LoopState:
             if source.intent == "execution" and source.command_key is not None:
                 self.check_command_keys[source.id] = source.command_key
 
+    @property
+    def clarification_source(self) -> str | None:
+        return next(
+            (s.id for s in self.source_requirements if s.intent == "unknown"), None
+        )
+
+    def bind_input(
+        self, input_id: str, text: str, workspace: str, *, clarifies: str | None
+    ) -> None:
+        requirement = source_requirement(input_id, "user", text, workspace)
+        previous = next(
+            (
+                s
+                for s in self.source_requirements
+                if s.id == clarifies and s.intent == "unknown"
+            ),
+            None,
+        )
+        if previous is not None and requirement.intent != "unknown":
+            resolved = replace(
+                previous, intent=requirement.intent, command_key=requirement.command_key
+            )
+            self.source_requirements = tuple(
+                resolved if item.id == previous.id else item
+                for item in self.source_requirements
+            )
+            # 旧来源仍在；仅重新解释这条未知来源，已有执行验收继续生效。
+            self.checks.pop(previous.id, None)
+        if previous is None or requirement.intent != "unknown":
+            self.source_requirements += (requirement,)
+        if requirement.intent == "execution":
+            self.task_kind = "execution"
+        self.activate_source_checks()
+
     def refresh_command_checks(self) -> None:
         for key, command_key in self.check_command_keys.items():
             check = self.checks[key]
+            expected = check.expected if key in self.project_check_ids else 0
             matches = [
                 evidence
                 for evidence in self.evidence
@@ -512,8 +413,16 @@ class LoopState:
                 self.checks[key] = check.model_copy(
                     update={
                         "kind": "command_exit",
-                        "expected": 0,
-                        "status": evidence.status,
+                        "expected": expected,
+                        "status": (
+                            "passed"
+                            if (
+                                evidence.status == "passed"
+                                or key in self.project_check_ids
+                            )
+                            and evidence.exit_code == expected
+                            else "failed"
+                        ),
                         "subject_id": evidence.subject_id,
                         "evidence_ids": [evidence.id],
                     }
@@ -521,8 +430,12 @@ class LoopState:
             elif self.confirmation_revisions.get(key) != self.effect_revision:
                 self.checks[key] = check.model_copy(
                     update={
-                        "kind": "user_confirmation",
-                        "expected": True,
+                        "kind": (
+                            "command_exit"
+                            if key in self.project_check_ids
+                            else "user_confirmation"
+                        ),
+                        "expected": expected if key in self.project_check_ids else True,
                         "status": "pending",
                         "subject_id": key,
                         "evidence_ids": [],
@@ -552,6 +465,36 @@ class LoopState:
                 observedAt=int(time.time() * 1000),
             )
         )
+        self.refresh_command_checks()
+
+    def install_project_checks(
+        self, declared: dict[str, ProjectCheck], invalid: bool
+    ) -> None:
+        for key, check in declared.items():
+            if key not in self.checks:
+                self.checks[key] = RequiredCheckInternalOut(
+                    id=key,
+                    kind="command_exit",
+                    origin="project",
+                    sourceId=key,
+                    subjectId=key,
+                    expected=check.expected_exit,
+                    status="pending",
+                )
+                self.check_command_keys[key] = check.command_key
+                self.project_check_ids.add(key)
+        if invalid:
+            self.checks["project-manifest"] = RequiredCheckInternalOut(
+                id="project-manifest",
+                kind="user_confirmation",
+                origin="runtime",
+                sourceId="project-manifest",
+                subjectId="project-manifest",
+                expected=True,
+                status="failed",
+            )
+        else:
+            self.checks.pop("project-manifest", None)
         self.refresh_command_checks()
 
     def budget_code(self, now: float, *, include_model: bool = True) -> str | None:

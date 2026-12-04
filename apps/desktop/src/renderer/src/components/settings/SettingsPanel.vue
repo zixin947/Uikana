@@ -10,7 +10,8 @@ import {
   Puzzle,
   RefreshCw,
   ShieldCheck,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Globe
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -22,6 +23,7 @@ import ExtensionsPanel from './ExtensionsPanel.vue'
 import UpdatePanel from './UpdatePanel.vue'
 import AppearancePanel from './AppearancePanel.vue'
 import ShortcutPanel from './ShortcutPanel.vue'
+import BrowserSettings from '../browser/BrowserSettings.vue'
 import IntegrationPage from '../integrations/IntegrationPage.vue'
 import { integrationPages } from '../../lib/integrationPages'
 import { useInterfaceStore } from '../../stores/interface'
@@ -34,6 +36,7 @@ const settingsNavigation = [
   { id: 'extensions', title: 'Skills 与 MCP', group: 'AI 与工具', icon: Puzzle },
   { id: 'permissions', title: '权限与审计', group: 'AI 与工具', icon: ShieldCheck },
   { id: 'rag', title: '知识库', group: '工作空间', icon: Database },
+  { id: 'browser', title: '浏览器', group: '工作空间', icon: Globe },
   { id: 'appearance', title: '外观', group: '界面与交互', icon: Palette },
   { id: 'shortcuts', title: '快捷键', group: '界面与交互', icon: Keyboard },
   { id: 'updates', title: '关于与更新', group: '系统', icon: RefreshCw },
@@ -331,6 +334,7 @@ function getNumberValue(event: Event): number {
             <UpdatePanel v-else-if="activeTab === 'updates'" />
             <AppearancePanel v-else-if="activeTab === 'appearance'" />
             <ShortcutPanel v-else-if="activeTab === 'shortcuts'" />
+            <BrowserSettings v-else-if="activeTab === 'browser'" />
             <IntegrationPage v-else :page-id="activeTab" embedded />
 
             <footer v-if="activeTab === 'model'" class="settings-footer">

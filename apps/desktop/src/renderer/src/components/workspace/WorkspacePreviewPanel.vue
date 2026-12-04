@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  AtSign,
   Columns2,
   Check,
   Copy,
@@ -17,6 +18,7 @@ import ResizeHandle from '../layout/ResizeHandle.vue'
 import PinnedPreview from './PinnedPreview.vue'
 import { useInterfaceStore } from '../../stores/interface'
 import { useChatStore } from '../../stores/chat'
+import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import type { WorkspaceEntry } from '../../stores/workspaceFiles'
 import hljs from 'highlight.js/lib/common'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -29,6 +31,43 @@ import WorkspacePdfPreview from './WorkspacePdfPreview.vue'
 
 const ui = useInterfaceStore()
 const chat = useChatStore()
+const drafts = useComposerDraftsStore()
+const selectedText = ref('')
+const referenceNotice = ref('')
+function captureSelection(): void {
+  const selection = window.getSelection()
+  const element = selection?.anchorNode?.parentElement
+  selectedText.value = element?.closest('.code-lines') ? selection?.toString() || '' : ''
+}
+function referencePreview(): void {
+  if (!previewEntry.value) return
+  if (selectedText.value) {
+    const size = new TextEncoder().encode(selectedText.value).length
+    const draft = drafts.get(chat.activeConversationId)
+    if (
+      size > 100 * 1024 ||
+      draft.snapshots.reduce((sum, item) => sum + item.size, 0) + size > 256 * 1024 ||
+      draft.snapshots.length >= 20
+    ) {
+      referenceNotice.value = '选区过大，请缩小范围后引用。'
+      return
+    }
+    draft.snapshots.push({
+      id: crypto.randomUUID(),
+      name: `${previewEntry.value.path}（选中片段）`,
+      size,
+      content: selectedText.value
+    })
+    referenceNotice.value = '已将选中片段添加到输入框。'
+  } else {
+    chat.addWorkspaceReference({
+      kind: 'file',
+      path: previewEntry.value.path,
+      name: previewEntry.value.name
+    })
+    referenceNotice.value = '已将文件引用添加到输入框。'
+  }
+}
 const openedFiles = ref<WorkspaceEntry[]>([])
 const pinned = ref<{
   path: string
@@ -130,6 +169,13 @@ const STORAGE_KEY = 'uikana-workspace-preview-width'
 
 const width = ref(readStoredWidth())
 const isEditing = ref(false)
+watch(
+  () => previewEntry.value?.path,
+  () => {
+    selectedText.value = ''
+    referenceNotice.value = ''
+  }
+)
 const copied = ref(false)
 let copiedTimer: number | null = null
 const maximumWidth = computed(() =>
@@ -350,7 +396,7 @@ function escapeHtml(value: string): string {
       label="调整文件预览宽度"
       reverse
     />
-    <nav class="preview-tabs" aria-label="打开的文件">
+    <nav class="preview-tabs" aria-label="打开的文件" data-window-drag>
       <span
         v-for="entry in openedFiles"
         :key="entry.path"
@@ -393,6 +439,14 @@ function escapeHtml(value: string): string {
       </div>
       <div class="preview-toolbar">
         <button
+          type="button"
+          :title="selectedText ? '引用选中片段' : '引用文件'"
+          :aria-label="selectedText ? '引用选中片段' : '引用文件'"
+          @click="referencePreview"
+        >
+          <AtSign :size="15" />
+        </button>
+        <button
           v-if="preview?.previewKind === 'text'"
           type="button"
           :title="copied ? '已复制' : '复制文件内容'"
@@ -431,6 +485,7 @@ function escapeHtml(value: string): string {
       <span v-if="preview.truncated" class="warning">内容已截断</span>
     </div>
 
+    <p v-if="referenceNotice" class="reference-notice" role="status">{{ referenceNotice }}</p>
     <p v-if="pinError" role="alert">{{ pinError }}</p>
     <div class="preview-panes" :class="{ comparing: pinned }">
       <PinnedPreview
@@ -513,7 +568,7 @@ function escapeHtml(value: string): string {
               <AlertTriangle :size="15" />
               文件超过安全预览上限，仅展示前 1 MiB，当前内容不可编辑。
             </div>
-            <div class="code-lines">
+            <div class="code-lines" @mouseup="captureSelection" @keyup="captureSelection">
               <div v-for="line in previewLines" :key="line.number" class="code-line">
                 <span class="line-number" aria-hidden="true">{{ line.number }}</span>
                 <!-- highlight.js 只返回经过转义的语法标记；未知语言由 escapeHtml 处理。 -->
@@ -552,6 +607,12 @@ function escapeHtml(value: string): string {
 </template>
 
 <style scoped>
+.reference-notice {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--ui-muted);
+}
 .workspace-preview {
   position: relative;
   display: grid;
@@ -898,6 +959,8 @@ function escapeHtml(value: string): string {
   width: 6px;
 }
 .preview-tabs {
+  height: var(--ui-header-height);
+  min-height: var(--ui-header-height);
   display: flex;
   flex-shrink: 0;
   overflow-x: auto;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
-import { ArrowLeft, Search, Plus, Inbox, Info, Globe, Plug, CalendarDays } from '@lucide/vue'
+import { ArrowLeft, Search, Plus, Inbox, Info, Plug, CalendarDays } from '@lucide/vue'
 import { integrationPage } from '../../lib/integrationPages'
 import { useIntegrationDraftsStore } from '../../stores/integrationDrafts'
 import { useSettingsStore } from '../../stores/settings'
@@ -23,7 +23,7 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
 </script>
 <template>
   <section v-if="definition" class="integration-page" :class="{ embedded }">
-    <header class="page-header">
+    <header class="page-header" data-window-drag>
       <button v-if="!embedded" class="back" aria-label="返回会话" @click="ui.showPage('chat')">
         <ArrowLeft :size="18" />
       </button>
@@ -55,19 +55,6 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
           <Plug :size="21" /><strong>{{ name }}</strong
           ><span>配置连接</span>
         </button>
-      </div>
-      <div v-if="pageId === 'browser' && state.tab === 0" class="browser-shell">
-        <div class="address-row">
-          <Globe :size="16" /><input
-            v-model="state.fields.url"
-            placeholder="输入网页地址"
-            aria-label="网页地址"
-          /><button @click="drafts.explainPending(pageId)">前往</button>
-        </div>
-        <div class="browser-empty">
-          <Globe :size="32" />
-          <p>浏览环境等待宿主接入</p>
-        </div>
       </div>
       <div v-if="pageId === 'calendar' && state.tab === 0" class="calendar-shell">
         <header><CalendarDays :size="18" />日历预览<span>待同步</span></header>
@@ -174,6 +161,7 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
   gap: 13px;
   padding-bottom: 20px;
   flex-shrink: 0;
+  padding-left: var(--window-content-leading-inset, 0px);
 }
 h1 {
   margin: 0 0 6px;
@@ -246,8 +234,7 @@ h2 {
   font-weight: 600;
 }
 .outline,
-.primary,
-.address-row button {
+.primary {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -265,7 +252,6 @@ h2 {
 }
 .list-card,
 .config-card,
-.browser-shell,
 .calendar-shell {
   border: 1px solid var(--ui-border);
   border-radius: 10px;
@@ -274,7 +260,6 @@ h2 {
   margin-bottom: 20px;
 }
 .list-card header,
-.address-row,
 .calendar-shell header {
   display: flex;
   align-items: center;
@@ -284,16 +269,14 @@ h2 {
   color: var(--ui-muted);
   font-size: 12px;
 }
-.list-card input,
-.address-row input {
+.list-card input {
   flex: 1;
   min-width: 0;
   border: 0;
   background: transparent;
   color: var(--ui-text);
 }
-.empty-state,
-.browser-empty {
+.empty-state {
   display: grid;
   justify-items: center;
   gap: 10px;
@@ -305,8 +288,7 @@ h2 {
   font-size: 13px;
   font-weight: 500;
 }
-.empty-state p,
-.browser-empty p {
+.empty-state p {
   font-size: 12px;
   margin: 0;
 }

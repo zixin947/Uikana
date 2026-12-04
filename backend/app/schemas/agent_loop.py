@@ -57,7 +57,7 @@ class RequiredCheckInternalOut(StrictModel):
         "host_registration",
         "user_confirmation",
     ]
-    origin: Literal["user", "confirmed_plan", "runtime", "model_proposed"]
+    origin: Literal["user", "confirmed_plan", "runtime", "model_proposed", "project"]
     source_id: str = Field(alias="sourceId")
     subject_id: str | None = Field(alias="subjectId")
     expected: int | bool | None
@@ -147,6 +147,13 @@ class RunReadinessResolveInternalOut(StrictModel):
     status: Literal["resolved"] = "resolved"
 
 
+class ProjectChecksInternal(StrictModel):
+    effect_revision: int = Field(alias="effectRevision", ge=0, strict=True)
+    keys: dict[str, str] = Field(max_length=12)
+    status: Literal["invalid", "observed"]
+    seen_manifest: bool = Field(default=False, alias="seenManifest", strict=True)
+
+
 class ReadinessRequested(StrictModel):
     kind: Literal["_agent_readiness_requested"]
     run_id: UUID = Field(alias="runId")
@@ -160,3 +167,6 @@ class ReadinessRequested(StrictModel):
         alias="requiredChecks", max_length=128
     )
     evidence: list[EvidenceInternalOut] = Field(max_length=128)
+    project_checks: ProjectChecksInternal | None = Field(
+        default=None, alias="projectChecks"
+    )

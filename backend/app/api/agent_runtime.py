@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Annotated
 from uuid import UUID
 
@@ -7,17 +8,26 @@ from fastapi import APIRouter, Depends, Path, Query, Response
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from app.dependencies import get_ai_service_client, get_mcp_service, get_store
+from app.dependencies import (
+    get_ai_service_client,
+    get_mcp_service,
+    get_rag_service,
+    get_settings_service,
+    get_store,
+)
 from app.errors import ApiError
 from app.schemas.agent_operations import AgentOperationOut, AgentOperationsOut
 from app.schemas.agent_runtime import (
     AgentRunOut,
     ApprovalDecisionIn,
     ApprovalOut,
+    CancelAgentRunIn,
     CommandJobOut,
     CommandJobOutputOut,
     CommandJobRerunIn,
     ConversationAgentRunsOut,
+    RunInputIn,
+    RunInputReceiptOut,
     ToolApprovalMode,
     ToolAuditEventsOut,
     ToolAuditStatus,
@@ -52,6 +62,10 @@ from app.services.file_changes import (
 )
 from app.services.host_operations import iter_ai_events_with_host_operations
 from app.services.mcp import McpService
+from app.services.rag import RagService
+from app.services.run_inputs import RunInputs
+from app.services.run_options import RunOptions
+from app.services.settings import SettingsService
 from app.sse import encode_sse
 from app.store import LocalStore
 
@@ -211,6 +225,7 @@ async def list_tool_audit_events(
 @router.get(
     "/api/v1/conversations/{conversation_id}/agent-runs",
     response_model=ConversationAgentRunsOut,
+    response_model_exclude_unset=True,
 )
 async def list_conversation_agent_runs(
     conversation_id: str,
@@ -233,6 +248,63 @@ async def get_agent_run(
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
 ) -> AgentRunOut:
     return await service.get_agent_run(run_id)
+
+
+@router.post(
+    "/api/v1/agent-runs/{run_id}/cancel",
+    response_model=AgentRunOut,
+    responses={202: {"model": AgentRunOut}},
+)
+async def cancel_agent_run(
+    run_id: UUID,
+    request: CancelAgentRunIn,
+    response: Response,
+    store: LocalStore = Depends(get_store),
+    client: AiServiceClient = Depends(get_ai_service_client),
+) -> AgentRunOut:
+    service = AgentRuntimeService(store, client)
+    run = await service.get_agent_run_snapshot(run_id)
+    if run.conversation_id != request.conversation_id:
+        raise ApiError(404, "agent_run_not_found", "运行不存在。")
+    if run.finished_at is not None:
+        return run
+    key = str(run_id)
+
+    async def cleanup() -> None:
+        owner = store.agent_stream_owners.get(key)
+        try:
+            if owner is not None and not owner.done():
+                owner.cancel()
+                await asyncio.gather(owner, return_exceptions=True)
+            if run.runtime_instance_id is not None and run.runtime_epoch is not None:
+                cancelled = await client.cancel_agent_run(
+                    key,
+                    {
+                        "conversationId": run.conversation_id,
+                        "runtimeInstanceId": run.runtime_instance_id,
+                        "runtimeEpoch": run.runtime_epoch,
+                    },
+                )
+            else:
+                cancelled = owner is not None
+            await mark_run_terminal_in_store(
+                store, run_id, "cancelled" if cancelled or owner else "interrupted"
+            )
+            await RunOptions(store, run.conversation_id).settle(key)
+        except AiServiceError:
+            return
+        finally:
+            store.agent_cancellations.pop(key, None)
+
+    task = store.agent_cancellations.get(key)
+    if task is None:
+        task = asyncio.create_task(cleanup())
+        store.agent_cancellations[key] = task
+    await asyncio.wait({task}, timeout=0.2)
+    result = await service.get_agent_run_snapshot(run_id)
+    if result.finished_at is None:
+        response.status_code = 202
+    return result
 
 
 @router.get(
@@ -299,6 +371,27 @@ async def resolve_approval(
 
 
 @router.post(
+    "/api/v1/agent-runs/{run_id}/inputs",
+    response_model=RunInputReceiptOut,
+    status_code=201,
+)
+async def accept_agent_input(
+    run_id: UUID,
+    item: RunInputIn,
+    response: Response,
+    store: LocalStore = Depends(get_store),
+    ai_client: AiServiceClient = Depends(get_ai_service_client),
+) -> RunInputReceiptOut:
+    inputs = RunInputs(store, str(run_id))
+    receipt, created = await inputs.accept(item)
+    response.status_code = 201 if created else 200
+    if receipt.state == "queued":
+        await inputs.deliver(ai_client)
+        return await inputs.receipt(item.input_id)
+    return receipt
+
+
+@router.post(
     "/api/v1/agent-runs/{run_id}/resume/stream",
     response_class=StreamingResponse,
 )
@@ -307,14 +400,45 @@ async def resume_agent_run_stream(
     ai_client: AiServiceClient = Depends(get_ai_service_client),
     store: LocalStore = Depends(get_store),
     mcp_service: McpService = Depends(get_mcp_service),
+    settings_service: SettingsService = Depends(get_settings_service),
+    rag_service: RagService = Depends(get_rag_service),
 ) -> StreamingResponse:
     service = AgentRuntimeService(store, ai_client)
     run = await service.get_agent_run_snapshot(run_id)
     run_key = str(run_id)
     if run_key in store.active_agent_streams or run.finished_at is not None:
         raise ApiError(409, "agent_checkpoint_conflict", "运行正在推进或已经结束。")
+    if run.parent_run_id is not None or run_key in store.agent_cancellations:
+        raise ApiError(
+            409, "agent_subtask_conflict", "该运行由所属父回合推进或正在取消。"
+        )
     store.active_agent_streams.add(run_key)
     readiness = AgentReadiness(store, run_key, run.conversation_id)
+    if run.loop and run.loop.code == "agent_goal_confirmation_required":
+        ticket = await readiness.ticket()
+        if (
+            ticket
+            and ticket.get("goal_confirmation") is not None
+            and not ticket.get("confirmation_tag")
+        ):
+            store.active_agent_streams.discard(run_key)
+            raise ApiError(
+                409, "agent_goal_confirmation_required", "请先确认目标验收。"
+            )
+    clarification = bool(
+        run.inputs is not None
+        and run.loop
+        and run.loop.code == "agent_clarification_required"
+        and run.loop.checkpoint_id
+    )
+    if clarification and run.loop:
+        try:
+            await RunInputs(store, run_key).require_clarification_delivery(
+                str(run.loop.checkpoint_id), ai_client
+            )
+        except BaseException:
+            store.active_agent_streams.discard(run_key)
+            raise
 
     class ResumeResponse(StreamingResponse):
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -324,11 +448,14 @@ async def resume_agent_run_stream(
                 try:
                     await body.aclose()
                 finally:
+                    store.agent_stream_owners.pop(run_key, None)
                     store.active_agent_streams.discard(run_key)
 
     async def stream_events() -> AsyncGenerator[bytes, None]:
+        if owner := asyncio.current_task():
+            store.agent_stream_owners[run_key] = owner
         try:
-            if not await readiness.resolve(ai_client):
+            if not clarification and not await readiness.resolve(ai_client):
                 yield encode_sse(
                     "error",
                     {
@@ -337,33 +464,96 @@ async def resume_agent_run_stream(
                     },
                 )
                 return
-            async for event, payload in iter_ai_events_with_host_operations(
-                ai_client.resume_agent_run_stream(str(run_id)),
-                ai_client=ai_client,
-                store=store,
-                mcp_service=mcp_service,
-                selected_skill_ids=[],
-                readiness=readiness,
-                manual_resume=True,
-            ):
-                if (
-                    event == "message"
-                    and payload.get("kind") == "_context_memory_degraded"
-                ):
-                    public = await ContextCompressionService(
-                        store
-                    ).consume_memory_degraded(run.conversation_id, payload)
-                    if public is not None:
-                        yield encode_sse("message", public)
-                    continue
-                forwarded = await service.process_ai_sse_event(
-                    event,
-                    payload,
-                    default_run_id=run_id,
-                    default_conversation_id=run.conversation_id,
+            done = None
+            async with aclosing(
+                iter_ai_events_with_host_operations(
+                    ai_client.resume_agent_run_stream(str(run_id)),
+                    ai_client=ai_client,
+                    store=store,
+                    mcp_service=mcp_service,
+                    selected_skill_ids=[],
+                    readiness=readiness,
+                    manual_resume=True,
+                    inputs=(
+                        RunInputs(store, run_key) if run.inputs is not None else None
+                    ),
+                    settings_service=settings_service,
                 )
-                for forwarded_event, forwarded_payload in forwarded:
-                    yield encode_sse(forwarded_event, forwarded_payload)
+            ) as active_stream:
+                async for event, payload in active_stream:
+                    if (
+                        event == "message"
+                        and payload.get("kind") == "_context_memory_degraded"
+                    ):
+                        public = await ContextCompressionService(
+                            store
+                        ).consume_memory_degraded(run.conversation_id, payload)
+                        if public is not None:
+                            yield encode_sse("message", public)
+                        continue
+                    forwarded = await service.process_ai_sse_event(
+                        event,
+                        payload,
+                        default_run_id=run_id,
+                        default_conversation_id=run.conversation_id,
+                    )
+                    for forwarded_event, forwarded_payload in forwarded:
+                        if forwarded_event == "done":
+                            done = forwarded_payload
+                            continue
+                        yield encode_sse(forwarded_event, forwarded_payload)
+            if done is not None:
+                options = RunOptions(store, run.conversation_id)
+                following, message_id = await options.settle(run_key)
+                if message_id:
+                    yield encode_sse(
+                        "message",
+                        {
+                            "kind": "goal_turn_committed",
+                            "runId": run_key,
+                            "messageId": message_id,
+                            "conversationId": run.conversation_id,
+                        },
+                    )
+                if following is None:
+                    yield encode_sse("done", done)
+                    return
+                from app.api.chat import make_chat_response
+                from app.schemas.chat import ChatMessageIn, ChatStreamIn
+                from app.services.chat_history import ChatHistoryService
+
+                history = (
+                    await ChatHistoryService(store).list_messages(run.conversation_id)
+                ).messages
+                messages = [
+                    ChatMessageIn(role=m.role, id=m.id, content=m.content)
+                    for m in history
+                ]
+                if not any(m.role == "user" for m in messages):
+                    messages.insert(
+                        0,
+                        ChatMessageIn(
+                            role="user",
+                            id=following["trigger_message_id"],
+                            content=following["goal_text"],
+                        ),
+                    )
+                request = ChatStreamIn(
+                    conversationId=run.conversation_id,
+                    collaborationMode="goal",
+                    messages=messages,
+                )
+                response = await make_chat_response(
+                    request,
+                    settings_service,
+                    ai_client,
+                    store,
+                    rag_service,
+                    mcp_service,
+                    continuation=following,
+                )
+                async for chunk in response.body_iterator:
+                    yield chunk.encode() if isinstance(chunk, str) else bytes(chunk)
         except asyncio.CancelledError:
             await asyncio.shield(
                 mark_run_terminal_in_store(

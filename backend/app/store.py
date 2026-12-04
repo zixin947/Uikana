@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 JsonObject = dict[str, Any]
 
@@ -54,7 +55,7 @@ def now_ms() -> int:
 
 class LocalStore:
     def __init__(self, data_dir: Path) -> None:
-        self.data_dir = data_dir.expanduser()
+        self.data_dir = data_dir.expanduser().resolve()
         self.root = self.data_dir / "store" / "v1"
         self._lock = asyncio.Lock()
         self.context_execution_lock = asyncio.Lock()
@@ -70,6 +71,15 @@ class LocalStore:
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
         self.active_agent_streams: set[str] = set()
+        self.agent_stream_owners: dict[str, asyncio.Task[Any]] = {}
+        self.agent_cancellations: dict[str, asyncio.Task[None]] = {}
+        self.turn_restore_tasks: set[asyncio.Task[JsonObject]] = set()
+        self._run_input_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+
+    def run_input_lock(self, run_id: str) -> asyncio.Lock:
+        return self._run_input_locks.setdefault(run_id, asyncio.Lock())
 
     def file_change_lock(self, workspace_id: str) -> asyncio.Lock:
         """同一 workspace 的 ingest/decision/recovery 共用串行化边界。"""
@@ -348,8 +358,14 @@ class LocalStore:
                 bad.append(line)
         if bad:
             self._write_repair_file(path, bad)
-            self._rewrite_jsonl(relative, valid)
             parts = relative.split("/")
+            if (
+                len(parts) == 4
+                and parts[:2] == ["agent", "runs"]
+                and parts[-1] == "inputs.jsonl"
+            ):
+                valid.append({"v": 1, "event": "damaged", "at": now_ms()})
+            self._rewrite_jsonl(relative, valid)
             if (
                 len(parts) == 4
                 and parts[:2] == ["agent", "runs"]

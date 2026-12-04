@@ -13,6 +13,15 @@ class AttachmentCreateIn(BaseModel):
     mime_type: str | None = Field(default=None, alias="mimeType")
 
 
+class TextAttachmentCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    name: str
+    content: str = Field(repr=False)
+    conversation_id: str | None = Field(default=None, alias="conversationId")
+    mime_type: str | None = Field(default=None, alias="mimeType")
+
+
 class AttachmentOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 

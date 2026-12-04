@@ -123,18 +123,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: '尚未接入笔记库'
   },
   {
-    id: 'browser',
-    title: '浏览器',
-    group: '工作空间',
-    description: '为网页任务保留独立浏览空间。',
-    tabs: ['网页', '历史与权限'],
-    fields: [
-      { key: 'url', label: '页面地址', placeholder: 'https://example.com' },
-      { key: 'profile', label: '浏览环境', type: 'select', options: ['独立环境', '指定配置'] }
-    ],
-    empty: '浏览器宿主尚未接入'
-  },
-  {
     id: 'git',
     title: '版本控制',
     group: '工作空间',

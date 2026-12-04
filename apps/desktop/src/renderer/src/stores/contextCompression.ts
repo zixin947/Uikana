@@ -351,7 +351,10 @@ export const useContextCompressionStore = defineStore('context-compression', () 
     }
   }
 
-  async function requestManualCompression(): Promise<boolean> {
+  async function requestManualCompression(range?: {
+    fromMessageId?: string
+    throughMessageId?: string
+  }): Promise<boolean> {
     const conversationId = activeConversationId.value
     if (!conversationId || isManualCompressing.value || isSavingSettings.value) return false
     if (!servicesStore.canUseAi) {
@@ -379,7 +382,8 @@ export const useContextCompressionStore = defineStore('context-compression', () 
           signal: owner.controller.signal,
           body: JSON.stringify({
             requestId: globalThis.crypto.randomUUID(),
-            expectedSettingsRevision: settings.value.revision
+            expectedSettingsRevision: settings.value.revision,
+            ...range
           })
         }
       )

@@ -1,6 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { parseInterfacePreferences, type ThemeMode } from '../lib/interfacePreferences'
+import type { WindowChromeState } from '../../../preload/windowChromeTypes'
 
 const STORAGE_KEY = 'uikana.interface.v2'
 
@@ -9,10 +10,19 @@ export const useInterfaceStore = defineStore('interface', () => {
   const viewportWidth = ref(1280)
   const viewportHeight = ref(800)
   const systemDark = ref(false)
+  const platform = ref(
+    typeof window === 'undefined' ? '' : (window.electron?.process.platform ?? '')
+  )
+  const fullScreen = ref(false)
+  const hasWindowInset = computed(() => platform.value === 'darwin' && !fullScreen.value)
   const sidebarOpen = ref(false)
   const explorerOpen = ref(false)
-  const explorerTab = ref<'files' | 'changes'>('files')
+  const explorerTab = ref<'files' | 'changes' | 'git'>('files')
   const paletteOpen = ref(false)
+  const toasts = ref<{ id: number; text: string; kind: 'info' | 'error' }[]>([])
+  const messageTarget = ref<{ conversationId: string; messageId: string } | null>(null)
+  let toastSequence = 0
+  const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
   const workbenchWidth = ref(1024)
   const explorerDocked = computed(() => workbenchWidth.value >= 820)
@@ -35,6 +45,17 @@ export const useInterfaceStore = defineStore('interface', () => {
   const sidebarVisible = computed(() => !preferences.value.sidebarCollapsed || sidebarOpen.value)
   let media: MediaQueryList | null = null
   let stopWatching: (() => void) | null = null
+  let stopChrome: (() => void) | null = null
+  let chromeLifecycle = 0
+  let chromeRevision = -1
+  let nativeTheme: ThemeMode | null = null
+
+  function applyWindowChrome(state: WindowChromeState, lifecycle: number): void {
+    if (lifecycle !== chromeLifecycle || state.revision < chromeRevision) return
+    chromeRevision = state.revision
+    platform.value = state.platform
+    fullScreen.value = state.fullScreen
+  }
 
   function measure(): void {
     viewportWidth.value = window.innerWidth
@@ -58,11 +79,29 @@ export const useInterfaceStore = defineStore('interface', () => {
     readSystemTheme()
     media.addEventListener('change', readSystemTheme)
     window.addEventListener('resize', measure)
+    const chrome = window.api?.windowChrome
+    const lifecycle = ++chromeLifecycle
+    if (chrome) {
+      stopChrome = chrome.onStateChanged((state) => applyWindowChrome(state, lifecycle))
+      void chrome
+        .getState()
+        .then((state) => applyWindowChrome(state, lifecycle))
+        .catch(() => undefined)
+    }
     stopWatching = watch(
       [preferences, effectiveTheme],
       () => {
         document.documentElement.dataset.theme = effectiveTheme.value
         document.documentElement.style.colorScheme = effectiveTheme.value
+        if (chrome && nativeTheme !== preferences.value.theme) {
+          nativeTheme = preferences.value.theme
+          void chrome
+            .setTheme(nativeTheme)
+            .then((state) => applyWindowChrome(state, lifecycle))
+            .catch(() => {
+              if (lifecycle === chromeLifecycle) nativeTheme = null
+            })
+        }
         try {
           window.localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences.value))
         } catch {
@@ -74,10 +113,18 @@ export const useInterfaceStore = defineStore('interface', () => {
   }
 
   function dispose(): void {
+    chromeLifecycle += 1
+    stopChrome?.()
+    stopChrome = null
+    chromeRevision = -1
+    nativeTheme = null
     window.removeEventListener('resize', measure)
     media?.removeEventListener('change', readSystemTheme)
     stopWatching?.()
     stopWatching = null
+    for (const timer of toastTimers.values()) clearTimeout(timer)
+    toastTimers.clear()
+    toasts.value = []
   }
 
   function setTheme(theme: ThemeMode): void {
@@ -94,6 +141,23 @@ export const useInterfaceStore = defineStore('interface', () => {
     sidebarOpen.value = false
   }
 
+  function dismissToast(id: number): void {
+    clearTimeout(toastTimers.get(id))
+    toastTimers.delete(id)
+    toasts.value = toasts.value.filter((entry) => entry.id !== id)
+  }
+
+  function notify(text: string, kind: 'info' | 'error' = 'info'): void {
+    if (toasts.value.some((entry) => entry.text === text)) return
+    const id = ++toastSequence
+    if (toasts.value.length >= 3) dismissToast(toasts.value[0].id)
+    toasts.value.push({ id, text, kind })
+    toastTimers.set(
+      id,
+      setTimeout(() => dismissToast(id), kind === 'error' ? 6500 : 4200)
+    )
+  }
+
   return {
     workbenchWidth,
     explorerDocked,
@@ -102,12 +166,17 @@ export const useInterfaceStore = defineStore('interface', () => {
     viewportWidth,
     viewportHeight,
     effectiveTheme,
+    hasWindowInset,
     compact,
     sidebarOpen,
     sidebarVisible,
     explorerOpen,
     explorerTab,
     paletteOpen,
+    messageTarget,
+    toasts,
+    notify,
+    dismissToast,
     activePage,
     settingsPage,
     initialize,

@@ -16,7 +16,7 @@ from test_runtime import (
     collect_events as collect_legacy_events,
 )
 
-from agent_loop import LoopLimits, RunReadinessResolveInternalIn
+from agent_loop import LoopLimits, LoopState, RunReadinessResolveInternalIn
 from dependencies import get_agent_runtime
 from llm.openai_compatible import AgentModelChunk
 from main import app
@@ -32,6 +32,20 @@ async def collect_events(stream: Any) -> list[tuple[str, dict[str, Any]]]:
 
 def request(**kwargs: Any) -> ChatStreamInternalIn:
     return agent_request(agentLoopProtocol=1, **kwargs)
+
+
+async def test_nested_team_deadline_is_capped_by_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _, _ = runtime_with([])
+    try:
+        monkeypatch.setattr("runtime.time.time", lambda: 100.001)
+        state = LoopState(limits=LoopLimits(), created_at=runtime._clock())
+        allowance = runtime._subtask_allowance(state, team=True, parent_deadline=160000)
+        assert allowance is not None
+        assert allowance[1] == 160000
+    finally:
+        await runtime.close()
 
 
 async def test_execution_candidate_requires_checkpoint_before_final_delta() -> None:

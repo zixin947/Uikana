@@ -15,6 +15,8 @@ READ_ONLY_TOOLS = frozenset(
         "bash_output",
         "wait",
         "read_file",
+        "readonly_subtask",
+        "delegate_tasks",
         "load_skill",
         "read_skill_resource",
         "mcp_read_resource",

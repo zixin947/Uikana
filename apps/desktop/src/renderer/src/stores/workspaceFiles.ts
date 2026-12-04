@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useServicesStore } from './services'
 import { useChatStore } from './chat'
@@ -84,6 +84,38 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   const loadedConversationId = ref('')
   const entriesByDirectory = ref<Record<string, WorkspaceEntry[]>>({})
   const expandedPaths = ref<string[]>([])
+  let expansionKey = ''
+  function restoreExpanded(key: string): string[] {
+    try {
+      const data = JSON.parse(localStorage.getItem('uikana.workspace-expanded.v1') || '{}')
+      return Array.isArray(data[key])
+        ? data[key]
+            .filter((path: unknown) => typeof path === 'string' && normalizeRelativePath(path))
+            .slice(0, 64)
+        : []
+    } catch {
+      return []
+    }
+  }
+  watch(
+    expandedPaths,
+    (paths) => {
+      if (!expansionKey || typeof localStorage === 'undefined') return
+      try {
+        const previous = JSON.parse(localStorage.getItem('uikana.workspace-expanded.v1') || '{}')
+        const next = Object.fromEntries([
+          ...Object.entries(previous)
+            .filter(([key]) => key !== expansionKey)
+            .slice(-19),
+          [expansionKey, paths.slice(0, 64)]
+        ])
+        localStorage.setItem('uikana.workspace-expanded.v1', JSON.stringify(next))
+      } catch {
+        /* 布局偏好写入失败不影响文件操作。 */
+      }
+    },
+    { flush: 'sync' }
+  )
   const loadingPaths = ref<string[]>([])
   const truncatedPaths = ref<string[]>([])
   const includeHidden = ref(false)
@@ -162,7 +194,8 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     revokeMediaObjectUrl()
     loadedConversationId.value = conversationId
     entriesByDirectory.value = {}
-    expandedPaths.value = []
+    expansionKey = chatStore.activeWorkspace.workspacePath || ''
+    expandedPaths.value = restoreExpanded(expansionKey)
     loadingPaths.value = []
     truncatedPaths.value = []
     selectedEntry.value = null
@@ -226,6 +259,17 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
       if (!isRequestCurrent(request)) return
       entriesByDirectory.value[normalizedPath] = normalizeEntries(data.entries)
       setTruncated(normalizedPath, data.truncated === true)
+      const token = captureContextToken()
+      for (const entry of entriesByDirectory.value[normalizedPath]) {
+        if (!isContextTokenActive(token)) break
+        if (
+          entry.kind === 'directory' &&
+          expandedPaths.value.includes(entry.path) &&
+          !entriesByDirectory.value[entry.path] &&
+          !loadingPaths.value.includes(entry.path)
+        )
+          await loadTree(entry.path, false, token)
+      }
     } catch (error) {
       if (!isRequestCurrent(request) || isAbortError(error)) return
       treeError.value = getReadableError(error, '读取工作区文件失败')

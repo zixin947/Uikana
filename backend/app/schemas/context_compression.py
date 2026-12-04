@@ -44,6 +44,12 @@ class ContextCompressionCreateIn(BaseModel):
 
     request_id: UUID = Field(alias="requestId")
     expected_settings_revision: int = Field(alias="expectedSettingsRevision", ge=1)
+    from_message_id: str | None = Field(
+        default=None, alias="fromMessageId", min_length=1, max_length=160
+    )
+    through_message_id: str | None = Field(
+        default=None, alias="throughMessageId", min_length=1, max_length=160
+    )
 
 
 class ContextCompressionActiveIn(BaseModel):
@@ -414,6 +420,7 @@ class ContextCompressionInternalIn(BaseModel):
     summarizer: ContextSummarizerRuntimeInternalIn = Field(repr=False)
     embedding: ContextEmbeddingInternalIn | None = Field(default=None, repr=False)
     token_budget: ContextEstimateInternalOut = Field(alias="tokenBudget")
+    selected_range: bool = Field(default=False, alias="selectedRange", strict=True)
 
 
 class ContextCompressionInternalOut(BaseModel):

@@ -26,6 +26,7 @@ class AgentOperationOut(BaseModel):
     status: AgentOperationStatus
     subject_type: str | None = Field(default=None, alias="subjectType")
     subject_id: str | None = Field(default=None, alias="subjectId")
+    child_run_ids: list[UUID] | None = Field(default=None, alias="childRunIds")
     approval_id: UUID | None = Field(default=None, alias="approvalId")
     public_summary: str = Field(alias="publicSummary", max_length=512)
     error_code: str | None = Field(default=None, alias="errorCode")

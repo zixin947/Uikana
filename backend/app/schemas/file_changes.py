@@ -82,6 +82,7 @@ class AgentFileChangeOut(FileChangeModel):
     tool_call_id: str = Field(alias="toolCallId", min_length=1)
     tool_name: FileChangeToolName = Field(alias="toolName")
     relative_path: str = Field(alias="relativePath")
+    project_title: str | None = Field(default=None, alias="projectTitle")
     sequence: int = Field(ge=1)
     previous_change_id: UUID | None = Field(alias="previousChangeId")
     status: FileChangeStatus
@@ -248,6 +249,9 @@ class PrivateFileChangeEventBase(FileChangeModel):
     tool_call_id: str = Field(alias="toolCallId", min_length=1, max_length=256)
     tool_name: FileChangeToolName = Field(alias="toolName")
     relative_path: str = Field(alias="relativePath")
+    project_id: str | None = Field(
+        default=None, alias="projectId", min_length=1, max_length=160
+    )
     sequence: int = Field(ge=1)
     captured_at: int = Field(alias="capturedAt", ge=0)
 
@@ -304,6 +308,9 @@ PRIVATE_FILE_CHANGE_EVENT_ADAPTER: TypeAdapter[PrivateFileChangeEvent] = TypeAda
 
 
 class FileChangeDetectedEventOut(FileChangeModel):
+    project_title: str | None = Field(
+        default=None, alias="projectTitle", exclude_if=lambda title: title is None
+    )
     kind: Literal["file_change_detected"]
     event_id: str = Field(alias="eventId")
     run_id: UUID = Field(alias="runId")

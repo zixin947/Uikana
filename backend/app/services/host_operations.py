@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Literal
 from uuid import UUID
 
@@ -16,12 +17,15 @@ from app.services.agent_readiness import (
     parse_loop,
     protocol_error,
 )
+from app.services.agent_runtime import AgentRuntimeService
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.extension_installer import ExtensionInstallService
 from app.services.extension_snapshot import ExtensionSnapshotService
 from app.services.mcp import McpService
+from app.services.run_inputs import RunInputs
+from app.services.settings import SettingsService
 from app.sse import iter_sse_events
-from app.store import LocalStore
+from app.store import JsonObject, LocalStore
 
 
 def operation_status_payload(operation: AgentOperationOut) -> dict[str, object]:
@@ -78,13 +82,19 @@ async def iter_ai_events_with_host_operations(
     *,
     ai_client: AiServiceClient,
     store: LocalStore,
-    mcp_service: McpService,
+    mcp_service: McpService | None,
     selected_skill_ids: list[str],
     readiness: AgentReadiness | None = None,
     manual_resume: bool = False,
-) -> AsyncIterator[tuple[str, dict[str, object]]]:
+    inputs: RunInputs | None = None,
+    settings_service: SettingsService | None = None,
+    child_run: JsonObject | None = None,
+) -> AsyncGenerator[tuple[str, dict[str, object]], None]:
     current_stream = initial_stream
     turns = 0
+    seen_inputs: dict[str, int] = {}
+    scoped = child_run is not None
+    acknowledged = not scoped
     while True:
         turns += 1
         if turns > 65:
@@ -95,6 +105,8 @@ async def iter_ai_events_with_host_operations(
         checkpoint: str | None = None
         candidate_done: dict[str, object] | None = None
         candidate = bytearray()
+        direct = bytearray()
+        delegation: tuple[AgentOperationPrivateIn, dict[str, object]] | None = None
         terminal = False
         ticket = await readiness.ticket() if readiness is not None else None
         expect_final = bool(ticket and ticket["decision"]["decision"] == "ready")
@@ -104,6 +116,51 @@ async def iter_ai_events_with_host_operations(
             if readiness is not None:
                 readiness.scope(payload)
             kind = payload.get("kind") if event == "message" else None
+            if child_run is not None:
+                if kind == "assistant_start":
+                    acknowledged = (
+                        payload.get("runtimeInstanceId"),
+                        payload.get("runtimeEpoch"),
+                    ) == (child_run["runtime_instance_id"], child_run["runtime_epoch"])
+                if not acknowledged and event not in {"error", "abort"}:
+                    raise protocol_error()
+                if (
+                    kind in {"approval_requested", "_agent_readiness_requested"}
+                    or "checkpointId" in payload
+                    and event == "delta"
+                    or kind == "host_operation_requested"
+                    and payload.get("operationType") != "delegate_tasks"
+                ):
+                    raise protocol_error()
+                if (
+                    kind == "tool_call_started"
+                    and payload.get("toolName") == "delegate_tasks"
+                ):
+                    await AgentRuntimeService(store).apply_ai_sse_event(event, payload)
+            if payload.get("kind") == "_agent_input_status":
+                if (
+                    inputs is None
+                    or event != "message"
+                    or set(payload)
+                    != {
+                        "kind",
+                        "state",
+                        "inputIds",
+                        "runId",
+                        "conversationId",
+                        "runtimeInstanceId",
+                        "runtimeEpoch",
+                    }
+                ):
+                    raise protocol_error()
+                await inputs.observe(payload)
+                for update in await inputs.updates(seen_inputs):
+                    yield "message", update
+                continue
+            if inputs is not None and kind == "agent_loop_state":
+                await inputs.deliver(ai_client)
+                for update in await inputs.updates(seen_inputs):
+                    yield "message", update
             if (
                 payload.get("kind") == "_agent_readiness_requested"
                 and event != "message"
@@ -140,6 +197,14 @@ async def iter_ai_events_with_host_operations(
                 continue
             if event == "delta" and expect_final and checkpoint is None:
                 continue
+            if (
+                event == "delta"
+                and readiness is not None
+                and isinstance(payload.get("delta"), str)
+            ):
+                direct.extend(payload["delta"].encode())
+                if len(direct) > MAX_CANDIDATE_BYTES:
+                    raise protocol_error()
             if kind == "agent_loop_state":
                 if readiness is None:
                     raise protocol_error()
@@ -164,6 +229,12 @@ async def iter_ai_events_with_host_operations(
                 waiting_done = payload
                 terminal = True
                 continue
+            if delegation is not None:
+                if event == "done" and payload.get("status") == "waiting_host":
+                    terminal = True
+                    continue
+                if kind != "run_status" or payload.get("status") != "waiting_host":
+                    raise protocol_error()
             if checkpoint is not None:
                 if event != "done" or readiness is None:
                     raise protocol_error()
@@ -210,10 +281,12 @@ async def iter_ai_events_with_host_operations(
                     }
                     if status in outcomes and summary.outcome not in outcomes[status]:
                         raise protocol_error()
-                    await readiness.observe_loop(payload)
-                if payload.get("status") in {"completed", "plan_ready"}:
+                    if not scoped:
+                        await readiness.observe_loop(payload)
+                if not scoped and payload.get("status") in {"completed", "plan_ready"}:
                     await readiness.check_direct_completion(
-                        commit=payload["status"] == "completed"
+                        commit=payload["status"] == "completed",
+                        assistant_text=direct.decode(),
                     )
                 if (
                     manual_resume
@@ -259,21 +332,37 @@ async def iter_ai_events_with_host_operations(
 
             service = AgentOperationService(store)
             private_payload = payload.get("payload")
-            operation, claimed = await service.claim(
-                AgentOperationPrivateIn(
-                    operationId=operation_id,
-                    idempotencyKey=idempotency_key,
-                    operationType=operation_type,
-                    runId=run_id,
-                    conversationId=conversation_id,
-                    toolCallId=tool_call_id,
-                    payload=(
-                        dict(private_payload)
-                        if isinstance(private_payload, dict)
-                        else {}
-                    ),
-                )
+            operation_request = AgentOperationPrivateIn(
+                operationId=operation_id,
+                idempotencyKey=idempotency_key,
+                operationType=operation_type,
+                runId=run_id,
+                conversationId=conversation_id,
+                toolCallId=tool_call_id,
+                payload=(
+                    dict(private_payload) if isinstance(private_payload, dict) else {}
+                ),
             )
+            if operation_type in {"readonly_subtask", "delegate_tasks"}:
+                if (
+                    readiness is None
+                    or settings_service is None
+                    or not isinstance(private_payload, dict)
+                ):
+                    raise protocol_error()
+                if any(
+                    key not in payload
+                    for key in ("loop", "subtaskLimits", "subtaskDeadlineAt")
+                ):
+                    raise protocol_error()
+                subtask_loop = await readiness.observe_loop(payload)
+                if subtask_loop is not None:
+                    yield "message", subtask_loop
+                delegation = (operation_request, payload)
+                continue
+            if mcp_service is None:
+                raise protocol_error()
+            operation, claimed = await service.claim(operation_request)
             yield "message", operation_status_payload(operation)
             if not claimed:
                 saved = await service.load_resolution(operation_id)
@@ -465,10 +554,27 @@ async def iter_ai_events_with_host_operations(
                     yield forwarded_event, forwarded_payload
             yield "message", operation_status_payload(operation)
             resume_run_id = run_id
+        if delegation is not None:
+            from app.services.subtasks import run_subtask
+
+            if not terminal or settings_service is None:
+                raise protocol_error()
+            operation_request, subtask_event = delegation
+            async with aclosing(
+                run_subtask(
+                    store, ai_client, settings_service, operation_request, subtask_event
+                )
+            ) as child_stream:
+                async for child_update in child_stream:
+                    yield child_update
+            resume_run_id = operation_request.run_id
         if candidate_done is not None:
             assert readiness is not None and checkpoint is not None
             # 耗尽内层流后 AI 已释放推进占用；持久提交退出后才发送确认。
-            committed = await readiness.commit(checkpoint, candidate_done)
+            assistant_text = candidate.decode("utf-8")
+            committed = await readiness.commit(
+                checkpoint, candidate_done, assistant_text=assistant_text
+            )
             if committed is None:
                 if (await readiness.ticket() or {}).get("committed") is not True:
                     yield "done", await readiness.waiting("agent_completion_conflict")
@@ -476,7 +582,7 @@ async def iter_ai_events_with_host_operations(
                 done, confirmation = committed
                 await readiness.confirm_commit(ai_client, checkpoint, confirmation)
                 yield "delta", {
-                    "delta": candidate.decode("utf-8"),
+                    "delta": assistant_text,
                     "checkpointId": checkpoint,
                     "runId": readiness.run_id,
                 }
@@ -486,6 +592,19 @@ async def iter_ai_events_with_host_operations(
             if readiness is None or waiting_done is None:
                 raise protocol_error()
             decision = await readiness.prepare(requested, waiting_done)
+            if (
+                parse_loop(waiting_done.get("loop")).code
+                == "agent_goal_confirmation_required"
+                and (await readiness.ticket() or {}).get("goal_confirmation")
+                is not None
+            ):
+                from app.services.chat_history import ChatHistoryService
+
+                await ChatHistoryService(store).set_goal_status(
+                    readiness.conversation_id, "waiting_confirmation"
+                )
+                yield "done", await readiness.waiting()
+                return
             resolved = await readiness.resolve(ai_client)
             if not resolved or decision.decision == "wait":
                 if not resolved:

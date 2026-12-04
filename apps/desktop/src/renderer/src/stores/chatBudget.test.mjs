@@ -102,6 +102,8 @@ try {
       const requests = []
       globalThis.fetch = async (input, init = {}) => {
         requests.push({ url: String(input), method: init.method ?? 'GET', body: init.body })
+        if (String(input).endsWith('/attachments/attachment'))
+          return json({ id: 'attachment', name: '说明.txt', size: 10, content: '说明' })
         if (String(input).endsWith('/chat/stream')) {
           if (transport === 'success') {
             return new Response(
@@ -194,6 +196,8 @@ try {
     globalThis.fetch = async (input, init = {}) => {
       const body = init.body ? JSON.parse(init.body) : undefined
       requests.push({ url: String(input), method: init.method ?? 'GET', body })
+      if (String(input).endsWith('/attachments/large-attachment'))
+        return json({ id: 'large-attachment', name: '大附件.txt', size: 10000000, content: '资料' })
       if (!String(input).endsWith('/chat/stream')) return json({})
       payloads.push(body)
       if (payloads.length === 1) {

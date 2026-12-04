@@ -55,6 +55,12 @@ from app.services.file_changes import (
     parse_private_file_change_event,
     strip_public_tool_event,
 )
+from app.services.turn_anchors import (
+    RESTORES,
+    REWIND_HISTORY_MODES,
+    anchor_start,
+    turn_end,
+)
 from app.sse import iter_sse_events
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -716,7 +722,13 @@ class AgentRuntimeService:
 
     async def get_agent_run(self, run_id: UUID) -> AgentRunOut:
         await self.reconcile_runtime()
-        return await self.get_agent_run_snapshot(run_id)
+        async with self._store.transaction():
+            run = self._require_run(run_id)
+            if run.get("input_protocol") == 1 and run.get("finished_at") is not None:
+                from app.services.run_inputs import RunInputs
+
+                RunInputs(self._store, str(run_id)).journal(run).settle_terminal()
+            return self._run_out(run)
 
     async def get_agent_run_snapshot(self, run_id: UUID) -> AgentRunOut:
         async with self._store.transaction():
@@ -830,6 +842,21 @@ class AgentRuntimeService:
             if approval is None or approval.get("run_id") != str(run_id):
                 raise ApiError(404, "approval_not_found", "审批不存在。")
             if approval.get("status") == "pending":
+                if (
+                    approval.get("approval_scope") == "once"
+                    and request.decision == "approved"
+                ):
+                    if request.decision_scope not in {None, "once"}:
+                        raise ApiError(
+                            409,
+                            "agent_team_approval_scope",
+                            "合入子任务改动仅支持本次审批。",
+                        )
+                    request = request.model_copy(update={"decision_scope": "once"})
+                if approval.get("team_project_id") and request.decision == "approved":
+                    self._team_mutation_grant(
+                        run, approval["team_project_id"], verify_permissions=True
+                    )
                 if self._ai_client is not None:
                     await self._resolve_approval_in_runtime(
                         run_id, approval_id, request
@@ -1365,14 +1392,100 @@ class AgentRuntimeService:
         *,
         model: str,
         trigger_message_id: str | None = None,
+        trigger_message_text: str | None = None,
         run_id: UUID | None = None,
+        input_protocol: bool = False,
+        team_tree: bool = False,
+        team_source_rules: list[JsonObject] | None = None,
+        follow_up_message_id: str | None = None,
+        option: JsonObject | None = None,
     ) -> UUID:
         async with self._store.transaction():
             conversation = self._require_conversation(conversation_id)
             workspace_path = cast(str | None, conversation.get("workspace_path"))
             run_id = run_id or uuid4()
             timestamp = now_ms()
+            if any(
+                r["state"] == "applying"
+                and (
+                    (workspace_path and r.get("workspace_path") == workspace_path)
+                    or (
+                        r["conversation_id"] == conversation_id
+                        and r.get("mode") in REWIND_HISTORY_MODES
+                    )
+                )
+                for r in self._store.read_items(RESTORES)
+            ):
+                raise ApiError(409, "turn_restore_conflict", "此工作区正在恢复回合。")
+            if option is not None:
+                from app.services.run_options import RunOptions, execution_step
+
+                options = RunOptions(self._store, conversation_id)
+                claimed = options.claim_in_transaction(option, run_id)
+                project = options.prior_project_snapshot(claimed)
+                file_step = (
+                    execution_step(claimed, claimed["turns_used"]).get("path")
+                    if claimed["auto_continue"]
+                    else None
+                )
+            else:
+                claimed = None
+                project = None
+                file_step = None
+            if follow_up_message_id is not None and any(
+                old.get("conversation_id") == conversation_id
+                and old.get("follow_up_message_id") == follow_up_message_id
+                for old in self._store.read_items(RUNS_INDEX)
+            ):
+                raise ApiError(
+                    409, "agent_input_conflict", "这条补充已经启动了后续回合。"
+                )
             record: JsonObject = {
+                **(
+                    {
+                        "project_check_keys": {
+                            key: v["commandKey"] for key, v in project["checks"].items()
+                        },
+                        "project_check_exits": {
+                            key: v["expectedExitCode"]
+                            for key, v in project["checks"].items()
+                        },
+                        "project_seen_manifest": project["seenManifest"],
+                    }
+                    if project is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "run_options_id": claimed["id"],
+                        "project_checks_enabled": claimed["project_checks"],
+                        "read_only_subtasks": claimed.get("read_only_subtasks", False),
+                        "team_mode": claimed.get("team_mode"),
+                        "team_projects": claimed.get("team_projects", []),
+                        "continue_subtask_id": claimed.get("continue_subtask_id"),
+                        "managed_goal_scope": (
+                            "final"
+                            if claimed["auto_continue"]
+                            and claimed["turns_used"] == len(claimed["steps"])
+                            else "step" if claimed["auto_continue"] else None
+                        ),
+                        "managed_goal_id": claimed["goal_id"],
+                        **({"goal_file_path": file_step} if file_step else {}),
+                    }
+                    if claimed is not None
+                    else {}
+                ),
+                **(
+                    {"follow_up_message_id": follow_up_message_id}
+                    if follow_up_message_id
+                    else {}
+                ),
+                **({"input_protocol": 1} if input_protocol else {}),
+                **(
+                    {"team_tree": True, "team_source_rules": team_source_rules or []}
+                    if team_tree
+                    else {}
+                ),
                 "id": str(run_id),
                 "conversation_id": conversation_id,
                 "trigger_message_id": self._persisted_trigger_message_id(
@@ -1393,6 +1506,18 @@ class AgentRuntimeService:
                 "finished_at": None,
             }
             records = self._store.read_items(RUNS_INDEX)
+            if (
+                trigger_message_id
+                and trigger_message_text is not None
+                and (claimed is None or claimed["turns_used"] <= 1)
+            ):
+                anchor_start(
+                    self._store,
+                    record,
+                    records,
+                    trigger_message_id,
+                    trigger_message_text,
+                )
             records.append(record)
             self._store.write_items(RUNS_INDEX, records)
             self._append_run_event(record)
@@ -1464,6 +1589,7 @@ class AgentRuntimeService:
                 data.setdefault("conversationId", conversation_id)
             if event == "message":
                 kind = self._read_string(data.get("kind"))
+                project_revision = self._read_int(data.get("projectEffectRevision"))
                 if kind in PRIVATE_FILE_CHANGE_KINDS | PUBLIC_FILE_CHANGE_KINDS:
                     raise FileChangeApiError(
                         503,
@@ -1474,7 +1600,9 @@ class AgentRuntimeService:
                     if kind == "tool_call_done" and run_id is not None:
                         self._bind_command_result(data, run_id)
                     data = strip_public_tool_event(data)
-                applied = self._apply_message_event(data, run_id, conversation_id)
+                applied = self._apply_message_event(
+                    data, run_id, conversation_id, project_revision=project_revision
+                )
                 if kind in {
                     "command_job_started",
                     "command_job_output",
@@ -1608,6 +1736,35 @@ class AgentRuntimeService:
                     "file_change_event_conflict",
                     "文件变更事件不属于该 Agent 运行。",
                 )
+            if event.project_id:
+                grant = self._team_mutation_grant(
+                    run,
+                    event.project_id,
+                    verify_permissions=event.kind == "_file_change_prepare",
+                )
+                tool_hash = hashlib.sha256(event.tool_call_id.encode()).hexdigest()
+                approved = any(
+                    approval.get("run_id") == str(event.run_id)
+                    and approval.get("team_project_id") == event.project_id
+                    and approval.get("tool_call_hash") == tool_hash
+                    and approval.get("status") == "approved"
+                    and approval.get("decision_scope") == "once"
+                    and approval.get("args", {}).get("relativePath")
+                    == event.relative_path
+                    for approval in self._store.read_items(APPROVALS_INDEX)
+                )
+                if not approved or event.tool_name != "write_file":
+                    raise FileChangeApiError(
+                        409,
+                        "file_change_event_conflict",
+                        "跨项目改动缺少本次合入审批。",
+                    )
+                await asyncio.to_thread(
+                    FileChangeService(self._store).validate_ingest_path,
+                    {**run, "workspace_path": grant["workspacePath"]},
+                    event.relative_path,
+                )
+                return cast(str, grant["workspaceId"])
             workspace_path = run.get("workspace_path")
             if not isinstance(workspace_path, str) or not workspace_path:
                 raise FileChangeApiError(
@@ -1634,6 +1791,47 @@ class AgentRuntimeService:
             )
             return workspace_id
 
+    def _team_mutation_grant(
+        self, run: JsonObject, project_id: str, *, verify_permissions: bool
+    ) -> JsonObject:
+        from app.services.team_projects import verify_project
+
+        grant = next(
+            (
+                project
+                for project in run.get("team_projects", [])
+                if project["projectId"] == project_id
+            ),
+            None,
+        )
+        if not grant or run.get("team_mode") != "write" or run.get("parent_run_id"):
+            raise FileChangeApiError(
+                409, "file_change_event_conflict", "该项目没有本回合的编辑授权。"
+            )
+        try:
+            if verify_permissions:
+                source = self._require_conversation(run["conversation_id"])
+                if (
+                    source.get("workspace_path") != run["workspace_path"]
+                    or source.get("tool_approval_mode", "ask")
+                    != run["tool_approval_mode"]
+                    or self._runtime_permission_rule_payloads(
+                        run["conversation_id"], source
+                    )
+                    != run.get("team_source_rules")
+                ):
+                    raise ApiError(
+                        409,
+                        "agent_team_scope_conflict",
+                        "源工作区权限已变化，请重新委派。",
+                    )
+            verify_project(self._store, grant, permissions=verify_permissions)
+        except ApiError as error:
+            raise FileChangeApiError(
+                409, "file_change_event_conflict", error.message
+            ) from error
+        return cast(JsonObject, grant)
+
     async def mark_run_failed(self, run_id: UUID | None, reason: str) -> None:
         await mark_run_terminal_in_store(self._store, run_id, "failed", reason=reason)
 
@@ -1641,7 +1839,12 @@ class AgentRuntimeService:
         await mark_run_terminal_in_store(self._store, run_id, "cancelled")
 
     def _apply_message_event(
-        self, payload: dict[str, Any], run_id: UUID | None, conversation_id: str | None
+        self,
+        payload: dict[str, Any],
+        run_id: UUID | None,
+        conversation_id: str | None,
+        *,
+        project_revision: int | None = None,
     ) -> JsonObject | None:
         kind = self._read_string(payload.get("kind"))
         if kind in {"tool_call_started", "tool_call_done"}:
@@ -1656,6 +1859,16 @@ class AgentRuntimeService:
                     if tool_call_id
                     else None
                 )
+                if (
+                    run.get("project_checks_enabled")
+                    and project_revision is not None
+                    and tool_call_id
+                    and payload.get("toolName") == "bash"
+                ):
+                    revisions = run.setdefault("project_call_revisions", {})
+                    revisions.setdefault(
+                        run["current_tool_call_hash"], project_revision
+                    )
                 self._store.write_items(RUNS_INDEX, runs)
         if kind == "run_status":
             status = self._read_string(payload.get("status"))
@@ -1727,6 +1940,10 @@ class AgentRuntimeService:
                 "args": self._read_dict(payload.get("args")),
                 "status": "pending",
                 "decision_scope": None,
+                "approval_scope": (
+                    "once" if payload.get("approvalScope") == "once" else None
+                ),
+                "team_project_id": self._read_string(payload.get("teamProjectId")),
                 "reason": None,
                 "created_at": now_ms(),
                 "resolved_at": None,
@@ -1811,6 +2028,18 @@ class AgentRuntimeService:
             run = self._find(self._store.read_items(RUNS_INDEX), str(run_id))
             if run is not None:
                 job["tool_call_hash"] = run.get("current_tool_call_hash")
+        origin = payload.get("projectOrigin")
+        if isinstance(origin, dict) and job["run_id"] == str(run_id):
+            origin_call = self._read_string(origin.get("toolCallId"))
+            origin_revision = self._read_int(origin.get("effectRevision"))
+            if origin_call and origin_revision is not None and origin_revision >= 0:
+                job.setdefault(
+                    "project_origin",
+                    {
+                        "call_hash": hashlib.sha256(origin_call.encode()).hexdigest(),
+                        "effect_revision": origin_revision,
+                    },
+                )
         job.update(
             {
                 "pid": self._read_int(payload.get("pid")),
@@ -2944,7 +3173,25 @@ class AgentRuntimeService:
         summary: AgentFileChangeSummaryOut,
         recovery_required: bool,
     ) -> ConversationAgentRunOut:
+        anchor = turn_end(row)
+        harness_fields: JsonObject = {}
+        if anchor is not None:
+            harness_fields["turnEnd"] = anchor
+        if row.get("finished_at") is not None and (start := row.get("turn_start")):
+            harness_fields["turnStartMessageId"] = start["message_id"]
+        if row.get("parent_run_id"):
+            harness_fields.update(
+                parentRunId=row["parent_run_id"],
+                inputEnabled=row.get("input_protocol") == 1,
+            )
+        harness_fields.update(AgentRuntimeService._team_run_fields(row))
+        if row.get("subtask_profile"):
+            harness_fields.update(
+                subtaskProfile=row["subtask_profile"],
+                subtaskWritable=row["subtask_writable"],
+            )
         return ConversationAgentRunOut(
+            **harness_fields,
             id=UUID(cast(str, row["id"])),
             loop=(
                 AgentLoopSummaryOut.model_validate(row["loop"])
@@ -2963,7 +3210,18 @@ class AgentRuntimeService:
         )
 
     def _run_out(self, row: JsonObject) -> AgentRunOut:
+        from app.services.run_inputs import RunInputs
+
         return AgentRunOut(
+            **self._team_run_fields(row),
+            turnEnd=turn_end(row),
+            parentRunId=row.get("parent_run_id"),
+            projectChecks=row.get("project_checks"),
+            inputs=(
+                list(RunInputs(self._store, row["id"]).journal(row).receipts.values())
+                if row.get("input_protocol") == 1
+                else None
+            ),
             id=UUID(cast(str, row["id"])),
             loop=(
                 AgentLoopSummaryOut.model_validate(row["loop"])
@@ -2987,6 +3245,17 @@ class AgentRuntimeService:
             finishedAt=row.get("finished_at"),
         )
 
+    @staticmethod
+    def _team_run_fields(row: JsonObject) -> JsonObject:
+        fields: JsonObject = {}
+        if grant := row.get("team_target"):
+            fields.update(
+                teamProjectId=grant["projectId"], teamProjectTitle=grant["title"]
+            )
+        if row.get("team_session_id") and row.get("status") == "completed":
+            fields["teamSessionId"] = row["team_session_id"]
+        return fields
+
     def _approval_out(self, row: JsonObject) -> ApprovalOut:
         return ApprovalOut(
             id=UUID(cast(str, row["id"])),
@@ -2995,6 +3264,8 @@ class AgentRuntimeService:
             toolName=row["tool_name"],
             subject=row["subject"],
             args=row.get("args", {}),
+            approvalScope=row.get("approval_scope"),
+            teamProjectId=row.get("team_project_id"),
             status=row["status"],
             decisionScope=row.get("decision_scope"),
             reason=row.get("reason"),

@@ -5,23 +5,34 @@ import {
   FileText,
   Folder,
   GitBranch,
+  History,
   Pencil,
   RotateCcw,
   Trash2,
   X
 } from '@lucide/vue'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import { contextMessage, parseMessageContext } from '../../lib/composerContext'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import type { ChatMessage } from '../../stores/chat'
+import { useChatStore } from '../../stores/chat'
+import { useServicesStore } from '../../stores/services'
+import { inputStateLabels } from '../../stores/agentHarness'
+import type { RunInputReceiptOut } from '../../stores/agentHarness'
 import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
+import ChatAttachmentImage from './ChatAttachmentImage.vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
 
 const props = defineProps<{
   message: ChatMessage
+  conversationId: string
+  runInput?: RunInputReceiptOut
   canRetry: boolean
   canEdit: boolean
   canDelete: boolean
   canBranch: boolean
+  canRestore?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -29,14 +40,34 @@ const emit = defineEmits<{
   edit: [messageId: string, content: string]
   retry: [messageId: string]
   branch: [messageId: string]
+  restore: [messageId: string]
   executePlan: [messageId: string]
   revisePlan: [messageId: string]
   dismissPlan: [messageId: string]
 }>()
 
+const chat = useChatStore()
+const services = useServicesStore()
+const followUpSent = computed(() => props.runInput && chat.followUpSent(props.runInput))
+const messageContext = computed(() =>
+  props.message.role === 'user' && !props.runInput
+    ? parseMessageContext(props.message.content)
+    : { text: props.message.content, snapshots: [], tools: [] }
+)
+const copyText = computed(() =>
+  [
+    messageContext.value.text,
+    ...messageContext.value.snapshots.map((item) => `${item.name}\n${item.content}`),
+    ...messageContext.value.tools.map((item) => `MCP: ${item.serverName} / ${item.name}`)
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+)
 const isDeleteDialogOpen = ref(false)
 const isEditing = ref(false)
 const editDraft = ref('')
+const deleteDialogRef = ref<HTMLElement | null>(null)
+useDialogFocus(deleteDialogRef, isDeleteDialogOpen, closeDeleteDialog)
 
 // 打开删除确认弹窗，避免误删消息。
 function openDeleteDialog(): void {
@@ -64,7 +95,7 @@ function startEdit(): void {
     return
   }
 
-  editDraft.value = props.message.content
+  editDraft.value = messageContext.value.text
   isEditing.value = true
 }
 
@@ -82,7 +113,11 @@ function submitEdit(): void {
     return
   }
 
-  emit('edit', props.message.id, content)
+  emit(
+    'edit',
+    props.message.id,
+    contextMessage(content, messageContext.value.snapshots, messageContext.value.tools)
+  )
   cancelEdit()
 }
 
@@ -132,6 +167,19 @@ function getRoleLabel(role: ChatMessage['role']): string {
       {{ getRoleLabel(message.role) }}
     </div>
 
+    <details
+      v-if="message.thinking"
+      class="message-thinking"
+      :open="!message.content.trim()"
+      aria-label="思考过程"
+    >
+      <summary>
+        <span class="thinking-dot" aria-hidden="true" />
+        {{ message.content.trim() ? '思考记录' : '正在思考' }}
+      </summary>
+      <MarkdownRenderer :content="message.thinking" />
+    </details>
+
     <form v-if="isEditing" class="edit-form" @submit.prevent="submitEdit">
       <textarea v-model="editDraft" aria-label="编辑用户消息" />
 
@@ -147,20 +195,54 @@ function getRoleLabel(role: ChatMessage['role']): string {
       </div>
     </form>
 
-    <MarkdownRenderer v-else-if="message.content" :content="message.content" />
-    <p v-else class="message-placeholder">思考中…</p>
-
-    <details
-      v-if="message.thinking"
-      class="message-thinking"
-      :open="!message.content.trim()"
-      aria-label="思考过程"
+    <MarkdownRenderer v-else-if="messageContext.text" :content="messageContext.text" />
+    <p
+      v-else-if="
+        message.role === 'assistant' &&
+        !messageContext.snapshots.length &&
+        !messageContext.tools.length
+      "
+      class="message-placeholder"
     >
-      <summary>
-        <span class="thinking-dot" aria-hidden="true" />
-        思考过程
-      </summary>
-      <MarkdownRenderer :content="message.thinking" />
+      思考中…
+    </p>
+    <div v-if="runInput" class="input-receipt" role="status">
+      <span>第 {{ runInput.sequence }} 条补充 · {{ inputStateLabels[runInput.state] }}</span>
+      <button
+        v-if="runInput.state === 'follow_up'"
+        type="button"
+        :disabled="
+          !services.canUseAi ||
+          chat.isGenerating ||
+          chat.hasPendingAgentRun ||
+          chat.inputHistoryPending ||
+          followUpSent
+        "
+        @click="chat.sendFollowUp(runInput.runId, runInput.inputId)"
+      >
+        {{ followUpSent ? '已发起下轮' : '作为下轮发送' }}
+      </button>
+      <button
+        v-if="runInput.state === 'unconfirmed'"
+        type="button"
+        :disabled="!services.canLoadBusinessData"
+        @click="chat.refreshAgentRun(runInput.runId)"
+      >
+        核对状态
+      </button>
+    </div>
+    <div v-if="messageContext.tools.length" class="message-references">
+      <span
+        v-for="tool in messageContext.tools"
+        :key="`${tool.serverName}:${tool.name}`"
+        class="message-reference"
+        :title="tool.serverName"
+        ># {{ tool.name }}</span
+      >
+    </div>
+    <details v-for="file in messageContext.snapshots" :key="file.name" class="snapshot-detail">
+      <summary><FileText :size="14" />{{ file.name }}<small>文本快照</small></summary>
+      <pre>{{ file.content }}</pre>
     </details>
 
     <div v-if="message.planStatus === 'pending'" class="plan-confirm-card">
@@ -184,17 +266,29 @@ function getRoleLabel(role: ChatMessage['role']): string {
       </div>
     </div>
 
+    <div v-if="message.imageAttachmentIds?.length" class="message-images" aria-label="图片附件">
+      <ChatAttachmentImage
+        v-for="(id, index) in message.imageAttachmentIds"
+        :id="id"
+        :key="id"
+        :conversation-id="conversationId"
+        :name="`图片附件 ${index + 1}`"
+      />
+    </div>
     <div v-if="message.attachments?.length" class="message-attachments" aria-label="上下文文件">
-      <div
-        v-for="attachment in message.attachments"
-        :key="`${message.id}-${attachment.name}`"
-        class="message-attachment"
-        :title="attachment.name"
-      >
-        <FileText :size="15" />
-        <span>{{ attachment.name }}</span>
-        <small>{{ formatFileSize(attachment.size) }}</small>
-      </div>
+      <template v-for="(attachment, index) in message.attachments" :key="attachment.id ?? index">
+        <details v-if="typeof attachment.content === 'string'" class="snapshot-detail">
+          <summary>
+            <FileText :size="14" />{{ attachment.name
+            }}<small>{{ formatFileSize(attachment.size) }}</small>
+          </summary>
+          <pre>{{ attachment.content }}</pre>
+        </details>
+        <div v-else class="message-attachment" :title="attachment.name">
+          <FileText :size="15" /><span>{{ attachment.name }}</span
+          ><small>{{ formatFileSize(attachment.size) }}</small>
+        </div>
+      </template>
     </div>
 
     <div
@@ -247,7 +341,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     </details>
 
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
-      <CopyButton :content="message.content" />
+      <CopyButton :content="copyText" />
 
       <button
         v-if="canBranch"
@@ -268,6 +362,16 @@ function getRoleLabel(role: ChatMessage['role']): string {
         @click="startEdit"
       >
         <Pencil :size="14" />
+      </button>
+      <button
+        v-if="canRestore"
+        class="message-action"
+        type="button"
+        :aria-label="message.role === 'user' ? '回退到本轮起点' : '恢复到本轮结束'"
+        :title="message.role === 'user' ? '回退到本轮起点' : '恢复到本轮结束'"
+        @click="emit('restore', message.id)"
+      >
+        <History :size="14" />
       </button>
 
       <button
@@ -299,6 +403,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
         @click.self="closeDeleteDialog"
       >
         <section
+          ref="deleteDialogRef"
           class="delete-dialog"
           role="dialog"
           aria-modal="true"
@@ -322,6 +427,67 @@ function getRoleLabel(role: ChatMessage['role']): string {
 </template>
 
 <style scoped>
+.input-receipt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.input-receipt button {
+  font: inherit;
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: transparent;
+  cursor: pointer;
+}
+.input-receipt button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.snapshot-detail {
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  margin-top: 9px;
+  font-size: 12px;
+}
+.snapshot-detail summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.snapshot-detail summary small {
+  font-size: 10px;
+  opacity: 0.65;
+  margin-left: auto;
+}
+.snapshot-detail pre {
+  max-height: 240px;
+  overflow: auto;
+  padding: 10px;
+  margin: 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .message .message-actions {
+    opacity: 0;
+  }
+  .message:hover .message-actions,
+  .message:focus-within .message-actions {
+    opacity: 1;
+  }
+}
+
 .message {
   box-sizing: border-box;
   width: fit-content;
@@ -444,6 +610,17 @@ function getRoleLabel(role: ChatMessage['role']): string {
   font-style: italic;
 }
 
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 8px;
+}
+.message-images :deep(img) {
+  max-width: min(240px, 100%);
+  max-height: 180px;
+  border-radius: 8px;
+}
 .message-attachments {
   display: flex;
   min-width: 0;

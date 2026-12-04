@@ -5,11 +5,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ChatMessageIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: str | None = None
     role: Literal["system", "user", "assistant"]
     content: str
+    image_attachment_ids: list[UUID] | None = Field(
+        default=None, alias="imageAttachmentIds", max_length=4
+    )
 
 
 class ChatStreamIn(BaseModel):
@@ -29,3 +32,7 @@ class ChatStreamIn(BaseModel):
     )
     goal_text: str | None = Field(default=None, alias="goalText", max_length=4000)
     plan_id: str | None = Field(default=None, alias="planId")
+    goal_planning: bool = Field(default=False, alias="goalPlanning", strict=True)
+    goal_planner_model: str | None = Field(
+        default=None, alias="goalPlannerModel", min_length=1, max_length=160
+    )

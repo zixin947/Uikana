@@ -8,12 +8,16 @@ import {
   Plus,
   Trash2,
   Search,
-  Archive
+  Archive,
+  Pin,
+  ShieldAlert
 } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import type { Conversation, ConversationFolder } from '../stores/chat'
 import { useChatStore } from '../stores/chat'
 import { useInterfaceStore } from '../stores/interface'
+import { useConversationPreferencesStore } from '../stores/conversationPreferences'
+import { useServicesStore } from '../stores/services'
 
 interface FolderGroup {
   folder: ConversationFolder
@@ -26,6 +30,8 @@ const collapsedFolderStorageKey = 'uikana.sidebar.collapsedFolderIds'
 
 const chatStore = useChatStore()
 const ui = useInterfaceStore()
+const preferences = useConversationPreferencesStore()
+const services = useServicesStore()
 
 const {
   activeConversationId,
@@ -50,6 +56,17 @@ const dragOverFolderId = ref<string | null | undefined>(undefined)
 const pendingDeleteConversation = ref<Conversation | null>(null)
 const pendingDeleteFolder = ref<ConversationFolder | null>(null)
 const collapsedFolderIds = ref<Set<string>>(readCollapsedFolderIds())
+const conversationMenu = ref<HTMLElement | null>(null)
+const menuPosition = ref({ x: 0, y: 0 })
+const menuConversation = computed(() =>
+  conversations.value.find((item) => item.id === openConversationMenuId.value)
+)
+const visibleConversations = computed(() =>
+  conversations.value.filter((item) => !preferences.has('archived', item.id))
+)
+const activity = ref<Record<string, { running: boolean; approvals: number }>>({})
+let activityTimer: ReturnType<typeof setInterval> | undefined
+let activityRead: AbortController | undefined
 
 const activeFolderId = computed(() => {
   return conversations.value.find((conversation) => conversation.id === activeConversationId.value)
@@ -60,7 +77,7 @@ const folderGroups = computed<FolderGroup[]>(() => {
   return folders.value
     .map((folder) => {
       const folderConversations = sortConversations(
-        conversations.value.filter((conversation) => conversation.folderId === folder.id)
+        visibleConversations.value.filter((conversation) => conversation.folderId === folder.id)
       )
       const childActiveTime = Math.max(
         0,
@@ -78,21 +95,15 @@ const folderGroups = computed<FolderGroup[]>(() => {
 })
 
 const ungroupedConversations = computed(() => {
-  return sortConversations(conversations.value.filter((conversation) => !conversation.folderId))
+  return sortConversations(
+    visibleConversations.value.filter((conversation) => !conversation.folderId)
+  )
 })
 
 watch(
   activeFolderId,
   (folderId) => {
     selectedFolderId.value = folderId ?? null
-
-    if (!folderId || !collapsedFolderIds.value.has(folderId)) {
-      return
-    }
-
-    const nextIds = new Set(collapsedFolderIds.value)
-    nextIds.delete(folderId)
-    collapsedFolderIds.value = nextIds
   },
   { immediate: true }
 )
@@ -100,7 +111,11 @@ watch(
 watch(
   collapsedFolderIds,
   (ids) => {
-    window.localStorage.setItem(collapsedFolderStorageKey, JSON.stringify([...ids]))
+    try {
+      window.localStorage.setItem(collapsedFolderStorageKey, JSON.stringify([...ids]))
+    } catch {
+      /* 折叠状态继续用于当前窗口。 */
+    }
   },
   { deep: true }
 )
@@ -121,12 +136,49 @@ watch(
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
   document.addEventListener('keydown', handleDocumentKeydown)
+  activityTimer = setInterval(() => {
+    if (!document.hidden) void loadActivity()
+  }, 4000)
+  void loadActivity()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', handleDocumentPointerDown)
   document.removeEventListener('keydown', handleDocumentKeydown)
+  clearInterval(activityTimer)
+  activityRead?.abort()
 })
+
+async function loadActivity(): Promise<void> {
+  if (!services.canLoadBusinessData || activityRead) return
+  const controller = new AbortController()
+  activityRead = controller
+  try {
+    const response = await fetch('http://127.0.0.1:8000/api/v1/workbench/activity', {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
+    })
+    if (response.ok && !controller.signal.aborted) activity.value = await response.json()
+  } catch {
+    /* 下一次状态读取会重试。 */
+  } finally {
+    if (activityRead === controller) activityRead = undefined
+  }
+}
+
+function isRunning(id: string): boolean {
+  return (
+    (id === activeConversationId.value && chatStore.isGenerating) ||
+    activity.value[id]?.running === true
+  )
+}
+
+function approvalsWaiting(id: string): number {
+  if (id === activeConversationId.value) {
+    const pending = chatStore.activeApprovals.filter((item) => item.status === 'pending').length
+    if (pending) return pending
+  }
+  return activity.value[id]?.approvals ?? 0
+}
 
 function readCollapsedFolderIds(): Set<string> {
   try {
@@ -145,6 +197,9 @@ function readCollapsedFolderIds(): Set<string> {
 
 function sortConversations(items: Conversation[]): Conversation[] {
   return [...items].sort((first, second) => {
+    const pinned =
+      Number(preferences.has('pinned', second.id)) - Number(preferences.has('pinned', first.id))
+    if (pinned) return pinned
     if (first.updatedAt !== second.updatedAt) {
       return second.updatedAt - first.updatedAt
     }
@@ -399,10 +454,85 @@ function cancelDeleteFolder(): void {
   pendingDeleteFolder.value = null
 }
 
-function toggleConversationMenu(conversationId: string): void {
+function toggleConversationMenu(conversationId: string, event: MouseEvent): void {
   openFolderMenuId.value = ''
-  openConversationMenuId.value =
-    openConversationMenuId.value === conversationId ? '' : conversationId
+  if (event.type !== 'contextmenu' && openConversationMenuId.value === conversationId) {
+    openConversationMenuId.value = ''
+    return
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = event.type === 'contextmenu' ? event.clientX : rect.left
+  const y = event.type === 'contextmenu' ? event.clientY : rect.bottom + 4
+  menuPosition.value = {
+    x: Math.max(6, Math.min(x, window.innerWidth - 228)),
+    y: Math.max(6, Math.min(y, window.innerHeight - 320))
+  }
+  openConversationMenuId.value = conversationId
+  void nextTick(() => conversationMenu.value?.querySelector<HTMLButtonElement>('button')?.focus())
+}
+
+function toggleConversationPreference(type: 'pinned' | 'archived', item: Conversation): void {
+  const enabled = preferences.toggle(type, item.id)
+  closeMenus()
+  if (type === 'archived' && enabled && item.id === activeConversationId.value)
+    ui.showPage('archived')
+  ui.notify(
+    type === 'pinned'
+      ? enabled
+        ? '会话已置顶'
+        : '已取消置顶'
+      : enabled
+        ? '会话已归档'
+        : '会话已恢复到侧栏'
+  )
+}
+
+async function exportMarkdown(item: Conversation): Promise<void> {
+  closeMenus()
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:8000/api/v1/conversations/${encodeURIComponent(item.id)}/messages`
+    )
+    if (!response.ok) throw new Error()
+    const result: { messages: { role: string; content: string }[] } = await response.json()
+    const body = [
+      `# ${item.title.replace(/[\r\n]/g, ' ')}`,
+      ...result.messages
+        .filter((message) => ['user', 'assistant'].includes(message.role))
+        .map((message) => `## ${message.role === 'user' ? '用户' : 'Uikana'}\n\n${message.content}`)
+    ].join('\n\n')
+    if (await window.api.fileContext.saveMarkdown(item.title, body)) ui.notify('Markdown 已导出')
+  } catch {
+    ui.notify('导出 Markdown 失败，请重试。', 'error')
+  }
+}
+
+async function copyWorkspace(item: Conversation): Promise<void> {
+  closeMenus()
+  if (!item.workspacePath) return
+  try {
+    await navigator.clipboard.writeText(item.workspacePath)
+    ui.notify('工作区路径已复制')
+  } catch {
+    ui.notify('无法复制工作区路径。', 'error')
+  }
+}
+
+function menuKey(event: KeyboardEvent): void {
+  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+  const buttons = [
+    ...(conversationMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+  ]
+  if (!buttons.length) return
+  event.preventDefault()
+  const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? buttons.length - 1
+        : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
+  buttons[next].focus()
 }
 
 function toggleFolderMenu(folderId: string): void {
@@ -647,6 +777,7 @@ function clearDragState(): void {
                 dragging: draggingConversationId === conversation.id
               }"
               :draggable="editingConversationId !== conversation.id"
+              @contextmenu.prevent="toggleConversationMenu(conversation.id, $event)"
               @dragstart="handleConversationDragStart($event, conversation)"
               @dragend="handleConversationDragEnd"
             >
@@ -668,7 +799,27 @@ function clearDragState(): void {
                 @click="handleSelectConversation(conversation.id)"
                 @dblclick="startRenameConversation(conversation)"
               >
+                <Pin
+                  v-if="preferences.has('pinned', conversation.id)"
+                  class="conversation-pin"
+                  :size="12"
+                  aria-label="已置顶"
+                />
                 <span class="conversation-title">{{ conversation.title }}</span>
+                <span
+                  v-if="approvalsWaiting(conversation.id)"
+                  class="approval-badge"
+                  :title="`等待审批 · ${approvalsWaiting(conversation.id)}`"
+                  aria-label="等待审批"
+                >
+                  <ShieldAlert :size="12" />
+                </span>
+                <span
+                  v-else-if="isRunning(conversation.id)"
+                  class="running-dot"
+                  aria-label="正在生成"
+                  title="正在生成"
+                />
               </button>
 
               <button
@@ -680,7 +831,7 @@ function clearDragState(): void {
                 :aria-expanded="openConversationMenuId === conversation.id"
                 aria-label="会话更多操作"
                 title="会话更多操作"
-                @click.stop="toggleConversationMenu(conversation.id)"
+                @click.stop="toggleConversationMenu(conversation.id, $event)"
               >
                 <MoreHorizontal :size="15" />
               </button>
@@ -694,49 +845,6 @@ function clearDragState(): void {
               >
                 <Trash2 :size="14" />
               </button>
-
-              <div
-                v-if="openConversationMenuId === conversation.id"
-                class="row-menu"
-                data-sidebar-menu="conversation"
-                :data-sidebar-menu-id="conversation.id"
-                role="menu"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  @click="startRenameConversation(conversation)"
-                >
-                  重命名
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  :disabled="conversation.folderId === null"
-                  @click="handleMoveConversation(conversation, null)"
-                >
-                  移回未分组
-                </button>
-                <button
-                  v-for="folder in folders"
-                  :key="`${conversation.id}-${folder.id}`"
-                  type="button"
-                  role="menuitem"
-                  :disabled="conversation.folderId === folder.id"
-                  @click="handleMoveConversation(conversation, folder.id)"
-                >
-                  移动到 {{ folder.name }}
-                </button>
-                <button
-                  type="button"
-                  class="danger"
-                  role="menuitem"
-                  @click="requestDeleteConversation(conversation)"
-                >
-                  <Trash2 :size="13" />
-                  删除会话
-                </button>
-              </div>
             </div>
           </div>
         </article>
@@ -763,6 +871,7 @@ function clearDragState(): void {
               dragging: draggingConversationId === conversation.id
             }"
             :draggable="editingConversationId !== conversation.id"
+            @contextmenu.prevent="toggleConversationMenu(conversation.id, $event)"
             @dragstart="handleConversationDragStart($event, conversation)"
             @dragend="handleConversationDragEnd"
           >
@@ -784,7 +893,27 @@ function clearDragState(): void {
               @click="handleSelectConversation(conversation.id)"
               @dblclick="startRenameConversation(conversation)"
             >
+              <Pin
+                v-if="preferences.has('pinned', conversation.id)"
+                class="conversation-pin"
+                :size="12"
+                aria-label="已置顶"
+              />
               <span class="conversation-title">{{ conversation.title }}</span>
+              <span
+                v-if="approvalsWaiting(conversation.id)"
+                class="approval-badge"
+                :title="`等待审批 · ${approvalsWaiting(conversation.id)}`"
+                aria-label="等待审批"
+              >
+                <ShieldAlert :size="12" />
+              </span>
+              <span
+                v-else-if="isRunning(conversation.id)"
+                class="running-dot"
+                aria-label="正在生成"
+                title="正在生成"
+              />
             </button>
 
             <button
@@ -796,7 +925,7 @@ function clearDragState(): void {
               :aria-expanded="openConversationMenuId === conversation.id"
               aria-label="会话更多操作"
               title="会话更多操作"
-              @click.stop="toggleConversationMenu(conversation.id)"
+              @click.stop="toggleConversationMenu(conversation.id, $event)"
             >
               <MoreHorizontal :size="15" />
             </button>
@@ -810,45 +939,6 @@ function clearDragState(): void {
             >
               <Trash2 :size="14" />
             </button>
-
-            <div
-              v-if="openConversationMenuId === conversation.id"
-              class="row-menu"
-              data-sidebar-menu="conversation"
-              :data-sidebar-menu-id="conversation.id"
-              role="menu"
-            >
-              <button type="button" role="menuitem" @click="startRenameConversation(conversation)">
-                重命名
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                :disabled="conversation.folderId === null"
-                @click="handleMoveConversation(conversation, null)"
-              >
-                移回未分组
-              </button>
-              <button
-                v-for="folder in folders"
-                :key="`${conversation.id}-${folder.id}`"
-                type="button"
-                role="menuitem"
-                :disabled="conversation.folderId === folder.id"
-                @click="handleMoveConversation(conversation, folder.id)"
-              >
-                移动到 {{ folder.name }}
-              </button>
-              <button
-                type="button"
-                class="danger"
-                role="menuitem"
-                @click="requestDeleteConversation(conversation)"
-              >
-                <Trash2 :size="13" />
-                删除会话
-              </button>
-            </div>
           </div>
         </section>
       </div>
@@ -882,13 +972,119 @@ function clearDragState(): void {
         </button>
       </div>
     </section>
+    <Teleport to="body">
+      <div
+        v-if="menuConversation"
+        ref="conversationMenu"
+        class="row-menu conversation-menu"
+        :style="{ left: menuPosition.x + 'px', top: menuPosition.y + 'px' }"
+        data-sidebar-menu="conversation"
+        role="menu"
+        aria-label="会话操作"
+        @keydown="menuKey"
+      >
+        <button role="menuitem" @click="startRenameConversation(menuConversation)">重命名</button>
+        <button role="menuitem" @click="toggleConversationPreference('pinned', menuConversation)">
+          {{ preferences.has('pinned', menuConversation.id) ? '取消置顶' : '置顶' }}
+        </button>
+        <button role="menuitem" @click="toggleConversationPreference('archived', menuConversation)">
+          归档
+        </button>
+        <button role="menuitem" @click="exportMarkdown(menuConversation)">导出 Markdown</button>
+        <button
+          role="menuitem"
+          :disabled="!menuConversation.workspacePath"
+          @click="copyWorkspace(menuConversation)"
+        >
+          复制工作区路径
+        </button>
+        <button
+          role="menuitem"
+          :disabled="menuConversation.folderId === null"
+          @click="handleMoveConversation(menuConversation, null)"
+        >
+          移回未分组
+        </button>
+        <button
+          v-for="folder in folders"
+          :key="folder.id"
+          role="menuitem"
+          :disabled="menuConversation.folderId === folder.id"
+          @click="handleMoveConversation(menuConversation, folder.id)"
+        >
+          移动到 {{ folder.name }}
+        </button>
+        <button class="danger" role="menuitem" @click="requestDeleteConversation(menuConversation)">
+          <Trash2 :size="13" />删除会话
+        </button>
+      </div>
+    </Teleport>
     <footer class="project-footer">
       <button @click="ui.showPage('archived')"><Archive :size="15" />已归档</button>
+      <span
+        class="connection-status"
+        :class="{ online: services.canUseAi }"
+        :title="services.canUseAi ? '本地服务已连接' : 'AI 服务连接中断'"
+      >
+        <i />{{ services.canUseAi ? '已连接' : 'AI 未就绪' }}
+      </span>
     </footer>
   </aside>
 </template>
 
 <style scoped>
+.row-menu.conversation-menu {
+  position: fixed;
+  z-index: 360;
+  width: 216px;
+  max-height: min(310px, calc(100vh - 12px));
+  overflow: auto;
+  box-shadow: var(--ui-shadow);
+}
+.conversation-pin,
+.approval-badge,
+.running-dot {
+  flex: 0 0 auto;
+}
+.conversation-pin {
+  color: var(--ui-muted);
+}
+.approval-badge {
+  color: var(--ui-warning);
+  display: inline-flex;
+}
+.running-dot,
+.connection-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ui-info);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .running-dot {
+    animation: generating-opacity 1.6s ease-in-out infinite alternate;
+  }
+}
+@keyframes generating-opacity {
+  to {
+    opacity: 0.45;
+  }
+}
+.connection-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ui-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.connection-status i {
+  background: var(--ui-warning);
+}
+.connection-status.online i {
+  background: var(--ui-success);
+}
 .app-sidebar {
   box-sizing: border-box;
   display: flex;
@@ -1246,7 +1442,7 @@ function clearDragState(): void {
 }
 
 .app-sidebar {
-  padding: 18px 10px 10px;
+  padding: calc(var(--window-titlebar-inset, 0px) + 12px) 10px 10px;
   gap: 18px;
   background: var(--ui-sidebar);
 }

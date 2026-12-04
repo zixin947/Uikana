@@ -11,7 +11,7 @@ import {
   RotateCcw,
   X
 } from '@lucide/vue'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useFileChangesStore } from '../../stores/fileChanges'
@@ -21,6 +21,9 @@ import type {
   FileChangeDecision,
   FileSnapshotMeta
 } from '../../stores/fileChanges'
+
+import LineDiffView from './LineDiffView.vue'
+import { lineDiff } from '../../lib/lineDiff'
 
 const chatStore = useChatStore()
 const fileChangesStore = useFileChangesStore()
@@ -53,6 +56,32 @@ const changesByRun = computed(() => {
   }
   return [...groups.entries()].map(([runId, changes]) => ({ runId, changes }))
 })
+const diffStats = computed(() =>
+  Object.fromEntries(
+    Object.entries(detailsById.value)
+      .filter(
+        ([, detail]) =>
+          detail.diffAvailable && detail.beforeContent !== null && detail.afterContent !== null
+      )
+      .map(([id, detail]) => [id, lineDiff(detail.beforeContent || '', detail.afterContent || '')])
+  )
+)
+watch(
+  [() => fileChangesStore.focusPath, activeChanges],
+  async ([path]) => {
+    if (!path) return
+    const change = activeChanges.value.find(
+      (item) => !item.projectTitle && item.relativePath === path
+    )
+    if (!change) return
+    isOpen.value = true
+    if (!expandedIds.value.includes(change.id)) await toggleDetail(change)
+    await nextTick()
+    document.getElementById(`change-${change.id}`)?.scrollIntoView({ block: 'nearest' })
+    fileChangesStore.focusPath = ''
+  },
+  { immediate: true }
+)
 const recoveryMessage = computed(
   () =>
     `检测到 ${recoveryRequiredRuns.value.length} 个运行的文件修改记录需要后端恢复，未生成虚假的待确认项。`
@@ -266,13 +295,24 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
           </div>
         </div>
 
-        <article v-for="change in group.changes" :key="change.id" class="change-item">
+        <article
+          v-for="change in group.changes"
+          :id="`change-${change.id}`"
+          :key="change.id"
+          class="change-item"
+        >
           <button class="change-heading" type="button" @click="toggleDetail(change)">
             <ChevronDown v-if="isExpanded(change.id)" :size="14" />
             <ChevronRight v-else :size="14" />
             <FilePlus2 v-if="!change.before.exists" :size="15" />
             <FileDiff v-else :size="15" />
-            <span :title="change.relativePath">{{ change.relativePath }}</span>
+            <span :title="change.relativePath">
+              {{ change.projectTitle ? `${change.projectTitle} · ` : '' }}{{ change.relativePath }}
+            </span>
+            <small v-if="diffStats[change.id]" class="diff-count"
+              ><b>+{{ diffStats[change.id].added }}</b> /
+              <i>−{{ diffStats[change.id].removed }}</i></small
+            >
             <small :class="`status-${change.status}`">{{ statusLabel(change.status) }}</small>
           </button>
 
@@ -324,17 +364,13 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
               <strong>无法安全展示差异</strong>
               <p>{{ unsafeReason(change) }}</p>
             </div>
-            <div v-else-if="detailsById[change.id]" class="before-after">
-              <section>
-                <h4>{{ change.before.exists ? '修改前' : '新建文件' }}</h4>
-                <pre v-if="change.before.exists">{{ detailsById[change.id].beforeContent }}</pre>
-                <p v-else>此文件在 Agent 操作前不存在。</p>
-              </section>
-              <section>
-                <h4>修改后</h4>
-                <pre>{{ detailsById[change.id].afterContent }}</pre>
-              </section>
-            </div>
+            <LineDiffView
+              v-else-if="detailsById[change.id]?.diffAvailable"
+              :path="change.relativePath"
+              :before="detailsById[change.id].beforeContent || ''"
+              :after="detailsById[change.id].afterContent || ''"
+            />
+            <p v-else class="safe-placeholder">该版本没有完整差异正文。</p>
           </div>
         </article>
       </div>
@@ -356,6 +392,17 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
 </template>
 
 <style scoped>
+.diff-count {
+  white-space: nowrap;
+}
+.diff-count b {
+  color: var(--ui-success);
+  font-weight: 500;
+}
+.diff-count i {
+  color: var(--ui-danger);
+  font-style: normal;
+}
 .review-panel {
   border: 1px solid rgba(var(--ui-info-rgb), 0.24);
   border-radius: 8px;
@@ -547,7 +594,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   display: grid;
   min-width: 0;
   min-height: 32px;
-  grid-template-columns: 16px 18px minmax(0, 1fr) auto;
+  grid-template-columns: 16px 18px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 5px;
   border: 0;
@@ -563,6 +610,7 @@ function stepStatusLabel(status: 'running' | 'succeeded' | 'failed'): string {
   white-space: nowrap;
 }
 .change-heading small {
+  white-space: nowrap;
   border-radius: 999px;
   background: rgba(var(--ui-accent-rgb), 0.1);
   color: var(--ui-accent);

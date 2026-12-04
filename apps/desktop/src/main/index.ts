@@ -1,5 +1,6 @@
-import { app, shell, BrowserWindow, ipcMain } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, nativeTheme } from 'electron'
 import { join } from 'path'
+import { pathToFileURL } from 'node:url'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
 import { registerKnowledgeIpc } from './knowledge'
@@ -7,6 +8,13 @@ import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './
 import { AppUpdaterController, updaterStatusChannel } from './updater'
 import { registerWorkspaceIpc } from './workspace'
 import icon from '../../resources/icon.png?asset'
+import { registerBrowserIpc, type BrowserHost } from './browser'
+import { createBrowserHost } from './browserHost'
+import {
+  WindowChromeController,
+  registerWindowChromeIpc,
+  windowChromeOptions
+} from './windowChrome'
 
 const APP_ID = 'com.uikana.desktop'
 
@@ -20,6 +28,8 @@ if (!app.isPackaged) {
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 let supervisor: ServiceSupervisor | null = null
 let shutdownComplete = false
+const browserHosts = new Map<number, BrowserHost>()
+const windowChromeControllers = new Map<number, WindowChromeController>()
 
 if (!hasSingleInstanceLock) {
   app.quit()
@@ -52,6 +62,7 @@ function createWindow(): BrowserWindow {
     height: 670,
     show: false,
     autoHideMenuBar: true,
+    ...windowChromeOptions(process.platform, nativeTheme.shouldUseDarkColors),
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -71,12 +82,33 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
 
+  const rendererFile = join(__dirname, '../renderer/index.html')
+  const rendererUrl =
+    is.dev && process.env['ELECTRON_RENDERER_URL']
+      ? process.env['ELECTRON_RENDERER_URL']
+      : pathToFileURL(rendererFile).href
+  const contentsId = mainWindow.webContents.id
+  windowChromeControllers.set(
+    contentsId,
+    new WindowChromeController({
+      owner: mainWindow,
+      trustedUrl: rendererUrl,
+      nativeTheme,
+      platform: process.platform
+    })
+  )
+  browserHosts.set(contentsId, createBrowserHost(mainWindow, rendererUrl))
+  mainWindow.once('closed', () => {
+    browserHosts.delete(contentsId)
+    windowChromeControllers.delete(contentsId)
+  })
+
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     void mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
-    void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    void mainWindow.loadFile(rendererFile)
   }
 
   return mainWindow
@@ -94,6 +126,8 @@ if (hasSingleInstanceLock) {
   })
 
   void app.whenReady().then(() => {
+    // 与 Renderer 默认深色保持一致，避免首次显示出现浅色原生条带。
+    nativeTheme.themeSource = 'dark'
     electronApp.setAppUserModelId(APP_ID)
 
     app.on('browser-window-created', (_, window) => {
@@ -103,6 +137,8 @@ if (hasSingleInstanceLock) {
     registerFileContextIpc()
     registerKnowledgeIpc()
     registerWorkspaceIpc()
+    registerBrowserIpc(ipcMain, browserHosts)
+    registerWindowChromeIpc(ipcMain, windowChromeControllers)
     const updater = new AppUpdaterController({
       isPackaged: app.isPackaged,
       broadcast: (snapshot) => {

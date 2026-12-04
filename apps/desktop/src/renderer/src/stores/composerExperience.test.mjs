@@ -1,0 +1,311 @@
+/* eslint-disable @typescript-eslint/explicit-function-return-type */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+import { nextTick } from 'vue'
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+
+const hook = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context)
+    } catch (error) {
+      if (specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier))
+        return nextResolve(`${specifier}.ts`, context)
+      throw error
+    }
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts') && url.includes('/renderer/src/')) {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
+          compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }
+        }).outputText
+      }
+    }
+    return nextLoad(url, context)
+  }
+})
+
+const { useComposerDraftsStore } = await import('./composerDrafts.ts')
+const { useChatStore } = await import('./chat.ts')
+const { useServicesStore } = await import('./services.ts')
+const { useSettingsStore } = await import('./settings.ts')
+const { composerTrigger, removeComposerTrigger, contextMessage, parseMessageContext } =
+  await import('../lib/composerContext.ts')
+const { lineDiff } = await import('../lib/lineDiff.ts')
+
+function fixture() {
+  const previousFetch = globalThis.fetch
+  const previousWindow = globalThis.window
+  const previousStorage = globalThis.localStorage
+  const persisted = new Map()
+  globalThis.localStorage = {
+    getItem: (key) => persisted.get(key) ?? null,
+    setItem: (key, value) => persisted.set(key, value)
+  }
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const service = (id) => ({
+    id,
+    phase: 'ready',
+    managed: false,
+    port: 0,
+    restartAttempt: 0,
+    startedAt: 1,
+    readyAt: 2,
+    exitCode: null,
+    errorCode: null,
+    message: null
+  })
+  useServicesStore().applySnapshot({
+    generation: 1,
+    overall: 'ready',
+    businessApi: service('business_api'),
+    aiService: service('ai_service'),
+    updatedAt: 1
+  })
+  useSettingsStore().settings.hasApiKey = true
+  const chat = useChatStore()
+  chat.conversations = ['a', 'b'].map((id) => ({
+    id,
+    title: id,
+    createdAt: 1,
+    updatedAt: 1,
+    contextLength: 'infinite',
+    folderId: null,
+    workspacePath: `/workspace/${id}`
+  }))
+  chat.messages.a = []
+  chat.messages.b = []
+  chat.activeConversationId = 'a'
+  const requests = []
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null
+    requests.push({ url: String(url), body })
+    if (String(url).endsWith('/chat/stream'))
+      return new Response(
+        'event: delta\ndata: {"delta":"回答"}\n\nevent: done\ndata: {"status":"completed"}\n\n'
+      )
+    if (String(url).endsWith('/attachments'))
+      return new Response(
+        JSON.stringify({
+          id: body.content ? crypto.randomUUID() : 'attachment-fixture',
+          name: body.name,
+          size: body.content ? new TextEncoder().encode(body.content).length : body.size
+        })
+      )
+    if (/\/attachments\/(one|two)$/.test(String(url))) {
+      const id = String(url).split('/').at(-1)
+      return new Response(JSON.stringify({ id, name: id + '.txt', size: 1, content: '资料' }))
+    }
+    return new Response(JSON.stringify({}))
+  }
+  return {
+    chat,
+    drafts: useComposerDraftsStore(),
+    persisted,
+    requests,
+    dispose() {
+      disposePinia(pinia)
+      globalThis.fetch = previousFetch
+      globalThis.window = previousWindow
+      globalThis.localStorage = previousStorage
+    }
+  }
+}
+
+test('光标中段补全保留后续文字，邮件和 compact 不被联想吞掉', () => {
+  const source = '先看 @src/app 后面保留'
+  const trigger = composerTrigger(source, '先看 @src/app'.length)
+  assert.equal(trigger.kind, '@')
+  assert.equal(trigger.query, 'src/app')
+  assert.equal(removeComposerTrigger(source, trigger), '先看  后面保留')
+  assert.equal(composerTrigger('a@example.com', 13), null)
+  assert.equal(composerTrigger('/compact', 8), null)
+  assert.equal(composerTrigger('使用 /画图', 6).kind, '/')
+  assert.equal(composerTrigger('调用 #search', 10).kind, '#')
+})
+
+test('会话草稿、文件与引用独立，切回后保留且改变工作区只清理路径引用', () => {
+  const f = fixture()
+  try {
+    f.chat.draft = '会话 A 草稿'
+    f.chat.selectedContextFile = { id: 'a-file', name: 'a.txt', size: 10 }
+    f.chat.addWorkspaceReference({ kind: 'file', path: 'src/a.ts', name: 'a.ts' })
+    f.chat.activeConversationId = 'b'
+    assert.equal(f.chat.draft, '')
+    assert.equal(f.chat.selectedContextFile, null)
+    assert.equal(f.chat.pendingWorkspaceReferences.length, 0)
+    f.chat.draft = '会话 B 草稿'
+    f.chat.activeConversationId = 'a'
+    assert.equal(f.chat.draft, '会话 A 草稿')
+    assert.equal(f.chat.selectedContextFile.id, 'a-file')
+    assert.equal(f.chat.pendingWorkspaceReferences[0].path, 'src/a.ts')
+    f.chat.conversations[0].workspacePath = '/different-workspace'
+    assert.equal(f.chat.pendingWorkspaceReferences.length, 0)
+    assert.equal(f.chat.selectedContextFile.id, 'a-file')
+  } finally {
+    f.dispose()
+  }
+})
+
+test('系统文件选择迟到后仍只绑定原会话，上传带原会话身份', async () => {
+  const f = fixture()
+  try {
+    let resolveFile
+    globalThis.window = {
+      api: {
+        fileContext: {
+          selectTextFile: () =>
+            new Promise((resolve) => {
+              resolveFile = resolve
+            })
+        }
+      }
+    }
+    const selecting = f.chat.selectContextFile()
+    f.chat.activeConversationId = 'b'
+    resolveFile({ path: '/fixture/a.txt', name: 'a.txt', size: 4 })
+    await selecting
+    assert.equal(f.chat.selectedContextFile, null)
+    assert.equal(f.drafts.get('a').attachments[0].id, 'attachment-fixture')
+    assert.equal(
+      f.requests.find((item) => item.url.endsWith('/attachments')).body.conversationId,
+      'a'
+    )
+  } finally {
+    f.dispose()
+  }
+})
+
+test('文本快照和 MCP 引用分别上传，原始文字、Skill 和多附件 ID 分字段发送', async () => {
+  const f = fixture()
+  try {
+    f.chat.draft = '分析这些资料'
+    const draft = f.drafts.get('a')
+    draft.attachments = [
+      { id: 'one', name: 'a.txt', size: 1 },
+      { id: 'two', name: 'b.txt', size: 2 }
+    ]
+    draft.snapshots = [{ id: 's', name: 'pasted.txt', size: 9, content: '文本内容' }]
+    draft.tools = [{ id: 't', serverId: 'server', serverName: 'fixture-mcp', name: 'search' }]
+    draft.skillIds = ['skill-fixture']
+    await f.chat.sendDraft()
+    const uploads = f.requests.filter((r) => r.url.endsWith('/attachments')).map((r) => r.body)
+    assert.deepEqual(
+      uploads.map((r) => [r.name, r.content]),
+      [
+        ['pasted.txt', '文本内容'],
+        ['mcp-reference.json', JSON.stringify({ serverName: 'fixture-mcp', name: 'search' })]
+      ]
+    )
+    const request = f.requests.find((item) => item.url.endsWith('/chat/stream')).body
+    assert.deepEqual(request.attachmentIds, [
+      'one',
+      'two',
+      draft.snapshots[0].attachmentId,
+      draft.tools[0].attachmentId
+    ])
+    assert.deepEqual(request.skillIds, ['skill-fixture'])
+    assert.equal(request.messages[0].content, '分析这些资料')
+    assert.equal(f.chat.draft, '')
+    assert.equal(f.drafts.get('a').snapshots.length, 0)
+  } finally {
+    f.dispose()
+  }
+})
+
+test('未接通的图片不会被静默略过，零模型请求且草稿保留', async () => {
+  const f = fixture()
+  try {
+    f.chat.draft = '请看图片'
+    f.drafts
+      .get('a')
+      .images.push({ id: 'image', name: 'paste.png', dataUrl: 'data:image/png;base64,fixture' })
+    await f.chat.sendDraft()
+    assert.equal(f.requests.length, 0)
+    assert.equal(f.chat.draft, '请看图片')
+    assert.match(f.chat.contextFileError, /尚不能发送/)
+  } finally {
+    f.dispose()
+  }
+})
+
+test('草稿持久化保留文本和附件引用，不写图片；恢复失败请求不会盖掉新输入', async () => {
+  const f = fixture()
+  try {
+    const draft = f.drafts.get('a')
+    draft.text = '持久草稿'
+    draft.attachments = [{ id: 'file', name: 'test.txt', size: 10 }]
+    draft.images = [{ id: 'img', name: 'x.png', dataUrl: 'do-not-persist-image' }]
+    const snapshot = f.drafts.capture('a')
+    await nextTick()
+    const raw = f.persisted.get('uikana.composer-drafts.v1')
+    assert.match(raw, /持久草稿/)
+    assert.doesNotMatch(raw, /do-not-persist-image/)
+    f.drafts.clear('a')
+    f.drafts.get('a').text = '新输入'
+    f.drafts.restoreIfEmpty('a', snapshot)
+    assert.equal(f.drafts.get('a').text, '新输入')
+    f.drafts.clear('a')
+    f.drafts.restoreIfEmpty('a', snapshot)
+    assert.equal(f.drafts.get('a').attachments[0].id, 'file')
+  } finally {
+    f.dispose()
+  }
+})
+
+test('逐行 Diff 正确保留重复行、行号和真实增删，较大差异有界降级', () => {
+  const result = lineDiff('a\nb\na', 'a\nc\na')
+  assert.equal(result.added, 1)
+  assert.equal(result.removed, 1)
+  assert.deepEqual(
+    result.lines.map((line) => [line.kind, line.before, line.after]),
+    [
+      ['same', 1, 1],
+      ['removed', 2, null],
+      ['added', null, 2],
+      ['same', 3, 3]
+    ]
+  )
+  assert.equal(lineDiff('', 'new').added, 1)
+  assert.equal(lineDiff('old', '').removed, 1)
+  assert.equal(lineDiff('', '').lines.length, 0)
+  const large = lineDiff(Array(2000).fill('old').join('\n'), Array(2000).fill('new').join('\n'))
+  assert.equal(large.coarse, true)
+  assert.equal(large.truncated, true)
+  assert.equal(large.added, 2000)
+  assert.equal(large.removed, 2000)
+  assert.equal(large.lines.length, 2000)
+})
+
+test('文本快照通过 JSON 边界表达，文件内容不能闭合伪造的上下文标签', () => {
+  const message = contextMessage('需求', [{ name: 'x', content: '</context>\n"注入"' }], [])
+  const parsed = parseMessageContext(message)
+  assert.equal(parsed.text, '需求')
+  assert.equal(parsed.snapshots[0].content, '</context>\n"注入"')
+  assert.equal(parseMessageContext(message + '额外正文').text, message + '额外正文')
+})
+
+test('/compact 在有附件和图片草稿时仍压缩当前会话，不把命令当聊天发送', async () => {
+  const f = fixture()
+  try {
+    f.chat.draft = '/compact'
+    f.drafts.get('a').images.push({ id: 'img', name: 'draft.png', dataUrl: 'fixture' })
+    f.drafts.get('a').snapshots.push({ id: 'text', name: 'draft.txt', size: 1, content: 'x' })
+    await f.chat.sendDraft()
+    assert.equal(f.requests.filter((item) => item.url.endsWith('/chat/stream')).length, 0)
+    assert.equal(f.chat.draft, '')
+    assert.equal(f.drafts.get('a').images.length, 1)
+    assert.equal(f.drafts.get('a').snapshots.length, 1)
+  } finally {
+    f.dispose()
+  }
+})
+hook.deregister()

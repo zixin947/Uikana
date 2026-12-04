@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -7,9 +8,12 @@ from starlette.responses import Response
 
 from app.api.agent_runtime import router as agent_runtime_router
 from app.api.attachments import router as attachments_router
+from app.api.chat import recover_goal_rounds
 from app.api.chat import router as chat_router
 from app.api.context_compression import router as context_compression_router
 from app.api.conversations import router as conversations_router
+from app.api.harness import router as harness_router
+from app.api.images import router as images_router
 from app.api.health import router as health_router
 from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
@@ -17,6 +21,8 @@ from app.api.rag import router as rag_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
 from app.api.workspace_files import router as workspace_files_router
+from app.api.workspace_git import router as workspace_git_router
+from app.api.workbench import router as workbench_router
 from app.config import get_config
 from app.dependencies import get_settings_service, get_store
 from app.errors import register_error_handlers
@@ -65,6 +71,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await FileChangeService(store).recover()
     await AgentOperationService(store).recover()
     await AgentRuntimeService(store, ai_client).reconcile_runtime()
+    from app.services.run_inputs import recover_inputs
+
+    await recover_inputs(store, ai_client)
     context_worker = ContextCompressionRecoveryWorker(context_service)
     command_job_syncer = CommandJobEventSyncer(
         store,
@@ -73,9 +82,19 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     command_job_syncer.start()
     mcp_cleanup_worker.start()
     context_worker.start()
+    goal_recovery = asyncio.create_task(
+        recover_goal_rounds(
+            store, ai_client, get_settings_service(), rag_service, mcp_service
+        )
+    )
     try:
         yield
     finally:
+        goal_recovery.cancel()
+        await asyncio.gather(goal_recovery, return_exceptions=True)
+        pending_local = [*store.turn_restore_tasks, *store.agent_cancellations.values()]
+        if pending_local:
+            await asyncio.gather(*pending_local, return_exceptions=True)
         await context_worker.stop()
         await mcp_cleanup_worker.stop()
         await command_job_syncer.stop()
@@ -91,6 +110,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
+        "ETag",
         "X-Uikana-Slide-Index",
         "X-Uikana-Slide-Count",
         "X-Uikana-Preview-Degraded",
@@ -119,8 +139,12 @@ app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(context_compression_router)
 app.include_router(agent_runtime_router)
+app.include_router(harness_router)
 app.include_router(skills_router)
 app.include_router(mcp_router)
 app.include_router(workspace_files_router)
+app.include_router(workspace_git_router)
+app.include_router(workbench_router)
 app.include_router(attachments_router)
+app.include_router(images_router)
 app.include_router(chat_router)
