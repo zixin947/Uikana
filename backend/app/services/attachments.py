@@ -10,6 +10,7 @@ from app.schemas.attachments import (
     AttachmentCreateIn,
     AttachmentDetailOut,
     AttachmentOut,
+    TextAttachmentCreateIn,
 )
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -58,15 +59,30 @@ class AttachmentsService:
     def __init__(self, store: LocalStore) -> None:
         self._store = store
 
-    async def create_attachment(self, request: AttachmentCreateIn) -> AttachmentOut:
-        source = Path(request.path).expanduser()
+    async def create_attachment(
+        self, request: AttachmentCreateIn | TextAttachmentCreateIn
+    ) -> AttachmentOut:
         name = request.name.replace("\r", " ").replace("\n", " ").strip()
         if not name:
             raise ApiError(400, "invalid_attachment_name", "附件名称不能为空。")
 
-        content_bytes = await asyncio.to_thread(
-            self._read_and_validate_file, source, request.size
-        )
+        if isinstance(request, TextAttachmentCreateIn):
+            source = Path(name)
+            try:
+                content_bytes = request.content.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ApiError(
+                    400, "invalid_attachment_encoding", "文件不是有效的 UTF-8 文本。"
+                ) from None
+            if not content_bytes:
+                raise ApiError(400, "empty_attachment", "不能上传空文件。")
+            if len(content_bytes) > MAX_ATTACHMENT_BYTES:
+                raise ApiError(400, "attachment_too_large", "文件不能超过 100 KB。")
+        else:
+            source = Path(request.path).expanduser()
+            content_bytes = await asyncio.to_thread(
+                self._read_and_validate_file, source, request.size
+            )
         try:
             content = content_bytes.decode("utf-8")
         except UnicodeDecodeError as error:

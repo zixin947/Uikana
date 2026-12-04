@@ -84,16 +84,26 @@ function open(id: string, inSettings = false): void {
 </template>
 <style scoped>
 .icon-rail {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   width: 52px;
   flex: 0 0 52px;
   min-height: 0;
-  padding: 15px 7px 10px;
+  padding: calc(var(--window-titlebar-inset, 0px) + 12px) 7px 10px;
   background: var(--ui-rail);
   color: var(--ui-muted);
-  border-right: 1px solid var(--ui-border);
+}
+.icon-rail::after {
+  content: '';
+  position: absolute;
+  top: var(--window-titlebar-inset, 0px);
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--ui-border);
+  pointer-events: none;
 }
 nav {
   display: flex;

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.errors import ApiError
 from app.schemas.context_compression import ContextTimelineEventOut
@@ -43,7 +45,14 @@ from app.services.context_compression import (
     invalidate_active_context_snapshot,
     record_context_stage_change,
 )
+from app.services.images import ImageAttachments
 from app.services.rag import RAG_SETTINGS, pending_citations_relative
+from app.services.turn_anchors import (
+    RESTORES,
+    REWIND_HISTORY_MODES,
+    bind_turn_message,
+    workspace_identity,
+)
 from app.store import JsonObject, LocalStore, now_ms
 
 CONVERSATIONS_INDEX = "conversations/index.json"
@@ -211,121 +220,146 @@ class ChatHistoryService:
                 self._touch_folder(request.folder_id)
             return self._conversation_out(record)
 
+    async def get_conversation(self, conversation_id: str) -> ConversationOut:
+        async with self._store.transaction():
+            return self._conversation_out(
+                self._require_conversation_record(conversation_id)
+            )
+
     async def branch_conversation(
         self,
         conversation_id: str,
         request: ConversationBranchCreateIn,
     ) -> ConversationBranchOut:
         async with self._store.transaction():
-            conversations = self._conversation_records()
-            source = self._require_conversation_record(conversation_id, conversations)
-            source_messages = self._current_messages(conversation_id)
-            target_index = next(
-                (
-                    index
-                    for index, message in enumerate(source_messages)
-                    if message.get("id") == request.message_id
-                ),
-                None,
+            return self.branch_in_transaction(conversation_id, request)
+
+    def branch_in_transaction(
+        self,
+        conversation_id: str,
+        request: ConversationBranchCreateIn,
+        *,
+        branch_id: str | None = None,
+        restored: bool = False,
+    ) -> ConversationBranchOut:
+        conversations = self._conversation_records()
+        source = self._require_conversation_record(conversation_id, conversations)
+        source_messages = self._current_messages(conversation_id)
+        target_index = next(
+            (
+                index
+                for index, message in enumerate(source_messages)
+                if message.get("id") == request.message_id
+            ),
+            None,
+        )
+        if target_index is None:
+            raise ApiError(404, "message_not_found", "消息不存在。")
+
+        if branch_id is not None:
+            existing = next(
+                (item for item in conversations if item["id"] == branch_id), None
             )
-            if target_index is None:
-                raise ApiError(404, "message_not_found", "消息不存在。")
-
-            folders = self._folder_records()
-            folder_id = cast(str | None, source.get("folder_id"))
-            if folder_id is None:
-                now = now_ms()
-                folder_id = f"folder_{uuid4().hex}"
-                folder_record: JsonObject = {
-                    "id": folder_id,
-                    "name": normalize_title(cast(str, source.get("title"))),
-                    "kind": "manual",
-                    "workspace_id": None,
-                    "workspace_path": None,
-                    "created_at": now,
-                    "updated_at": now,
-                    "deleted_at": None,
-                }
-                folders.append(folder_record)
-                source["folder_id"] = folder_id
-            else:
-                folder_record = self._find_active(
-                    folders, folder_id, "folder_not_found", "文件夹不存在。"
-                )
-
+            if existing is not None:
+                raise ApiError(409, "turn_restore_conflict", "回合分支标识已被占用。")
+        folders = self._folder_records()
+        folder_id = cast(str | None, source.get("folder_id"))
+        if folder_id is None:
             now = now_ms()
-            branch_id = f"conv_{uuid4().hex}"
-            target_source = source_messages[target_index]
-            branch: JsonObject = {
-                "id": branch_id,
-                "title": (
-                    normalize_title(request.title)
-                    if request.title is not None
-                    else f"{source['title']} 的分支"
-                ),
-                "folder_id": folder_id,
-                "workspace_id": source.get("workspace_id"),
-                "workspace_path": source.get("workspace_path"),
-                "workspace_platform": source.get("workspace_platform", "macos"),
-                "context_length": source.get("context_length", "infinite"),
-                "tool_approval_mode": source.get("tool_approval_mode", "ask"),
-                "rag_enabled": source.get(
-                    "rag_enabled",
-                    self._default_rag_enabled(),
-                ),
-                "collaboration_mode": source.get("collaboration_mode", "chat"),
-                "goal_text": source.get("goal_text"),
-                "goal_status": source.get("goal_status", "idle"),
-                "disabled_skill_ids": [],
-                "disabled_mcp_server_ids": [],
-                "extension_overrides_revision": 1,
-                "extension_overrides_updated_at": now,
-                "context_compression_strategy": "hybrid",
-                "context_compression_auto_enabled": True,
-                "context_compression_summarizer_model": None,
-                "context_compression_revision": 1,
-                "active_context_snapshot_id": None,
-                "last_context_compressed_at": None,
-                "pending_compression_reason": None,
-                "branched_from_conversation_id": conversation_id,
-                "branched_from_message_id": request.message_id,
+            folder_id = f"folder_{uuid4().hex}"
+            folder_record: JsonObject = {
+                "id": folder_id,
+                "name": normalize_title(cast(str, source.get("title"))),
+                "kind": "manual",
+                "workspace_id": None,
+                "workspace_path": None,
                 "created_at": now,
                 "updated_at": now,
                 "deleted_at": None,
             }
-            conversations.append(branch)
+            folders.append(folder_record)
+            source["folder_id"] = folder_id
+        else:
+            folder_record = self._find_active(
+                folders, folder_id, "folder_not_found", "文件夹不存在。"
+            )
 
-            id_map: dict[str, str] = {}
-            copied: list[JsonObject] = []
-            for order, source_message in enumerate(source_messages[: target_index + 1]):
-                new_id = f"msg_{uuid4().hex}"
-                id_map[cast(str, source_message["id"])] = new_id
-                copied_message = {
-                    **source_message,
-                    "id": new_id,
-                    "conversation_id": branch_id,
-                    "sort_order": order,
-                    "attachments": [
-                        {**attachment}
-                        for attachment in source_message.get("attachments", [])
-                    ],
-                }
-                copied.append(copied_message)
-                self._append_message(branch_id, "upsert", copied_message)
+        now = now_ms()
+        branch_id = branch_id or f"conv_{uuid4().hex}"
+        target_source = source_messages[target_index]
+        branch: JsonObject = {
+            "id": branch_id,
+            "title": (
+                normalize_title(request.title)
+                if request.title is not None
+                else f"{source['title']} 的分支"
+            ),
+            "folder_id": folder_id,
+            "workspace_id": source.get("workspace_id"),
+            "workspace_path": source.get("workspace_path"),
+            "workspace_platform": source.get("workspace_platform", "macos"),
+            "context_length": source.get("context_length", "infinite"),
+            "tool_approval_mode": source.get("tool_approval_mode", "ask"),
+            "rag_enabled": source.get(
+                "rag_enabled",
+                self._default_rag_enabled(),
+            ),
+            "collaboration_mode": (
+                "chat" if restored else source.get("collaboration_mode", "chat")
+            ),
+            "goal_text": None if restored else source.get("goal_text"),
+            "goal_status": "idle" if restored else source.get("goal_status", "idle"),
+            "disabled_skill_ids": [],
+            "disabled_mcp_server_ids": [],
+            "extension_overrides_revision": 1,
+            "extension_overrides_updated_at": now,
+            "context_compression_strategy": "hybrid",
+            "context_compression_auto_enabled": True,
+            "context_compression_summarizer_model": None,
+            "context_compression_revision": 1,
+            "active_context_snapshot_id": None,
+            "last_context_compressed_at": None,
+            "pending_compression_reason": None,
+            "branched_from_conversation_id": conversation_id,
+            "branched_from_message_id": request.message_id,
+            "created_at": now,
+            "updated_at": now,
+            "deleted_at": None,
+        }
+        conversations.append(branch)
 
-            source_dividers = self._divider_records(conversation_id)
-            copied_dividers = [
-                {
-                    "message_id": id_map[item["message_id"]],
-                    "created_at": item.get("created_at", now),
-                }
-                for item in source_dividers
-                if item.get("message_id") in id_map
-            ]
-            self._write_dividers(branch_id, copied_dividers)
-            folder_record["updated_at"] = now
-            self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            self._store.write_items(FOLDERS_INDEX, folders)
+        id_map: dict[str, str] = {}
+        copied: list[JsonObject] = []
+        for order, source_message in enumerate(source_messages[: target_index + 1]):
+            new_id = f"msg_{uuid4().hex}"
+            id_map[cast(str, source_message["id"])] = new_id
+            copied_message = {
+                **source_message,
+                "id": new_id,
+                "conversation_id": branch_id,
+                "sort_order": order,
+                "attachments": [
+                    {**attachment}
+                    for attachment in source_message.get("attachments", [])
+                ],
+            }
+            copied.append(copied_message)
+            self._append_message(branch_id, "upsert", copied_message)
+
+        source_dividers = self._divider_records(conversation_id)
+        copied_dividers = [
+            {
+                "message_id": id_map[item["message_id"]],
+                "created_at": item.get("created_at", now),
+            }
+            for item in source_dividers
+            if item.get("message_id") in id_map
+        ]
+        self._write_dividers(branch_id, copied_dividers)
+        folder_record["updated_at"] = now
+        self._store.write_items(CONVERSATIONS_INDEX, conversations)
+        self._store.write_items(FOLDERS_INDEX, folders)
+        if not restored:
             self._store.write_json(
                 DESKTOP_STATE,
                 {
@@ -333,15 +367,15 @@ class ChatHistoryService:
                     "recentWorkspaceId": branch.get("workspace_id"),
                 },
             )
-            return ConversationBranchOut(
-                conversation=self._conversation_out(branch),
-                messages=[self._message_out(item) for item in copied],
-                contextDividers=[item["message_id"] for item in copied_dividers],
-                folder=self._folder_out(folder_record),
-                sourceConversation=self._conversation_out(source),
-                sourceConversationId=conversation_id,
-                sourceMessageId=cast(str, target_source["id"]),
-            )
+        return ConversationBranchOut(
+            conversation=self._conversation_out(branch),
+            messages=[self._message_out(item) for item in copied],
+            contextDividers=[item["message_id"] for item in copied_dividers],
+            folder=self._folder_out(folder_record),
+            sourceConversation=self._conversation_out(source),
+            sourceConversationId=conversation_id,
+            sourceMessageId=cast(str, target_source["id"]),
+        )
 
     async def update_conversation(
         self,
@@ -455,6 +489,7 @@ class ChatHistoryService:
         *,
         source_message_id: str | None,
         content_markdown: str,
+        planner_source: tuple[str, str] | None = None,
     ) -> PlanOut:
         async with self._store.transaction():
             conversations = self._conversation_records()
@@ -462,6 +497,22 @@ class ChatHistoryService:
                 conversation_id,
                 conversations,
             )
+            if planner_source is not None:
+                original = self.message_record(conversation_id, source_message_id or "")
+                source_hash, workspace = planner_source
+                if (
+                    original is None
+                    or original["role"] != "user"
+                    or hashlib.sha256(original["content"].encode()).hexdigest()
+                    != source_hash
+                    or workspace
+                    != workspace_identity(conversation.get("workspace_path"))
+                ):
+                    raise ApiError(
+                        409,
+                        "agent_run_options_conflict",
+                        "规划期间目标输入或工作区已变化。",
+                    )
             now = now_ms()
             plans = self._plan_records()
             for plan in plans:
@@ -484,6 +535,15 @@ class ChatHistoryService:
                 "updated_at": now,
                 "confirmed_at": None,
                 "exited_at": None,
+                **(
+                    {
+                        "managed_goal": True,
+                        "source_sha": planner_source[0],
+                        "planner_workspace": planner_source[1],
+                    }
+                    if planner_source
+                    else {}
+                ),
             }
             plans.append(record)
             conversation["collaboration_mode"] = "plan"
@@ -617,42 +677,45 @@ class ChatHistoryService:
 
     async def set_goal_status(self, conversation_id: str, status: str) -> None:
         async with self._store.transaction():
-            conversations = self._conversation_records()
-            conversation = self._require_conversation_record(
-                conversation_id,
-                conversations,
-            )
-            if conversation.get("goal_status") == status:
-                return
-            conversation["goal_status"] = status
-            if status in {"completed", "idle"}:
-                conversation["collaboration_mode"] = "chat"
-                if status == "idle":
-                    conversation["goal_text"] = None
-            else:
-                conversation["collaboration_mode"] = "goal"
-            conversation["updated_at"] = now_ms()
-            self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            self.set_goal_status_in_transaction(conversation_id, status)
+
+    def set_goal_status_in_transaction(self, conversation_id: str, status: str) -> None:
+        conversations = self._conversation_records()
+        conversation = self._require_conversation_record(
+            conversation_id,
+            conversations,
+        )
+        if conversation.get("goal_status") == status:
+            return
+        conversation["goal_status"] = status
+        if status in {"completed", "idle"}:
+            conversation["collaboration_mode"] = "chat"
             if status == "idle":
-                self._stop_active_goal(conversation_id)
-            elif status == "completed":
-                goal_text = cast(str | None, conversation.get("goal_text"))
-                if self._active_goal_record(conversation_id) is None and goal_text:
-                    self._ensure_goal_record(
-                        conversation_id,
-                        user_prompt=goal_text,
-                        status="running",
-                    )
-                self._update_active_goal_status(conversation_id, status)
-            else:
-                goal_text = cast(str | None, conversation.get("goal_text"))
-                if goal_text:
-                    self._ensure_goal_record(
-                        conversation_id,
-                        user_prompt=goal_text,
-                        status=status,
-                    )
-                self._update_active_goal_status(conversation_id, status)
+                conversation["goal_text"] = None
+        else:
+            conversation["collaboration_mode"] = "goal"
+        conversation["updated_at"] = now_ms()
+        self._store.write_items(CONVERSATIONS_INDEX, conversations)
+        if status == "idle":
+            self._stop_active_goal(conversation_id)
+        elif status == "completed":
+            goal_text = cast(str | None, conversation.get("goal_text"))
+            if self._active_goal_record(conversation_id) is None and goal_text:
+                self._ensure_goal_record(
+                    conversation_id,
+                    user_prompt=goal_text,
+                    status="running",
+                )
+            self._update_active_goal_status(conversation_id, status)
+        else:
+            goal_text = cast(str | None, conversation.get("goal_text"))
+            if goal_text:
+                self._ensure_goal_record(
+                    conversation_id,
+                    user_prompt=goal_text,
+                    status=status,
+                )
+            self._update_active_goal_status(conversation_id, status)
 
     async def delete_conversation(
         self,
@@ -723,37 +786,69 @@ class ChatHistoryService:
         self, conversation_id: str, request: MessageCreateIn
     ) -> MessageOut:
         async with self._store.transaction():
-            conversations = self._conversation_records()
-            conversation = self._require_conversation_record(
-                conversation_id, conversations
-            )
-            messages = self._current_messages(conversation_id)
-            message_id = normalize_id(request.id, "msg")
-            if any(item.get("id") == message_id for item in messages):
-                raise ApiError(409, "message_exists", "消息已存在。")
-            record: JsonObject = {
-                "id": message_id,
-                "conversation_id": conversation_id,
-                "role": request.role,
-                "content": request.content,
-                "created_at": request.created_at or now_ms(),
-                "sort_order": len(messages),
-                "attachments": [
-                    item.model_dump() for item in (request.attachments or [])
-                ],
-                "rag_citations": self._message_citations_for_create(
+            return self.append_message_in_transaction(conversation_id, request)
+
+    def append_message_in_transaction(
+        self,
+        conversation_id: str,
+        request: MessageCreateIn,
+        *,
+        run_input: JsonObject | None = None,
+    ) -> MessageOut:
+        self._require_history_writable(conversation_id)
+        conversations = self._conversation_records()
+        conversation = self._require_conversation_record(conversation_id, conversations)
+        messages = self._current_messages(conversation_id)
+        message_id = normalize_id(request.id, "msg")
+        previous = next(
+            (item for item in messages if item.get("id") == message_id), None
+        )
+        if previous is not None:
+            if (
+                request.completed_run_id is not None
+                and previous["role"] == request.role
+                and previous["content"] == request.content
+            ):
+                bind_turn_message(
+                    self._store,
                     conversation_id,
-                    request,
-                    messages,
-                    conversation,
-                ),
-            }
-            if request.thinking is not None:
-                record["thinking"] = request.thinking
-            self._append_message(conversation_id, "upsert", record)
-            conversation["updated_at"] = now_ms()
-            self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            return self._message_out(record)
+                    str(request.completed_run_id),
+                    previous,
+                )
+                return self._message_out(previous)
+            raise ApiError(409, "message_exists", "消息已存在。")
+        image_ids = self._validate_images(
+            conversation_id, request.role, request.image_attachment_ids, messages
+        )
+        record: JsonObject = {
+            "id": message_id,
+            "conversation_id": conversation_id,
+            "role": request.role,
+            "content": request.content,
+            "created_at": request.created_at or now_ms(),
+            "sort_order": len(messages),
+            "attachments": [item.model_dump() for item in (request.attachments or [])],
+            "rag_citations": self._message_citations_for_create(
+                conversation_id,
+                request,
+                messages,
+                conversation,
+            ),
+        }
+        if image_ids:
+            record["image_attachment_ids"] = image_ids
+        if request.thinking is not None:
+            record["thinking"] = request.thinking
+        if run_input is not None:
+            record["run_input"] = run_input
+        if request.completed_run_id is not None:
+            bind_turn_message(
+                self._store, conversation_id, str(request.completed_run_id), record
+            )
+        self._append_message(conversation_id, "upsert", record)
+        conversation["updated_at"] = now_ms()
+        self._store.write_items(CONVERSATIONS_INDEX, conversations)
+        return self._message_out(record)
 
     async def update_message(
         self,
@@ -775,10 +870,18 @@ class ChatHistoryService:
                 record["attachments"] = [
                     item.model_dump() for item in request.attachments
                 ]
+            if request.image_attachment_ids is not None:
+                record["image_attachment_ids"] = self._validate_images(
+                    conversation_id, record["role"], request.image_attachment_ids
+                )
             self._append_message(conversation_id, "upsert", record)
             conversation["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            if {"content", "attachments"} & request.model_fields_set:
+            if {
+                "content",
+                "attachments",
+                "image_attachment_ids",
+            } & request.model_fields_set:
                 invalidate_active_context_snapshot(self._store, conversation_id)
             return self._message_out(record)
 
@@ -807,38 +910,76 @@ class ChatHistoryService:
         include_from: bool,
     ) -> MessagesOut:
         async with self._store.transaction():
-            conversations = self._conversation_records()
-            conversation = self._require_conversation_record(
-                conversation_id, conversations
+            self._truncate_in_transaction(
+                conversation_id, from_message_id, include_from
             )
-            messages = self._current_messages(conversation_id)
-            index = next(
-                (
-                    i
-                    for i, item in enumerate(messages)
-                    if item.get("id") == from_message_id
-                ),
-                None,
-            )
-            if index is None:
-                raise ApiError(404, "message_not_found", "消息不存在。")
-            start = index if include_from else index + 1
-            removed_ids = {cast(str, item["id"]) for item in messages[start:]}
-            for message_id in removed_ids:
-                self._append_message(conversation_id, "delete", {"id": message_id})
-            self._write_dividers(
-                conversation_id,
-                [
-                    item
-                    for item in self._divider_records(conversation_id)
-                    if item.get("message_id") not in removed_ids
-                ],
-            )
-            conversation["updated_at"] = now_ms()
-            self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            if removed_ids:
-                invalidate_active_context_snapshot(self._store, conversation_id)
             return self._messages_out(conversation_id)
+
+    def rewind_in_transaction(
+        self, conversation_id: str, message_id: str, archive_id: str, restore_id: str
+    ) -> JsonObject:
+        messages = self._current_messages(conversation_id)
+        original = self._require_message_record(conversation_id, message_id)
+        self.branch_in_transaction(
+            conversation_id,
+            ConversationBranchCreateIn(
+                messageId=messages[-1]["id"], title="回退前的会话"
+            ),
+            branch_id=archive_id,
+            restored=True,
+        )
+        self._truncate_in_transaction(conversation_id, message_id, True, restore_id)
+        return {"text": original["content"]}
+
+    def restore_history_version(
+        self, conversation_id: str, message_id: str
+    ) -> tuple[str, int]:
+        messages = self._current_messages(conversation_id)
+        index = next(
+            (i for i, row in enumerate(messages) if row["id"] == message_id), None
+        )
+        if index is None:
+            raise ApiError(404, "message_not_found", "消息不存在。")
+        encoded = json.dumps(
+            [messages, self._divider_records(conversation_id)],
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode()
+        return hashlib.sha256(encoded).hexdigest(), len(messages) - index
+
+    def _truncate_in_transaction(
+        self,
+        conversation_id: str,
+        message_id: str,
+        include_from: bool,
+        restore_id: str | None = None,
+    ) -> None:
+        conversations = self._conversation_records()
+        conversation = self._require_conversation_record(conversation_id, conversations)
+        messages = self._current_messages(conversation_id)
+        index = next(
+            (i for i, row in enumerate(messages) if row["id"] == message_id), None
+        )
+        if index is None:
+            raise ApiError(404, "message_not_found", "消息不存在。")
+        start = index if include_from else index + 1
+        removed_ids = {cast(str, item["id"]) for item in messages[start:]}
+        self._require_history_writable(conversation_id, restore_id)
+        for removed in removed_ids:
+            self._append_message(conversation_id, "delete", {"id": removed}, restore_id)
+        self._write_dividers(
+            conversation_id,
+            [
+                item
+                for item in self._divider_records(conversation_id)
+                if item.get("message_id") not in removed_ids
+            ],
+            restore_id,
+        )
+        conversation["updated_at"] = now_ms()
+        self._store.write_items(CONVERSATIONS_INDEX, conversations)
+        if removed_ids:
+            invalidate_active_context_snapshot(self._store, conversation_id)
 
     async def create_context_divider(
         self,
@@ -1295,13 +1436,86 @@ class ChatHistoryService:
         safe_id = self._store.opaque_component(conversation_id)
         return f"conversations/{safe_id}/context-dividers.json"
 
-    def _append_message(
-        self, conversation_id: str, operation: str, message: JsonObject
+    def _require_history_writable(
+        self, conversation_id: str, restore_id: str | None = None
     ) -> None:
+        if any(
+            row["id"] != restore_id
+            and row["conversation_id"] == conversation_id
+            and row["state"] == "applying"
+            and row.get("mode") in REWIND_HISTORY_MODES
+            for row in self._store.read_items(RESTORES)
+        ):
+            raise ApiError(409, "turn_restore_busy", "该会话正在回退。")
+
+    def _append_message(
+        self,
+        conversation_id: str,
+        operation: str,
+        message: JsonObject,
+        restore_id: str | None = None,
+    ) -> None:
+        self._require_history_writable(conversation_id, restore_id)
         self._store.append_jsonl(
             self._messages_relative(conversation_id),
             {"op": operation, "message": message, "at": now_ms()},
         )
+
+    def message_record(
+        self, conversation_id: str, message_id: str
+    ) -> JsonObject | None:
+        return next(
+            (
+                row
+                for row in self._current_messages(conversation_id)
+                if row["id"] == message_id
+            ),
+            None,
+        )
+
+    def run_input_messages(self, conversation_id: str) -> dict[str, JsonObject]:
+        return {
+            m["id"]: m
+            for m in self._current_messages(conversation_id)
+            if isinstance(m.get("run_input"), dict)
+        }
+
+    def image_references(self, conversation_id: str) -> dict[str, list[str]]:
+        return self._image_refs(self._current_messages(conversation_id))
+
+    @staticmethod
+    def _image_refs(messages: list[JsonObject]) -> dict[str, list[str]]:
+        return {
+            message["id"]: message["image_attachment_ids"]
+            for message in messages
+            if message.get("role") == "user" and message.get("image_attachment_ids")
+        }
+
+    def _validate_images(
+        self,
+        conversation_id: str,
+        role: str,
+        images: list[UUID],
+        messages: list[JsonObject] | None = None,
+    ) -> list[str]:
+        if not images:
+            return []
+        if role != "user":
+            raise ApiError(422, "image_role_invalid", "图片附件仅可用于用户消息。")
+        service = ImageAttachments(self._store)
+        references = (
+            self._image_refs(messages)
+            if messages is not None
+            else self.image_references(conversation_id)
+        )
+        ids = [str(image) for image in images]
+        service.authorize(
+            ids,
+            service.records(),
+            conversation_id,
+            {image for values in references.values() for image in values},
+        )
+        return ids
 
     def _current_messages(self, conversation_id: str) -> list[JsonObject]:
         current: dict[str, JsonObject] = {}
@@ -1345,7 +1559,13 @@ class ChatHistoryService:
             return []
         return [item for item in payload["items"] if isinstance(item, dict)]
 
-    def _write_dividers(self, conversation_id: str, dividers: list[JsonObject]) -> None:
+    def _write_dividers(
+        self,
+        conversation_id: str,
+        dividers: list[JsonObject],
+        restore_id: str | None = None,
+    ) -> None:
+        self._require_history_writable(conversation_id, restore_id)
         self._store.write_json(
             self._dividers_relative(conversation_id), {"items": dividers}
         )
@@ -1396,6 +1616,7 @@ class ChatHistoryService:
             status=cast(Any, record.get("status", "pending")),
             revision=cast(int, record.get("revision", 1)),
             contentMarkdown=cast(str, record.get("content_markdown", "")),
+            managedGoal=record.get("managed_goal", False),
             createdAt=cast(int, record["created_at"]),
             updatedAt=cast(int, record["updated_at"]),
             confirmedAt=cast(int | None, record.get("confirmed_at")),
@@ -1469,6 +1690,9 @@ class ChatHistoryService:
             thinking=cast(str | None, record.get("thinking")) or None,
             createdAt=cast(int, record["created_at"]),
             attachments=parsed_attachments,
+            imageAttachmentIds=[
+                UUID(item) for item in record.get("image_attachment_ids", [])
+            ],
             ragCitations=[
                 RagCitationOut.model_validate(item)
                 for item in record.get("rag_citations", [])

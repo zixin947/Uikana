@@ -51,8 +51,19 @@ def estimate_messages(
     tools: Sequence[dict[str, Any]],
 ) -> ContextEstimateInternalOut:
     segments = []
+    image_tokens = 0
     for message in messages:
-        value: dict[str, Any] = {"role": message.type, "content": message.content}
+        content = message.content
+        if isinstance(content, list) and (
+            budget := message.response_metadata.get("uikana_image_tokens")
+        ):
+            image_tokens += int(budget)
+            content = [
+                item
+                for item in content
+                if not isinstance(item, dict) or item.get("type") != "image_url"
+            ]
+        value: dict[str, Any] = {"role": message.type, "content": content}
         if isinstance(message, AIMessage):
             value["tool_calls"] = message.tool_calls
         if isinstance(message, ToolMessage):
@@ -70,7 +81,7 @@ def estimate_messages(
             content=json.dumps(list(tools), ensure_ascii=False, default=str),
         )
     )
-    return TokenBudgetEstimator().estimate(
+    estimate = TokenBudgetEstimator().estimate(
         ContextEstimateInternalIn(
             conversationId=request.conversation_id or "preflight",
             model=request.model,
@@ -78,6 +89,16 @@ def estimate_messages(
             toolSchemaBytes=0,
             extensionSchemaBytes=0,
         )
+    )
+    if not image_tokens:
+        return estimate
+    total = estimate.input_tokens + image_tokens
+    return estimate.model_copy(
+        update={
+            "input_tokens": total,
+            "usage_ratio": total / estimate.context_window_tokens,
+            "count_method": "estimated",
+        }
     )
 
 

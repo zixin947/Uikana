@@ -6,7 +6,8 @@ import re
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from contextlib import aclosing
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from pydantic import ValidationError
 
 from agent_loop import (
     AgentLoopSummaryOut,
@@ -44,9 +46,36 @@ from commands import (
     WorkspaceSubprocessPermissionMismatchError,
 )
 from context_compression.models import ContextCompressionRuntimeInternalIn
-from errors import OrchestrationError
+from errors import RuntimeStateError as RuntimeStateError
 from file_tools import FileMutationPlan, WorkspaceFileError, WorkspaceFileTools
 from graphs.chat import to_langchain_messages
+from harness.inbox import TurnInbox
+from harness.intent import SourceRequirement
+from harness.project_checks import PROJECT_CHECKS_PATH, Manifest, ProjectVerification
+from harness.protocol import (
+    MAX_TEAM_DEPTH,
+    CancelRunInternalIn,
+    RunInputInternalIn,
+    RunInputInternalOut,
+    SubtaskLimits,
+    SubtaskRequest,
+)
+from harness.teams import (
+    BUILTIN_PROFILES,
+    PROFILE_PATH,
+    TEAM_SCHEMA,
+    TEAM_TOOL,
+    Overlay,
+    Profile,
+    ProfileCatalog,
+    Proposal,
+    TaskSpec,
+    TeamRequest,
+    disjoint_writers,
+    workspace_identity,
+)
+from harness.turn import ModelTurn
+from harness.turn import ToolCall as ToolCall
 from llm.openai_compatible import OpenAICompatibleGateway
 from mcp_runtime import McpHost, McpRuntimeError, McpToolBinding
 from permissions import (
@@ -60,6 +89,7 @@ from schemas import (
     ChatStreamInternalIn,
     CommandJobRerunInternalIn,
     HostOperationResolutionInternalIn,
+    TeamProjectInternalIn,
     ToolStepInternalEvent,
     WorkspacePreflightInternalIn,
     validate_file_change_relative_path,
@@ -129,6 +159,7 @@ TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
+                    "proposalId": {"type": "string"},
                 },
                 "required": ["path", "content"],
                 "additionalProperties": False,
@@ -555,28 +586,30 @@ MCP_INTERNAL_TOOL_NAMES = frozenset({"mcp_read_resource", "mcp_get_prompt"})
 EXTENSION_INSTALL_TOOL_NAMES = frozenset(
     {"skill_install_local", "skill_install_url", "mcp_register"}
 )
+READONLY_SUBTASK = "readonly_subtask"
+READONLY_SUBTASK_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": READONLY_SUBTASK,
+        "description": "委派一个只读文件分析子任务，结果仅供当前回合参考。",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["task", "relativePaths"],
+            "properties": {
+                "task": {"type": "string", "minLength": 1, "maxLength": 2048},
+                "relativePaths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                },
+            },
+        },
+    },
+}
 GOAL_INTERNAL_TOOL_NAMES = frozenset({"todo_write", "complete_step"})
-
-
-class RuntimeStateError(OrchestrationError):
-    def __init__(self, code: str, message: str, status_code: int = 409) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status_code = status_code
-
-
-@dataclass(frozen=True)
-class ToolCall:
-    id: str
-    name: str
-    args: dict[str, Any]
-
-
-@dataclass
-class _ToolCallAccumulator:
-    id: str | None = None
-    name: str | None = None
-    arguments: str = ""
+GOAL_ARTIFACT_CHECK = "goal:artifact"
 
 
 @dataclass
@@ -599,6 +632,15 @@ class PendingHostOperation:
     operation_type: str
     idempotency_key: str
     resolution: HostOperationResolutionInternalIn | None = None
+    subtask_limits: SubtaskLimits | None = None
+    subtask_deadline: int | None = None
+    delegated: SubtaskRequest | None = None
+    child_run_id: str | None = None
+    team: TeamRequest | None = None
+    team_profiles: list[Profile] = field(default_factory=list, repr=False)
+    team_runs: dict[int, str] = field(default_factory=dict)
+    team_sessions: dict[int, str] = field(default_factory=dict)
+    team_finished: dict[int, Overlay | None] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -646,6 +688,27 @@ class AgentSession:
     mutations: dict[str, "FileMutationIdentity"] = field(default_factory=dict)
     goal_state: GoalState = field(default_factory=GoalState)
     loop: LoopState = field(default_factory=LoopState, repr=False)
+    inbox: TurnInbox | None = field(default=None, repr=False)
+    project: ProjectVerification | None = field(default=None, repr=False)
+    owner: asyncio.Task[Any] | None = field(default=None, repr=False)
+    profiles: dict[str, Profile] = field(default_factory=dict, repr=False)
+    overlay: Overlay | None = field(default=None, repr=False)
+    inherited_overlay: Overlay | None = field(default=None, repr=False)
+    delegated_workspace_identity: str | None = field(default=None, repr=False)
+    proposals: dict[str, Proposal] = field(default_factory=dict, repr=False)
+    continuation_call_id: str | None = None
+
+    def project_grant(self, project_id: str | None) -> TeamProjectInternalIn | None:
+        if project_id is None:
+            return self.request.team_target
+        return next(
+            (
+                grant
+                for grant in self.request.team_projects
+                if grant.project_id == project_id
+            ),
+            None,
+        )
 
 
 @dataclass
@@ -656,6 +719,7 @@ class FileMutationIdentity:
     relative_path: str
     planned_after_sha256: str
     planned_after_size: int
+    project_id: str | None = None
     result: dict[str, Any] | None = None
 
 
@@ -733,12 +797,71 @@ class AgentRuntime:
         }
 
     async def stream(
-        self, request: ChatStreamInternalIn
+        self, request: ChatStreamInternalIn, *, accept_inputs: bool = False
     ) -> AsyncGenerator[SseEvent, None]:
         self._require_agent_request(request)
+        if (
+            request.team_target is not None
+            and request.subtask is None
+            or (request.team_projects or request.team_continuation is not None)
+            and (
+                not request.team_tree
+                or not request.team_mode
+                or request.subtask is not None
+            )
+        ):
+            raise RuntimeStateError(
+                "agent_team_scope_conflict", "团队授权与当前回合不符。"
+            )
+        goal_file = request.goal_turn.file_path if request.goal_turn else None
+        if goal_file and (
+            not request.source_input
+            or not request.source_input.confirmed_plan
+            or request.source_input.confirmed_plan.text != f"写入 `{goal_file}`"
+        ):
+            raise RuntimeStateError(
+                "agent_goal_scope_conflict", "文件目标缺少已确认的计划。"
+            )
         run_id = self._required(request.run_id)
         if run_id in self._sessions or self._get_tombstone(run_id) is not None:
             raise RuntimeStateError("run_already_exists", "Agent run 已在运行。")
+        delegated = self._validate_subtask_request(request)
+        parent = (
+            self._require_session(str(request.subtask.parent_run_id))
+            if request.subtask is not None
+            else None
+        )
+        inherited = (
+            Overlay.visible(parent.inherited_overlay, parent.overlay)
+            if parent
+            else None
+        )
+        delegated_identity = None
+        if parent:
+            delegated_identity = (
+                request.team_target.workspace_identity
+                if request.team_target
+                else parent.delegated_workspace_identity
+                or workspace_identity(self._required(request.workspace_path))
+            )
+            if delegated_identity is None:
+                raise RuntimeStateError(
+                    "agent_team_scope_conflict", "委派的工作区不可用。"
+                )
+        overlay = None
+        if delegated and delegated[1]:
+            assert delegated_identity
+            overlay = (
+                inherited.fork(delegated[1])
+                if inherited is not None
+                else await asyncio.to_thread(
+                    Overlay,
+                    self.file_tools,
+                    self._required(request.workspace_path),
+                    delegated[1],
+                    identity=delegated_identity,
+                )
+            )
         extensions = freeze_extensions(request.extensions)
         context_compression = request.context_compression
         safe_request = request.model_copy(
@@ -749,6 +872,40 @@ class AgentRuntime:
             extensions,
             context_compression,
         )
+        profiles = (
+            parent.profiles
+            if parent and request.team_tree
+            else await self._team_profiles(request)
+        )
+        if profiles:
+            system_content += (
+                "\n\n可委派的角色："
+                + "、".join(profiles)
+                + "。同一批的写入路径互不重叠。"
+            )
+            if parent is None:
+                system_content += (
+                    "子任务编辑须用返回的 proposalId 和对应 path 调用 write_file"
+                    "（content 填空字符串），由用户审核。"
+                )
+                if request.team_projects:
+                    system_content += (
+                        "可选目标项目 ID 与名称："
+                        + json.dumps(
+                            [
+                                [grant.project_id, grant.title]
+                                for grant in request.team_projects
+                            ],
+                            ensure_ascii=False,
+                        )
+                        + "。仅用 projectId 选择获准项目，项目内使用相对路径。"
+                    )
+            else:
+                system_content += (
+                    "只能委派已授予的路径及写入范围。子级结果合入当前隔离副本。"
+                )
+        if delegated:
+            system_content += "\n\n子任务角色职责：" + delegated[0].instructions
         session = AgentSession(
             request=safe_request,
             messages=[
@@ -758,19 +915,67 @@ class AgentRuntime:
             extensions=extensions,
             context_compression=context_compression,
             goal_state=self._goal_state_from_payload(request.goal_state),
-            loop=LoopState(limits=self._loop_limits, created_at=self._clock()),
+            loop=LoopState(
+                limits=self._limits_for_turn(request), created_at=self._clock()
+            ),
+            inbox=(
+                TurnInbox()
+                if accept_inputs
+                and (
+                    request.source_input is not None
+                    or (delegated and request.team_tree)
+                )
+                else None
+            ),
+            project=(
+                ProjectVerification.for_turn(request.inherited_project_checks)
+                if request.project_checks
+                and request.workspace_path
+                and request.collaboration_mode != "plan"
+                else None
+            ),
+            owner=asyncio.current_task(),
+            profiles=profiles,
+            overlay=overlay,
+            inherited_overlay=inherited,
+            delegated_workspace_identity=delegated_identity,
         )
         session.loop.advancing = True
         session.loop.task_kind = (
             "plan" if request.collaboration_mode == "plan" else "answer"
         )
-        if session.loop.task_kind != "plan":
+        if goal_file:
+            session.loop.task_kind = "execution"
+            assert request.goal_turn is not None
+            source_id = request.goal_turn.step_source_ids[0]
+            session.loop.source_requirements = (
+                SourceRequirement(
+                    GOAL_ARTIFACT_CHECK, "user", source_id, None, "execution"
+                ),
+            )
+            session.loop.checks[GOAL_ARTIFACT_CHECK] = RequiredCheckInternalOut(
+                id=GOAL_ARTIFACT_CHECK,
+                kind="artifact",
+                origin="user",
+                sourceId=source_id,
+                subjectId=goal_file,
+                expected=True,
+                status="pending",
+            )
+        elif request.team_continuation is not None:
+            # 用户选择了既有子会话。文字只交给该子会话，父回合检查真实宿主回执。
+            session.loop.task_kind = "execution"
+        elif session.loop.task_kind != "plan" and request.subtask is None:
             session.loop.bind_sources(
                 [(message.role, message.content) for message in request.messages],
                 str(request.workspace_path),
+                request.source_input,
             )
         self._sessions[run_id] = session
-        session.loop.proposed_todos.update(todo.id for todo in session.goal_state.todos)
+        if request.goal_turn is None:
+            session.loop.proposed_todos.update(
+                todo.id for todo in session.goal_state.todos
+            )
         preserve_waiting = False
         try:
             yield "message", self._assistant_start_event(run_id, "running")
@@ -792,8 +997,25 @@ class AgentRuntime:
             mcp_catalog = self._mcp_system_context(session)
             if mcp_catalog:
                 session.messages.append(SystemMessage(content=mcp_catalog))
-            async for runtime_event in self._continue_session(session):
-                yield runtime_event
+            if request.team_continuation is not None:
+                args = {"tasks": [request.team_continuation]}
+                call_id = f"team-continue-{uuid4()}"
+                session.continuation_call_id = call_id
+                session.messages.append(
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"id": call_id, "name": TEAM_TOOL, "args": args}],
+                    )
+                )
+                async for runtime_event in self._process_calls(
+                    session, [ToolCall(call_id, TEAM_TOOL, args)]
+                ):
+                    yield runtime_event
+                if session.status == "running":
+                    session.loop.blocked_code = "agent_team_unavailable"
+            if session.status == "running":
+                async for runtime_event in self._continue_session(session):
+                    yield runtime_event
             preserve_waiting = session.status in {"waiting_approval", "waiting_host"}
         except asyncio.CancelledError:
             session.status = "cancelled"
@@ -809,6 +1031,373 @@ class AgentRuntime:
                 session,
                 preserve_waiting=preserve_waiting,
             )
+
+    def _limits_for_turn(self, request: ChatStreamInternalIn) -> LoopLimits:
+        if request.subtask is not None:
+            child_limits = request.subtask.limits
+            return replace(
+                self._loop_limits,
+                model_calls=child_limits.model_calls,
+                work_steps=child_limits.work_steps,
+                wait_seconds=child_limits.wait_ms / 1000,
+                active_seconds=child_limits.active_ms / 1000,
+                ttl_seconds=max(0, request.subtask.deadline_at / 1000 - time.time()),
+            )
+        goal = request.goal_turn
+        if goal is None:
+            return self._loop_limits
+        limits = self._loop_limits
+        remaining = goal.remaining
+        return replace(
+            limits,
+            model_calls=min(limits.model_calls, remaining.model_calls),
+            work_steps=min(limits.work_steps, remaining.work_steps),
+            wait_seconds=min(limits.wait_seconds, remaining.wait_ms / 1000),
+            active_seconds=min(limits.active_seconds, remaining.active_ms / 1000),
+            ttl_seconds=min(
+                limits.ttl_seconds, max(0, goal.deadline_at / 1000 - time.time())
+            ),
+        )
+
+    async def _team_profiles(self, request: ChatStreamInternalIn) -> dict[str, Profile]:
+        if (
+            not request.team_mode
+            or not request.workspace_path
+            or request.subtask is not None
+        ):
+            return {}
+        profiles = dict(BUILTIN_PROFILES)
+        if (
+            decide_tool_permission(
+                tool_name="read_file",
+                subject=PROFILE_PATH,
+                mode=cast(ToolApprovalMode, request.tool_approval_mode),
+                rules=request.permission_rules,
+            ).decision
+            != "allow"
+        ):
+            return profiles
+        try:
+            raw = await asyncio.to_thread(
+                self.file_tools.read_project_configuration,
+                request.workspace_path,
+                PROFILE_PATH,
+                limit=16384,
+            )
+            if raw:
+                profiles.update(
+                    {
+                        key: profile
+                        for key, profile in ProfileCatalog.model_validate_json(
+                            raw
+                        ).root.items()
+                        if re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", key)
+                    }
+                )
+        except (WorkspaceFileError, ValidationError):
+            pass
+        return profiles
+
+    def _validate_subtask_request(
+        self, request: ChatStreamInternalIn
+    ) -> tuple[Profile, list[str]] | None:
+        child = request.subtask
+        if child is None:
+            return None
+        parent = self._require_session(str(child.parent_run_id))
+        pending = parent.pending_operation
+        slot = child.team_slot
+        spec: SubtaskRequest | None
+        if (
+            pending is not None
+            and slot is not None
+            and pending.team
+            and slot < len(pending.team.tasks)
+        ):
+            spec = pending.team.tasks[slot]
+            profile = pending.team_profiles[slot]
+            enabled = (
+                self._offers_team(parent)
+                and pending.operation_type == TEAM_TOOL
+                and slot not in pending.team_runs
+            )
+        else:
+            spec = pending.delegated if pending else None
+            profile = BUILTIN_PROFILES["researcher"]
+            enabled = (
+                slot is None
+                and parent.request.read_only_subtasks
+                and pending is not None
+                and pending.operation_type == READONLY_SUBTASK
+                and pending.child_run_id is None
+            )
+        parent_depth = parent.request.subtask.depth if parent.request.subtask else 0
+        task = spec if isinstance(spec, TaskSpec) else None
+        target = parent.project_grant(task.project_id) if task else None
+        workspace = target.workspace_path if target else parent.request.workspace_path
+        prior = request.messages[:-1]
+        if (
+            child.depth != parent_depth + 1
+            or (parent_depth > 0 and (slot is None or not parent.request.team_tree))
+            or not enabled
+            or pending is None
+            or pending.id != str(child.operation_id)
+            or pending.subtask_limits != child.limits
+            or pending.subtask_deadline != child.deadline_at
+            or spec is None
+            or spec.relative_paths != child.relative_paths
+            or parent.request.conversation_id != request.conversation_id
+            or request.workspace_path != workspace
+            or request.team_target != target
+            or target is not None
+            and workspace_identity(target.workspace_path) != target.workspace_identity
+            or parent.request.workspace_platform != request.workspace_platform
+            or parent.request.tool_approval_mode != request.tool_approval_mode
+            or parent.request.permission_rules != request.permission_rules
+            or (profile.model or parent.request.model) != request.model
+            or parent.request.base_url != request.base_url
+            or parent.request.api_key != request.api_key
+            or request.collaboration_mode != "chat"
+            or request.read_only_subtasks
+            or request.team_mode is not None
+            or request.team_tree != (slot is not None and parent.request.team_tree)
+            or request.team_projects
+            or request.team_continuation is not None
+            or request.source_input is not None
+            or request.extensions is not None
+            or request.project_checks
+            or request.inherited_project_checks is not None
+            or request.goal_turn is not None
+            or request.goal_state is not None
+            or request.context_compression is not None
+            or (child.session_id is not None) != request.team_tree
+            or (
+                task
+                and task.continue_session_id is not None
+                and task.continue_session_id != child.session_id
+            )
+            or (prior and (not task or not task.continue_session_id))
+            or len(prior) > 8
+            or len(prior) % 2 != 0
+            or any(
+                m.role != ("user" if i % 2 == 0 else "assistant")
+                or len(m.content) > 8192
+                for i, m in enumerate(prior)
+            )
+            or request.messages[-1].role != "user"
+            or request.messages[-1].content != spec.task
+        ):
+            raise RuntimeStateError(
+                "agent_subtask_conflict", "只读子任务与授权的父回合不符。"
+            )
+        if slot is None:
+            pending.child_run_id = request.run_id
+            return None
+        pending.team_runs[slot] = self._required(request.run_id)
+        if child.session_id is not None:
+            pending.team_sessions[slot] = str(child.session_id)
+        assert pending.team is not None
+        return profile, pending.team.tasks[slot].write_paths
+
+    def _subtask_allowance(
+        self,
+        state: LoopState,
+        *,
+        slots: int = 1,
+        team: bool = False,
+        parent_deadline: int | None = None,
+    ) -> tuple[SubtaskLimits, int] | None:
+        ttl_ms = int(
+            (state.created_at + state.limits.ttl_seconds - self._clock()) * 1000
+        )
+        wait = min(
+            60000,
+            ttl_ms,
+            (int(state.limits.wait_seconds * 1000) - state.wait_ms) // slots,
+        )
+        active = min(
+            wait, (int(state.limits.active_seconds * 1000) - state.active_ms) // slots
+        )
+        model = min(
+            6 if team else 2,
+            (state.limits.model_calls - state.model_calls - int(team)) // slots,
+        )
+        if min(wait, active, model) <= 0:
+            return None
+        work = max(
+            0,
+            min(
+                8 if team else 4, (state.limits.work_steps - state.work_steps) // slots
+            ),
+        )
+        deadline = int(time.time() * 1000) + active
+        if parent_deadline is not None:
+            deadline = min(deadline, parent_deadline)
+        return (
+            SubtaskLimits(
+                modelCalls=model, workSteps=work, waitMs=wait, activeMs=active
+            ),
+            deadline,
+        )
+
+    @staticmethod
+    def _charge_subtask(
+        session: AgentSession, pending: PendingHostOperation, result: dict[str, Any]
+    ) -> None:
+        allowance = pending.subtask_limits
+        if allowance is None:
+            return
+        if pending.team is not None:
+            for slot, child in enumerate(result["children"]):
+                AgentRuntime._charge_child(session, allowance, child.pop("usage", None))
+                overlay = pending.team_finished.get(slot)
+                if overlay and child["status"] == "succeeded":
+                    proposals = [p for p in overlay.files.values() if p.changed]
+                    if session.request.subtask is not None:
+                        assert session.overlay or not proposals
+                        if session.overlay:
+                            for proposal in proposals:
+                                assert proposal.content is not None
+                                session.overlay.write(proposal.path, proposal.content)
+                        child["stagedPaths"] = [p.path for p in proposals]
+                        continue
+                    grant = session.project_grant(pending.team.tasks[slot].project_id)
+                    for proposal in proposals:
+                        proposal.project_id = grant.project_id if grant else None
+                    session.proposals.update({p.id: p for p in proposals})
+                    child["proposals"] = [
+                        {"proposalId": p.id, "path": p.path} for p in proposals
+                    ]
+            return
+        AgentRuntime._charge_child(session, allowance, result.pop("usage", None))
+
+    @staticmethod
+    def _charge_child(
+        session: AgentSession, allowance: SubtaskLimits, raw: Any
+    ) -> None:
+        usage = allowance.model_dump(by_alias=True)
+        if (
+            isinstance(raw, dict)
+            and set(raw) == set(usage)
+            and all(
+                type(raw[key]) is int and 0 <= raw[key] <= limit
+                for key, limit in usage.items()
+            )
+        ):
+            usage = raw
+        session.loop.model_calls += usage["modelCalls"]
+        session.loop.work_steps += usage["workSteps"]
+        session.loop.wait_ms += usage["waitMs"]
+        session.loop.active_ms += usage["activeMs"]
+
+    @staticmethod
+    def _valid_team_result(
+        pending: PendingHostOperation, resolution: HostOperationResolutionInternalIn
+    ) -> bool:
+        children = resolution.result.get("children")
+        if (
+            pending.team is None
+            or resolution.extensions is not None
+            or not isinstance(children, list)
+            or len(children) != len(pending.team.tasks)
+        ):
+            return False
+        ids: set[str] = set()
+        statuses: list[str] = []
+        for slot, child in enumerate(children):
+            if not isinstance(child, dict) or set(child) - {"sessionId"} != {
+                "childRunId",
+                "status",
+                "summary",
+                "usage",
+            }:
+                return False
+            child_id = child["childRunId"]
+            status = child["status"]
+            if (
+                not isinstance(child_id, str)
+                or child_id in ids
+                or child_id != pending.team_runs.get(slot, child_id)
+                or status not in ("succeeded", "cancelled", "failed", "interrupted")
+                or (status == "succeeded" and slot not in pending.team_finished)
+                or child.get("sessionId")
+                != (pending.team_sessions.get(slot) if status == "succeeded" else None)
+                or not isinstance(child["summary"], str)
+                or len(child["summary"]) > 2048
+            ):
+                return False
+            ids.add(child_id)
+            statuses.append(status)
+        return (resolution.status == "succeeded") == all(
+            status == "succeeded" for status in statuses
+        )
+
+    def offer_input(self, run_id: str, item: RunInputInternalIn) -> RunInputInternalOut:
+        try:
+            session = self._require_session(run_id)
+        except RuntimeStateError as error:
+            if error.status_code == 404:
+                raise RuntimeStateError(
+                    "agent_run_not_found", "运行不存在。", 404
+                ) from None
+            raise
+        if session.request.conversation_id != item.conversation_id:
+            raise RuntimeStateError("agent_run_not_found", "运行不存在。", 404)
+        if (item.runtime_instance_id, item.runtime_epoch) != (
+            self.runtime_instance_id,
+            self.runtime_epoch,
+        ):
+            raise RuntimeStateError("agent_input_conflict", "运行实例已变化。")
+        if session.inbox is None:
+            raise RuntimeStateError("agent_input_unsupported", "本轮不支持补充消息。")
+        return session.inbox.offer(item)
+
+    def _input_event(
+        self, session: AgentSession, state: str, ids: list[str]
+    ) -> SseEvent:
+        return "message", {
+            "kind": "_agent_input_status",
+            "state": state,
+            "inputIds": ids,
+            "runId": session.request.run_id,
+            "conversationId": session.request.conversation_id,
+            "runtimeInstanceId": self.runtime_instance_id,
+            "runtimeEpoch": self.runtime_epoch,
+        }
+
+    def _consume_inputs(self, session: AgentSession) -> list[SseEvent]:
+        inbox = session.inbox
+        if inbox is None or inbox.sealed:
+            return []
+        target = inbox.source_id
+        inputs, late = inbox.drain()
+        for item in inputs:
+            session.messages.append(HumanMessage(content=item.text))
+            if session.request.subtask is None:
+                session.loop.bind_input(
+                    str(item.input_id),
+                    item.text,
+                    str(session.request.workspace_path),
+                    clarifies=target if item.reply_to_checkpoint_id else None,
+                )
+            if session.request.collaboration_mode == "plan":
+                session.loop.task_kind = "plan"
+            session.loop.revision += 1
+        events = []
+        if inputs:
+            events.append(
+                self._input_event(
+                    session, "consumed", [str(i.input_id) for i in inputs]
+                )
+            )
+        if late:
+            events.append(self._input_event(session, "follow_up", late))
+        return events
+
+    def _seal_inputs(self, session: AgentSession) -> list[SseEvent]:
+        if session.inbox is None or session.inbox.sealed:
+            return []
+        return [self._input_event(session, "sealed", session.inbox.seal())]
 
     def resolve_approval(
         self,
@@ -829,6 +1418,14 @@ class AgentRuntime:
             raise RuntimeStateError(
                 "approval_already_resolved",
                 "审批已经处理，不能更改结果。",
+            )
+        if (
+            "proposalId" in pending.tool_call.args
+            and decision.decision == "approved"
+            and decision.decision_scope not in {None, "once"}
+        ):
+            raise RuntimeStateError(
+                "agent_team_approval_scope", "合入子任务改动仅支持本次审批。"
             )
         pending.status = decision.decision
         pending.decision_scope = decision.decision_scope or "once"
@@ -864,6 +1461,24 @@ class AgentRuntime:
                 "host_operation_tool_call_mismatch",
                 "宿主事务与工具调用不匹配。",
             )
+        if pending.operation_type == READONLY_SUBTASK and (
+            resolution.extensions is not None
+            or str(resolution.result.get("childRunId")) != pending.child_run_id
+            and (pending.child_run_id is not None or resolution.status == "succeeded")
+            or pending.child_run_id in self._sessions
+        ):
+            raise RuntimeStateError(
+                "agent_subtask_conflict", "子任务回执与当前委派不符。"
+            )
+        if pending.operation_type == TEAM_TOOL and (
+            not self._valid_team_result(pending, resolution)
+            or any(
+                child_id in self._sessions for child_id in pending.team_runs.values()
+            )
+        ):
+            raise RuntimeStateError(
+                "agent_subtask_conflict", "子任务批次回执与委派不符。"
+            )
         computed_sha256 = self._host_resolution_sha256(resolution)
         if computed_sha256 != resolution.result_sha256:
             raise RuntimeStateError(
@@ -892,7 +1507,6 @@ class AgentRuntime:
     async def resume(
         self, run_id: str, *, claim_token: str | None = None
     ) -> AsyncGenerator[SseEvent, None]:
-        from contextlib import aclosing
 
         session = self._require_session(run_id)
         if claim_token is not None:
@@ -904,9 +1518,22 @@ class AgentRuntime:
         self._require_idle(session)
         self._require_source_resolution(session)
         session.loop.advancing = True
+        session.owner = asyncio.current_task()
         preserve = False
         try:
-            if session.loop.checkpoint is not None:
+            if (
+                session.inbox
+                and session.inbox.has_reply()
+                and session.loop.code == "agent_clarification_required"
+            ):
+                session.loop.checkpoint = None
+                session.loop.code = None
+                session.loop.phase = "running"
+                session.status = "running"
+                for event in self._consume_inputs(session):
+                    yield event
+                stream = self._continue_session(session)
+            elif session.loop.checkpoint is not None:
                 stream = self._resume_checkpoint(session)
             else:
                 stream = self._resume_tools(run_id)
@@ -914,10 +1541,53 @@ class AgentRuntime:
                 async for event in stream:
                     yield event
             preserve = session.status in {"waiting_host", "waiting_approval"}
+        except asyncio.CancelledError:
+            session.status = "cancelled"
+            raise
         finally:
             if not preserve:
                 await self._cancel_remaining(session)
             self._finalize_stream_session(run_id, session, preserve_waiting=preserve)
+
+    async def cancel_run(
+        self, run_id: str, request: CancelRunInternalIn
+    ) -> dict[str, str]:
+        session = self._sessions.get(run_id)
+        if (
+            (request.runtime_instance_id, request.runtime_epoch)
+            != (
+                self.runtime_instance_id,
+                self.runtime_epoch,
+            )
+            or session is None
+            or session.request.conversation_id != request.conversation_id
+        ):
+            raise RuntimeStateError(
+                "run_not_found", "运行不存在或已离开当前实例。", 404
+            )
+        await self._cancel_owned_session(run_id, session)
+        return {"status": "cancelled"}
+
+    async def _cancel_owned_session(self, run_id: str, session: AgentSession) -> None:
+        pending = session.pending_operation
+        children = list(pending.team_runs.values()) if pending else []
+        if pending and pending.child_run_id:
+            children.append(pending.child_run_id)
+        for child_id in children:
+            child = self._sessions.get(child_id)
+            if child is not None:
+                await self._cancel_owned_session(child_id, child)
+        if (
+            session.loop.advancing
+            and session.owner is not None
+            and session.owner != asyncio.current_task()
+        ):
+            session.owner.cancel()
+            await asyncio.gather(session.owner, return_exceptions=True)
+        if self._sessions.get(run_id) is session:
+            session.status = "cancelled"
+            await self._cancel_remaining(session)
+            self._finalize_stream_session(run_id, session, preserve_waiting=False)
 
     async def _resume_tools(self, run_id: str) -> AsyncIterator[SseEvent]:
         session = self._require_session(run_id)
@@ -1102,6 +1772,9 @@ class AgentRuntime:
             yield "message", self._run_status_event(run_id, "running")
             yield "message", self._loop_event(session)
             result = dict(resolution.result)
+            if pending.team is not None:
+                result["children"] = [dict(child) for child in result["children"]]
+            self._charge_subtask(session, pending, result)
             result.setdefault("ok", resolution.status == "succeeded")
             result.setdefault("status", resolution.status)
             if resolution.error_code:
@@ -1433,6 +2106,14 @@ class AgentRuntime:
         }
 
     async def close(self) -> None:
+        for run_id, session in list(self._sessions.items()):
+            if self._sessions.get(run_id) is session and (
+                session.request.subtask is not None
+                or session.pending_operation is not None
+                and session.pending_operation.operation_type
+                in {READONLY_SUBTASK, TEAM_TOOL}
+            ):
+                await self._cancel_owned_session(run_id, session)
         rerun_tasks = list(self._rerun_tasks.values())
         for task in rerun_tasks:
             task.cancel()
@@ -1473,6 +2154,12 @@ class AgentRuntime:
                 "cancelled" if session.status == "cancelled" else "failed"
             )
             session.loop.revision += 1
+        child = session.request.subtask
+        if child and child.team_slot is not None and session.status == "completed":
+            parent = self._sessions.get(str(child.parent_run_id))
+            pending = parent.pending_operation if parent else None
+            if pending and pending.team_runs.get(child.team_slot) == run_id:
+                pending.team_finished[child.team_slot] = session.overlay
         if self._sessions.get(run_id) is session:
             self._sessions.pop(run_id, None)
 
@@ -1480,8 +2167,6 @@ class AgentRuntime:
         self,
         session: AgentSession,
     ) -> AsyncIterator[SseEvent]:
-        from context_compression.budget import enforce_budget
-
         run_id = self._required(session.request.run_id)
         state = session.loop
         while True:
@@ -1503,54 +2188,67 @@ class AgentRuntime:
             state.phase = "running"
             state.revision += 1
             yield "message", self._loop_event(session)
-            tools = self._session_tools(session)
-            messages = enforce_budget(session.request, session.messages, tools)
-            accumulators: dict[int, _ToolCallAccumulator] = {}
-            content = ""
-            started = self._clock()
-            state.model_calls += 1
+            await self._observe_project(session)
+            while received := self._consume_inputs(session):
+                for event in received:
+                    yield event
+            turn = ModelTurn()
+            answer_only = (
+                session.request.source_input is not None
+                and session.request.collaboration_mode == "chat"
+                and state.task_kind == "answer"
+                and state.source_intent == "confirmed_answer"
+                and not state.source_pending
+            )
+            history = session.messages
+            if (
+                session.project
+                and session.project.checks
+                and state.task_kind == "execution"
+            ):
+                history = [
+                    *session.messages,
+                    SystemMessage(
+                        content="项目声明了以下验收项。保持原用户要求，通过正常工具和权限运行对应检查。\n"
+                        + session.project.model_context()
+                    ),
+                ]
             try:
-                deadline = min(
-                    state.limits.active_seconds - state.active_ms / 1000,
-                    state.limits.ttl_seconds - (started - state.created_at),
-                )
-                async with asyncio.timeout(max(0.001, deadline)):
-                    async for chunk in self.gateway.stream_agent(
-                        api_key=session.request.api_key.get_secret_value(),
-                        base_url=session.request.base_url,
-                        model=session.request.model,
-                        temperature=session.request.temperature,
-                        messages=messages,
-                        tools=tools,
-                    ):
-                        if chunk.thinking:
-                            yield "message", {
-                                "kind": "thinking_delta",
-                                "delta": chunk.thinking,
-                                "runId": run_id,
-                            }
-                        content += chunk.content or ""
-                        for fragment in chunk.tool_calls:
-                            accumulator = accumulators.setdefault(
-                                fragment.index, _ToolCallAccumulator()
-                            )
-                            accumulator.id = fragment.id or accumulator.id
-                            accumulator.name = fragment.name or accumulator.name
-                            accumulator.arguments += fragment.arguments
+                async with aclosing(
+                    turn.sample(
+                        self.gateway,
+                        session.request,
+                        history,
+                        () if answer_only else self._session_tools(session),
+                        state,
+                        self._clock,
+                    )
+                ) as thinking:
+                    async for delta in thinking:
+                        yield "message", {
+                            "kind": "thinking_delta",
+                            "delta": delta,
+                            "runId": run_id,
+                        }
             except TimeoutError:
                 async for event in self._loop_failure(
                     session, "agent_budget_exhausted"
                 ):
                     yield event
                 return
-            finally:
-                state.active_ms += max(0, int((self._clock() - started) * 1000))
-            if state.progress == state.last_model_progress:
-                state.no_progress += 1
-            else:
-                state.no_progress = 0
-            state.last_model_progress = state.progress
-            calls = self._finalize_tool_calls(accumulators)
+            calls, content = turn.calls, turn.content
+            # 模型尚未分派的提议可以丢弃；已分派批次总是先完整配对。
+            received = self._consume_inputs(session)
+            if received:
+                for event in received:
+                    yield event
+                continue
+            if answer_only and calls:
+                async for event in self._loop_failure(
+                    session, "agent_protocol_invalid"
+                ):
+                    yield event
+                return
             if any(
                 call.id in state.outcomes
                 or call.id in {source.id for source in state.source_requirements}
@@ -1562,6 +2260,17 @@ class AgentRuntime:
                     yield event
                 return
             if calls:
+                if content.strip():
+                    yield "message", {
+                        "kind": "agent_thinking",
+                        "content": content,
+                        "runId": run_id,
+                    }
+                    received = self._consume_inputs(session)
+                    if received:
+                        for event in received:
+                            yield event
+                        continue
                 session.messages.append(
                     AIMessage(
                         content=content,
@@ -1571,12 +2280,6 @@ class AgentRuntime:
                         ],
                     )
                 )
-                if content.strip():
-                    yield "message", {
-                        "kind": "agent_thinking",
-                        "content": content,
-                        "runId": run_id,
-                    }
                 if len(calls) > state.limits.batch:
                     for call in calls:
                         self._append_tool_result(
@@ -1597,53 +2300,49 @@ class AgentRuntime:
                 if session.status != "running":
                     return
                 continue
-            if not content.strip():
-                content = "本轮没有获得可确认的最终答复。"
-                if state.task_kind == "execution":
-                    async for event in self._loop_failure(
-                        session, "agent_evidence_missing"
-                    ):
-                        yield event
-                    return
-            failed = [
-                check for check in state.checks.values() if check.status == "failed"
-            ]
-            if failed:
-                async for event in self._loop_failure(
-                    session, "agent_acceptance_failed"
-                ):
+            await self._observe_project(session)
+            received = self._consume_inputs(session)
+            if received:
+                for event in received:
+                    yield event
+                continue
+            action = state.completion_action(
+                has_text=bool(content.strip()),
+                todo_ids=(
+                    [todo.id for todo in session.goal_state.todos]
+                    if session.request.goal_turn is None
+                    else []
+                ),
+                goal_mode=(
+                    session.request.goal_turn.scope == "final"
+                    if session.request.goal_turn
+                    else session.request.collaboration_mode == "goal"
+                ),
+            )
+            if session.request.subtask is not None and action == "checkpoint":
+                # 只读报告交给父回合。子任务的读操作不产生父回合的完成证据。
+                action = "publish"
+            if action in {
+                "agent_evidence_missing",
+                "agent_acceptance_failed",
+                "agent_project_checks_invalid",
+            } and not (
+                session.project is not None
+                and session.request.agent_loop_protocol == 1
+                and action
+                in {"agent_acceptance_failed", "agent_project_checks_invalid"}
+            ):
+                async for event in self._loop_failure(session, action):
                     yield event
                 return
-            state.proposed_todos.update(todo.id for todo in session.goal_state.todos)
-            if session.request.collaboration_mode == "goal":
-                state.proposed_todos.add("goal-confirmation")
-            for todo_id in state.proposed_todos:
-                key = "todo:" + todo_id
-                if key not in state.checks:
-                    state.checks[key] = RequiredCheckInternalOut.model_validate(
-                        {
-                            "id": key,
-                            "kind": "user_confirmation",
-                            "origin": "model_proposed",
-                            "sourceId": todo_id,
-                            "subjectId": todo_id,
-                            "expected": True,
-                            "status": "pending",
-                            "evidenceIds": [],
-                        }
-                    )
+            content = content if content.strip() else "本轮没有获得可确认的最终答复。"
             if (
-                state.task_kind == "execution"
-                or state.proposed_todos
+                action == "checkpoint"
+                or (session.inbox is not None and state.checkpoints)
                 or (
-                    state.task_kind != "plan"
-                    and (
-                        state.source_intent != "confirmed_answer"
-                        or state.source_pending
-                        or any(
-                            check.status != "passed" for check in state.checks.values()
-                        )
-                    )
+                    session.project is not None
+                    and action
+                    in {"agent_acceptance_failed", "agent_project_checks_invalid"}
                 )
             ):
                 if session.request.agent_loop_protocol != 1:
@@ -1657,6 +2356,8 @@ class AgentRuntime:
                 async for event in self._request_checkpoint(session, content):
                     yield event
                 return
+            for event in self._seal_inputs(session):
+                yield event
             session.status = "completed"
             state.phase, state.outcome = "terminal", "completed"
             state.revision += 1
@@ -1680,6 +2381,36 @@ class AgentRuntime:
                 "agent_checkpoint_conflict", "该运行正在推进，请勿重复操作。"
             )
 
+    async def _observe_project(self, session: AgentSession) -> None:
+        project = session.project
+        workspace = session.request.workspace_path
+        if (
+            project is None
+            or workspace is None
+            or session.loop.task_kind != "execution"
+        ):
+            return
+        permission = decide_tool_permission(
+            tool_name="read_file",
+            subject=PROJECT_CHECKS_PATH,
+            mode=cast(ToolApprovalMode, session.request.tool_approval_mode),
+            rules=session.request.permission_rules,
+        )
+        if permission.decision != "allow":
+            project.observe(Manifest(invalid=True))
+        else:
+            project.observe(
+                await asyncio.to_thread(Manifest.read, self.file_tools, workspace)
+            )
+        session.loop.install_project_checks(project.checks, project.invalid)
+
+    @staticmethod
+    def _pending_project_checks(session: AgentSession) -> bool:
+        return any(
+            check.id in session.loop.project_check_ids and check.status == "pending"
+            for check in session.loop.checks.values()
+        )
+
     @staticmethod
     def _require_source_resolution(session: AgentSession) -> None:
         checkpoint = session.loop.checkpoint
@@ -1687,6 +2418,7 @@ class AgentRuntime:
             checkpoint is not None
             and checkpoint.resolution is None
             and session.loop.source_pending
+            and not (session.inbox and session.inbox.has_reply())
         ):
             raise RuntimeStateError(
                 "agent_checkpoint_conflict",
@@ -1765,6 +2497,8 @@ class AgentRuntime:
     async def _loop_failure(
         self, session: AgentSession, code: str
     ) -> AsyncIterator[SseEvent]:
+        for event in self._seal_inputs(session):
+            yield event
         state = session.loop
         session.status = "failed"
         state.phase = "terminal"
@@ -1919,6 +2653,27 @@ class AgentRuntime:
         self, session: AgentSession, candidate: str, *, recheck_only: bool = False
     ) -> AsyncIterator[SseEvent]:
         state = session.loop
+        artifact = state.checks.get(GOAL_ARTIFACT_CHECK)
+        goal = session.request.goal_turn
+        if artifact is not None and goal and goal.file_path:
+            for call_id, outcome in reversed(tuple(state.outcomes.items())):
+                check = state.checks.get(call_id)
+                if (
+                    outcome.effect == "write"
+                    and outcome.disposition == "succeeded"
+                    and outcome.result.get("path") == goal.file_path
+                    and check is not None
+                    and check.kind == "artifact"
+                    and check.status == "passed"
+                ):
+                    state.checks[GOAL_ARTIFACT_CHECK] = artifact.model_copy(
+                        update={
+                            "status": "passed",
+                            "subject_id": check.subject_id,
+                            "evidence_ids": check.evidence_ids,
+                        }
+                    )
+                    break
         if (
             state.checkpoints >= 32
             or len(state.evidence) > 128
@@ -1939,6 +2694,33 @@ class AgentRuntime:
         )
         state.phase = "waiting_input" if state.source_pending else "waiting_host"
         state.code = "agent_evidence_missing" if state.source_pending else None
+        if not state.source_pending and self._pending_project_checks(session):
+            state.code = "agent_project_checks_pending"
+        if (
+            session.request.goal_turn
+            and session.request.goal_turn.scope == "final"
+            and state.checks.get("todo:goal-confirmation") is not None
+            and all(
+                check.status == "passed"
+                for key, check in state.checks.items()
+                if key != "todo:goal-confirmation"
+            )
+        ):
+            state.phase = "waiting_input"
+            state.code = "agent_goal_confirmation_required"
+        if (
+            session.inbox is not None
+            and not session.inbox.sealed
+            and not recheck_only
+            and state.source_pending
+            and state.clarification_source
+        ):
+            session.inbox.question_id = state.checkpoint.id
+            session.inbox.source_id = state.clarification_source
+            state.code = "agent_clarification_required"
+        else:
+            for event in self._seal_inputs(session):
+                yield event
         session.status = "waiting_host"
         yield "message", self._loop_event(session)
         if state.source_pending:
@@ -1959,6 +2741,21 @@ class AgentRuntime:
             "runtimeInstanceId": self.runtime_instance_id,
             "runtimeEpoch": self.runtime_epoch,
             "localRevision": state.checkpoint.revision,
+            **(
+                {
+                    "projectChecks": {
+                        "effectRevision": state.effect_revision,
+                        "keys": {
+                            key: check.command_key
+                            for key, check in session.project.checks.items()
+                        },
+                        "status": "invalid" if session.project.invalid else "observed",
+                        "seenManifest": session.project.seen_manifest,
+                    }
+                }
+                if session.project is not None
+                else {}
+            ),
             "requiredChecks": [
                 item.model_dump(mode="json", by_alias=True)
                 for item in state.checks.values()
@@ -2117,6 +2914,7 @@ class AgentRuntime:
         assert checkpoint is not None
         decision = checkpoint.resolution
         if checkpoint.awaiting_commit:
+            await self._observe_project(session)
             async for event in self._request_checkpoint(
                 session, checkpoint.candidate, recheck_only=True
             ):
@@ -2131,6 +2929,19 @@ class AgentRuntime:
         if decision is None:
             raise RuntimeStateError("agent_checkpoint_conflict", "完成检查点尚未处理。")
         if decision.decision == "ready":
+            await self._observe_project(session)
+            if session.project is not None and (
+                session.project.invalid
+                or any(
+                    state.checks[key].status != "passed"
+                    for key in state.project_check_ids
+                )
+            ):
+                async for event in self._request_checkpoint(
+                    session, checkpoint.candidate, recheck_only=True
+                ):
+                    yield event
+                return
             for job_id in tuple(state.keep_running):
                 observed = await self.commands.wait(job_id, 0)
                 if observed.get("status") != "running":
@@ -2246,6 +3057,22 @@ class AgentRuntime:
             state.revision += 1
             subject = self._tool_subject(call)
             permission_subject = subject
+            proposal_id = call.args.get("proposalId")
+            proposal = (
+                session.proposals.get(proposal_id)
+                if isinstance(proposal_id, str)
+                else None
+            )
+            target = (
+                session.project_grant(proposal.project_id)
+                if proposal
+                else session.request.team_target
+            )
+            if proposal and target:
+                subject = (
+                    f"目标项目 {target.title}（{target.workspace_path}） · "
+                    f"{proposal.path}"
+                )
             keep_running_requested = (
                 call.name == "bash"
                 and call.args.get("completionPolicy") == "keep_running"
@@ -2271,20 +3098,81 @@ class AgentRuntime:
             if mcp_binding is not None:
                 subject = mcp_binding.subject
                 permission_subject = mcp_binding.subject
-            started_event = {
+            started_event: dict[str, Any] = {
                 "kind": "tool_call_started",
                 "runId": run_id,
                 "toolCallId": call.id,
                 "toolName": call.name,
                 "args": self._public_tool_args(call),
             }
+            if session.project is not None and call.name == "bash":
+                state.call_start_revisions.setdefault(call.id, state.effect_revision)
+                started_event["projectEffectRevision"] = state.call_start_revisions[
+                    call.id
+                ]
             started_event.update(self._mcp_event_metadata(mcp_binding))
             yield "message", started_event
-            if not self._skill_tool_allowed(session, call.name):
+            approved_scope_candidate = (
+                call.name == "write_file"
+                and session.request.team_mode == "write"
+                and proposal is not None
+                and proposal.path == call.args.get("path")
+            )
+            limited_to_read = (
+                self._unknown_source_only(session)
+                and not self._read_only_call(session, call.name)
+                and not approved_scope_candidate
+            )
+            outside_goal = self._outside_managed_goal(session, call)
+            outside_continuation = (
+                session.continuation_call_id is not None
+                and session.continuation_call_id != call.id
+                and not approved_scope_candidate
+            )
+            child = session.request.subtask
+            staging_child_write = (
+                child is not None
+                and session.overlay is not None
+                and call.name == "write_file"
+                and "proposalId" not in call.args
+                and isinstance(call.args.get("path"), str)
+                and call.args["path"] in session.overlay.files
+            )
+            outside_child = (
+                child is not None
+                and (
+                    call.name != "read_file"
+                    or call.args.get("path") not in child.relative_paths
+                )
+                and not staging_child_write
+                and not (call.name == TEAM_TOOL and self._offers_team(session))
+            )
+            unenabled_delegation = (
+                call.name == READONLY_SUBTASK
+                and not self._offers_subtask(session)
+                or call.name == TEAM_TOOL
+                and not self._offers_team(session)
+            )
+            if (
+                limited_to_read
+                or outside_goal
+                or outside_continuation
+                or outside_child
+                or unenabled_delegation
+                or not self._skill_tool_allowed(session, call.name)
+            ):
                 capped_result: dict[str, Any] = {
                     "ok": False,
                     "code": "tool_denied",
-                    "message": "该工具超出已激活技能声明的工具上限。",
+                    "message": (
+                        "请先明确本轮需要执行的操作。"
+                        if limited_to_read
+                        else (
+                            "该操作超出已授权的目标步骤。"
+                            if outside_goal
+                            else "该工具超出已激活技能声明的工具上限。"
+                        )
+                    ),
                 }
                 yield "message", self._tool_step_event(
                     session,
@@ -2313,6 +3201,18 @@ class AgentRuntime:
                     mode=mode,
                     rules=session.request.permission_rules,
                 )
+                if target is not None:
+                    target_permission = decide_tool_permission(
+                        tool_name=call.name,
+                        subject=permission_subject,
+                        mode=target.approval_mode,
+                        rules=target.permission_rules,
+                    )
+                    if target_permission.decision == "deny" or (
+                        permission.decision != "deny"
+                        and target_permission.decision == "ask"
+                    ):
+                        permission = target_permission
             else:
                 permission = decide_mcp_tool_permission(
                     tool_name=call.name,
@@ -2322,8 +3222,39 @@ class AgentRuntime:
                     read_only=mcp_binding.read_only,
                     destructive=mcp_binding.destructive,
                 )
+            extra_project_permission = (
+                self._project_requires_approval(session, call)
+                and permission.source != "user_allow"
+            )
+            if child is not None and (
+                permission.decision == "deny"
+                or (permission.decision == "ask" and not staging_child_write)
+            ):
+                denied_result = {
+                    "ok": False,
+                    "code": "agent_subtask_read_denied",
+                    "status": "denied",
+                }
+                self._append_tool_result(session, call, denied_result, status="denied")
+                yield "message", self._tool_done_event(run_id, call, denied_result)
+                continue
             if (
-                (permission.decision == "ask" and call.id not in state.approved_calls)
+                (
+                    permission.decision == "ask"
+                    and not staging_child_write
+                    and call.id not in state.approved_calls
+                )
+                or (
+                    call.name == "write_file"
+                    and "proposalId" in call.args
+                    and permission.decision != "deny"
+                    and call.id not in state.approved_calls
+                )
+                or (
+                    extra_project_permission
+                    and permission.decision == "allow"
+                    and call.id not in state.approved_calls
+                )
                 or (repeated_command and permission.decision != "deny")
                 or (
                     keep_running_requested
@@ -2349,6 +3280,11 @@ class AgentRuntime:
                     "subject": subject,
                     "args": self._public_tool_args(call),
                     "status": "pending",
+                    **(
+                        {"teamProjectId": target.project_id, "approvalScope": "once"}
+                        if proposal and target
+                        else {"approvalScope": "once"} if proposal else {}
+                    ),
                 }
                 approval_event.update(self._mcp_event_metadata(mcp_binding))
                 yield "message", approval_event
@@ -2383,7 +3319,65 @@ class AgentRuntime:
                     error_code=denied_code,
                 )
             else:
-                if call.name in EXTENSION_INSTALL_TOOL_NAMES:
+                team = None
+                profiles: list[Profile] = []
+                if call.name == READONLY_SUBTASK:
+                    allowance = self._subtask_allowance(state)
+                    try:
+                        delegation = SubtaskRequest.model_validate(call.args)
+                    except ValidationError:
+                        delegation = None
+                    if (
+                        allowance is None
+                        or delegation is None
+                        or not all(
+                            decide_tool_permission(
+                                tool_name="read_file",
+                                subject=path,
+                                mode=mode,
+                                rules=session.request.permission_rules,
+                            ).decision
+                            == "allow"
+                            for path in delegation.relative_paths
+                        )
+                    ):
+                        result = {
+                            "ok": False,
+                            "code": "agent_subtask_unavailable",
+                            "retryable": True,
+                            "message": "子任务的文件权限、参数或剩余额度需要核对。",
+                        }
+                        self._append_tool_result(session, call, result)
+                        yield "message", self._tool_done_event(run_id, call, result)
+                        continue
+                elif call.name == TEAM_TOOL:
+                    delegation = None
+                    team, profiles = self._admit_team(session, call.args, mode)
+                    allowance = (
+                        self._subtask_allowance(
+                            state,
+                            slots=len(team.tasks),
+                            team=True,
+                            parent_deadline=child.deadline_at if child else None,
+                        )
+                        if team is not None
+                        else None
+                    )
+                    if team is None or allowance is None:
+                        result = {
+                            "ok": False,
+                            "code": "agent_team_unavailable",
+                            "message": "请核对角色、文件范围、写入冲突和剩余预算。",
+                        }
+                        self._append_tool_result(session, call, result)
+                        yield "message", self._tool_done_event(run_id, call, result)
+                        continue
+                else:
+                    allowance = delegation = None
+                if call.name in EXTENSION_INSTALL_TOOL_NAMES or call.name in {
+                    READONLY_SUBTASK,
+                    TEAM_TOOL,
+                }:
                     operation_id = str(uuid4())
                     operation_payload = dict(call.args)
                     idempotency_key = hashlib.sha256(
@@ -2405,6 +3399,11 @@ class AgentRuntime:
                         remaining_calls=calls[index + 1 :],
                         operation_type=call.name,
                         idempotency_key=idempotency_key,
+                        subtask_limits=allowance[0] if allowance else None,
+                        subtask_deadline=allowance[1] if allowance else None,
+                        delegated=delegation,
+                        team=team,
+                        team_profiles=profiles,
                     )
                     session.status = "waiting_host"
                     state.phase = "waiting_host"
@@ -2426,6 +3425,23 @@ class AgentRuntime:
                         ),
                         "toolCallId": call.id,
                         "payload": operation_payload,
+                        **(
+                            {
+                                "teamModels": [
+                                    p.model or session.request.model for p in profiles
+                                ]
+                            }
+                            if team
+                            else {}
+                        ),
+                        **(
+                            {
+                                "subtaskLimits": allowance[0].model_dump(by_alias=True),
+                                "subtaskDeadlineAt": allowance[1],
+                            }
+                            if allowance
+                            else {}
+                        ),
                     }
                     yield "message", self._run_status_event(run_id, "waiting_host")
                     yield "done", {
@@ -2554,6 +3570,7 @@ class AgentRuntime:
                     else (
                         "read"
                         if call.name in PLAN_READ_ONLY_TOOL_NAMES
+                        or call.name in {READONLY_SUBTASK, TEAM_TOOL}
                         or call.name
                         in {
                             "load_skill",
@@ -2567,7 +3584,9 @@ class AgentRuntime:
             )
         )
         binding = session.mcp_tools.get(call.name)
-        if binding is not None and binding.read_only and not binding.destructive:
+        if session.overlay is not None or (
+            binding is not None and binding.read_only and not binding.destructive
+        ):
             effect = "read"
         session.loop.record(
             ToolOutcome(
@@ -2625,7 +3644,6 @@ class AgentRuntime:
         session: AgentSession,
         call: ToolCall,
     ) -> AsyncIterator[ToolExecutionPart]:
-        from contextlib import aclosing
 
         started = self._clock()
         session.loop.call_start_revisions.setdefault(
@@ -2974,7 +3992,43 @@ class AgentRuntime:
         if call.name in {"read_file", "write_file", "edit_file"}:
             workspace_path = self._required(request.workspace_path)
             relative_path = self._required_string_arg(call.args, "path")
+            if session.overlay and relative_path in session.overlay.files:
+                if call.name == "read_file":
+                    yield ToolExecutionPart(result=session.overlay.read(relative_path))
+                else:
+                    yield ToolExecutionPart(
+                        result=session.overlay.write(
+                            relative_path, self._string_arg(call.args, "content")
+                        )
+                    )
+                return
             if call.name == "read_file":
+                if (
+                    session.inherited_overlay
+                    and relative_path in session.inherited_overlay.files
+                ):
+                    yield ToolExecutionPart(
+                        result=session.inherited_overlay.read(relative_path)
+                    )
+                    return
+                if session.delegated_workspace_identity:
+                    _, content = await asyncio.to_thread(
+                        self.file_tools.capture_delegated_text,
+                        workspace_path,
+                        relative_path,
+                        workspace_identity=session.delegated_workspace_identity,
+                    )
+                    if content is None:
+                        raise WorkspaceFileError("path_not_found", "委派文件不存在。")
+                    yield ToolExecutionPart(
+                        result={
+                            "ok": True,
+                            "path": relative_path,
+                            "content": content,
+                            "size": len(content.encode()),
+                        }
+                    )
+                    return
                 result = await asyncio.to_thread(
                     self.file_tools.read_file,
                     workspace_path,
@@ -2982,14 +4036,50 @@ class AgentRuntime:
                 )
                 yield ToolExecutionPart(result=result)
                 return
+            target = None
             if call.name == "write_file":
-                content = self._string_arg(call.args, "content")
+                proposal = None
+                if "proposalId" in call.args:
+                    proposal = session.proposals.get(
+                        self._required_string_arg(call.args, "proposalId")
+                    )
+                    if (
+                        proposal is None
+                        or proposal.path != relative_path
+                        or proposal.content is None
+                        or call.id not in session.loop.approved_calls
+                    ):
+                        raise WorkspaceFileError(
+                            "agent_team_proposal_invalid",
+                            "子任务改动未获当前回合审核。",
+                        )
+                    content = proposal.content
+                    if proposal.project_id is not None:
+                        target = session.project_grant(proposal.project_id)
+                        if (
+                            target is None
+                            or workspace_identity(target.workspace_path)
+                            != target.workspace_identity
+                        ):
+                            raise WorkspaceFileError(
+                                "agent_team_scope_conflict", "目标项目身份已变化。"
+                            )
+                        workspace_path = target.workspace_path
+                else:
+                    content = self._string_arg(call.args, "content")
                 plan = await asyncio.to_thread(
                     self.file_tools.prepare_write,
                     workspace_path,
                     relative_path,
                     content,
                 )
+                if proposal and (
+                    plan.target != proposal.target
+                    or plan.before_sha256 != proposal.before_sha256
+                ):
+                    raise WorkspaceFileError(
+                        "file_change_conflict", "工作区文件已更新，请重新委派。"
+                    )
             else:
                 old_text = self._string_arg(call.args, "oldText")
                 new_text = self._string_arg(call.args, "newText")
@@ -3000,7 +4090,9 @@ class AgentRuntime:
                     old_text,
                     new_text,
                 )
-            async for part in self._execute_file_mutation(session, call, plan):
+            async for part in self._execute_file_mutation(
+                session, call, plan, target=target
+            ):
                 yield part
             return
 
@@ -3031,6 +4123,11 @@ class AgentRuntime:
                 cwd=cwd,
                 run_in_background=background,
                 timeout_seconds=min(300.0, max(1.0, float(timeout))),
+                project_origin=(
+                    (call.id, session.loop.call_start_revisions[call.id])
+                    if session.project is not None
+                    else None
+                ),
             ):
                 yield self._command_update_part(
                     update,
@@ -3065,12 +4162,21 @@ class AgentRuntime:
         session: AgentSession,
         call: ToolCall,
         plan: FileMutationPlan,
+        *,
+        target: TeamProjectInternalIn | None = None,
     ) -> AsyncIterator[ToolExecutionPart]:
         run_id = self._required(session.request.run_id)
         conversation_id = self._required(session.request.conversation_id)
-        identity = self._file_mutation_identity(session, call, plan)
+        identity = self._file_mutation_identity(
+            session, call, plan, project_id=target.project_id if target else None
+        )
         mutation_key = call_fingerprint(
-            call.name, {"path": plan.relative_path, "after": plan.after_sha256}
+            call.name,
+            {
+                "path": plan.relative_path,
+                "after": plan.after_sha256,
+                "projectId": identity.project_id,
+            },
         )
         saved = session.loop.mutations.get(mutation_key)
         if (
@@ -3109,6 +4215,14 @@ class AgentRuntime:
         yield ToolExecutionPart(event=prepare_event)
         try:
             await self._await_private_ack(prepare_event, before_entry.handle)
+            if (
+                target is not None
+                and workspace_identity(target.workspace_path)
+                != target.workspace_identity
+            ):
+                raise WorkspaceFileError(
+                    "agent_team_scope_conflict", "目标项目身份已变化。"
+                )
             result = await asyncio.to_thread(self.file_tools.apply_mutation, plan)
             if (
                 result.get("sha256") != identity.planned_after_sha256
@@ -3206,6 +4320,8 @@ class AgentRuntime:
         session: AgentSession,
         call: ToolCall,
         plan: FileMutationPlan,
+        *,
+        project_id: str | None,
     ) -> FileMutationIdentity:
         existing = session.mutations.get(call.id)
         if existing is not None:
@@ -3214,6 +4330,7 @@ class AgentRuntime:
                 or existing.relative_path != plan.relative_path
                 or existing.planned_after_sha256 != plan.after_sha256
                 or existing.planned_after_size != plan.after_size
+                or existing.project_id != project_id
             ):
                 raise RuntimeStateError(
                     "file_change_identity_conflict",
@@ -3228,6 +4345,7 @@ class AgentRuntime:
             relative_path=plan.relative_path,
             planned_after_sha256=plan.after_sha256,
             planned_after_size=plan.after_size,
+            project_id=project_id,
         )
         session.mutations[call.id] = identity
         return identity
@@ -3260,11 +4378,12 @@ class AgentRuntime:
             "relativePath": identity.relative_path,
             "sequence": identity.sequence,
             "capturedAt": captured_at,
+            **({"projectId": identity.project_id} if identity.project_id else {}),
             **extra,
         }
         return PRIVATE_FILE_CHANGE_INTERNAL_EVENT_ADAPTER.validate_python(
             payload
-        ).model_dump(mode="json", by_alias=True)
+        ).model_dump(mode="json", by_alias=True, exclude_unset=True)
 
     @staticmethod
     def _private_snapshot_meta(entry: Any) -> dict[str, Any]:
@@ -3277,39 +4396,6 @@ class AgentRuntime:
             "truncated": False,
             "snapshotHandle": entry.handle,
         }
-
-    def _finalize_tool_calls(
-        self,
-        accumulators: dict[int, _ToolCallAccumulator],
-    ) -> list[ToolCall]:
-        calls: list[ToolCall] = []
-        for index in sorted(accumulators):
-            item = accumulators[index]
-            if not item.name:
-                raise RuntimeStateError(
-                    "invalid_tool_call",
-                    "模型返回的工具调用缺少名称。",
-                )
-            try:
-                args = json.loads(item.arguments or "{}")
-            except json.JSONDecodeError as error:
-                raise RuntimeStateError(
-                    "invalid_tool_arguments",
-                    "模型返回了无效的工具参数。",
-                ) from error
-            if not isinstance(args, dict):
-                raise RuntimeStateError(
-                    "invalid_tool_arguments",
-                    "模型返回的工具参数必须是 JSON 对象。",
-                )
-            calls.append(
-                ToolCall(
-                    id=item.id or str(uuid4()),
-                    name=item.name,
-                    args=args,
-                )
-            )
-        return calls
 
     def _assistant_start_event(self, run_id: str, status: str) -> dict[str, Any]:
         return {
@@ -3384,6 +4470,8 @@ class AgentRuntime:
 
     @staticmethod
     def _public_tool_args(call: ToolCall) -> dict[str, Any]:
+        if call.name in {READONLY_SUBTASK, TEAM_TOOL}:
+            return {}
         if call.name.startswith("mcp__") or call.name in MCP_INTERNAL_TOOL_NAMES:
             return McpHost.safe_display_args(call.args)
         if call.name == "load_skill":
@@ -3466,6 +4554,12 @@ class AgentRuntime:
         call: ToolCall,
         result: dict[str, Any],
     ) -> dict[str, Any]:
+        if call.name in {READONLY_SUBTASK, TEAM_TOOL}:
+            return {
+                key: value
+                for key, value in result.items()
+                if key in {"ok", "status", "childRunId", "code"}
+            }
         if call.name.startswith("mcp__") or call.name in MCP_INTERNAL_TOOL_NAMES:
             return {
                 key: value
@@ -3664,7 +4758,172 @@ class AgentRuntime:
         }
 
     @staticmethod
+    def _outside_managed_goal(session: AgentSession, call: ToolCall) -> bool:
+        if session.request.goal_turn is None or AgentRuntime._read_only_call(
+            session, call.name
+        ):
+            return False
+        if call.name in {"wait", "bash_output"}:
+            return False
+        if session.request.goal_turn.file_path and call.name in {
+            "write_file",
+            "edit_file",
+        }:
+            return call.args.get("path") != session.request.goal_turn.file_path
+        if call.name != "bash":
+            return True
+        key = command_identity(
+            call.args.get("command"),
+            str(session.request.workspace_path),
+            call.args.get("cwd"),
+        )
+        allowed = {
+            source.command_key
+            for source in session.loop.source_requirements
+            if source.command_key
+        }
+        return key not in allowed and not any(
+            check.command_key == key
+            for check in (session.project.checks.values() if session.project else ())
+        )
+
+    @staticmethod
+    def _project_requires_approval(session: AgentSession, call: ToolCall) -> bool:
+        if call.name != "bash" or session.project is None:
+            return False
+        key = command_identity(
+            call.args.get("command"),
+            str(session.request.workspace_path),
+            call.args.get("cwd"),
+        )
+        if key is None or not any(
+            check.command_key == key for check in session.project.checks.values()
+        ):
+            return False
+        return all(
+            source.command_key != key for source in session.loop.source_requirements
+        )
+
+    @staticmethod
+    def _unknown_source_only(session: AgentSession) -> bool:
+        return (
+            session.request.source_input is not None
+            and session.request.collaboration_mode == "chat"
+            and session.loop.source_intent == "unknown"
+        )
+
+    @staticmethod
+    def _read_only_call(session: AgentSession, name: str) -> bool:
+        binding = session.mcp_tools.get(name)
+        return (
+            name in PLAN_READ_ONLY_TOOL_NAMES
+            or (name == READONLY_SUBTASK and AgentRuntime._offers_subtask(session))
+            or (name == TEAM_TOOL and AgentRuntime._offers_team(session))
+            or bool(binding and binding.read_only and not binding.destructive)
+        )
+
+    @staticmethod
+    def _offers_subtask(session: AgentSession) -> bool:
+        return (
+            session.request.read_only_subtasks
+            and session.request.subtask is None
+            and session.request.workspace_path is not None
+            and session.request.collaboration_mode != "plan"
+        )
+
+    @staticmethod
+    def _offers_team(session: AgentSession) -> bool:
+        child = session.request.subtask
+        return (
+            bool(session.profiles)
+            and session.request.collaboration_mode != "plan"
+            and (
+                child is None
+                or (session.request.team_tree and child.depth < MAX_TEAM_DEPTH)
+            )
+        )
+
+    @staticmethod
+    def _admit_team(
+        session: AgentSession,
+        args: dict[str, Any],
+        mode: ToolApprovalMode,
+    ) -> tuple[TeamRequest | None, list[Profile]]:
+        try:
+            team = TeamRequest.model_validate(args)
+        except ValidationError:
+            return None, []
+        if not disjoint_writers(team.tasks) or len(session.proposals) > 32:
+            return None, []
+        profiles = []
+        child = session.request.subtask
+        for task in team.tasks:
+            profile = session.profiles.get(task.profile_id)
+            if not profile or not task.task.strip():
+                return None, []
+            if task.write_paths and (
+                not profile.writable
+                or (
+                    not set(task.write_paths) <= session.overlay.files.keys()
+                    if session.overlay is not None
+                    else session.request.team_mode != "write"
+                )
+            ):
+                return None, []
+            if child and not set(task.relative_paths) <= set(child.relative_paths):
+                return None, []
+            if (
+                task.project_id is not None or task.continue_session_id is not None
+            ) and (
+                not session.request.team_tree or child and task.project_id is not None
+            ):
+                return None, []
+            target = session.project_grant(task.project_id)
+            if (task.project_id is not None and target is None) or (
+                target is not None
+                and (
+                    session.request.goal_turn is not None
+                    or workspace_identity(target.workspace_path)
+                    != target.workspace_identity
+                )
+            ):
+                return None, []
+            policies = [(mode, session.request.permission_rules)]
+            if target is not None:
+                policies.append((target.approval_mode, target.permission_rules))
+            if session.request.goal_turn and any(
+                path != session.request.goal_turn.file_path for path in task.write_paths
+            ):
+                return None, []
+            for name, paths, forbidden in (
+                ("read_file", task.relative_paths, {"ask", "deny"}),
+                ("write_file", task.write_paths, {"deny"}),
+            ):
+                if any(
+                    decide_tool_permission(
+                        tool_name=name,
+                        subject=path,
+                        mode=policy_mode,
+                        rules=rules,
+                    ).decision
+                    in forbidden
+                    for path in paths
+                    for policy_mode, rules in policies
+                ):
+                    return None, []
+            profiles.append(profile)
+        return team, profiles
+
+    @staticmethod
     def _session_tools(session: AgentSession) -> tuple[dict[str, Any], ...]:
+        if session.request.subtask is not None:
+            names = {"read_file", "write_file"} if session.overlay else {"read_file"}
+            tools = tuple(
+                tool for tool in TOOL_SCHEMAS if tool["function"]["name"] in names
+            )
+            return (
+                (*tools, TEAM_SCHEMA) if AgentRuntime._offers_team(session) else tools
+            )
         limit = AgentRuntime._active_skill_tool_limit(session)
         if session.request.workspace_path is None:
             builtin_tools: tuple[dict[str, Any], ...] = ()
@@ -3693,7 +4952,10 @@ class AgentRuntime:
             and session.request.conversation_id is not None
         ):
             extension_tools = (*extension_tools, *EXTENSION_INSTALL_TOOL_SCHEMAS)
-        if session.request.collaboration_mode == "goal":
+        if (
+            session.request.collaboration_mode == "goal"
+            and session.request.goal_turn is None
+        ):
             extension_tools = (*extension_tools, *GOAL_TOOL_SCHEMAS)
         mcp_tools = tuple(
             binding.tool_schema()
@@ -3701,7 +4963,29 @@ class AgentRuntime:
             if session.request.collaboration_mode != "plan"
             or (binding.read_only and not binding.destructive)
         )
-        return (*builtin_tools, *extension_tools, *mcp_tools)
+        available = (*builtin_tools, *extension_tools, *mcp_tools)
+        if AgentRuntime._offers_subtask(session):
+            available = (*available, READONLY_SUBTASK_SCHEMA)
+        if AgentRuntime._offers_team(session):
+            available = (*available, TEAM_SCHEMA)
+        if session.continuation_call_id is not None:
+            return tuple(
+                schema
+                for schema in available
+                if schema["function"]["name"] == "write_file" and session.proposals
+            )
+        if AgentRuntime._unknown_source_only(session):
+            return tuple(
+                schema
+                for schema in available
+                if AgentRuntime._read_only_call(session, schema["function"]["name"])
+                or (
+                    schema["function"]["name"] == "write_file"
+                    and session.request.team_mode == "write"
+                    and session.proposals
+                )
+            )
+        return available
 
     def _apply_goal_state_update(
         self,

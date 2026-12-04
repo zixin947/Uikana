@@ -13,6 +13,7 @@ from fastapi import (
     Path,
     Query,
     Request,
+    Response,
     status,
 )
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -53,6 +54,12 @@ from dependencies import (
 )
 from errors import OrchestrationError
 from graphs.chat import ChatGraph
+from harness.intent import classify_source_intent
+from harness.protocol import (
+    CancelRunInternalIn,
+    RunInputInternalIn,
+    RunInputInternalOut,
+)
 from llm.openai_compatible import OpenAICompatibleGateway
 from mcp_runtime import McpHost, McpRuntimeError
 from rag_service import RagService, RagServiceError
@@ -144,6 +151,46 @@ async def safe_internal_mcp_validation_error(
     request: Request,
     error: RequestValidationError,
 ) -> JSONResponse:
+    if request.url.path == "/internal/v1/chat/stream" and isinstance(error.body, dict):
+        messages = error.body.get("messages")
+        if isinstance(messages, list) and any(
+            isinstance(message, dict) and "images" in message for message in messages
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": {
+                        "code": "chat_image_input_invalid",
+                        "message": "图文消息参数无效。",
+                    },
+                },
+            )
+    if request.url.path.startswith(
+        "/internal/v1/agent-runs/"
+    ) and request.url.path.endswith("/inputs"):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "agent_input_invalid",
+                    "message": "运行补充参数无效。",
+                }
+            },
+        )
+    if (
+        request.url.path == "/internal/v1/chat/stream"
+        and isinstance(error.body, dict)
+        and ("sourceInput" in error.body or "source_input" in error.body)
+    ):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": {
+                    "code": "agent_protocol_invalid",
+                    "message": "用户来源参数无效。",
+                }
+            },
+        )
     if "/checkpoints/" in request.url.path and request.url.path.startswith(
         "/internal/v1/agent-runs/"
     ):
@@ -276,9 +323,39 @@ async def stream_chat(
     context_compression_engine: ContextCompressionEngine = Depends(
         get_context_compression_engine
     ),
+    harness: Annotated[str | None, Header(alias="Uikana-Harness")] = None,
 ) -> StreamingResponse:
     async def stream_events() -> AsyncIterator[bytes]:
         try:
+            if (
+                request.run_id is None
+                and request.workspace_path is None
+                and request.collaboration_mode != "plan"
+            ):
+                original = request.source_input
+                text = (
+                    (original.user.text if original and original.user else "")
+                    if original is not None
+                    else next(
+                        (
+                            m.content
+                            for m in reversed(request.messages)
+                            if m.role == "user"
+                        ),
+                        "",
+                    )
+                )
+                if (original and original.confirmed_plan) or classify_source_intent(
+                    text, "user"
+                ) == "execution":
+                    yield encode_sse(
+                        "error",
+                        {
+                            "code": "workspace_required",
+                            "message": "请先选择工作区，再发送需要实际执行的任务。",
+                        },
+                    )
+                    return
             compressed_request = await context_compression_engine.prepare_chat(request)
             for memory_event in compressed_request._memory_events:
                 yield encode_sse("message", memory_event)
@@ -288,7 +365,16 @@ async def stream_chat(
             chat_request = prepared.request
             if chat_request.run_id is not None:
                 try:
-                    async for event, payload in runtime.stream(chat_request):
+                    stream = (
+                        runtime.stream(chat_request, accept_inputs=True)
+                        if harness == "inputs-v1"
+                        and (
+                            chat_request.source_input is not None
+                            or chat_request.team_tree
+                        )
+                        else runtime.stream(chat_request)
+                    )
+                    async for event, payload in stream:
                         yield encode_sse(event, payload)
                 except asyncio.CancelledError:
                     raise
@@ -363,9 +449,29 @@ async def stream_chat(
     response_model_by_alias=True,
 )
 async def runtime_health(
+    response: Response,
     runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> dict[str, Any]:
+    response.headers["Uikana-Harness"] = (
+        "source-v1, inputs-v1, project-checks-v1, goal-turn-v1, "
+        "readonly-subtask-v1, agent-team-v1, agent-team-tree-v1, goal-planner-v1"
+    )
     return runtime.health()
+
+
+@app.post("/internal/v1/agent-runs/{run_id}/inputs", response_model=RunInputInternalOut)
+async def register_agent_input(
+    run_id: str,
+    item: RunInputInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> RunInputInternalOut:
+    try:
+        return runtime.offer_input(run_id, item)
+    except RuntimeStateError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"code": error.code, "message": str(error)},
+        ) from error
 
 
 @app.post(
@@ -630,6 +736,18 @@ async def resolve_approval(
 ) -> dict[str, Any]:
     try:
         return runtime.resolve_approval(run_id, approval_id, request)
+    except RuntimeStateError as error:
+        raise _runtime_http_error(error) from error
+
+
+@app.post("/internal/v1/agent-runs/{run_id}/cancel")
+async def cancel_agent_run(
+    run_id: str,
+    request: CancelRunInternalIn,
+    runtime: AgentRuntime = Depends(get_agent_runtime),
+) -> dict[str, str]:
+    try:
+        return await runtime.cancel_run(run_id, request)
     except RuntimeStateError as error:
         raise _runtime_http_error(error) from error
 

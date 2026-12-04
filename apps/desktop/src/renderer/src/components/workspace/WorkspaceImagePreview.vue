@@ -9,6 +9,7 @@ const props = defineProps<{
   error: string
 }>()
 const naturalWidth = ref(0)
+const decodeError = ref('')
 const stage = ref<HTMLElement | null>(null)
 const panning = ref(false)
 let panStart = { x: 0, y: 0, left: 0, top: 0 }
@@ -40,6 +41,8 @@ watch(
   () => {
     scale.value = 1
     fit.value = true
+    naturalWidth.value = 0
+    decodeError.value = ''
   }
 )
 
@@ -66,7 +69,9 @@ function resetZoom(): void {
     <div v-if="loading" class="media-state">
       <LoaderCircle class="spin" :size="24" />正在加载图片
     </div>
-    <div v-else-if="error" class="media-state danger"><ImageOff :size="24" />{{ error }}</div>
+    <div v-else-if="error || decodeError" class="media-state danger">
+      <ImageOff :size="24" />{{ error || decodeError }}
+    </div>
     <div
       v-else
       ref="stage"
@@ -86,6 +91,7 @@ function resetZoom(): void {
         :style="fit ? undefined : { width: `${naturalWidth * scale}px` }"
         draggable="false"
         @load="loaded"
+        @error="decodeError = '图片解码失败，请刷新文件后重试。'"
       />
     </div>
   </section>

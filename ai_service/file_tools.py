@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import os
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -72,6 +73,100 @@ class WorkspaceFileTools:
             "content": content,
             "size": len(content.encode("utf-8")),
         }
+
+    def read_project_configuration(
+        self,
+        workspace_path: str,
+        relative_path: str,
+        *,
+        limit: int,
+        workspace_identity: str | None = None,
+    ) -> str | None:
+        workspace = self._canonical_workspace(workspace_path)
+        parts = PurePath(relative_path).parts
+        self._ensure_contained(
+            os.path.abspath(os.path.join(workspace, *parts)), workspace
+        )
+        directories: list[int] = []
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            directories.append(os.open(workspace, flags))
+            if workspace_identity is not None:
+                info = os.fstat(directories[0])
+                opened_identity = hashlib.sha256(
+                    f"{workspace}\0{info.st_dev}\0{info.st_ino}".encode()
+                ).hexdigest()
+                if opened_identity != workspace_identity:
+                    raise WorkspaceFileError(
+                        "agent_team_scope_conflict", "目标项目身份已变化。"
+                    )
+            for component in parts[:-1]:
+                directories.append(os.open(component, flags, dir_fd=directories[-1]))
+            fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directories[-1],
+            )
+            with os.fdopen(fd, "rb") as file:
+                before = os.fstat(fd)
+                if workspace_identity is not None and before.st_nlink != 1:
+                    raise WorkspaceFileError(
+                        "path_escape_denied", "委派读取不接受硬链接文件。"
+                    )
+                if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                    raise WorkspaceFileError(
+                        "project_checks_invalid", "项目验收声明格式无效。"
+                    )
+                content = file.read(limit + 1)
+                current = os.stat(
+                    os.path.join(workspace, *parts), follow_symlinks=False
+                )
+                signatures = {
+                    (
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                    )
+                    for info in (before, os.fstat(fd), current)
+                }
+                if len(content) > limit or len(signatures) != 1:
+                    raise WorkspaceFileError(
+                        "project_checks_invalid", "项目验收声明在读取时发生变化。"
+                    )
+                return content.decode("utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            raise WorkspaceFileError(
+                "project_checks_invalid", "项目验收声明必须为 UTF-8。"
+            ) from None
+        except OSError as error:
+            raise self._map_os_error(error, workspace) from None
+        finally:
+            for directory in reversed(directories):
+                os.close(directory)
+
+    def capture_delegated_text(
+        self,
+        workspace_path: str,
+        relative_path: str,
+        *,
+        limit: int | None = None,
+        workspace_identity: str,
+    ) -> tuple[Path, str | None]:
+        workspace = self._canonical_workspace(workspace_path)
+        target = self._resolve_target(workspace, relative_path, must_exist=False)
+        content = self.read_project_configuration(
+            workspace,
+            relative_path,
+            limit=min(limit or self.max_file_bytes, self.max_file_bytes),
+            workspace_identity=workspace_identity,
+        )
+        if content is not None and "\x00" in content:
+            raise WorkspaceFileError("not_text_file", "委派文件必须是 UTF-8 文本。")
+        return target, content
 
     def write_file(
         self,

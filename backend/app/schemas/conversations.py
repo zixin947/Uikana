@@ -1,4 +1,5 @@
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -148,6 +149,10 @@ class MessageCreateIn(BaseModel):
     thinking: str | None = None
     created_at: int | None = Field(default=None, alias="createdAt")
     attachments: list[AttachmentIn] | None = None
+    image_attachment_ids: list[UUID] = Field(
+        default_factory=list, max_length=4, alias="imageAttachmentIds"
+    )
+    completed_run_id: UUID | None = Field(default=None, alias="completedRunId")
 
 
 class MessageUpdateIn(BaseModel):
@@ -156,6 +161,9 @@ class MessageUpdateIn(BaseModel):
     content: str | None = None
     thinking: str | None = None
     attachments: list[AttachmentIn] | None = None
+    image_attachment_ids: list[UUID] | None = Field(
+        default=None, max_length=4, alias="imageAttachmentIds"
+    )
 
 
 class MessageOut(BaseModel):
@@ -167,6 +175,11 @@ class MessageOut(BaseModel):
     thinking: str | None = None
     created_at: int = Field(alias="createdAt")
     attachments: list[AttachmentOut] | None = None
+    image_attachment_ids: list[UUID] = Field(
+        default_factory=list,
+        alias="imageAttachmentIds",
+        exclude_if=lambda value: not value,
+    )
     rag_citations: list[RagCitationOut] = Field(
         default_factory=list,
         alias="ragCitations",
@@ -206,6 +219,7 @@ class PlanOut(BaseModel):
     status: PlanStatus
     revision: int
     content_markdown: str = Field(alias="contentMarkdown")
+    managed_goal: bool = Field(default=False, alias="managedGoal")
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
     confirmed_at: int | None = Field(default=None, alias="confirmedAt")

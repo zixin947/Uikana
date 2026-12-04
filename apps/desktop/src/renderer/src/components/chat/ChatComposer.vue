@@ -9,6 +9,7 @@ import {
   FileText,
   Folder,
   Gauge,
+  ImagePlus,
   List,
   Layers3,
   LoaderCircle,
@@ -34,45 +35,50 @@ import { useExtensionsStore } from '../../stores/extensions'
 import { useContextCompressionStore } from '../../stores/contextCompression'
 import type { ContextCompressionStrategy } from '../../stores/contextCompression'
 
-import { parseWorkspaceReference, workspaceReferenceType } from '../../lib/workspaceDrag'
 import { useInterfaceStore } from '../../stores/interface'
 import FloatingPanel from '../layout/FloatingPanel.vue'
+import ComposerInput from './ComposerInput.vue'
+import RunInputComposer from './RunInputComposer.vue'
+import { useComposerDraftsStore } from '../../stores/composerDrafts'
+import { useRunOptionsStore } from '../../stores/runOptions'
 
 const ui = useInterfaceStore()
+const emit = defineEmits<{ rewind: [] }>()
 function openVoiceSettings(): void {
   ui.settingsPage = 'voice'
   settingsStore.openSettings()
 }
 const isToolbarMenuOpen = ref(false)
+const composerInput = ref<InstanceType<typeof ComposerInput> | null>(null)
 const toolbarMoreRef = ref<HTMLElement | null>(null)
-
-const dragOver = ref(false)
-const dropHint = ref('')
-function acceptDrag(event: DragEvent): void {
-  if (event.dataTransfer?.types.includes(workspaceReferenceType)) {
-    event.preventDefault()
-    dragOver.value = true
-  }
-}
-function receiveReference(event: DragEvent): void {
-  dragOver.value = false
-  const raw = event.dataTransfer?.getData(workspaceReferenceType)
-  if (!raw) return
-  event.preventDefault()
-  const entry = parseWorkspaceReference(
-    raw,
-    chatStore.activeConversationId,
-    chatStore.activeWorkspace.workspacePath || ''
-  )
-  if (entry) {
-    chatStore.addWorkspaceReference(entry)
-    dropHint.value = ''
-  } else dropHint.value = '请从当前工作区拖入文件或目录。'
-}
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
+const composerDrafts = useComposerDraftsStore()
+const runOptions = useRunOptionsStore()
+const activeDraft = computed(() => composerDrafts.get(chatStore.activeConversationId))
+const teamProjects = computed(() => {
+  const available = new Map<string, (typeof chatStore.conversations)[number]>()
+  const current = chatStore.conversations.find((item) => item.id === chatStore.activeConversationId)
+  const selected = activeDraft.value.runChoice?.teamProjectIds ?? []
+  for (const item of chatStore.conversations) {
+    if (!item.workspaceId || !item.workspacePath || item.workspaceId === current?.workspaceId)
+      continue
+    if (!available.has(item.workspaceId) || selected.includes(item.id))
+      available.set(item.workspaceId, item)
+  }
+  return [...available.values()]
+})
+
+function toggleTeamProject(id: string, enabled: boolean): void {
+  const current = activeDraft.value.runChoice?.teamProjectIds ?? []
+  void chatStore.setRunChoice(
+    'teamProjectIds',
+    enabled ? [...current, id] : current.filter((item) => item !== id)
+  )
+}
+const isReadingAttachments = ref(false)
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
@@ -100,12 +106,15 @@ const {
   generatedTokenCount,
   generationStartedAt,
   isGenerating,
+  activeInputRuns,
+  inputHistoryPending,
   hasPendingAgentRun,
   isSelectingContextFile,
+  isPreparingAttachments,
   isSavingToolSettings,
   pendingWorkspaceReferences,
   toolSettingsError,
-  selectedContextFile
+  selectedContextFiles
 } = storeToRefs(chatStore)
 const {
   conversationError: ragConversationError,
@@ -147,14 +156,28 @@ const {
 
 const isCollaborationMenuOpen = ref(false)
 const isContextMenuOpen = ref(false)
+const summaryFrom = ref('')
+const summaryThrough = ref('')
+const summaryBoundaries = computed(() =>
+  chatStore.activeMessages
+    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .map((message, index) => ({
+      id: message.id,
+      label: `${index + 1}. ${message.role === 'user' ? '你' : 'Uikana'} · ${message.content.replace(/\s+/g, ' ').slice(0, 36)}`
+    }))
+)
+watch(isContextMenuOpen, (open) => {
+  if (open) {
+    summaryFrom.value = ''
+    summaryThrough.value = ''
+  }
+})
 const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
+const goalPlannerModel = ref('')
 const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
 const isSkillMenuOpen = ref(false)
-const skillSlashOpen = ref(false)
-const skillSlashQuery = ref('')
-const skillSlashIndex = ref(0)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
 const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
@@ -169,7 +192,6 @@ const contextMenuRef = ref<HTMLElement | null>(null)
 const modelMenuRef = ref<HTMLElement | null>(null)
 const effortMenuRef = ref<HTMLElement | null>(null)
 const skillMenuRef = ref<HTMLElement | null>(null)
-const isInputComposing = ref(false)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
 
@@ -187,10 +209,19 @@ const compressionModelOptions = computed(() => [
 const canSend = computed(
   () =>
     Boolean(
-      draft.value.trim() || selectedContextFile.value || pendingWorkspaceReferences.value.length
+      draft.value.trim() ||
+      selectedContextFiles.value.length ||
+      pendingWorkspaceReferences.value.length ||
+      activeDraft.value.snapshots.length ||
+      activeDraft.value.images.length ||
+      activeDraft.value.tools.length
     ) &&
     canUseAi.value &&
+    !isReadingAttachments.value &&
+    !isSelectingContextFile.value &&
+    !isPreparingAttachments.value &&
     !hasPendingAgentRun.value &&
+    !inputHistoryPending.value &&
     !isSavingToolSettings.value &&
     !isSavingConversationSetting.value &&
     !isSavingOverrides.value &&
@@ -202,11 +233,20 @@ const activeRagRetrieval = computed(() => {
     .filter((item) => item.conversationId === activeConversationId.value)
     .at(-1)
 })
-const selectedSkillIds = computed(() =>
-  extensionsStore.selectedSkillIds(activeConversationId.value)
-)
+const selectedSkillIds = computed(() => [
+  ...new Set([
+    ...extensionsStore.selectedSkillIds(activeConversationId.value),
+    ...activeDraft.value.skillIds
+  ])
+])
 const selectedSkills = computed(() =>
-  enabledSkills.value.filter((skill) => selectedSkillIds.value.includes(skill.id))
+  selectedSkillIds.value.map(
+    (id) =>
+      enabledSkills.value.find((skill) => skill.id === id) || {
+        id,
+        name: '不可用的 Skill（可移除）'
+      }
+  )
 )
 const availableSkills = computed(() =>
   enabledSkills.value.filter((skill) => !disabledSkillIds.value.includes(skill.id))
@@ -274,25 +314,6 @@ watch(
   { flush: 'sync' }
 )
 
-// 输入 "/" 时自动弹出 Skill 快速选择器。
-watch(draft, (value) => {
-  if (!canUseAi.value || !activeConversationId.value || isInputComposing.value) {
-    closeSlashSkillPicker()
-    return
-  }
-  const match = value.match(/^\/[\S]*/)
-  if (match) {
-    if (!skillSlashOpen.value) openSlashSkillPicker()
-    skillSlashQuery.value = match[0].slice(1)
-    skillSlashIndex.value = Math.min(
-      skillSlashIndex.value,
-      Math.max(0, skillSlashCandidates.value.length - 1)
-    )
-    return
-  }
-  closeSlashSkillPicker()
-})
-
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
   document.addEventListener('keydown', handleDocumentKeydown)
@@ -306,6 +327,11 @@ onBeforeUnmount(() => {
 
 // 发送当前输入框内容。
 function handleSend(): void {
+  if (draft.value.trim() === '/rewind' && !isGenerating.value && !hasPendingAgentRun.value) {
+    draft.value = ''
+    emit('rewind')
+    return
+  }
   if (
     !canUseAi.value ||
     !canSend.value ||
@@ -322,14 +348,13 @@ function handleSend(): void {
     : isGoalModeEnabled.value
       ? 'goal'
       : 'chat'
-  chatStore.sendDraft({ collaborationMode })
+  chatStore.sendDraft({ collaborationMode, goalPlannerModel: goalPlannerModel.value || undefined })
   if (collaborationMode === 'plan') {
     isPlanModeEnabled.value = false
   }
   if (collaborationMode === 'goal') {
     isGoalModeEnabled.value = false
   }
-  clearSlashSkills()
 }
 
 // Plan 与 Goal 属于同一协作方式轴，切换时保持互斥。
@@ -373,26 +398,14 @@ function evidenceKindLabel(kind: string): string {
   return '手动'
 }
 
-// ── / 触发的 Skill 发送后自动清除 ──
-
-const slashSelectedSkillIds = ref<Set<string>>(new Set())
-
-function clearSlashSkills(): void {
-  if (slashSelectedSkillIds.value.size === 0) return
-  for (const skillId of slashSelectedSkillIds.value) {
-    extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
-  }
-  slashSelectedSkillIds.value = new Set()
-}
-
 // 通过主进程打开系统文件选择器，并添加一个文本文件快照。
 function handleSelectContextFile(): void {
   chatStore.selectContextFile()
 }
 
 // 移除待发送的文件快照，不会修改或删除磁盘原文件。
-function handleRemoveContextFile(): void {
-  chatStore.removeContextFile()
+function handleRemoveContextFile(id?: string): void {
+  chatStore.removeContextFile(id)
 }
 
 function handleRemoveWorkspaceReference(path: string, kind: 'file' | 'directory'): void {
@@ -424,38 +437,6 @@ function toggleDisableNextRetrieval(): void {
 // 使用紧凑格式展示文件大小。
 function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
-}
-
-// 输入法开始组合文字时进入保护状态，避免确认候选词的 Enter 触发发送。
-function handleCompositionStart(): void {
-  isInputComposing.value = true
-}
-
-// 每轮输入法组合结束后恢复普通 Enter 发送行为。
-function handleCompositionEnd(): void {
-  isInputComposing.value = false
-}
-
-// 仅让普通 Enter 发送；输入法确认和带修饰键的 Enter 保留给输入框处理。
-function handleComposerKeydown(event: KeyboardEvent): void {
-  if (skillSlashOpen.value) {
-    handleSlashKeydown(event)
-    return
-  }
-  if (event.key !== 'Enter') {
-    return
-  }
-
-  const hasModifier = event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
-  const isConfirmingComposition =
-    event.isComposing || isInputComposing.value || event.keyCode === 229
-
-  if (hasModifier || isConfirmingComposition) {
-    return
-  }
-
-  event.preventDefault()
-  handleSend()
 }
 
 // 停止当前正在进行的流式生成。
@@ -617,68 +598,9 @@ function toggleSkillMenu(): void {
 }
 
 function toggleSkill(skillId: string): void {
-  extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
-}
-
-// ── / 触发 Skill 快速选择 ──
-
-const skillSlashCandidates = computed(() => {
-  if (!skillSlashQuery.value) return availableSkills.value.slice(0, 8)
-  const q = skillSlashQuery.value.toLowerCase()
-  return availableSkills.value
-    .filter(
-      (skill) => skill.name.toLowerCase().includes(q) || skill.description.toLowerCase().includes(q)
-    )
-    .slice(0, 8)
-})
-
-function openSlashSkillPicker(): void {
-  skillSlashOpen.value = true
-  skillSlashQuery.value = ''
-  skillSlashIndex.value = 0
-}
-
-function closeSlashSkillPicker(): void {
-  skillSlashOpen.value = false
-  skillSlashQuery.value = ''
-  skillSlashIndex.value = 0
-}
-
-function handleSlashSkillSelect(skillId: string): void {
-  toggleSkill(skillId)
-  slashSelectedSkillIds.value = new Set(slashSelectedSkillIds.value).add(skillId)
-  draft.value = draft.value.replace(/^\/[\S]*\s*/, '')
-  closeSlashSkillPicker()
-}
-
-function handleSlashKeydown(event: KeyboardEvent): void {
-  if (!skillSlashOpen.value) return
-  const items = skillSlashCandidates.value
-  if (event.key === 'ArrowDown') {
-    event.preventDefault()
-    skillSlashIndex.value = Math.min(skillSlashIndex.value + 1, items.length - 1)
-    return
-  }
-  if (event.key === 'ArrowUp') {
-    event.preventDefault()
-    skillSlashIndex.value = Math.max(skillSlashIndex.value - 1, 0)
-    return
-  }
-  if (event.key === 'Enter') {
-    event.preventDefault()
-    if (items.length > 0) {
-      const skillId = items[skillSlashIndex.value].id
-      toggleSkill(skillId)
-      slashSelectedSkillIds.value = new Set(slashSelectedSkillIds.value).add(skillId)
-      draft.value = draft.value.replace(/^\/[\S]*\s*/, '')
-      closeSlashSkillPicker()
-    }
-    return
-  }
-  if (event.key === 'Escape') {
-    closeSlashSkillPicker()
-    return
-  }
+  if (activeDraft.value.skillIds.includes(skillId))
+    activeDraft.value.skillIds = activeDraft.value.skillIds.filter((id) => id !== skillId)
+  else extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
 }
 
 // 选择 Demo 阶段的推理力度；后续接模型参数时再发送给主进程。
@@ -753,19 +675,12 @@ function stopGenerationTimer(): void {
 </script>
 
 <template>
-  <footer
-    class="composer"
-    :class="{ 'drag-over': dragOver }"
-    @dragover="acceptDrag"
-    @dragleave.self="dragOver = false"
-    @drop="receiveReference"
-  >
-    <p v-if="dropHint" class="drop-hint" role="status">{{ dropHint }}</p>
+  <footer class="composer">
     <section class="composer-panel">
       <div v-if="isGenerating" class="generation-control" role="status" aria-live="polite">
         <span class="singing-pill">
           <span class="singing-dot" />
-          <span>歌う... {{ generationElapsedSeconds }}s</span>
+          <span>正在处理 · {{ generationElapsedSeconds }}s</span>
           <span v-if="generatedTokenCount > 0" class="token-count">
             ~{{ generatedTokenCount }} tokens
           </span>
@@ -806,12 +721,113 @@ function stopGenerationTimer(): void {
               <span>先输入目标，再点目标启动。</span>
             </span>
             <span class="switch" :class="{ on: isGoalModeEnabled }" />
-          </button></div
-      ></FloatingPanel>
+          </button>
+          <fieldset
+            class="run-options"
+            :disabled="
+              isGenerating || runOptions.occupied || !chatStore.activeWorkspace.workspacePath
+            "
+          >
+            <legend>本次运行</legend>
+            <label>
+              <input
+                type="checkbox"
+                :checked="activeDraft.runChoice?.autoContinue"
+                @change="
+                  chatStore.setRunChoice(
+                    'autoContinue',
+                    ($event.target as HTMLInputElement).checked
+                  )
+                "
+              />
+              持续目标
+            </label>
+            <label v-if="activeDraft.runChoice?.autoContinue">
+              规划模型
+              <select v-model="goalPlannerModel">
+                <option value="">跟随当前模型</option>
+                <option v-for="model in modelOptions" :key="model" :value="model">
+                  {{ model }}
+                </option>
+              </select>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                :checked="activeDraft.runChoice?.projectChecks"
+                @change="
+                  chatStore.setRunChoice(
+                    'projectChecks',
+                    ($event.target as HTMLInputElement).checked
+                  )
+                "
+              />
+              项目验收
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                :checked="activeDraft.runChoice?.readOnlySubtasks"
+                @change="
+                  chatStore.setRunChoice(
+                    'readOnlySubtasks',
+                    ($event.target as HTMLInputElement).checked
+                  )
+                "
+              />
+              允许只读子任务
+            </label>
+            <label>
+              并行子任务
+              <select
+                :value="activeDraft.runChoice?.teamMode ?? ''"
+                @change="
+                  chatStore.setRunChoice(
+                    'teamMode',
+                    ($event.target as HTMLSelectElement).value === 'write'
+                      ? 'write'
+                      : ($event.target as HTMLSelectElement).value === 'read'
+                        ? 'read'
+                        : undefined
+                  )
+                "
+              >
+                <option value="">关闭</option>
+                <option value="read">只读分析</option>
+                <option value="write">隔离编辑，合入时审批</option>
+              </select>
+            </label>
+            <fieldset
+              v-if="activeDraft.runChoice?.teamMode && teamProjects.length"
+              class="team-projects"
+            >
+              <legend>本轮可委派的其他项目</legend>
+              <label
+                v-for="project in teamProjects"
+                :key="project.id"
+                :title="project.workspacePath ?? ''"
+              >
+                <input
+                  type="checkbox"
+                  :checked="activeDraft.runChoice?.teamProjectIds?.includes(project.id)"
+                  :disabled="
+                    !activeDraft.runChoice?.teamProjectIds?.includes(project.id) &&
+                    (activeDraft.runChoice?.teamProjectIds?.length ?? 0) >= 4
+                  "
+                  @change="
+                    toggleTeamProject(project.id, ($event.target as HTMLInputElement).checked)
+                  "
+                />
+                {{ project.title }}
+              </label>
+            </fieldset>
+          </fieldset>
+        </div></FloatingPanel
+      >
 
       <div
         v-if="
-          selectedContextFile ||
+          selectedContextFiles.length ||
           pendingWorkspaceReferences.length ||
           selectedSkills.length ||
           contextFileError ||
@@ -819,6 +835,9 @@ function stopGenerationTimer(): void {
           ragConversationError ||
           isPlanModeEnabled ||
           isGoalModeEnabled ||
+          activeDraft.runChoice ||
+          runOptions.error ||
+          runOptions.occupied ||
           activeGoalText ||
           activeGoalState ||
           activePlan ||
@@ -889,11 +908,84 @@ function stopGenerationTimer(): void {
             <X :size="14" />
           </button>
         </div>
+        <div
+          v-if="
+            runOptions.occupied ||
+            activeDraft.runChoice ||
+            runOptions.error ||
+            runOptions.current?.canRenew
+          "
+          class="mode-actions harness-options-status"
+          aria-live="polite"
+        >
+          <span v-if="activeDraft.runChoice?.autoContinue">持续目标 · 描述目标或逐行输入命令</span>
+          <span v-if="activeDraft.runChoice?.projectChecks">项目验收</span>
+          <span v-if="activeDraft.runChoice?.readOnlySubtasks">只读子任务</span>
+          <span v-if="activeDraft.runChoice?.teamMode">
+            {{ activeDraft.runChoice.teamMode === 'write' ? '并行隔离编辑' : '并行只读任务' }}
+          </span>
+          <span v-if="activeDraft.runChoice?.teamProjectIds?.length">
+            跨项目 · {{ activeDraft.runChoice.teamProjectIds.length }} 个项目
+          </span>
+          <button
+            v-if="activeDraft.runChoice?.continueSubtaskId"
+            type="button"
+            aria-label="取消续接子会话"
+            @click="chatStore.setRunChoice('teamSession', undefined)"
+          >
+            续接子会话 <X :size="12" />
+          </button>
+          <span v-if="runOptions.current?.remaining && runOptions.occupied">
+            第 {{ runOptions.current.turnsUsed }} 轮 · 剩
+            {{ runOptions.current.remaining.modelCalls }} 次模型调用
+          </span>
+          <span v-if="runOptions.error" role="alert">{{ runOptions.error }}</span>
+          <span v-if="runOptions.current?.canRenew">
+            当前额度已用完 · 已验证 {{ runOptions.current.turnsUsed }} /
+            {{ runOptions.current.totalSteps }} 步
+          </span>
+          <button
+            v-if="runOptions.current?.canRenew || runOptions.current?.pendingRenewal"
+            type="button"
+            :disabled="!chatStore.canRenewGoal"
+            @click="chatStore.renewGoalBudget()"
+          >
+            {{ runOptions.current?.pendingRenewal ? '继续已登记目标' : '续额并继续目标' }}
+          </button>
+          <button
+            v-if="runOptions.current?.autoContinue && runOptions.occupied"
+            class="mode-action"
+            type="button"
+            @click="chatStore.revokeRunOptions()"
+          >
+            停止自动续轮
+          </button>
+          <button
+            v-if="runOptions.error || runOptions.occupied"
+            class="mode-action"
+            type="button"
+            @click="chatStore.refreshRunOptions()"
+          >
+            刷新运行状态
+          </button>
+        </div>
         <div v-if="activeGoalStatus === 'waiting_confirmation'" class="mode-actions">
-          <button type="button" class="mode-action primary" @click="confirmGoalCompleted">
+          <button
+            type="button"
+            class="mode-action primary"
+            :disabled="chatStore.managedGoal && !chatStore.managedConfirmation"
+            @click="confirmGoalCompleted"
+          >
             确认完成
           </button>
-          <button type="button" class="mode-action" @click="resumeGoal">继续推进</button>
+          <button
+            v-if="!chatStore.managedGoal"
+            type="button"
+            class="mode-action"
+            @click="resumeGoal"
+          >
+            继续推进
+          </button>
         </div>
 
         <div v-if="activeGoalState" class="goal-state-panel" aria-label="目标进度">
@@ -938,21 +1030,26 @@ function stopGenerationTimer(): void {
           </span>
         </div>
 
-        <div v-if="selectedContextFile" class="context-file" :title="selectedContextFile.name">
+        <div
+          v-for="file in selectedContextFiles"
+          :key="file.id"
+          class="context-file"
+          :title="file.name"
+        >
           <span class="context-file-icon" aria-hidden="true">
             <FileText :size="17" />
           </span>
 
           <span class="context-file-copy">
-            <strong>{{ selectedContextFile.name }}</strong>
-            <small>{{ formatFileSize(selectedContextFile.size) }} · 本地快照</small>
+            <strong>{{ file.name }}</strong>
+            <small>{{ formatFileSize(file.size) }} · 本地快照</small>
           </span>
 
           <button
             class="context-file-remove"
             type="button"
             aria-label="移除上下文文件"
-            @click="handleRemoveContextFile"
+            @click="handleRemoveContextFile(file.id)"
           >
             <X :size="15" />
           </button>
@@ -1080,52 +1177,20 @@ function stopGenerationTimer(): void {
         </p>
       </div>
 
-      <div class="input-row">
-        <div
-          v-if="skillSlashOpen && skillSlashCandidates.length > 0"
-          class="slash-skill-picker"
-          role="listbox"
-          aria-label="选择 Skill"
-        >
-          <div class="skill-popover-title">
-            <span>Skill 快速选择</span>
-            <small>↑↓ 导航 · Enter 确认 · Esc 关闭</small>
-          </div>
-          <button
-            v-for="(skill, index) in skillSlashCandidates"
-            :key="skill.id"
-            class="skill-option"
-            :class="{ active: index === skillSlashIndex }"
-            type="button"
-            role="option"
-            :aria-selected="index === skillSlashIndex"
-            @mousedown.prevent="handleSlashSkillSelect(skill.id)"
-            @mouseenter="skillSlashIndex = index"
-          >
-            <Check v-if="selectedSkillIds.includes(skill.id)" :size="13" />
-            <span v-else />
-            <span>
-              <strong>{{ skill.name }}</strong>
-              <small>{{ skill.description }}</small>
-            </span>
-            <span />
-          </button>
-        </div>
-        <textarea
-          v-model="draft"
-          :disabled="!canUseAi"
-          :placeholder="
-            isGenerating
-              ? ''
-              : canUseAi
-                ? '给 Uikana 发消息...（/ 命令 · @ 文件 · ! 终端）'
-                : servicesStore.aiUnavailableMessage
-          "
-          @compositionstart="handleCompositionStart"
-          @compositionend="handleCompositionEnd"
-          @keydown="handleComposerKeydown"
-        />
-      </div>
+      <RunInputComposer v-for="run in activeInputRuns" :key="run.id" :run="run" />
+      <ComposerInput
+        ref="composerInput"
+        :disabled="!canUseAi"
+        :placeholder="
+          canUseAi
+            ? hasPendingAgentRun
+              ? '下一轮草稿…'
+              : '给 Uikana 发消息…（@ 文件 · / Skill · # MCP）'
+            : servicesStore.aiUnavailableMessage
+        "
+        @send="handleSend"
+        @busy="isReadingAttachments = $event"
+      />
 
       <div class="toolbar">
         <div class="toolbar-left">
@@ -1158,6 +1223,16 @@ function stopGenerationTimer(): void {
           >
             <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
             <Paperclip v-else :size="17" />
+          </button>
+          <button
+            class="tool-button icon-only"
+            type="button"
+            title="添加图片"
+            aria-label="添加图片"
+            :disabled="!canUseAi || isReadingAttachments"
+            @click="composerInput?.selectImages()"
+          >
+            <ImagePlus :size="17" />
           </button>
           <button
             ref="toolbarMoreRef"
@@ -1337,6 +1412,43 @@ function stopGenerationTimer(): void {
                       </option>
                     </select>
                   </label>
+
+                  <details v-if="summaryBoundaries.length > 1" class="compression-range">
+                    <summary>摘要指定范围</summary>
+                    <label class="compression-model">
+                      <span>起始消息</span>
+                      <select v-model="summaryFrom" :disabled="isManualCompressing">
+                        <option value="">上下文开头</option>
+                        <option v-for="item in summaryBoundaries" :key="item.id" :value="item.id">
+                          {{ item.label }}
+                        </option>
+                      </select>
+                    </label>
+                    <label class="compression-model">
+                      <span>结束消息</span>
+                      <select v-model="summaryThrough" :disabled="isManualCompressing">
+                        <option value="">上下文末尾</option>
+                        <option v-for="item in summaryBoundaries" :key="item.id" :value="item.id">
+                          {{ item.label }}
+                        </option>
+                      </select>
+                    </label>
+                    <button
+                      class="compression-retry"
+                      type="button"
+                      :disabled="
+                        isManualCompressing || isGenerating || (!summaryFrom && !summaryThrough)
+                      "
+                      @click="
+                        contextCompressionStore.requestManualCompression({
+                          fromMessageId: summaryFrom || undefined,
+                          throughMessageId: summaryThrough || undefined
+                        })
+                      "
+                    >
+                      生成范围摘要
+                    </button>
+                  </details>
 
                   <p v-if="isLoadingCompression" class="compression-state" role="status">
                     <LoaderCircle class="loading-icon" :size="13" />正在读取压缩设置
@@ -1541,6 +1653,27 @@ function stopGenerationTimer(): void {
 </template>
 
 <style scoped>
+.run-options {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.55rem 0 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border-color, #ffffff24);
+  border-radius: 8px;
+}
+
+.run-options label,
+.harness-options-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.run-options input {
+  accent-color: var(--accent-color, #7c8ee0);
+}
+
 .composer {
   position: relative;
   z-index: 8;

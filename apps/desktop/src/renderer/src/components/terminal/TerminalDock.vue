@@ -3,6 +3,9 @@ import {
   ArrowDownToLine,
   Check,
   Copy,
+  ChevronDown,
+  ChevronUp,
+  Search,
   LoaderCircle,
   RefreshCcw,
   RotateCcw,
@@ -45,6 +48,43 @@ const {
 
 const outputRef = ref<HTMLElement | null>(null)
 const autoFollow = ref(true)
+const searchText = ref('')
+const searchIndex = ref(0)
+const transcript = computed(() =>
+  selectedJob.value ? formatTerminalTranscript(selectedJob.value) : ''
+)
+const searchSegments = computed(() => {
+  const text = transcript.value
+  const query = searchText.value.toLocaleLowerCase()
+  if (!query) return [{ text, match: -1 }]
+  const lower = text.toLocaleLowerCase()
+  const parts: { text: string; match: number }[] = []
+  let offset = 0,
+    count = 0,
+    at = lower.indexOf(query)
+  while (at !== -1 && count < 500) {
+    if (at > offset) parts.push({ text: text.slice(offset, at), match: -1 })
+    parts.push({ text: text.slice(at, at + query.length), match: count++ })
+    offset = at + query.length
+    at = lower.indexOf(query, offset)
+  }
+  parts.push({ text: text.slice(offset), match: -1 })
+  return parts
+})
+const matchCount = computed(() => searchSegments.value.filter((part) => part.match >= 0).length)
+async function jumpMatch(direction: number): Promise<void> {
+  if (!matchCount.value) return
+  searchIndex.value = (searchIndex.value + direction + matchCount.value) % matchCount.value
+  autoFollow.value = false
+  await nextTick()
+  outputRef.value
+    ?.querySelector(`[data-output-match="${searchIndex.value}"]`)
+    ?.scrollIntoView({ block: 'center' })
+}
+watch([searchText, () => selectedJob.value?.id], () => {
+  searchIndex.value = 0
+  void jumpMatch(0)
+})
 const copyState = ref('')
 let copyStateTimer: number | null = null
 
@@ -305,9 +345,38 @@ function formatUpdatedAt(value: number): string {
           <p v-if="outputError" class="inline-error" role="alert">{{ outputError }}</p>
           <p v-if="streamError" class="stream-hint" role="status">{{ streamError }}</p>
 
-          <pre ref="outputRef" class="terminal-output" tabindex="0">{{
-            formatTerminalTranscript(selectedJob)
-          }}</pre>
+          <div class="output-search">
+            <Search :size="13" /><input
+              v-model="searchText"
+              type="search"
+              aria-label="搜索终端输出"
+              placeholder="搜索输出"
+              @keydown.enter.prevent="jumpMatch($event.shiftKey ? -1 : 1)"
+              @keydown.esc="searchText = ''"
+            /><small v-if="searchText"
+              >{{ matchCount ? searchIndex + 1 : 0 }} / {{ matchCount
+              }}{{ matchCount === 500 ? '+' : '' }}</small
+            ><button
+              type="button"
+              aria-label="上一个匹配"
+              :disabled="!matchCount"
+              @click="jumpMatch(-1)"
+            >
+              <ChevronUp :size="14" /></button
+            ><button
+              type="button"
+              aria-label="下一个匹配"
+              :disabled="!matchCount"
+              @click="jumpMatch(1)"
+            >
+              <ChevronDown :size="14" />
+            </button>
+          </div>
+          <pre
+            ref="outputRef"
+            class="terminal-output"
+            tabindex="0"
+          ><template v-for="(part, index) in searchSegments" :key="index"><mark v-if="part.match >= 0" :data-output-match="part.match" :class="{ current: part.match === searchIndex }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></pre>
 
           <footer class="output-footer">
             <label class="follow-toggle">
@@ -379,6 +448,50 @@ function formatUpdatedAt(value: number): string {
 </template>
 
 <style scoped>
+.output-search {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--ui-border);
+  color: var(--ui-muted);
+}
+.output-search input {
+  flex: 1;
+  min-width: 0;
+  outline: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 11px;
+  padding: 3px;
+}
+.output-search small {
+  white-space: nowrap;
+  font-size: 10px;
+}
+.output-search button {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+}
+.output-search button:disabled {
+  opacity: 0.35;
+}
+.terminal-output mark {
+  background: rgba(var(--ui-warning-rgb), 0.25);
+  color: inherit;
+}
+.terminal-output mark.current {
+  background: var(--ui-warning);
+  color: var(--ui-bg);
+  outline: 1px solid var(--ui-warning);
+}
+
 .terminal-dock {
   display: grid;
   min-width: 0;
@@ -583,10 +696,11 @@ button:disabled {
 }
 
 .output-pane {
-  display: grid;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
-  grid-template-rows: auto auto auto auto minmax(80px, 1fr) auto;
   padding: 9px 12px 8px;
 }
 
@@ -647,9 +761,10 @@ button:disabled {
 }
 
 .terminal-output {
+  flex: 1 1 0;
   overflow: auto;
   min-width: 0;
-  min-height: 80px;
+  min-height: 0;
   margin: 5px 0;
   border: 1px solid rgba(var(--ui-text-rgb), 0.055);
   border-radius: 7px;
@@ -673,6 +788,7 @@ button:disabled {
 }
 
 .output-footer {
+  flex-shrink: 0;
   justify-content: flex-end;
 }
 

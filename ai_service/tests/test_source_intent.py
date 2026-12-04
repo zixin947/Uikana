@@ -31,6 +31,10 @@ UNVERIFIED_REQUESTS = [
     "请处理当前请求",
     "继续",
     "解释这句未闭合的引用：“请运行 pytest。",
+    "什么是 RAG？顺便把项目用例跑一遍。",
+    "请介绍一下你自己，然后执行 pytest。",
+    "What is a vector index and then run the tests?",
+    "什么是RAG并把我的文档整理好？",
 ]
 
 
@@ -107,6 +111,12 @@ async def test_unknown_or_execution_never_gets_answer_exemption(
         "Explain pytest; do not execute anything.",
         "你好，谢谢。",
         "请说明 pytest 的用法。",
+        "什么是 RAG？",
+        "请问什么是向量索引？",
+        "请介绍一下你自己",
+        "Who are you?",
+        "What is a vector index?",
+        "什么是 RAG？它有什么用？",
     ],
 )
 async def test_confirmed_answer_covers_complete_input(user_text: str) -> None:
@@ -125,6 +135,17 @@ async def test_confirmed_answer_covers_complete_input(user_text: str) -> None:
         ]
     finally:
         await runtime.close()
+
+
+def test_definition_subject_cannot_absorb_an_extra_action() -> None:
+    from agent_loop import classify_source_intent
+
+    for text in (
+        "什么是向量索引顺手清理系统？",
+        "什么是向量索引也给我优化数据库？",
+        "What is a cache remove a database?",
+    ):
+        assert classify_source_intent(text, "user") != "confirmed_answer"
 
 
 @pytest.mark.parametrize(

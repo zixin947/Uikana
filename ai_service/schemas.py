@@ -18,6 +18,12 @@ from pydantic import (
 from agent_loop import RunReadinessResolveInternalIn as RunReadinessResolveInternalIn
 from context_compression.models import ContextCompressionRuntimeInternalIn
 from embedding_runtime import EmbeddingRuntimeInternalIn as EmbeddingRuntimeInternalIn
+from harness.project_checks import InheritedProjectChecks
+from harness.protocol import (
+    GoalTurnInternalIn,
+    SourceInputInternalIn,
+    SubtaskInternalIn,
+)
 
 Sha256 = Annotated[
     str,
@@ -42,11 +48,46 @@ class ModelsListInternalOut(BaseModel):
     models: list[str]
 
 
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+class ChatImageInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    media_type: Literal["image/png", "image/jpeg", "image/webp"] = Field(
+        alias="mediaType"
+    )
+    width: int = Field(ge=1, le=4096, strict=True)
+    height: int = Field(ge=1, le=4096, strict=True)
+    data: str = Field(
+        min_length=4,
+        max_length=((MAX_IMAGE_BYTES + 2) // 3) * 4,
+        pattern=r"^[A-Za-z0-9+/]+={0,2}$",
+        repr=False,
+    )
+
+    @property
+    def size(self) -> int:
+        return (len(self.data) // 4) * 3 - (len(self.data) - len(self.data.rstrip("=")))
+
+    @model_validator(mode="after")
+    def valid_size(self) -> "ChatImageInternalIn":
+        if len(self.data) % 4 != 0 or self.size > MAX_IMAGE_BYTES:
+            raise ValueError("图片编码或大小无效。")
+        return self
+
+
 class ChatMessageInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: Literal["system", "user", "assistant"]
     content: str
+    images: list[ChatImageInternalIn] = Field(
+        default_factory=list,
+        max_length=4,
+        repr=False,
+        exclude_if=lambda value: not value,
+    )
     _retrieval: bool = PrivateAttr(default=False)
 
 
@@ -64,6 +105,20 @@ class PermissionRuleInternalIn(BaseModel):
     created_from: Literal["user", "approval"] | None = Field(
         default=None,
         alias="createdFrom",
+    )
+
+
+class TeamProjectInternalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, frozen=True)
+
+    project_id: str = Field(alias="projectId", min_length=1, max_length=160)
+    workspace_id: str = Field(alias="workspaceId", min_length=1, max_length=160)
+    workspace_path: str = Field(alias="workspacePath", min_length=1, repr=False)
+    workspace_identity: Sha256 = Field(alias="workspaceIdentity")
+    title: str = Field(max_length=160)
+    approval_mode: Literal["ask", "auto", "yolo"] = Field(alias="toolApprovalMode")
+    permission_rules: list[PermissionRuleInternalIn] = Field(
+        alias="permissionRules", repr=False
     )
 
 
@@ -321,6 +376,29 @@ class ContextProtectionInternalIn(BaseModel):
 class ChatStreamInternalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
+    source_input: SourceInputInternalIn | None = Field(
+        default=None, alias="sourceInput", repr=False
+    )
+    project_checks: bool = Field(default=False, alias="projectChecks", strict=True)
+    inherited_project_checks: InheritedProjectChecks | None = Field(
+        default=None, alias="inheritedProjectChecks", repr=False
+    )
+    goal_turn: GoalTurnInternalIn | None = Field(default=None, alias="goalTurn")
+    read_only_subtasks: bool = Field(
+        default=False, alias="readOnlySubtasks", strict=True
+    )
+    team_mode: Literal["read", "write"] | None = Field(default=None, alias="teamMode")
+    team_tree: bool = Field(default=False, alias="teamTree", strict=True)
+    team_projects: list[TeamProjectInternalIn] = Field(
+        default_factory=list, alias="teamProjects", max_length=4, repr=False
+    )
+    team_target: TeamProjectInternalIn | None = Field(
+        default=None, alias="teamTarget", repr=False
+    )
+    team_continuation: dict[str, Any] | None = Field(
+        default=None, alias="teamContinuation", repr=False
+    )
+    subtask: SubtaskInternalIn | None = Field(default=None, repr=False)
     agent_loop_protocol: Literal[1] | None = Field(
         default=None, alias="agentLoopProtocol"
     )
@@ -382,6 +460,16 @@ class ChatStreamInternalIn(BaseModel):
 
     @model_validator(mode="after")
     def validate_context_compression_scope(self) -> "ChatStreamInternalIn":
+        images = [image for message in self.messages for image in message.images]
+        if images and (
+            self.subtask is not None
+            or any(
+                message.images and message.role != "user" for message in self.messages
+            )
+            or len(images) > 4
+            or sum(image.size for image in images) > 2 * MAX_IMAGE_BYTES
+        ):
+            raise ValueError("图片超出用户消息的输入范围。")
         if self.context_protection and any(
             index >= len(self.messages)
             for index in self.context_protection.protected_message_indexes
@@ -782,6 +870,9 @@ class PrivateFileChangeEventBase(BaseModel):
     tool_call_id: str = Field(alias="toolCallId", min_length=1)
     tool_name: Literal["write_file", "edit_file"] = Field(alias="toolName")
     relative_path: str = Field(alias="relativePath")
+    project_id: str | None = Field(
+        default=None, alias="projectId", min_length=1, max_length=160
+    )
     sequence: int = Field(ge=1)
     captured_at: int = Field(alias="capturedAt", ge=0)
 

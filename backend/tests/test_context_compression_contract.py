@@ -74,8 +74,21 @@ async def test_public_chat_budget_rejects_oversized_input_before_run(
 
     async def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
+        if request.url.path == "/internal/v1/runtime/health":
+            return httpx.Response(
+                200,
+                headers={"Uikana-Harness": "source-v1"},
+                json={
+                    "runtimeInstanceId": "budget-fixture",
+                    "runtimeEpoch": 1,
+                },
+            )
         assert request.url.path.endswith("/budget")
         payload = json.loads(request.content)
+        assert (
+            "ATTACHMENT_BUDGET_MARKER"
+            not in payload["chat"]["sourceInput"]["user"]["text"]
+        )
         assert "runId" not in payload["chat"]
         assert payload["chat"]["workspacePath"] == str(tmp_path)
         assert payload["chat"]["agentLoopProtocol"] == 1
@@ -119,7 +132,10 @@ async def test_public_chat_budget_rejects_oversized_input_before_run(
     finally:
         app.dependency_overrides.pop(get_ai_service_client, None)
         app.dependency_overrides.pop(get_settings_service, None)
-    assert calls == ["/internal/v1/context-compression/budget"]
+    assert calls == [
+        "/internal/v1/runtime/health",
+        "/internal/v1/context-compression/budget",
+    ]
     assert "context_protected_budget_exceeded" in response.text
     assert "ATTACHMENT_BUDGET_MARKER" not in response.text
     assert "event: done" not in response.text

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Header, Path, Query
 
 from app.dependencies import (
     get_ai_service_client,
@@ -42,6 +42,7 @@ from app.schemas.rag import (
 )
 from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
+from app.services.run_options import RunOptions
 from app.services.extensions import ExtensionRegistryService
 from app.store import LocalStore
 
@@ -112,7 +113,13 @@ async def update_conversation(
     conversation_id: str,
     request: ConversationUpdateIn,
     service: ChatHistoryService = Depends(get_chat_history_service),
+    store: LocalStore = Depends(get_store),
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ConversationOut:
+    if request.goal_status == "completed" and await RunOptions(
+        store, conversation_id
+    ).confirm_goal(if_match):
+        return await service.get_conversation(conversation_id)
     return await service.update_conversation(conversation_id, request)
 
 

@@ -37,6 +37,21 @@ async def test_atomic_json_and_root_containment(tmp_path: Path) -> None:
     assert store.attachment_content_path(uuid4()).is_relative_to(store.root)
 
 
+async def test_jsonl_readback_from_aliased_data_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "actual-data"
+    directory.mkdir()
+    alias = tmp_path / "data-alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    store = LocalStore(alias)
+    await store.initialize()
+    relative = "agent/file-changes/fixture.jsonl"
+    async with store.transaction():
+        store.append_jsonl(relative, {"id": "file-event"})
+    saved = next(store.path("agent/file-changes").glob("*.jsonl"))
+    assert saved.relative_to(store.root).as_posix() == relative
+    assert LocalStore(directory).read_jsonl(relative) == [{"id": "file-event"}]
+
+
 async def test_transaction_uses_exclusive_file_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

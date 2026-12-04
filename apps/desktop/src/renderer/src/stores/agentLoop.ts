@@ -1,3 +1,6 @@
+// @ts-expect-error 独立的 Node 测试直接读取 TypeScript 模块。
+import { isUuid } from './agentHarness.ts'
+
 export type AgentLoopPhase =
   'running' | 'waiting_job' | 'waiting_approval' | 'waiting_host' | 'waiting_input' | 'terminal'
 export type AgentLoopOutcome =
@@ -64,6 +67,11 @@ export function normalizeAgentLoop(source: unknown): AgentLoopSummaryOut | null 
   }
   if (value.code !== null && typeof value.code !== 'string') return null
   if (value.checkpointId !== null && typeof value.checkpointId !== 'string') return null
+  if (
+    value.code === 'agent_clarification_required' &&
+    (value.phase !== 'waiting_input' || !isUuid(value.checkpointId))
+  )
+    return null
   const ids = (key: string): string[] => (value[key] as string[]).slice()
   return {
     revision: Number(value.revision),
@@ -133,6 +141,8 @@ export function agentLoopRunStatus(
 }
 
 export function agentLoopStatusLabel(loop: AgentLoopSummaryOut): string {
+  if (loop.phase === 'waiting_input' && loop.code === 'agent_clarification_required')
+    return '等待澄清'
   if (loop.phase !== 'terminal') {
     return {
       running: '正在执行',
@@ -154,6 +164,8 @@ export function agentLoopStatusLabel(loop: AgentLoopSummaryOut): string {
 
 export function agentLoopErrorMessage(code: string): string {
   const messages: Record<string, string> = {
+    agent_clarification_required: '请在输入框回答当前问题。',
+    agent_input_delivery_pending: '答复已保存，正在投递。可刷新状态后继续原任务。',
     agent_budget_exhausted: '本轮执行预算已耗尽，已完成的进度仍然保留。请检查结果后明确下一步。',
     agent_no_progress: '连续多轮未取得新进展，已停止推进。请补充信息或调整目标。',
     agent_repeated_failure: '同类操作多次失败，已停止重试。请检查已完成的进度与失败原因。',

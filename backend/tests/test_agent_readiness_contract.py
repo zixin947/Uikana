@@ -10,18 +10,26 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from app.api.chat import recover_goal_rounds
 from app.dependencies import get_ai_service_client, get_settings_service
 from app.errors import ApiError
 from app.main import app
 from app.schemas.agent_runtime import ToolSettingsIn, WorkspaceIn
-from app.schemas.conversations import ConversationCreateIn
+from app.schemas.conversations import ConversationCreateIn, PlanDecisionIn
 from app.services.agent_runtime import RUNS_INDEX, AgentRuntimeService
 from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
+from app.services.mcp import McpService
+from app.services.rag import RagService
+from app.services.run_options import OPTIONS, PLAN_CONFIRMATION, RunOptions
 from app.services.settings import SettingsFile, SettingsService
 from app.sse import parse_sse_event
 from app.store import LocalStore
-from tests.test_skill_runtime_contract import ContractKeychain, strict_ai_command
+from tests.test_skill_runtime_contract import (
+    ContractKeychain,
+    ContractMcpSecrets,
+    strict_ai_command,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -30,6 +38,8 @@ pytestmark = pytest.mark.anyio
     "mode",
     [
         "ready",
+        "question",
+        "clarify",
         "wait",
         "durable_wait",
         "race",
@@ -41,6 +51,15 @@ pytestmark = pytest.mark.anyio
         "commit_failure",
         "confirm_request_lost",
         "confirm_response_lost",
+        "managed_goal",
+        "managed_goal_restart",
+        "managed_goal_project_removed",
+        "managed_goal_confirmed_plan",
+        "project_pass",
+        "project_nonzero",
+        "project_sync_race",
+        "subtask",
+        "subtask_denied",
     ],
 )
 async def test_real_ai_business_checkpoints(
@@ -86,6 +105,15 @@ async def test_real_ai_business_checkpoints(
     drained: set[str] = set()
     counts: list[tuple[int, int]] = []
     race_injected = False
+    managed = mode.startswith("managed_goal")
+    settle = RunOptions.settle
+
+    async def stop_before_dispatch(self: RunOptions, run_id: str, **kwargs: str):
+        following, message_id = await settle(self, run_id, **kwargs)
+        return None, message_id
+
+    if mode == "managed_goal_restart":
+        monkeypatch.setattr(RunOptions, "settle", stop_before_dispatch)
 
     class CandidateStream(httpx.AsyncByteStream):
         def __init__(self, content: bytes, checkpoint_id: str) -> None:
@@ -148,6 +176,8 @@ async def test_real_ai_business_checkpoints(
                 for row in durable.read_jsonl(f"agent/runs/{run_id}/evidence.jsonl")
             )
             confirmations.append(checkpoint_id)
+            if mode == "managed_goal_project_removed" and len(confirmations) == 1:
+                (workspace / ".uikana/checks.json").unlink()
             if mode == "confirm_request_lost":
                 raise httpx.ConnectError("测试：未送达确认。")
         lose_ack = (
@@ -161,6 +191,11 @@ async def test_real_ai_business_checkpoints(
                     "method": request.method,
                     "path": path,
                     "body": base64.b64encode(request.content).decode(),
+                    "headers": (
+                        {"Uikana-Harness": request.headers["Uikana-Harness"]}
+                        if "Uikana-Harness" in request.headers
+                        else {}
+                    ),
                 }
             ).encode()
             + b"\n"
@@ -188,6 +223,19 @@ async def test_real_ai_business_checkpoints(
             )
             duplicate_status.append(duplicate.status_code)
         content = base64.b64decode(envelope["body"])
+        if (
+            mode == "project_sync_race"
+            and path.endswith("/chat/stream")
+            and "runId" in body
+        ):
+            started = next(
+                frame[1]
+                for raw in content.decode().split("\n\n")
+                if (frame := parse_sse_event(raw))
+                and frame[1].get("kind") == "command_job_started"
+            )
+            # 命令同步流可先于聊天流领取启动事件，不能依赖当时的 current tool。
+            await service.apply_ai_sse_event("message", started)
         if envelope["status"] == 200 and (
             mode in {"race", "race_aba"}
             and path.endswith("/resume/stream")
@@ -227,7 +275,27 @@ async def test_real_ai_business_checkpoints(
                         envelope["status"],
                         stream=CandidateStream(content, frame[1]["checkpointId"]),
                     )
-        return httpx.Response(envelope["status"], content=content)
+        negotiated = (
+            envelope.get("harness")
+            if managed
+            or mode
+            in {
+                "clarify",
+                "question",
+                "managed_goal",
+                "project_pass",
+                "project_nonzero",
+                "project_sync_race",
+                "subtask",
+                "subtask_denied",
+            }
+            else None
+        )
+        return httpx.Response(
+            envelope["status"],
+            content=content,
+            headers={"Uikana-Harness": negotiated} if negotiated else {},
+        )
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
@@ -247,24 +315,94 @@ async def test_real_ai_business_checkpoints(
     )
     app.dependency_overrides[get_settings_service] = lambda: settings
     try:
+        prompts = {
+            "question": "什么是 RAG？",
+            "clarify": "照之前说的处理好再告诉我。",
+            "wait": "照之前说的处理好再告诉我。",
+            "restart": "照之前说的处理好再告诉我。",
+            "failed_job": "运行 `false`",
+            "project_nonzero": "运行 `false`",
+            "managed_goal": "运行 `echo fixture`\n运行 `echo second`",
+        }
+        prompt = (
+            prompts["managed_goal"]
+            if managed
+            else prompts.get(mode, "运行 `echo fixture`")
+        )
+        opts: dict[str, object] = {"triggerMessageId": "harness-trigger"}
+        route = "/api/v1/conversations/loop-contract"
+        plan_id = None
+        if mode == "managed_goal_confirmed_plan":
+            history = ChatHistoryService(local_store)
+            plan = await history.create_plan(
+                "loop-contract",
+                source_message_id=None,
+                content_markdown=prompt,
+            )
+            await history.decide_plan(
+                "loop-contract", plan.id, PlanDecisionIn(decision="start")
+            )
+            plan_id = plan.id
+            prompt = PLAN_CONFIRMATION
+        if managed:
+            changed = await api_client.patch(
+                route, json={"goalText": prompt, "goalStatus": "running"}
+            )
+            assert changed.status_code == 200, changed.text
+            goal = await api_client.get(route + "/goal")
+            opts.update(autoContinue=True, goalId=goal.json()["goal"]["id"])
+        if mode.startswith("project_") or mode == "managed_goal_project_removed":
+            (workspace / ".uikana").mkdir()
+            command = ["false"] if mode == "project_nonzero" else ["echo", "fixture"]
+            (workspace / ".uikana/checks.json").write_text(
+                json.dumps(
+                    {
+                        "checks": [
+                            {
+                                "id": "unit.test",
+                                "argv": command,
+                                "cwd": ".",
+                                "expectedExitCode": (
+                                    1 if mode == "project_nonzero" else 0
+                                ),
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            opts["projectChecks"] = True
+        if mode.startswith("subtask"):
+            (workspace / "fixture.txt").write_text("临时文件内容", encoding="utf-8")
+            (workspace / "outside.txt").write_text("其他文件", encoding="utf-8")
+            opts["readOnlySubtasks"] = True
+        if len(opts) > 1:
+            armed = await api_client.put(route + "/run-options", json=opts)
+            assert armed.status_code == 200, armed.text
+            assert not counts or counts[-1] == (0, 0)
+            saved = await api_client.post(
+                route + "/messages",
+                json={"id": "harness-trigger", "role": "user", "content": prompt},
+            )
+            assert saved.status_code in {200, 201}, saved.text
         response = await api_client.post(
             "/api/v1/chat/stream",
             json={
                 "conversationId": "loop-contract",
                 "messages": [
+                    *(
+                        [{"role": "system", "content": "拒绝夹具"}]
+                        if mode == "subtask_denied"
+                        else []
+                    ),
                     {
                         "role": "user",
-                        "content": (
-                            "照之前说的处理好再告诉我。"
-                            if mode in {"wait", "restart"}
-                            else (
-                                "运行 `false`"
-                                if mode == "failed_job"
-                                else "运行 `echo fixture`"
-                            )
-                        ),
-                    }
+                        "content": prompt,
+                        **({"id": "harness-trigger"} if len(opts) > 1 else {}),
+                    },
                 ],
+                **({"collaborationMode": "goal"} if managed else {}),
+                **({"planId": plan_id} if plan_id else {}),
             },
         )
         assert response.status_code == 200
@@ -275,8 +413,165 @@ async def test_real_ai_business_checkpoints(
         assert "_agent_readiness_requested" not in response.text
         assert "contract-api-key" not in response.text
         runs = local_store.read_items(RUNS_INDEX)
+        if mode.startswith("subtask"):
+            assert len(runs) == 2, response.text
+            parent, child = runs
+            assert parent["status"] == "completed", response.text
+            assert child["parent_run_id"] == parent["id"]
+            status = "failed" if mode == "subtask_denied" else "completed"
+            assert child["status"] == status, response.text
+            assert response.text.count("完成候选保密标记") == 1
+            assert "子任务保密结果" not in response.text
+            assert (
+                "临时文件内容" not in response.text
+                and "outside.txt" not in response.text
+            )
+            assert len(local_store.read_items("agent/command-jobs/index.json")) == 1
+            child_out = await api_client.get(f"/api/v1/agent-runs/{child['id']}")
+            assert child_out.json()["parentRunId"] == parent["id"]
+            operations = await api_client.get(route + "/agent-operations")
+            assert [
+                (item["subjectType"], item["subjectId"])
+                for item in operations.json()["items"]
+            ] == [("agent_run", child["id"])]
+            assert len(confirmations) == 1
+            assert parent["loop"]["modelCalls"] == counts[-1][0]
+            wrong = await api_client.post(
+                f"/api/v1/agent-runs/{child['id']}/cancel",
+                json={"conversationId": "other"},
+            )
+            assert wrong.status_code == 404
+            repeated = await api_client.post(
+                f"/api/v1/agent-runs/{child['id']}/cancel",
+                json={"conversationId": "loop-contract"},
+            )
+            assert repeated.status_code == 200 and repeated.json()["status"] == status
+            return
+        if mode == "managed_goal_restart":
+            assert len(runs) == 1 and runs[0]["status"] == "completed", response.text
+            option = local_store.read_items(OPTIONS)[0]
+            assert (
+                option["state"] == "armed"
+                and option["previous_run_id"] == runs[0]["id"]
+            )
+            recovered_store = LocalStore(local_store.data_dir)
+            client = AiServiceClient("http://ai.test")
+            rag = RagService(recovered_store, client, ContractKeychain(), "")
+            mcp = McpService(recovered_store, client, ContractMcpSecrets())
+            monkeypatch.setattr(RunOptions, "settle", settle)
+            await recover_goal_rounds(recovered_store, client, settings, rag, mcp)
+            await recover_goal_rounds(recovered_store, client, settings, rag, mcp)
+            runs = local_store.read_items(RUNS_INDEX)
+            assert runs[-1]["id"] == option["reserved_run_id"]
+        if mode == "managed_goal_project_removed":
+            assert len(runs) == 2 and runs[0]["status"] == "completed", response.text
+            assert runs[1]["status"] != "completed"
+            assert runs[1]["project_check_keys"] == runs[0]["project_check_keys"]
+            assert (
+                len(confirmations) == 1 and response.text.count("完成候选保密标记") == 1
+            )
+            return
+        if managed:
+            assert len(runs) == 2, response.text
+            assert [row["status"] for row in runs] == ["completed", "waiting_host"]
+            assert len(confirmations) == 1
+            assert response.text.count("完成候选保密标记") == 1
+            assert response.text.count("goal_turn_committed") == 1
+            option = await api_client.get(route + "/run-options")
+            assert option.json()["state"] == "waiting"
+            assert (
+                await api_client.patch(route, json={"goalStatus": "completed"})
+            ).status_code == 409
+            accepted = await api_client.patch(
+                route,
+                json={"goalStatus": "completed"},
+                headers={"If-Match": option.headers["ETag"]},
+            )
+            assert accepted.status_code == 200, accepted.text
+            resumed = await api_client.post(
+                f"/api/v1/agent-runs/{runs[-1]['id']}/resume/stream"
+            )
+            assert resumed.text.count("完成候选保密标记") == 1, resumed.text
+            assert len(confirmations) == 2 and counts[-1] == (4, 2)
+            messages = await api_client.get(route + "/messages")
+            assert (
+                sum(m["role"] == "assistant" for m in messages.json()["messages"]) == 2
+            )
+            return
         assert len(runs) == 1
         run = runs[0]
+        if mode.startswith("project_"):
+            assert run.get("project_checks") == ["passed"], response.text
+            assert (
+                "projectOrigin" not in response.text
+                and "projectEffectRevision" not in response.text
+            )
+            if mode == "project_nonzero":
+                assert run["status"] != "completed"
+                assert "完成候选保密标记" not in response.text
+                assert (
+                    local_store.read_items("agent/command-jobs/index.json")[0][
+                        "exit_code"
+                    ]
+                    == 1
+                )
+            else:
+                assert run["status"] == "completed", response.text
+            return
+        if mode == "clarify":
+            path = f"/api/v1/agent-runs/{run['id']}"
+            assert run["loop"]["code"] == "agent_clarification_required"
+            assert "完成候选保密标记" not in response.text
+            item = {
+                "conversationId": "loop-contract",
+                "inputId": str(uuid4()),
+                "text": "只需解释 RAG",
+                "replyToCheckpointId": run["loop"]["checkpointId"],
+            }
+            for status in (201, 200):
+                posted = await api_client.post(path + "/inputs", json=item)
+                assert posted.status_code == status, posted.text
+                assert posted.json()["state"] == "queued"
+            wrong = await api_client.post(
+                path + "/inputs", json={**item, "conversationId": "other"}
+            )
+            assert wrong.status_code == 404
+            conflict = await api_client.post(
+                path + "/inputs", json={**item, "text": "其他内容"}
+            )
+            assert conflict.status_code == 409
+            resumed = await api_client.post(path + "/resume/stream")
+            assert resumed.text.count("完成候选保密标记") == 1, resumed.text
+            assert (
+                "_agent_input_status" not in resumed.text
+                and "只需解释 RAG" not in resumed.text
+            )
+            assert local_store.read_items(RUNS_INDEX)[0]["status"] == "completed"
+            assert (await api_client.post(path + "/inputs", json=item)).json()[
+                "state"
+            ] == "consumed"
+            late = await api_client.post(
+                path + "/inputs",
+                json={**item, "inputId": str(uuid4()), "text": "下一轮补充"},
+            )
+            assert late.status_code == 201 and late.json()["state"] == "follow_up"
+            history = await ChatHistoryService(local_store).list_messages(
+                "loop-contract"
+            )
+            assert [m.content for m in history.messages].count("只需解释 RAG") == 1
+            records = local_store.read_jsonl(f"agent/runs/{run['id']}/inputs.jsonl")
+            assert "只需解释 RAG" not in json.dumps(records, ensure_ascii=False)
+            assert counts[-1] == (2, 0) and len(confirmations) == 1
+            return
+        if mode == "question":
+            assert run["status"] == "completed"
+            assert run["finished_at"] is not None
+            assert [
+                frame[1]["delta"] for frame in frames if frame and frame[0] == "delta"
+            ] == ["完成候选保密标记"]
+            assert not local_store.read_items("agent/command-jobs/index.json")
+            assert not any(path.endswith("/resolve") for path, _ in calls)
+            return
         if mode == "failed_job":
             assert run["status"] == "failed"
             assert (

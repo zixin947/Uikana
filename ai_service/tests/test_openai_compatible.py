@@ -5,7 +5,12 @@ from typing import Any
 import httpx
 import openai
 import pytest
-from langchain_core.messages import AIMessageChunk, BaseMessage, BaseMessageChunk
+from langchain_core.messages import (
+    AIMessageChunk,
+    BaseMessage,
+    BaseMessageChunk,
+    HumanMessage,
+)
 
 from errors import ModelError, NetworkError
 from llm.openai_compatible import (
@@ -269,6 +274,37 @@ async def test_stream_chat_preserves_other_upstream_status_codes() -> None:
 
     with pytest.raises(ModelError, match="503"):
         await consume_stream(gateway_raising(upstream_error))
+
+
+@pytest.mark.anyio
+async def test_unsupported_multimodal_provider_error_is_actionable() -> None:
+    response = httpx.Response(
+        400, request=httpx.Request("POST", "https://models.example/v1/chat/completions")
+    )
+    gateway = gateway_raising(
+        openai.BadRequestError("rejected", response=response, body={"error": "private"})
+    )
+    messages = [
+        HumanMessage(
+            content=[
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                }
+            ],
+            response_metadata={"uikana_image_tokens": 255},
+        )
+    ]
+    with pytest.raises(ModelError, match="支持图片输入") as captured:
+        async for _ in gateway.stream_chat(
+            api_key="test-key",
+            base_url="https://models.example/v1",
+            model="test-model",
+            temperature=0,
+            messages=messages,
+        ):
+            pytest.fail("上游已拒绝图片，不应产生正文。")
+    assert "private" not in str(captured.value)
 
 
 @pytest.mark.anyio
