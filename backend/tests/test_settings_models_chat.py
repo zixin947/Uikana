@@ -1,15 +1,13 @@
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.dependencies import get_ai_service_client, get_settings_service
+from app.dependencies import get_settings_service
 from app.main import app
 from app.services.keychain import ApiKeyStore
 from app.services.settings import SettingsFile, SettingsService
-from app.sse import encode_sse
-from tests.chat_budget_fake import BudgetPassingAiClient
 
 
 class FakeKeychain(ApiKeyStore):
@@ -26,25 +24,18 @@ class FakeKeychain(ApiKeyStore):
         self.value = None
 
 
-class FakeAiServiceClient(BudgetPassingAiClient):
+class FakeAiServiceClient:
     def __init__(self) -> None:
         self.model_requests: list[dict[str, str]] = []
         self.chat_payloads: list[dict[str, object]] = []
 
     async def list_models(
         self,
-        *,
-        api_key: str,
         base_url: str,
+        api_key: str,
     ) -> list[str]:
         self.model_requests.append({"apiKey": api_key, "baseUrl": base_url})
         return ["deepseek-chat", "deepseek-reasoner"]
-
-    async def stream_chat(self, payload: dict[str, object]) -> AsyncIterator[bytes]:
-        self.chat_payloads.append(payload)
-        yield encode_sse("message", {"role": "assistant"})
-        yield encode_sse("delta", {"delta": "你好"})
-        yield encode_sse("done", {})
 
 
 @pytest.fixture
@@ -78,9 +69,12 @@ def settings_service(tmp_path: Path, fake_keychain: FakeKeychain) -> SettingsSer
 def api_client(
     settings_service: SettingsService,
     fake_ai_client: FakeAiServiceClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncClient:
     app.dependency_overrides[get_settings_service] = lambda: settings_service
-    app.dependency_overrides[get_ai_service_client] = lambda: fake_ai_client
+    monkeypatch.setattr(
+        "app.api.models.list_provider_models", fake_ai_client.list_models
+    )
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
@@ -89,6 +83,7 @@ async def test_settings_can_use_local_environment_defaults(
     tmp_path: Path,
     fake_keychain: FakeKeychain,
     fake_ai_client: FakeAiServiceClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings_service = SettingsService(
         tmp_path / "settings.json",
@@ -102,7 +97,9 @@ async def test_settings_can_use_local_environment_defaults(
         "env-api-key",
     )
     app.dependency_overrides[get_settings_service] = lambda: settings_service
-    app.dependency_overrides[get_ai_service_client] = lambda: fake_ai_client
+    monkeypatch.setattr(
+        "app.api.models.list_provider_models", fake_ai_client.list_models
+    )
 
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -289,41 +286,6 @@ async def test_models_list_request_credentials_override_saved_values(
     assert response.status_code == 200
     assert fake_ai_client.model_requests == [
         {"apiKey": "request-key", "baseUrl": "https://request.test/v1"}
-    ]
-
-
-@pytest.mark.anyio
-async def test_chat_stream_uses_saved_model_config(
-    api_client: AsyncClient,
-    fake_ai_client: FakeAiServiceClient,
-) -> None:
-    async with api_client as client:
-        await client.put(
-            "/api/v1/settings",
-            json={
-                "apiKey": "saved-key",
-                "baseUrl": "https://saved.test/v1",
-                "model": "deepseek-reasoner",
-                "temperature": 0.3,
-            },
-        )
-        response = await client.post(
-            "/api/v1/chat/stream",
-            json={"messages": [{"role": "user", "content": "你好"}]},
-        )
-
-    assert response.status_code == 200
-    assert 'event: message\ndata: {"role":"assistant"}' in response.text
-    assert 'event: delta\ndata: {"delta":"你好"}' in response.text
-    assert "event: done\ndata: {}" in response.text
-    assert fake_ai_client.chat_payloads == [
-        {
-            "apiKey": "saved-key",
-            "baseUrl": "https://saved.test/v1",
-            "model": "deepseek-reasoner",
-            "temperature": 0.3,
-            "messages": [{"role": "user", "content": "你好"}],
-        }
     ]
 
 

@@ -1,10 +1,10 @@
 from fastapi import APIRouter, Depends
 
-from app.dependencies import get_ai_service_client, get_settings_service
+from app.dependencies import get_settings_service
 from app.errors import ApiError
 from app.schemas.models import ModelsListIn, ModelsListOut
-from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.keychain import KeychainError
+from app.services.model_catalog import list_provider_models
 from app.services.settings import SettingsService
 
 router = APIRouter(prefix="/api/v1/models", tags=["models"])
@@ -14,7 +14,6 @@ router = APIRouter(prefix="/api/v1/models", tags=["models"])
 async def list_models(
     request: ModelsListIn,
     settings_service: SettingsService = Depends(get_settings_service),
-    ai_client: AiServiceClient = Depends(get_ai_service_client),
 ) -> ModelsListOut:
     try:
         settings, saved_api_key = (
@@ -31,8 +30,4 @@ async def list_models(
     if not base_url:
         raise ApiError(400, "base_url_required", "请先保存或传入 Base URL。")
 
-    try:
-        models = await ai_client.list_models(api_key=api_key, base_url=base_url)
-    except AiServiceError as error:
-        raise ApiError(502, "ai_service_error", str(error)) from error
-    return ModelsListOut(models=models)
+    return ModelsListOut(models=await list_provider_models(base_url, api_key))

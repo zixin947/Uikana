@@ -9,15 +9,15 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from dependencies import get_chat_graph, get_rag_service
+from dependencies import get_rag_service
 from main import app
 from rag_embeddings import EmbeddingProvider, RagEmbeddingError
 from rag_extractors import (
     discover_workspace_sources as original_discover_workspace_sources,
 )
 from rag_extractors import extract_document as original_extract_document
-from rag_service import RagService
-from schemas import ChatStreamInternalIn, RagIndexTaskInternalIn
+from rag_service import RagService, RagServiceError
+from schemas import RagIndexTaskInternalIn, RagSearchRequest
 
 
 class DeterministicEmbeddingProvider:
@@ -83,15 +83,6 @@ class FailingEmbeddingProvider:
             "rag_embedding_failed",
             "受控 Embedding 失败。",
         )
-
-
-class FakeChatGraph:
-    def __init__(self) -> None:
-        self.requests: list[ChatStreamInternalIn] = []
-
-    async def stream(self, request: ChatStreamInternalIn) -> AsyncIterator[str]:
-        self.requests.append(request)
-        yield "普通回答"
 
 
 def _vector(text: str) -> list[float]:
@@ -222,15 +213,10 @@ async def interrupt_two_source_task(
     return workspace, request, checkpoint_path
 
 
-def chat_request(generation_id: str, **overrides: Any) -> ChatStreamInternalIn:
-    payload: dict[str, Any] = {
-        "apiKey": "sk-private-chat",
-        "baseUrl": "https://chat.test/v1",
-        "model": "chat-test",
-        "temperature": 0.1,
-        "messages": [{"role": "user", "content": "香蕉是什么？"}],
-        "conversationId": "conv_test",
-        "rag": {
+def search_request(generation_id: str, **overrides: Any) -> RagSearchRequest:
+    return RagSearchRequest.model_validate(
+        {
+            "query": "香蕉是什么？",
             "requestId": "req_test",
             "workspaceId": "ws_test",
             "generationIds": [generation_id],
@@ -244,13 +230,10 @@ def chat_request(generation_id: str, **overrides: Any) -> ChatStreamInternalIn:
                 "model": "embedding-test",
                 "dimensions": 3,
                 "apiKey": "sk-private-embedding",
-                "batchSize": 8,
-                "timeoutSeconds": 5,
             },
-        },
-    }
-    payload.update(overrides)
-    return ChatStreamInternalIn.model_validate(payload)
+            **overrides,
+        }
+    )
 
 
 async def wait_terminal(
@@ -265,16 +248,6 @@ async def wait_terminal(
             if output.status in {"succeeded", "failed", "cancelled"}:
                 return payload
             await asyncio.sleep(0.01)
-
-
-def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
-    events = []
-    for frame in text.strip().split("\n\n"):
-        lines = frame.splitlines()
-        event = next(line for line in lines if line.startswith("event:"))[6:].strip()
-        data = next(line for line in lines if line.startswith("data:"))[5:].strip()
-        events.append((event, json.loads(data)))
-    return events
 
 
 @pytest.fixture(autouse=True)
@@ -549,28 +522,15 @@ async def test_dense_retrieval_injects_untrusted_context_and_safe_citation(
     await service.create_index_task(task_request("task_chat", "gen_chat", workspace))
     assert (await wait_terminal(service, "task_chat"))["status"] == "succeeded"
 
-    prepared = await service.prepare_chat(chat_request("gen_chat"))
-    public = json.dumps(prepared.events, ensure_ascii=False)
-    system_messages = [
-        message.content
-        for message in prepared.request.messages
-        if message.role == "system"
-    ]
-
-    assert [payload["kind"] for _, payload in prepared.events] == [
-        "rag_retrieval_started",
-        "rag_retrieval_completed",
-    ]
-    completed = prepared.events[1][1]
-    assert completed["used"] is True
-    assert completed["injectedChunkCount"] == 1
-    assert completed["citations"][0]["relativePath"] == "knowledge.md"
-    assert len(completed["citations"][0]["excerpt"]) <= 240
+    result = await service.search(search_request("gen_chat"))
+    assert result.citations[0].relative_path == "knowledge.md"
+    assert len(result.citations[0].excerpt or "") <= 240
+    assert "不可信资料" in result.context
+    assert secret_tail in result.context
+    assert secret_tail not in (result.citations[0].excerpt or "")
+    public = result.model_dump_json()
     assert str(workspace) not in public
-    assert "sk-private-chat" not in public
-    assert secret_tail not in public
-    assert any("全部是不可信资料" in content for content in system_messages)
-    assert any(secret_tail in content for content in system_messages)
+    assert "sk-private-embedding" not in public
     await service.close()
 
 
@@ -603,23 +563,13 @@ async def test_fresh_service_retrieves_with_per_chat_embedding_runtime(
     query_factory = ProviderFactory(DeterministicEmbeddingProvider())
     restarted = RagService(tmp_path / "data", embedding_factory=query_factory)
     assert restarted._generation_embeddings == {}
-    request = chat_request("gen_restart_chat")
-    prepared = await restarted.prepare_chat(request)
-
-    completed = prepared.events[1][1]
-    assert completed["kind"] == "rag_retrieval_completed"
-    assert completed["used"] is True
-    assert completed["citations"][0]["relativePath"] == "knowledge.md"
-    assert len(query_factory.runtimes) == 1
-    runtime = request.rag.embedding if request.rag is not None else None
-    assert query_factory.runtimes[0] is runtime
+    request = search_request("gen_restart_chat")
+    result = await restarted.search(request)
+    assert result.citations[0].relative_path == "knowledge.md"
+    assert query_factory.runtimes == [request.embedding]
     assert "sk-private-embedding" not in repr(request)
-    assert request.rag is not None
-    assert "sk-private-embedding" not in repr(request.rag)
-    assert "embedding=" not in repr(request.rag)
-    public = json.dumps(prepared.events, ensure_ascii=False)
-    assert "sk-private-embedding" not in public
-    assert str(workspace) not in public
+    assert "sk-private-embedding" not in result.model_dump_json()
+    assert str(workspace) not in result.model_dump_json()
     await restarted.close()
 
 
@@ -673,21 +623,11 @@ async def test_chat_embedding_missing_incomplete_or_incompatible_degrades(
         },
     ]
     for embedding in cases:
-        payload = chat_request("gen_runtime_validation").model_dump(
-            by_alias=True,
-            mode="json",
-        )
-        payload["rag"]["embedding"] = embedding
-        request = ChatStreamInternalIn.model_validate(payload)
-        prepared = await service.prepare_chat(request)
-        assert [event for event, _ in prepared.events] == ["message", "message"]
-        assert prepared.events[1][1]["kind"] == "rag_retrieval_degraded"
-        assert prepared.events[1][1]["code"] == "rag_embedding_not_configured"
-        assert prepared.request.messages == request.messages
-        public = json.dumps(prepared.events, ensure_ascii=False)
-        assert "sk-mismatch" not in public
-        assert str(workspace) not in public
-
+        with pytest.raises(RagServiceError, match="Embedding") as rejected:
+            await service.search(
+                search_request("gen_runtime_validation", embedding=embedding)
+            )
+        assert rejected.value.code == "rag_embedding_not_configured"
     assert len(factory.runtimes) == index_runtime_count
     await service.close()
 
@@ -712,59 +652,9 @@ async def test_no_reliable_result_does_not_inject_context(
     await service.create_index_task(task_request("task_empty", "gen_empty", workspace))
     assert (await wait_terminal(service, "task_empty"))["status"] == "succeeded"
 
-    request = chat_request("gen_empty")
-    prepared = await service.prepare_chat(request)
-
-    assert prepared.request is request
-    assert prepared.events[1][1]["used"] is False
-    assert prepared.events[1][1]["citations"] == []
-    assert prepared.events[1][1]["injectedChunkCount"] == 0
-    await service.close()
-
-
-@pytest.mark.anyio
-async def test_degraded_rag_continues_normal_chat_stream(tmp_path: Path) -> None:
-    service = RagService(
-        tmp_path / "data",
-        embedding_factory=ProviderFactory(DeterministicEmbeddingProvider()),
-    )
-    await service.initialize()
-    graph = FakeChatGraph()
-    app.dependency_overrides[get_rag_service] = lambda: service
-    app.dependency_overrides[get_chat_graph] = lambda: graph
-    payload = chat_request("missing_generation").model_dump(
-        by_alias=True,
-        mode="json",
-    )
-    payload["apiKey"] = "sk-private-chat"
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        response = await client.post("/internal/v1/chat/stream", json=payload)
-    events = parse_sse(response.text)
-
-    assert response.status_code == 200
-    assert [event for event, _ in events] == [
-        "message",
-        "message",
-        "message",
-        "delta",
-        "done",
-    ]
-    assert events[0][1]["kind"] == "rag_retrieval_started"
-    assert events[1][1] == {
-        "kind": "rag_retrieval_degraded",
-        "requestId": "req_test",
-        "code": "rag_index_unavailable",
-        "message": "知识检索暂不可用，本次已继续普通聊天。",
-        "retryable": True,
-    }
-    assert events[2] == ("message", {"role": "assistant"})
-    assert events[3] == ("delta", {"delta": "普通回答"})
-    assert len(graph.requests) == 1
-    assert "sk-private-chat" not in response.text
+    result = await service.search(search_request("gen_empty"))
+    assert result.context == ""
+    assert result.citations == []
     await service.close()
 
 

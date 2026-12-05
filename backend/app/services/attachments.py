@@ -133,7 +133,7 @@ class AttachmentsService:
             self._store.write_items(ATTACHMENTS_INDEX, records)
 
     async def get_attachment_contents(
-        self, attachment_ids: list[UUID]
+        self, attachment_ids: list[UUID], *, conversation_id: str | None
     ) -> list[AttachmentDetailOut]:
         async with self._store.transaction():
             records = self._store.read_items(ATTACHMENTS_INDEX)
@@ -141,6 +141,7 @@ class AttachmentsService:
                 item.get("id"): item
                 for item in records
                 if item.get("deleted_at") is None
+                and item.get("conversation_id") == conversation_id
             }
             missing = [str(item) for item in attachment_ids if str(item) not in active]
             if missing:

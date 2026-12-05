@@ -7,8 +7,8 @@ from httpx import AsyncClient
 
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
-from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
+from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore, StoreTransactionCommitError
 
 pytestmark = pytest.mark.anyio
@@ -226,7 +226,7 @@ async def test_workspace_binding_recovers_every_partial_replace(
     with monkeypatch.context() as context:
         context.setattr(os, "replace", fail_selected_target)
         with pytest.raises(StoreTransactionCommitError) as captured:
-            await AgentRuntimeService(local_store).save_workspace(
+            await WorkspaceSettingsService(local_store).save_workspace(
                 "failure-conv", WorkspaceIn(workspacePath=str(workspace))
             )
         assert captured.value.committed is True
@@ -252,7 +252,7 @@ async def test_concurrent_workspace_bindings_reuse_indexes(
     history = ChatHistoryService(local_store)
     await history.create_conversation(ConversationCreateIn(id="one", title="一"))
     await history.create_conversation(ConversationCreateIn(id="two", title="二"))
-    service = AgentRuntimeService(local_store)
+    service = WorkspaceSettingsService(local_store)
     await asyncio.gather(
         service.save_workspace("one", WorkspaceIn(workspacePath=str(workspace))),
         service.save_workspace("two", WorkspaceIn(workspacePath=str(workspace))),

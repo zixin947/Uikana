@@ -11,13 +11,13 @@ import {
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
+import { useInterfaceStore } from '../../stores/interface'
 import type { WorkspaceAccessStatus } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
-import { useTerminalJobsStore } from '../../stores/terminalJobs'
 
+const ui = useInterfaceStore()
 const chatStore = useChatStore()
 const settingsStore = useSettingsStore()
-const terminalJobsStore = useTerminalJobsStore()
 
 const {
   activeConversation,
@@ -26,7 +26,6 @@ const {
   isSelectingWorkspace,
   workspaceError
 } = storeToRefs(chatStore)
-const { isPanelOpen: isTerminalOpen, runningCount } = storeToRefs(terminalJobsStore)
 
 const accessStatus = computed<WorkspaceAccessStatus>(
   () => activeWorkspace.value.accessStatus ?? 'unknown'
@@ -83,8 +82,15 @@ function handleCheckWorkspaceAccess(): void {
   void chatStore.checkWorkspaceAccess()
 }
 
+const runningCommandCount = computed(
+  () =>
+    chatStore.activeAgentRuns
+      .flatMap((run) => run.steps ?? [])
+      .filter((step) => step.toolName === 'bash' && step.status === 'running').length
+)
+
 function handleToggleTerminal(): void {
-  terminalJobsStore.togglePanel()
+  ui.commandActivityOpen = !ui.commandActivityOpen
 }
 </script>
 
@@ -115,12 +121,12 @@ function handleToggleTerminal(): void {
           type="button"
           title="终端任务"
           aria-label="打开终端任务面板"
-          :aria-expanded="isTerminalOpen"
+          :aria-expanded="ui.commandActivityOpen"
           @click="handleToggleTerminal"
         >
           <Terminal :size="16" />
-          <span v-if="runningCount" class="running-count" aria-label="运行中的任务数">{{
-            runningCount > 99 ? '99+' : runningCount
+          <span v-if="runningCommandCount" class="running-count" aria-label="运行中的任务数">{{
+            runningCommandCount > 99 ? '99+' : runningCommandCount
           }}</span>
         </button>
         <button

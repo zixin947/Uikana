@@ -149,7 +149,7 @@ const PORTS: Record<ServiceId, number> = {
 
 const HEALTH_PATHS: Record<ServiceId, string> = {
   business_api: '/api/v1/system/health',
-  ai_service: '/internal/v1/runtime/health'
+  ai_service: '/internal/v1/rag/health'
 }
 
 const LOG_NAMES: Record<ServiceId, string> = {
@@ -277,11 +277,7 @@ function isAiHealth(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false
   const value = payload as Record<string, unknown>
   return (
-    typeof value['runtimeInstanceId'] === 'string' &&
-    typeof value['runtimeEpoch'] === 'number' &&
-    typeof value['startedAt'] === 'number' &&
-    Array.isArray(value['activeRunIds']) &&
-    Array.isArray(value['activeJobIds'])
+    value['status'] === 'ok' && value['service'] === 'ai_service' && value['capability'] === 'rag'
   )
 }
 

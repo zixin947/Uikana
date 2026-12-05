@@ -1,28 +1,38 @@
-"""Kernel stdio transport. ACP frames and child diagnostics use separate pipes."""
+"""Kernel stdio transport. One reader dispatches responses and host requests."""
 
 import asyncio
 import json
 import logging
 import os
 import signal
+from collections.abc import AsyncGenerator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from app.store import JsonObject
 
 logger = logging.getLogger(__name__)
-_FRAME_LIMIT = 8 * 1024 * 1024
+_FRAME_LIMIT = 32 * 1024 * 1024
 
 
 class AcpError(Exception):
     """ACP failed without exposing an upstream error body or process arguments."""
+
+    def __init__(self, message: str, *, code: str = "kernel_protocol_error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class AcpClient:
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
         self._sequence = 0
+        self._pending: dict[int, asyncio.Future[JsonObject]] = {}
+        self._updates: asyncio.Queue[JsonObject | None] = asyncio.Queue()
+        self._reader = asyncio.create_task(self._read_stdout())
         self._diagnostics = asyncio.create_task(self._drain_stderr())
+        self._write_lock = asyncio.Lock()
 
     @classmethod
     async def start(cls, binary: Path, home: Path, mode: str) -> "AcpClient":
@@ -64,50 +74,116 @@ class AcpClient:
             raise AcpError("ACP stdin closed")
         try:
             frame = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=False)
-            stdin.write(frame.encode("utf-8") + b"\n")
-            await stdin.drain()
+            data = frame.encode("utf-8") + b"\n"
+            if len(data) > _FRAME_LIMIT:
+                raise AcpError(
+                    "ACP request too large", code="kernel_prompt_too_large"
+                )
+            async with self._write_lock:
+                stdin.write(data)
+                await stdin.drain()
         except (ConnectionError, OSError) as error:
             raise AcpError("ACP stdin closed") from error
 
-    async def request(self, method: str, params: JsonObject) -> int:
-        self._sequence += 1
-        await self.send(id=self._sequence, method=method, params=params)
-        return self._sequence
+    @staticmethod
+    def _result(packet: JsonObject) -> JsonObject:
+        value = packet.get("result")
+        if packet.get("error") is not None or not isinstance(value, dict):
+            error = packet.get("error")
+            data = error.get("data") if isinstance(error, dict) else None
+            code = data.get("code") if isinstance(data, dict) else None
+            safe_code = (
+                code
+                if isinstance(code, str)
+                and code
+                in {
+                    "busy.session_in_use",
+                    "session.lease_unprovable",
+                    "turn_failed",
+                    "inbox.paused",
+                    "inbox.closed",
+                    "inbox.capacity_items",
+                    "inbox.empty",
+                }
+                else "kernel_request_failed"
+            )
+            raise AcpError("ACP request failed", code=safe_code)
+        return value
 
-    async def receive(self) -> JsonObject:
+    async def _read_stdout(self) -> None:
         stdout = self.process.stdout
         assert stdout is not None
         try:
-            line = await stdout.readline()
-            packet = json.loads(line)
-        except (UnicodeError, ValueError, RecursionError) as error:
-            raise AcpError("Invalid ACP frame") from error
-        if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
-            raise AcpError("Invalid ACP frame")
-        return packet
+            while line := await stdout.readline():
+                packet = json.loads(line)
+                if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
+                    break
+                if "method" in packet:
+                    # 上游异常刷屏时终止连接，防止进程间队列占满宿主内存。
+                    if self._updates.qsize() >= 2048:
+                        break
+                    self._updates.put_nowait(packet)
+                    continue
+                request_id = packet.get("id")
+                if isinstance(request_id, int):
+                    waiter = self._pending.get(request_id)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_result(packet)
+        except (UnicodeError, ValueError, RecursionError, OSError):
+            logger.debug("Kernel ACP 连接帧读取失败。")
+        finally:
+            for waiter in self._pending.values():
+                if not waiter.done():
+                    waiter.set_result({})
+            self._updates.put_nowait(None)
 
-    @staticmethod
-    def result(packet: JsonObject) -> JsonObject:
-        value = packet.get("result")
-        if packet.get("error") is not None or not isinstance(value, dict):
-            raise AcpError("ACP request failed")
-        return value
+    async def call(
+        self, method: str, params: JsonObject, *, timeout: float = 20
+    ) -> JsonObject:
+        if self._reader.done():
+            raise AcpError("ACP stdout closed")
+        self._sequence += 1
+        request_id = self._sequence
+        waiter: asyncio.Future[JsonObject] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = waiter
+        try:
+            async with asyncio.timeout(timeout):
+                await self.send(id=request_id, method=method, params=params)
+                return self._result(await waiter)
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def updates_until(
+        self, completed: asyncio.Task[JsonObject]
+    ) -> AsyncGenerator[JsonObject, None]:
+        while not completed.done() or not self._updates.empty():
+            if self._updates.empty():
+                update = asyncio.create_task(self._updates.get())
+                try:
+                    await asyncio.wait(
+                        (update, completed), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not update.done():
+                        return
+                    packet = update.result()
+                finally:
+                    if not update.done():
+                        update.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await update
+            else:
+                packet = self._updates.get_nowait()
+            if packet is None:
+                if completed.done():
+                    return
+                raise AcpError("ACP stdout closed")
+            yield packet
 
     async def reject(self, packet: JsonObject) -> None:
         await self.send(
             id=packet["id"],
             error={"code": -32601, "message": "Unsupported client capability"},
         )
-
-    async def call(self, method: str, params: JsonObject) -> JsonObject:
-        async with asyncio.timeout(20):
-            request_id = await self.request(method, params)
-            while True:
-                packet = await self.receive()
-                if "method" in packet and "id" in packet:
-                    await self.reject(packet)
-                elif "method" not in packet and packet.get("id") == request_id:
-                    return self.result(packet)
 
     async def _drain_stderr(self) -> None:
         stderr = self.process.stderr
@@ -116,12 +192,11 @@ class AcpClient:
         while await stderr.read(8192):
             had_diagnostics = True
         if had_diagnostics:
-            # 上游诊断可能包含用户文件和工具参数，仅记录是否收到。
             logger.debug("Kernel ACP 子进程产生了诊断输出。")
 
     async def close(self, session_id: str | None, *, cancel: bool) -> None:
         if session_id and self.process.returncode is None:
-            try:
+            with suppress(AcpError, TimeoutError):
                 async with asyncio.timeout(0.6):
                     if cancel:
                         await self.send(
@@ -129,19 +204,8 @@ class AcpClient:
                         )
                     else:
                         await self.call("session/close", {"sessionId": session_id})
-            except (AcpError, TimeoutError):
-                pass
         if self.process.stdin is not None:
             self.process.stdin.close()
-        # 先消费余下 stdout，避免管道写满使进程无法正常退出。
-        stdout = self.process.stdout
-        assert stdout is not None
-
-        async def drain() -> None:
-            while await stdout.read(8192):
-                pass
-
-        drain_task = asyncio.create_task(drain())
         try:
             try:
                 await asyncio.wait_for(self.process.wait(), 1.2)
@@ -152,15 +216,14 @@ class AcpClient:
                 except TimeoutError:
                     self._signal_group(signal.SIGKILL)
                     await self.process.wait()
-            # Kernel 退出后也收掉同组的工具子进程。
             self._signal_group(signal.SIGKILL)
         finally:
-            drain_task.cancel()
+            self._reader.cancel()
             self._diagnostics.cancel()
-            await asyncio.gather(drain_task, self._diagnostics, return_exceptions=True)
+            await asyncio.gather(
+                self._reader, self._diagnostics, return_exceptions=True
+            )
 
     def _signal_group(self, value: signal.Signals) -> None:
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(self.process.pid, value)
-        except ProcessLookupError:
-            pass

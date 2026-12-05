@@ -1,6 +1,7 @@
 """Run the pinned Darwin CLI against a loopback model fixture and the real API."""
 
 import contextlib
+import io
 import json
 import os
 import platform
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from PIL import Image
 
 from app.sse import parse_sse_event
 
@@ -31,6 +33,10 @@ NATIVE_BINARY = (
 class ModelFixture(BaseHTTPRequestHandler):
     received: list[dict[str, object]]
     protocol_version = "HTTP/1.1"
+    spawned = False
+    delayed = False
+    plan_approved_fixture = False
+    wrote_agent_fixture = False
 
     def do_POST(self) -> None:
         if (
@@ -40,6 +46,9 @@ class ModelFixture(BaseHTTPRequestHandler):
             self.send_error(401)
             return
         message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if len(type(self).received) >= 70:
+            self.send_error(400)
+            return
         type(self).received.append(message)
         if message.get("model") != MODEL:
             self.send_error(400)
@@ -56,7 +65,42 @@ class ModelFixture(BaseHTTPRequestHandler):
         last = messages[-1]
         call = None
         if last["role"] != "tool":
-            if "agent.md" in prompt:
+            if "委派两个只读小任务" in prompt and not type(self).spawned:
+                type(self).spawned = True
+                call = (
+                    "use_capability",
+                    {
+                        "action": "call",
+                        "capability_id": "task:subagent",
+                        "arguments": {
+                            "tasks": [
+                                {
+                                    "title": "目录检查",
+                                    "task": "并行验收一，只报告简短状态。",
+                                    "tools": ["read_file"],
+                                },
+                                {
+                                    "title": "文件检查",
+                                    "task": "并行验收二，只报告简短状态。",
+                                    "tools": ["read_file"],
+                                },
+                            ]
+                        },
+                    },
+                )
+
+            elif type(self).plan_approved_fixture and all(
+                '"path": "plan-approved.md"' not in json.dumps(msg, ensure_ascii=False)
+                for msg in messages
+                if msg.get("role") == "tool"
+            ):
+                type(self).plan_approved_fixture = False
+                call = (
+                    "write_file",
+                    {"path": "plan-approved.md", "content": "PLAN-APPROVED"},
+                )
+            elif "agent.md" in prompt and not type(self).wrote_agent_fixture:
+                type(self).wrote_agent_fixture = True
                 call = ("write_file", {"path": "agent.md", "content": "# Agent\n"})
             elif "abc.md" in prompt:
                 call = ("write_file", {"path": "abc.md", "content": "hello"})
@@ -114,7 +158,17 @@ class ModelFixture(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(data)
+            if (
+                "STEER-DELAY-025" in prompt and not type(self).delayed
+            ) or "GOAL-DELAY-025" in prompt:
+                type(self).delayed = True
+                first, sep, tail = data.partition(b"\n\n")
+                self.wfile.write(first + sep)
+                self.wfile.flush()
+                time.sleep(1.2)
+                self.wfile.write(tail)
+            else:
+                self.wfile.write(data)
 
     def log_message(self, _format: str, *args: object) -> None:
         pass
@@ -403,3 +457,250 @@ def test_real_kernel_rounds(
     assert not list((tmp_path / "data/kernel").rglob(".env"))
     for path in (tmp_path / "data/kernel").rglob("*.toml"):
         assert FIXTURE_KEY not in path.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")
+def test_native_contents_steer_parallel_and_rewind(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run setup:kernel")
+    address, samples = model_endpoint
+    workspace = tmp_path / "git-workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(workspace),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "baseline",
+        ],
+        check=True,
+    )
+    with _api(tmp_path, address, binary) as (client, _):
+
+        def conversation(title: str) -> str:
+            return (
+                client.post("/api/v1/conversations", json={"title": title})
+                .raise_for_status()
+                .json()["id"]
+            )
+
+        plain = conversation("未绑定")
+        raw = io.BytesIO()
+        Image.new("RGB", (16, 16), "blue").save(raw, format="PNG")
+        image = (
+            client.post(
+                f"/api/v1/conversations/{plain}/images",
+                params={"name": "test.png"},
+                headers={"Content-Type": "image/png"},
+                content=raw.getvalue(),
+            )
+            .raise_for_status()
+            .json()
+        )
+        payload = _request(plain, "请描述附件")
+        payload["messages"][0]["imageAttachmentIds"] = [image["id"]]
+        material = (
+            client.post(
+                "/api/v1/attachments",
+                json={
+                    "conversationId": plain,
+                    "name": "sample.txt",
+                    "mimeType": "text/plain",
+                    "content": "EMBEDDED-025-CONTEXT",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        payload["attachmentIds"] = [material["id"]]
+        with client.stream("POST", "/api/v1/chat/stream", json=payload) as stream:
+            _assert_completed(list(_events(stream)))
+        assert "image_url" in json.dumps(samples[-1])
+        assert "EMBEDDED-025-CONTEXT" in json.dumps(samples[-1])
+        skills = tmp_path / "fixture-skill"
+        skills.mkdir()
+        (skills / "SKILL.md").write_text(
+            "---\nname: fixture-skill\ndescription: Native activation test\n---\nKERNEL-025-SKILL-BODY\n"
+        )
+        installed = (
+            client.post("/api/v1/skills/import-local", json={"path": str(skills)})
+            .raise_for_status()
+            .json()
+        )
+        payload = _request(plain, "使用已选 Skill")
+        payload["skillIds"] = [installed["id"]]
+        with client.stream("POST", "/api/v1/chat/stream", json=payload) as stream:
+            _assert_completed(list(_events(stream)))
+        assert "KERNEL-025-SKILL-BODY" in json.dumps(samples[-1])
+
+        bound = conversation("绑定工作区")
+        base = f"/api/v1/conversations/{bound}"
+        client.put(
+            f"{base}/workspace", json={"workspacePath": str(workspace)}
+        ).raise_for_status()
+        _assert_completed(_run(client, bound, "新建 agent.md"))
+        files = client.get(f"{base}/kernel/files").raise_for_status().json()
+        assert files["repo"] is True
+        assert any(change["path"] == "agent.md" for change in files["changes"]), files
+        diff = (
+            client.get(f"{base}/kernel/files", params={"path": "agent.md"})
+            .raise_for_status()
+            .json()
+        )
+        assert "+# Agent" in diff["diff"], diff
+        turn = files["checkpoints"][0]["turn"]
+        preview = (
+            client.post(f"{base}/kernel/rewind/preview", json={"turn": turn})
+            .raise_for_status()
+            .json()
+        )
+        assert "agent.md" in preview["files"]
+        result = (
+            client.post(
+                f"{base}/kernel/rewind/decision",
+                json={"token": preview["token"], "apply": True},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert result["ok"] and not (workspace / "agent.md").exists()
+        compact = client.post(f"{base}/kernel/compact").raise_for_status().json()
+        assert isinstance(compact.get("compacted"), bool), compact
+
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json=_request(plain, "请打声招呼。STEER-DELAY-025"),
+        ) as stream:
+            events: list[tuple[str, dict]] = []
+            received = False
+            run_id = ""
+            for event, item in _events(stream):
+                events.append((event, item))
+                if item.get("kind") == "assistant_start":
+                    run_id = item["runId"]
+                if event == "delta" and not received:
+                    receipt = (
+                        client.post(
+                            f"/api/v1/agent-runs/{run_id}/steer",
+                            json={"text": "STEER-FIXTURE-025：继续原先的检查。"},
+                        )
+                        .raise_for_status()
+                        .json()
+                    )
+                    assert receipt["itemId"] and receipt["disposition"]
+                    received = True
+        _assert_completed(events)
+        assert received
+
+        _assert_completed(_run(client, bound, "请回复你好。"))
+        assert not (workspace / "agent.md").exists()
+        approval_payload = _request(bound, "请制定创建 plan-approved.md 的计划")
+        approval_payload["collaborationMode"] = "plan"
+        with client.stream(
+            "POST", "/api/v1/chat/stream", json=approval_payload
+        ) as stream:
+            approvals = []
+            plan_events = []
+            for event, data in _events(stream):
+                plan_events.append((event, data))
+                if data.get("kind") == "approval_requested":
+                    assert data["toolName"] == "exit_plan_mode"
+                    assert not (workspace / "plan-approved.md").exists()
+                    ModelFixture.plan_approved_fixture = True
+                    client.post(
+                        f"/api/v1/agent-runs/{data['runId']}/approvals/{data['id']}",
+                        json={"decision": "approved", "decisionScope": "once"},
+                    ).raise_for_status()
+                    approvals.append(data)
+        _assert_completed(plan_events)
+        assert approvals
+        assert (workspace / "plan-approved.md").read_text() == "PLAN-APPROVED"
+        ModelFixture.plan_approved_fixture = False
+
+        team = conversation("原生并行委派")
+        client.put(
+            f"/api/v1/conversations/{team}/workspace",
+            json={"workspacePath": str(workspace)},
+        ).raise_for_status()
+        events = _run(client, team, "委派两个只读小任务")
+        _assert_completed(events)
+        assert any(
+            item.get("kind") == "tool_call_done"
+            and item.get("toolName") in {"spawn_agents", "use_capability"}
+            and item.get("result", {}).get("ok")
+            for _, item in events
+        ), events
+        recorded = [
+            message
+            for sample in samples
+            for message in sample["messages"]
+            if message["role"] == "user"
+        ]
+        for marker in ("并行验收一", "并行验收二"):
+            assert any(marker in str(message["content"]) for message in recorded)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")
+def test_native_goal_pauses_and_resumes(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run setup:kernel")
+    address, _ = model_endpoint
+    workspace = tmp_path / "goal-workspace"
+    workspace.mkdir()
+    with _api(tmp_path, address, binary) as (client, _):
+        cid = (
+            client.post("/api/v1/conversations", json={"title": "目标验收"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        client.put(
+            f"/api/v1/conversations/{cid}/workspace",
+            json={"workspacePath": str(workspace)},
+        ).raise_for_status()
+        for resumed in (False, True):
+            payload = _request(
+                cid,
+                (
+                    "GOAL-DELAY-025 合成目标"
+                    if not resumed
+                    else "继续原目标 GOAL-DELAY-025"
+                ),
+            )
+            payload.update(collaborationMode="goal", resumeGoal=resumed)
+            run_id = ""
+            paused = False
+            with client.stream("POST", "/api/v1/chat/stream", json=payload) as stream:
+                events = []
+                for event, item in _events(stream):
+                    events.append((event, item))
+                    if item.get("kind") == "assistant_start":
+                        run_id = item["runId"]
+                    if event == "delta" and not paused:
+                        response = client.post(
+                            f"/api/v1/agent-runs/{run_id}/goal/pause"
+                        )
+                        assert response.is_success, response.text
+                        assert response.json()["status"] in {"paused", "blocked"}
+                        paused = True
+            assert paused, events
+            assert events[-1][0] == "done", events
+            state = client.get(f"/api/v1/agent-runs/{run_id}").raise_for_status().json()
+            assert state["goal"]["status"] in {"paused", "blocked"}
+            assert state["goal"]["objective"] == "GOAL-DELAY-025 合成目标"

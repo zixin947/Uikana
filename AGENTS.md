@@ -12,7 +12,7 @@
 |--------------------|--------------------------------------|---------|
 | **Uikana-Plannner** | `019f5676-5c98-7cb3-995f-0d7ee7ef2f0b` | 需求拆解、契约冻结、迁移路线更新;不改代码 |
 | **Uikana-Fronter**  | `019f5676-5dce-7f22-b880-4ed1cafb8516` | 只改 `apps/desktop/src/renderer/**`;业务走 HTTP/SSE,系统能力走 `window.api` |
-| **Uikana-Backender**| `019f5676-5f66-73e0-b12d-4583b37eb9a3` | 三子域并列:`business_api`(FastAPI)/ `ai_orchestration`(LangGraph)/ `shell`(Electron 胶水) |
+| **Uikana-Backender**| `019f5676-5f66-73e0-b12d-4583b37eb9a3` | 三子域并列:`business_api`(FastAPI)/ `ai_orchestration`(Kernel/RAG)/ `shell`(Electron 胶水) |
 | **Uikana-Reviewer** | `019f5676-6106-73f1-a60a-660cbf63e415` | 分层门禁 + 契约走查;只审不改,不合格原路退回 |
 
 ### 操作契约(硬规则)
@@ -56,25 +56,27 @@
 
 ---
 
-## 一、目标架构
+## 一、当前架构
 
 ```mermaid
 flowchart LR
-  V["Vue 3 Renderer<br/>(Pinia + SFC)"] -->|HTTP + SSE| B["Python 业务 API<br/>(FastAPI)"]
-  V -->|window.api<br/>仅胶水| E["Electron Main<br/>(Node,窗口/文件/系统)"]
-  B -->|内部 HTTP| A["AI 编排服务<br/>(LangGraph / LangChain)"]
-  A --> M["模型:DeepSeek / OpenAI / …"]
-  B --> D["本地业务 Store<br/>&lt;data_dir&gt;/store/v1 JSON/JSONL"]
+  V["Vue Renderer · Pinia"] -->|HTTP / SSE| B["FastAPI · Business API"]
+  V -->|window.api| E["Electron Main · 系统胶水"]
+  B --> D["LocalStore · JSON / JSONL"]
+  B -->|ACP · stdin / stdout| R["Kernel · Agent 内核"]
+  R -->|模型转发 / 知识 MCP| B
+  B --> M["已配置模型供应商"]
+  B -->|内部 HTTP| K["AI Service · RAG 与 Chroma"]
 ```
 
-四层职责边界:
+| 层 | 主要职责 |
+|---|---|
+| Vue 渲染 | UI、会话状态、HTTP/SSE 消费和系统胶水调用 |
+| Electron 胶水 | 窗口、文件选择、系统能力和本地服务管理 |
+| 业务 API | HTTP/SSE、工作区授权、会话持久化、ACP 适配、本地模型转发 |
+| Agent 内核与检索 | Kernel 运行模型、ACP 会话和工具。独立 Python 服务维护知识索引与检索 |
 
-| 层 | 归属 Agent 子域 | 只做 | 绝不碰 |
-|---|---|---|---|
-| Vue 渲染 | frontend | UI、状态、HTTP/SSE 消费、胶水调用 | 模型 SDK、fs、ipcRenderer |
-| Electron 胶水 | backend / shell | 窗口、文件选择、托盘、外链、原生对话框 | 业务逻辑、持久化、AI 调用 |
-| 业务 API | backend / business_api | 业务逻辑、鉴权、本地 JSON/JSONL store、会话历史、转发 AI | 直接 import langchain / openai |
-| AI 编排 | backend / ai_orchestration | Graph、工具、Prompt、模型调用、流式 | 业务 store、对前端暴露 |
+业务 API 使用原有 Keychain 或环境保存模型凭据。Python 检索服务只接受内部索引和查询请求。
 
 ---
 
@@ -84,7 +86,7 @@ flowchart LR
 - **frontend** — 只改 `apps/desktop/src/renderer/**`;业务请求走 HTTP/SSE,系统能力走 `window.api`。
 - **backend** — 覆盖三个并列子域:
   - `business_api`(Python + FastAPI 业务入口)
-  - `ai_orchestration`(独立 LangGraph 服务,仅业务 API 可调)
+  - `ai_orchestration`(Kernel 适配与独立 Python 检索服务,仅业务 API 可调)
   - `shell`(Electron Main + Preload 胶水)
   - 接到任务时**必须显式声明**工作在哪个子域,遵循该子域规约。
 - **reviewer** — 按子域分层跑 typecheck / lint / test,走查契约一致性;只审不改,不合格原路退回。
@@ -100,7 +102,7 @@ flowchart LR
    - 消费方式:前端从 `/openapi.json` 拉取,或 planner 在 `docs/openapi.json` 落盘
    - 命名:路由 `/api/v1/<resource>/<action>`,请求/响应 Pydantic 模型分为 `XxxIn` / `XxxOut`
 
-2. **SSE 事件契约(前端 ↔ 业务 API,业务 API ↔ AI 编排)**
+2. **SSE 事件契约(前端 ↔ 业务 API)**
    - 事件类型固定:`message` / `delta` / `done` / `error` / `abort`
    - payload 为 JSON,禁止裸字符串
    - abort 由客户端主动触发,服务端收到即停止流
@@ -166,28 +168,22 @@ flowchart LR
 
 ---
 
-## 六、迁移路线:从当前 IPC 过渡到最终形态
+## 六、迁移路线
 
-当前仓库(`apps/desktop`)里存在若干"临时"业务 IPC 通道,它们是短期出成果的过渡壳,长期必须迁到 Python 业务 API:
+| 能力 | 当前入口 |
+|---|---|
+| 聊天、工具和协作 | `POST /api/v1/chat/stream` 将所有会话送入 Kernel ACP。未绑定工作区的会话使用隔离目录与只读权限 |
+| 审批和追加指引 | 业务 API 转发到同一 ACP 回合。取消与流断开会清理本轮进程组 |
+| 历史 | Business API 使用 `<data_dir>/store/v1` 的 JSON/JSONL。Kernel 原生记录放在同一数据目录下的独立子目录 |
+| 设置与模型 | Business API 读取已保存的供应商配置。模型密钥由 Keychain 或环境管理 |
+| 附件 | Electron 返回文件选择信息。Business API 存储文本和图片，ACP 使用原生 embedded resource 与 image 块 |
+| 扩展和知识库 | Uikana 注册已启用的 MCP 与 Skill。Kernel 执行 MCP 与 Skill。Python 检索服务通过会话范围内的本地 MCP 返回资料 |
+| 文件检查点 | 空闲会话通过原生控制端查看 Git Diff 和文件检查点。用户确认后应用回退 |
+| 桌面发布 | macOS 安装包携带固定版本 Kernel 可执行文件及许可证 |
 
-| 现有 IPC 通道 | 现状 | 目标 | 迁移动作 |
-|---|---|---|---|
-| `llm:chat-stream` + `:delta` / `:done` / `:error` / `:abort` | Electron Main 直接调 OpenAI 兼容 API | 业务 API `POST /api/v1/chat/stream`(SSE)→ 内部转发 AI 编排 | 前端换 fetch+ReadableStream 消费 SSE;删主进程 llm.ts 业务逻辑,仅保留胶水 |
-| `chat:load` / `chat:save` | 旧版读写 `<userData>/chat-data.json` | 业务 API `GET/POST /api/v1/conversations` + `/messages`,由 `<data_dir>/store/v1` JSON/JSONL 持久化 | 不迁移旧数据、不双写;删 `chatPersistence.ts` 和旧 IPC |
-| `settings:load` / `settings:save` | 旧版读写 `<userData>/settings.json` | 业务 API `GET/PUT /api/v1/settings`;非敏感设置写 JSON,API Key 走 Keychain/env | 前端不持有 apiKey;禁止写入普通 JSON/JSONL |
-| `file-context:select` | 原生文件选择器 + 读文本 | 保留在 shell,但仅返回文件元数据,内容上传由前端走 HTTP 到业务 API | 已迁移(2026-07-13):主进程仅返回 `{ path, name, size }`;正文由前端上传到业务 API,聊天通过 `attachmentIds` 引用 |
-| PostgreSQL / SQLAlchemy / Alembic | 旧治理文档曾作为目标持久化 | 已废弃;business_api 使用 `<data_dir>/store/v1` JSON/JSONL | 不迁移旧数据、不保留兼容 shim、不双写 |
+025 移除旧 Python Agent Loop、模型框架及其运行路线。旧会话仍通过业务历史读取。已有工作区、全局扩展设置和知识索引继续使用原存储。旧运行记录与审批数据留在原位置，运行逻辑已切换到新内核。
 
-### 迁移原则
-
-1. **一次迁一个通道**,每次迁移一张任务卡,由 planner 决策顺序
-2. 迁移完成后 **立即删除** 旧 IPC 通道及对应主进程业务代码,不留兼容 shim
-3. 前端旧调用点由 frontend Agent 一次性切换,禁止两套并存
-4. 本地 store 迁移遵守“无旧数据迁移、无双写、无兼容 shim”;如需 store schema 变更,由 planner 冻结恢复/压缩策略
-5. business_api 是业务持久化唯一 owner;Electron shell 不做业务持久化,AI Service 不读业务 store
-6. JSON/JSONL 写入必须具备原子写、fcntl/asyncio 锁、journal 恢复和残留扫描验收
-
-当前持久化规范:business_api 使用 `<data_dir>/store/v1` JSON/JSONL;不使用 PostgreSQL、SQLAlchemy、Alembic、asyncpg;API Key 仍由 Keychain/env 管理。
+跨层契约以生成的 OpenAPI、`window.api` 类型声明和 [Kernel 接入说明](docs/kernel-acp.md) 为准。JSON/JSONL 写入继续通过原子替换、锁和 journal 恢复。
 
 ---
 

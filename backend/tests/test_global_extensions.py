@@ -1,7 +1,6 @@
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -14,9 +13,6 @@ from app.schemas.conversations import (
 )
 from app.schemas.extensions import ConversationExtensionOverridesIn
 from app.schemas.mcp import (
-    McpCapabilityPageOut,
-    McpCapabilityType,
-    McpProbeOut,
     McpServerCreateIn,
 )
 from app.schemas.skills import SkillCreateIn
@@ -30,7 +26,7 @@ from app.services.extensions import (
     ExtensionRegistryService,
 )
 from app.services.keychain import KeychainError, McpSecretStore
-from app.services.mcp import McpAiClient, McpService
+from app.services.mcp import McpService
 from app.services.skills import SkillService
 from app.store import LocalStore
 
@@ -52,35 +48,6 @@ class MemorySecrets(McpSecretStore):
         if self.fail_delete:
             raise KeychainError("keychain-delete-failed")
         self.values.pop(account, None)
-
-
-class NoopAi(McpAiClient):
-    async def probe_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
-    ) -> McpProbeOut:
-        _ = payload
-        return McpProbeOut(serverId=server_id, runtimeStatus="connected")
-
-    async def restart_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
-    ) -> McpProbeOut:
-        _ = payload
-        return McpProbeOut(serverId=server_id, runtimeStatus="starting")
-
-    async def delete_mcp_connection(self, server_id: str) -> None:
-        _ = server_id
-
-    async def list_mcp_capabilities(
-        self,
-        server_id: str,
-        payload: dict[str, Any],
-        *,
-        cursor: str | None,
-        limit: int,
-        capability_type: McpCapabilityType,
-    ) -> McpCapabilityPageOut:
-        _ = server_id, payload, cursor, limit, capability_type
-        return McpCapabilityPageOut(items=[])
 
 
 async def resolver(_host: str, _port: int) -> list[str]:
@@ -135,9 +102,7 @@ async def create_global_skill(store: LocalStore, name: str) -> str:
 async def create_global_mcp(
     store: LocalStore, secrets: MemorySecrets, slug: str
 ) -> str:
-    created = await McpService(
-        store, NoopAi(), secrets, resolver=resolver
-    ).create_server(
+    created = await McpService(store, secrets, resolver=resolver).create_server(
         McpServerCreateIn.model_validate(
             {
                 "name": slug,
@@ -346,7 +311,7 @@ async def test_combined_v2_snapshot_filters_conversation_disabled_ids(
             expectedRevision=1,
         ),
     )
-    mcp_service = McpService(local_store, NoopAi(), secrets, resolver=resolver)
+    mcp_service = McpService(local_store, secrets, resolver=resolver)
     snapshot = await ExtensionSnapshotService(local_store, mcp_service).build_snapshot(
         conversation_id="snapshot-conversation",
         selected_skill_ids=[skill_enabled],

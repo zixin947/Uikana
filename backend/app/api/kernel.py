@@ -14,7 +14,7 @@ from app.services.kernel_runtime import _PROVIDER_PATH, get_kernel_runtime
 from app.store import LocalStore
 
 router = APIRouter(include_in_schema=False)
-_REQUEST_LIMIT = 16 * 1024 * 1024
+_REQUEST_LIMIT = 32 * 1024 * 1024
 
 
 @router.post(_PROVIDER_PATH)

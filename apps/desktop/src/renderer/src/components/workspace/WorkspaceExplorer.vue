@@ -24,9 +24,8 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import FileChangeReview from '../chat/FileChangeReview.vue'
+import KernelFiles from '../chat/KernelFiles.vue'
 import GitWorkspacePanel from './GitWorkspacePanel.vue'
-import { useFileChangesStore } from '../../stores/fileChanges'
 import ResizeHandle from '../layout/ResizeHandle.vue'
 import { useInterfaceStore } from '../../stores/interface'
 import { workspaceReferenceType } from '../../lib/workspaceDrag'
@@ -59,7 +58,6 @@ const {
 } = storeToRefs(workspaceFilesStore)
 
 const ui = useInterfaceStore()
-const fileChanges = useFileChangesStore()
 const fileScope = ref<'project' | 'session'>('project')
 const sessionAttachments = computed(() =>
   Array.from(
@@ -81,9 +79,6 @@ const isOpen = computed({
   set: (value) => {
     ui.explorerOpen = value
   }
-})
-watch([() => ui.explorerTab, isOpen], ([tab, open]) => {
-  if (open && tab === 'changes') void fileChanges.refreshActiveRuns()
 })
 const menu = ref<{ x: number; y: number; entry: WorkspaceEntry } | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
@@ -145,9 +140,10 @@ async function copyRelativePath(entry: WorkspaceEntry): Promise<void> {
     menuNotice.value = '复制失败，请重试。'
   }
 }
+const diffPath = ref('')
 function locateDiff(path: string): void {
   closeMenu()
-  fileChanges.focusPath = path
+  diffPath.value = path
   ui.explorerTab = 'changes'
 }
 watch(activeConversationId, () => {
@@ -370,9 +366,7 @@ function parentPath(path: string): string {
             :class="{ active: ui.explorerTab === 'changes' }"
             @click="ui.explorerTab = 'changes'"
           >
-            文件改动<span v-if="fileChanges.summary.pending">{{
-              fileChanges.summary.pending
-            }}</span>
+            文件改动
           </button>
           <button :class="{ active: ui.explorerTab === 'git' }" @click="ui.explorerTab = 'git'">
             <GitBranch :size="14" />Git
@@ -679,11 +673,7 @@ function parentPath(path: string): string {
             <AtSign :size="14" />引用到输入框
           </button>
           <button
-            v-if="
-              fileChanges.activeChanges.some(
-                (change) => !change.projectTitle && change.relativePath === menu?.entry.path
-              )
-            "
+            v-if="menu.entry.kind === 'file'"
             type="button"
             role="menuitem"
             @click="locateDiff(menu.entry.path)"
@@ -736,11 +726,14 @@ function parentPath(path: string): string {
         </section>
       </div>
     </Teleport>
-    <section v-show="isOpen && ui.explorerTab === 'changes'" class="file-changes-panel">
-      <FileChangeReview id="file-change-review" />
-      <p v-if="!fileChanges.summary.total && !fileChanges.isLoadingList" class="changes-empty">
-        暂无文件改动
-      </p>
+    <section v-if="isOpen && ui.explorerTab === 'changes'" class="file-changes-panel">
+      <KernelFiles
+        id="file-change-review"
+        :conversation-id="activeConversationId"
+        :requested-path="diffPath"
+        :revision="chatStore.activeAgentRuns[0]?.finishedAt ?? 0"
+        :busy="chatStore.isGenerating || chatStore.hasPendingAgentRun"
+      />
     </section>
     <GitWorkspacePanel
       v-if="isOpen && ui.explorerTab === 'git'"

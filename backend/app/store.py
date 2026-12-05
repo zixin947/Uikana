@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
-from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:
     from app.services.kernel_runtime import KernelRuntime
@@ -24,16 +23,8 @@ INDEX_FILES = (
     "folders/index.json",
     "conversations/index.json",
     "attachments/index.json",
-    "agent/runs/index.json",
-    "agent/approvals/index.json",
-    "agent/command-jobs/index.json",
     "agent/tool-permission-rules.json",
-    "agent/plans/index.json",
-    "agent/goals/index.json",
-    "agent/operations/index.json",
-    "context-compression/index.json",
 )
-FILE_CHANGES_INDEX = "agent/file-changes/index.json"
 
 
 class StoreTransactionCommitError(RuntimeError):
@@ -61,43 +52,17 @@ class LocalStore:
         self.data_dir = data_dir.expanduser().resolve()
         self.root = self.data_dir / "store" / "v1"
         self._lock = asyncio.Lock()
-        self.context_execution_lock = asyncio.Lock()
-        self.context_execution_stopping = False
-        self.context_execution_epoch = 0
-        self.context_execution_tasks: set[asyncio.Task[Any]] = set()
-        self._file_change_locks: dict[str, asyncio.Lock] = {}
         self._rag_task_locks: dict[str, asyncio.Lock] = {}
         self._skill_lock = asyncio.Lock()
         self._mcp_lock = asyncio.Lock()
         self._extensions_lock = asyncio.Lock()
-        self._context_compression_locks: dict[str, asyncio.Lock] = {}
         self._lock_handle: Any = None
         self._pending_writes: dict[str, bytes | None] | None = None
-        self.active_agent_streams: set[str] = set()
-        self.agent_stream_owners: dict[str, asyncio.Task[Any]] = {}
         self.kernel_runtime: KernelRuntime | None = None
-        self.agent_cancellations: dict[str, asyncio.Task[None]] = {}
-        self.turn_restore_tasks: set[asyncio.Task[JsonObject]] = set()
-        self._run_input_locks: WeakValueDictionary[str, asyncio.Lock] = (
-            WeakValueDictionary()
-        )
-
-    def run_input_lock(self, run_id: str) -> asyncio.Lock:
-        return self._run_input_locks.setdefault(run_id, asyncio.Lock())
-
-    def file_change_lock(self, workspace_id: str) -> asyncio.Lock:
-        """同一 workspace 的 ingest/decision/recovery 共用串行化边界。"""
-        return self._file_change_locks.setdefault(workspace_id, asyncio.Lock())
 
     def rag_task_lock(self, task_id: str) -> asyncio.Lock:
         """同一 RAG 子任务的投递、刷新与取消共用串行化边界。"""
         return self._rag_task_locks.setdefault(task_id, asyncio.Lock())
-
-    def context_compression_lock(self, conversation_id: str) -> asyncio.Lock:
-        """同一会话的压缩 claim、发布、回滚与失效共用串行化边界。"""
-        return self._context_compression_locks.setdefault(
-            conversation_id, asyncio.Lock()
-        )
 
     @property
     def skill_lock(self) -> asyncio.Lock:
@@ -131,11 +96,6 @@ class LocalStore:
             for relative in INDEX_FILES:
                 if not self.path(relative).exists():
                     self.write_json(relative, {"items": []})
-            if not self.path(FILE_CHANGES_INDEX).exists():
-                self.write_json(
-                    FILE_CHANGES_INDEX,
-                    {"schema_version": 1, "updated_at": now_ms(), "items": []},
-                )
             if not self.path("desktop-state.json").exists():
                 self.write_json(
                     "desktop-state.json",
@@ -188,30 +148,6 @@ class LocalStore:
             return default
 
     def write_json(self, relative: str, value: Any) -> None:
-        if self._pending_writes is not None and relative in {
-            "agent/approvals/index.json",
-            "agent/command-jobs/index.json",
-            "agent/operations/index.json",
-            FILE_CHANGES_INDEX,
-        }:
-            before = self._agent_fact_rows(self.read_json(relative))
-            after = self._agent_fact_rows(value)
-            for run_id in before.keys() | after.keys():
-                if before.get(run_id) != after.get(run_id):
-                    try:
-                        path = self.agent_fact_version_path(run_id)
-                    except ValueError:
-                        continue
-                    self.write_json(path, int(self.read_json(path, 0)) + 1)
-        if (
-            self._pending_writes is not None
-            and relative.startswith("agent/file-changes/decisions/")
-            and isinstance(value, dict)
-            and isinstance(value.get("run_id"), str)
-            and self.read_json(relative) != value
-        ):
-            path = self.agent_fact_version_path(value["run_id"])
-            self.write_json(path, int(self.read_json(path, 0)) + 1)
         payload = json.dumps(
             value,
             ensure_ascii=False,
@@ -219,46 +155,6 @@ class LocalStore:
             sort_keys=True,
         ).encode("utf-8")
         self._atomic_write_bytes(relative, payload)
-
-    @staticmethod
-    def agent_fact_version_path(run_id: str) -> str:
-        return f"agent/runs/{UUID(run_id)}/facts-version.json"
-
-    @staticmethod
-    def _agent_fact_rows(value: Any) -> dict[str, dict[str, tuple[Any, ...]]]:
-        facts: dict[str, dict[str, tuple[Any, ...]]] = {}
-        for row in value.get("items", []) if isinstance(value, dict) else []:
-            if not isinstance(row, dict):
-                continue
-            run_id = row.get("run_id", row.get("runId"))
-            run_ids = {run_id} if isinstance(run_id, str) else set()
-            run_ids.update(
-                reference.partition(":")[0]
-                for reference in row.get("verification_calls", [])
-                if isinstance(reference, str)
-            )
-            for owner in run_ids:
-                facts.setdefault(owner, {})[str(row.get("id"))] = tuple(
-                    row.get(key)
-                    for key in (
-                        "conversation_id",
-                        "conversationId",
-                        "status",
-                        "exit_code",
-                        "runtime_instance_id",
-                        "runtime_epoch",
-                        "decision_scope",
-                        "ingest_state",
-                        "revision",
-                        "decision_id",
-                        "subjectId",
-                        "tool_call_id",
-                        "tool_call_hash",
-                        "verification_calls",
-                        "requiresUserAction",
-                    )
-                )
-        return facts
 
     def write_text(self, relative: str, value: str) -> None:
         self._atomic_write_bytes(relative, value.encode("utf-8"))
@@ -362,42 +258,7 @@ class LocalStore:
                 bad.append(line)
         if bad:
             self._write_repair_file(path, bad)
-            parts = relative.split("/")
-            if (
-                len(parts) == 4
-                and parts[:2] == ["agent", "runs"]
-                and parts[-1] == "inputs.jsonl"
-            ):
-                valid.append({"v": 1, "event": "damaged", "at": now_ms()})
             self._rewrite_jsonl(relative, valid)
-            if (
-                len(parts) == 4
-                and parts[:2] == ["agent", "runs"]
-                and parts[3] == "evidence.jsonl"
-            ):
-                runs = self.read_items("agent/runs/index.json")
-                for run in runs:
-                    if run.get("id") == parts[2] and run.get("status") in {
-                        "running",
-                        "waiting_approval",
-                        "waiting_host",
-                    }:
-                        timestamp = now_ms()
-                        run.update(
-                            status="interrupted",
-                            finished_at=timestamp,
-                            updated_at=timestamp,
-                            interrupted_reason="完成证据需要恢复。",
-                        )
-                        if isinstance(run.get("loop"), dict):
-                            run["loop"].update(
-                                phase="terminal",
-                                outcome="interrupted",
-                                checkpointId=None,
-                                revision=run["loop"]["revision"] + 1,
-                            )
-                        self.write_items("agent/runs/index.json", runs)
-                        break
         return valid
 
     async def repair_all_jsonl(self) -> None:
@@ -457,15 +318,7 @@ class LocalStore:
             "folders",
             "conversations",
             "attachments/content",
-            "agent/runs",
-            "agent/approvals",
-            "agent/command-jobs/output",
-            "agent/file-changes/snapshots",
-            "agent/file-changes/decisions",
             "agent/tool-audit-archive",
-            "agent/operations",
-            "context-compression/snapshots",
-            "context-compression/journal",
             "extensions/journal/pending",
             "extensions/journal/archive",
             "extensions/skills/content",

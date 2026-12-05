@@ -1,26 +1,51 @@
-# Kernel ACP 第一阶段
+# Uikana 025 · Kernel 内核
 
-macOS 桌面端启动 Business API 时传入 `UIKANA_KERNEL_BINARY`。开发环境先在 `apps/desktop` 执行 `npm run setup:kernel`。安装脚本锁定官方 `studio-v2.61.0`，分别校验 arm64 和 x64 压缩包的 SHA-256。打包资源包含可执行文件、MIT 许可证和第三方声明。 [官方发行](https://github.com/uikana/kernel/releases/tag/studio-v2.61.0)
+macOS 从固定的 Kernel `studio-v2.61.0` 安装。安装脚本校验 arm64 与 x64 压缩包的 SHA-256，包内附 MIT 许可证和第三方声明。开发环境在 `apps/desktop` 运行 `npm run setup:kernel`。Electron 启动业务 API 时设置 `UIKANA_KERNEL_BINARY`。 [官方发行](https://github.com/uikana/kernel/releases/tag/studio-v2.61.0)
 
-## 路由和事件
+## 会话和事件
 
-| 入口 | 第一阶段行为 |
+| 入口 | 行为 |
 | --- | --- |
-| `POST /api/v1/chat/stream` | 配置了 Kernel 且会话绑定工作区时，使用 `initialize`、`session/new` 或 `session/resume`、`session/prompt`。未绑定工作区的聊天继续使用旧入口。 |
-| `GET /api/v1/agent-runs/{runId}` | 返回 Kernel 运行或本地终态记录。 |
-| `POST /api/v1/agent-runs/{runId}/cancel` | 向原会话发送 `session/cancel`，回收本轮进程组。断开 SSE 也会回收进程组。 |
-| `POST /api/v1/agent-runs/{runId}/approvals/{approvalId}` | 将允许本次和拒绝本次映射为 ACP 选项。原 SSE 流在决定后继续。 |
-| 内部模型转发 | 按当前 Uikana 模型设置转发到已配置的 OpenAI 兼容地址。Kernel 的临时凭据只可访问本轮的回环转发入口。供应商 API Key 由 Business API 从原 Keychain 或环境读取。 |
+| `POST /api/v1/chat/stream` | 所有会话经 ACP 发给 Kernel。已有原生会话使用 `session/resume`。首次使用时把已有可见历史作为 embedded resource。 |
+| Agent run 列表与详情 | 返回原生回合状态、期间的审批和工具步骤。Goal 状态随回合保存。 |
+| `POST /api/v1/agent-runs/{id}/approvals/{id}` | 响应当前 ACP 审批。Plan 在 `exit_plan_mode` 时请求确认，批准后沿同一流继续。 |
+| `POST /api/v1/agent-runs/{id}/steer` | 追加指引，转发固定版本声明的 ACP steer 扩展。 |
+| `POST /api/v1/agent-runs/{id}/goal/pause` | 使用原生 Goal 暂停。用户继续时通过 `resumeGoal` 入参与同一原生会话衔接。 |
+| `GET /api/v1/conversations/{id}/kernel/files` | 原生 Git 改动、逐文件 Diff 及 Kernel 检查点列表。 |
+| `POST /api/v1/conversations/{id}/kernel/rewind/{preview,decision}` | 在空闲原生会话预览代码回退，确认后提交同一份计划。未确认预览 90 秒过期。 |
+| `POST /api/v1/conversations/{id}/kernel/compact` | 向空闲原生会话请求压缩。自动压缩由 Kernel 执行。 |
 
-SSE 继续使用 `message`、`delta`、`done`、`error` 和 `abort`。工具和审批复用 `tool_call_started`、`tool_call_done`、`approval_requested` 等消息类型。`kernel_plan` 携带原生计划条目。`kernel_usage` 携带原生上下文用量或回合 Token 统计。Kernel 报告回合完成后才发送 `done`。 `window.api` 接口无变更。 [ACP 文档](https://github.com/uikana/kernel/blob/studio-v2.61.0/docs/ACP.md)
+SSE 外层继续使用 `message`、`delta`、`done`、`error` 和 `abort`。工具、审批和终态以 Kernel 的事件为准。`kernel_plan` 提供原生计划，`kernel_goal` 提供目标状态，`kernel_usage` 提供上下文用量或回合 Token。`done.status` 可为 `completed` 或 `paused`。 [ACP 文档](https://github.com/uikana/kernel/blob/studio-v2.61.0/docs/ACP.md)
 
-## 会话和权限
+## 025 契约变更
 
-- Uikana 会话消息继续写入现有业务存储。`store/v1/kernel/conversations/` 保存会话映射。`store/v1/kernel/runs/` 保存终态。Kernel 自己的续接状态在数据目录下独立保存。
-- 新会话默认自动。历史会话保留已保存的询问选项。Kernel 回合的权限上限为自动，已有 YOLO 请求也受此上限约束。已保存的拒绝和询问规则按工具类别收紧。旧允许规则暂不转换为 Kernel 权限豁免。
-- 原生 Plan 从只读规划开始，退出规划需单独审批。文件写入限于绑定工作区及内核临时目录。文件读取仍受 Kernel 原生规则与系统权限约束，Uikana 数据目录额外禁止读取。命令沙箱的网络关闭。工作区中的独立 Kernel、Claude 或 MCP 配置需要等扩展接入后使用。
-- 第一阶段的待接项包括 RAG、压缩操作、MCP、Skills、附件、计划确认执行、长期目标、团队调度、Diff 审核和回合回退。旧 Harness 数据与模块保留至第二阶段。已有 Uikana 聊天历史可继续查看，首次进入 Kernel 会话时另起内核上下文。
+按 OpenAPI 的方法与路径组合统计，业务 API 从 114 个操作调整为 90 个。上表中的 steer、目标暂停、文件读取、回退预览与确认、压缩共增加 6 个操作。原聊天流、运行状态与取消、审批、会话历史、工作区、扩展管理和知识库索引路由继续使用其对应入口。
 
-## 本机复核
+| 退役路径 | 操作 |
+| --- | --- |
+| `/api/v1/conversations/{id}/run-options` | GET、PUT、DELETE |
+| `/api/v1/conversations/{id}/plans/active`、`/plans/{planId}/decision`、`/goal` | 计划读取、计划决定、目标读取 |
+| `/api/v1/chat/goal/renew` | POST |
+| `/api/v1/agent-runs/{id}/inputs`、`/resume/stream` | POST |
+| `/api/v1/agent-operations/{id}`、`/api/v1/conversations/{id}/agent-operations` | GET |
+| `/api/v1/conversations/{id}/command-jobs`、`/command-jobs/stream`、`/api/v1/command-jobs/{id}`、`/output`、`/kill`、`/rerun` | 命令任务列表、订阅、详情、输出、停止及重跑 |
+| `/api/v1/agent-runs/{id}/file-changes` 与 `/{changeId}` | GET、PATCH |
+| `/api/v1/conversations/{id}/turn-restores/preview` 与 `/{requestId}` | POST、GET、PUT |
+| `/api/v1/conversations/{id}/context-compression-settings`、`/context-compressions`、`/context-compressions/{compressionId}`、`/context-compressions/active` | 旧压缩设置、历史、手动登记与激活 |
 
-在 `backend` 执行 `uv run pytest -q tests/test_kernel_acp.py`。此测试使用真实 Kernel、真实业务 API 和仅回环可达的模型夹具，验证文件实际落盘、工作区写入边界、自动执行、审批拒绝、旧拒绝规则、取消清理与业务服务重启后的会话续接。
+聊天请求新增 `resumeGoal` 和 `resetSession`。原 `goalText`、`planId`、`goalPlanning`、`goalPlannerModel` 及旧 Harness 运行选项与来源票据随旧入口退役。会话删除请求还原为单次删除，运行中的会话先停止回合。旧的回合恢复票据、命令作业、宿主操作、压缩任务和文件改动审批事件随对应路由退役。工具仍发送 `tool_call_started`、`tool_call_progress`、`tool_call_done`。命令记录保存真实命令与已知终态。外部模型的原始凭据留在 Business API。
+
+内部 Python 服务只保留 RAG 路由。服务就绪检查为 `GET /internal/v1/rag/health`，检索为 `POST /internal/v1/rag/search`。`window.api` 接口继续用于系统胶水。
+
+## 数据与权限
+
+- 可见消息、工作区绑定、审批规则、扩展和知识库设置沿用 JSON/JSONL。原生会话映射和终态分别保存到 `store/v1/kernel/conversations/` 和 `store/v1/kernel/runs/`。
+- 未绑定工作区的会话在隔离目录内以 Kernel 只读模式运行。绑定工作区的文件和命令工具继续使用工作区、macOS 和 Kernel 沙箱约束。命令沙箱网络关闭。
+- 默认使用 Kernel 自动档，已保存的询问模式有效，历史 YOLO 设置按自动档执行。旧规则按可映射的工具类别收紧。旧 MCP 否决和询问规则无法映射时停用外部 MCP。
+- Uikana 通过 ACP 注册已启用的 MCP，开回合前暂存已验证的 Skill。知识库 MCP 工具以回合授权访问现有 Chroma 索引。文本和图片分别使用 ACP embedded resource 和 image。
+- 原生控制进程只监听临时回环端口。Business API 使用私有 token 文件，并校验恢复的工作区和会话。普通目录的文件检查点支持代码回退，逐文件 Git Diff 需要 Git 工作区。原生命令未追踪的副作用由回退预览提示。
+- 目标、委派和压缩遵循 Kernel 运行机制。旧的跨项目团队调度、独立任务登记、逐项项目验收和宿主扩展安装事件已经退役。Uikana 的独立终端任务控制替换为原生命令执行记录。
+
+## 验证入口
+
+在 `backend` 运行 `uv run pytest -q tests/test_kernel_acp.py`，用官方二进制、真实 Business API 和本地模型夹具做回归。独立检索服务在 `ai_service` 运行 `uv run pytest -q`。桌面端执行 `npm run build` 和 `npm run test:browser`。

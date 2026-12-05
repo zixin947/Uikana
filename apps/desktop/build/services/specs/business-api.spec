@@ -19,6 +19,7 @@ analysis = Analysis(
         + collect_submodules("openpyxl")
         + collect_submodules("pptx")
         + collect_submodules("pypdf")
+        + collect_submodules("mcp")
     ),
     hookspath=[],
     hooksconfig={},
