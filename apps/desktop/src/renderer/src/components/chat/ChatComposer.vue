@@ -1643,13 +1643,13 @@ function stopGenerationTimer(): void {
 }
 
 .generation-control {
-  position: absolute;
-  top: -38px;
-  right: 12px;
-  z-index: 28;
-  display: inline-flex;
-  gap: 8px;
+  display: flex;
   min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 14px 0;
 }
 
 .singing-pill,
@@ -1690,6 +1690,7 @@ function stopGenerationTimer(): void {
 }
 
 .stop-button {
+  flex: 0 0 auto;
   border: 1px solid rgba(var(--ui-danger-rgb), 0.58);
   background: rgba(var(--ui-danger-rgb), 0.12);
   color: var(--ui-danger);
@@ -2320,12 +2321,6 @@ function stopGenerationTimer(): void {
     width: 46px;
     height: 46px;
     justify-self: end;
-  }
-
-  .generation-control {
-    top: -38px;
-    right: 8px;
-    left: auto;
   }
 
   .singing-pill {
