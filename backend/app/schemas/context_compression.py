@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from app.schemas.settings import ContextWindowTokens
+
 ContextCompressionStrategy = Literal["hierarchical", "sliding_window", "hybrid"]
 ContextCompressionTrigger = Literal[
     "auto_threshold", "auto_time", "stage_change", "manual"
@@ -270,6 +272,11 @@ class ContextEstimateInternalIn(BaseModel):
 
     conversation_id: str = Field(alias="conversationId")
     model: str
+    context_window_tokens: ContextWindowTokens | None = Field(
+        default=None,
+        alias="contextWindowTokens",
+        exclude_if=lambda value: value is None,
+    )
     segments: list[ContextSegmentInternalIn] = Field(repr=False)
     tool_schema_bytes: int = Field(alias="toolSchemaBytes", ge=0)
     extension_schema_bytes: int = Field(alias="extensionSchemaBytes", ge=0)
@@ -361,6 +368,11 @@ class ContextSummarizerRuntimeInternalIn(BaseModel):
 
     base_url: str = Field(alias="baseUrl", repr=False)
     model: str
+    context_window_tokens: ContextWindowTokens | None = Field(
+        default=None,
+        alias="contextWindowTokens",
+        exclude_if=lambda value: value is None,
+    )
     api_key: SecretStr = Field(alias="apiKey", repr=False)
 
 

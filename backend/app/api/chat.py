@@ -355,13 +355,17 @@ async def make_chat_response(
                 }
                 messages = [plan_system_message, *messages]
 
+            model = request.goal_planner_model or settings.model
             payload = {
                 "apiKey": api_key,
                 "baseUrl": settings.base_url,
-                "model": request.goal_planner_model or settings.model,
+                "model": model,
                 "temperature": settings.temperature,
                 "messages": messages,
             }
+            context_window = settings.context_windows_for(settings.base_url).get(model)
+            if context_window is not None:
+                payload["contextWindowTokens"] = context_window
             if collaboration_mode != "chat":
                 payload["collaborationMode"] = collaboration_mode
             if goal_text:
@@ -677,7 +681,7 @@ async def make_chat_response(
                         if planner_source
                         else await compression_service.prepare_chat(
                             conversation_id,
-                            model=settings.model,
+                            model=model,
                             base_url=settings.base_url,
                             api_key=api_key,
                             budget_estimate=budget.estimate if budget else None,

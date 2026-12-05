@@ -61,7 +61,9 @@ class TokenBudgetEstimator:
     def estimate(
         self, request: ContextEstimateInternalIn
     ) -> ContextEstimateInternalOut:
-        context_window = self.context_windows.get(request.model, 32_768)
+        context_window = request.context_window_tokens or self.context_windows.get(
+            request.model, 32_768
+        )
         text_bytes = sum(
             len(segment.content.encode("utf-8")) for segment in request.segments
         )
@@ -112,6 +114,7 @@ class ContextCompressionEngine:
             ContextEstimateInternalIn(
                 conversationId=request.conversation_id,
                 model=request.token_budget.model,
+                contextWindowTokens=request.token_budget.context_window_tokens,
                 segments=[
                     ContextSegmentInternalIn(
                         kind="message",
@@ -377,6 +380,11 @@ class ContextCompressionEngine:
                     apiKey=request.summarizer.api_key,
                     baseUrl=request.summarizer.base_url,
                     model=model,
+                    contextWindowTokens=(
+                        request.token_budget.context_window_tokens
+                        if model == request.token_budget.model
+                        else request.summarizer.context_window_tokens
+                    ),
                     temperature=0,
                     messages=[ChatMessageInternalIn(role="user", content=content)],
                 )

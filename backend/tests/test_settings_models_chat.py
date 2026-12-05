@@ -190,6 +190,56 @@ async def test_settings_patch_updates_optional_fields_and_can_clear_api_key(
 
 
 @pytest.mark.anyio
+async def test_context_windows_are_scoped_by_service_address_and_model(
+    api_client: AsyncClient,
+) -> None:
+    async with api_client as client:
+        response = await client.put(
+            "/api/v1/settings",
+            json={
+                "baseUrl": "https://first.test/v1/",
+                "modelContextWindows": {
+                    "deepseek-chat": 128000,
+                    "deepseek-reasoner": 256000,
+                },
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["modelContextWindows"] == {
+            "deepseek-chat": 128000,
+            "deepseek-reasoner": 256000,
+        }
+        response = await client.put(
+            "/api/v1/settings",
+            json={
+                "baseUrl": "https://second.test/v1",
+                "modelContextWindows": {"deepseek-chat": 16000},
+            },
+        )
+        assert response.json()["modelContextWindows"] == {"deepseek-chat": 16000}
+        response = await client.put(
+            "/api/v1/settings",
+            json={"baseUrl": "https://first.test/v1", "model": "deepseek-reasoner"},
+        )
+        assert response.json()["modelContextWindows"] == {
+            "deepseek-chat": 128000,
+            "deepseek-reasoner": 256000,
+        }
+        response = await client.put(
+            "/api/v1/settings", json={"modelContextWindows": {"deepseek-chat": 1.5}}
+        )
+        assert response.status_code == 422
+        response = await client.put(
+            "/api/v1/settings", json={"modelContextWindows": {"deepseek-chat": None}}
+        )
+        assert response.json()["modelContextWindows"] == {"deepseek-reasoner": 256000}
+        response = await client.put(
+            "/api/v1/settings", json={"baseUrl": "https://second.test/v1/"}
+        )
+        assert response.json()["modelContextWindows"] == {"deepseek-chat": 16000}
+
+
+@pytest.mark.anyio
 async def test_models_list_uses_saved_credentials_by_default(
     api_client: AsyncClient,
     fake_ai_client: FakeAiServiceClient,

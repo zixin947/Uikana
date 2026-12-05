@@ -1010,14 +1010,14 @@ class ContextCompressionService:
         if running.get("status") != "running":
             return self._out(running)
         try:
+            file_settings = await self._settings.load_file() if self._settings else None
             if model is None or base_url is None or api_key is None:
-                if self._settings is None:
+                if self._settings is None or file_settings is None:
                     raise ApiError(
                         503,
                         "context_compaction_service_unavailable",
                         "上下文压缩服务暂不可用。",
                     )
-                file_settings = await self._settings.load_file()
                 model = file_settings.model
                 base_url = file_settings.base_url
                 api_key = await self._settings.get_api_key()
@@ -1033,6 +1033,9 @@ class ContextCompressionService:
                     "context_compaction_service_unavailable",
                     "上下文压缩服务暂不可用。",
                 )
+            context_windows = (
+                file_settings.context_windows_for(base_url) if file_settings else {}
+            )
             source_messages = self._source_messages(
                 conversation_id,
                 through_message_id=cast(
@@ -1048,6 +1051,7 @@ class ContextCompressionService:
             estimate_request = ContextEstimateInternalIn(
                 conversationId=conversation_id,
                 model=model,
+                contextWindowTokens=context_windows.get(model),
                 segments=[
                     ContextSegmentInternalIn(
                         kind="message",
@@ -1076,6 +1080,7 @@ class ContextCompressionService:
                 api_key,
                 embedding.api_key.get_secret_value() if embedding else "",
             )
+            summarizer_model = running.get("summarizer_model") or model
             compact_request = ContextCompressionInternalIn.model_validate(
                 {
                     "requestId": request_id,
@@ -1102,8 +1107,9 @@ class ContextCompressionService:
                     ),
                     "summarizer": {
                         "baseUrl": base_url,
-                        "model": running.get("summarizer_model") or model,
+                        "model": summarizer_model,
                         "apiKey": api_key,
+                        "contextWindowTokens": context_windows.get(summarizer_model),
                     },
                     "embedding": embedding,
                     "tokenBudget": estimate.model_dump(mode="json", by_alias=True),

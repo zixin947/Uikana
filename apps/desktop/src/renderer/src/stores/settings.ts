@@ -8,6 +8,7 @@ export interface ModelSettings {
   model: string
   temperature: number
   availableModels: string[]
+  modelContextWindows: Record<string, number>
 }
 
 const defaultSettings: ModelSettings = {
@@ -15,15 +16,12 @@ const defaultSettings: ModelSettings = {
   baseUrl: 'https://api.deepseek.com/v1',
   model: 'deepseek-chat',
   temperature: 0.7,
-  availableModels: []
+  availableModels: [],
+  modelContextWindows: {}
 }
 
-interface SettingsResponse {
-  hasApiKey: boolean
-  baseUrl: string
-  model: string
-  temperature: number
-  availableModels: string[]
+type SettingsResponse = Omit<ModelSettings, 'modelContextWindows'> & {
+  modelContextWindows?: Record<string, number>
 }
 
 interface ModelsListResponse {
@@ -46,6 +44,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const settings = ref<ModelSettings>({
     ...defaultSettings
   })
+  let savedSettings = { ...defaultSettings }
+  let contextWindowChanges: Record<string, number | null> = {}
 
   // 设置面板中的临时 API Key 输入值。
   const apiKeyDraft = ref('')
@@ -94,7 +94,7 @@ export const useSettingsStore = defineStore('settings', () => {
       const response = await fetch(`${businessApiBaseUrl}/api/v1/settings`)
       const data = await parseJsonResponse<SettingsResponse>(response)
 
-      settings.value = normalizeSettingsResponse(data)
+      applySavedSettings(data)
       apiKeyDraft.value = ''
       settingsError.value = ''
       clearModelFetchFeedback()
@@ -119,6 +119,9 @@ export const useSettingsStore = defineStore('settings', () => {
       const apiKey = apiKeyDraft.value.trim()
       const payload = {
         ...(apiKey ? { apiKey } : {}),
+        ...(Object.keys(contextWindowChanges).length
+          ? { modelContextWindows: contextWindowChanges }
+          : {}),
         baseUrl: settings.value.baseUrl,
         model: settings.value.model,
         temperature: settings.value.temperature,
@@ -134,7 +137,7 @@ export const useSettingsStore = defineStore('settings', () => {
       })
       const data = await parseJsonResponse<SettingsResponse>(response)
 
-      settings.value = normalizeSettingsResponse(data)
+      applySavedSettings(data)
       apiKeyDraft.value = ''
       settingsError.value = ''
       clearModelFetchFeedback()
@@ -155,6 +158,9 @@ export const useSettingsStore = defineStore('settings', () => {
 
   // 关闭设置面板。
   function closeSettings(): void {
+    settings.value = { ...savedSettings }
+    apiKeyDraft.value = ''
+    contextWindowChanges = {}
     isSettingsOpen.value = false
   }
 
@@ -180,6 +186,10 @@ export const useSettingsStore = defineStore('settings', () => {
     if (settings.value.baseUrl !== baseUrl) {
       settings.value.availableModels = []
     }
+    if (endpointKey(settings.value.baseUrl) !== endpointKey(baseUrl)) {
+      settings.value.modelContextWindows = savedWindowsFor(baseUrl)
+      contextWindowChanges = {}
+    }
 
     settings.value.baseUrl = baseUrl
     settingsError.value = ''
@@ -190,6 +200,24 @@ export const useSettingsStore = defineStore('settings', () => {
   // 更新模型名称。
   function updateModel(model: string): void {
     settings.value.model = model
+    settingsError.value = ''
+  }
+
+  function addModel(model: string): void {
+    const id = model.trim()
+    if (!id) return
+    if (!settings.value.availableModels.includes(id)) {
+      settings.value.availableModels = [...settings.value.availableModels, id]
+    }
+    updateModel(id)
+  }
+
+  function updateModelContextWindow(model: string, tokens: number | null): void {
+    const windows = settings.value.modelContextWindows
+    const updated = tokens === null ? { ...windows } : { ...windows, [model]: tokens }
+    if (tokens === null) delete updated[model]
+    settings.value.modelContextWindows = updated
+    contextWindowChanges = { ...contextWindowChanges, [model]: tokens }
     settingsError.value = ''
   }
 
@@ -231,10 +259,13 @@ export const useSettingsStore = defineStore('settings', () => {
         return
       }
 
-      settings.value.availableModels = models
+      settings.value.availableModels = [...new Set([...settings.value.availableModels, ...models])]
 
-      if (!settings.value.model.trim() || !models.includes(settings.value.model)) {
-        settings.value.model = models[0] ?? ''
+      if (
+        settings.value.availableModels.length &&
+        !settings.value.availableModels.includes(settings.value.model)
+      ) {
+        settings.value.model = settings.value.availableModels[0]
       }
 
       settingsError.value = ''
@@ -258,14 +289,33 @@ export const useSettingsStore = defineStore('settings', () => {
     settingsError.value = ''
   }
 
-  // 恢复默认模型配置。注意：这里只改内存，点击 Done 后才会保存到本地。
+  // 恢复默认服务地址、模型和温度，点击保存后生效。
   function resetSettings(): void {
     settings.value = {
-      ...defaultSettings
+      ...defaultSettings,
+      hasApiKey: savedSettings.hasApiKey,
+      modelContextWindows: savedWindowsFor(defaultSettings.baseUrl)
     }
+    contextWindowChanges = {}
     apiKeyDraft.value = ''
-    modelFetchError.value = ''
-    modelFetchStatus.value = ''
+    settingsError.value = ''
+    clearModelFetchFeedback()
+  }
+
+  function endpointKey(baseUrl: string): string {
+    return baseUrl.trim().replace(/\/+$/, '')
+  }
+
+  function savedWindowsFor(baseUrl: string): Record<string, number> {
+    return endpointKey(baseUrl) === endpointKey(savedSettings.baseUrl)
+      ? savedSettings.modelContextWindows
+      : {}
+  }
+
+  function applySavedSettings(data: SettingsResponse): void {
+    savedSettings = normalizeSettingsResponse(data)
+    settings.value = { ...savedSettings }
+    contextWindowChanges = {}
   }
 
   function normalizeSettingsResponse(data: SettingsResponse): ModelSettings {
@@ -276,7 +326,12 @@ export const useSettingsStore = defineStore('settings', () => {
       temperature: clampTemperature(data.temperature),
       availableModels: Array.isArray(data.availableModels)
         ? data.availableModels.filter((model): model is string => typeof model === 'string')
-        : []
+        : [],
+      modelContextWindows: Object.fromEntries(
+        Object.entries(data.modelContextWindows ?? {}).filter(
+          ([, tokens]) => Number.isSafeInteger(tokens) && tokens > 0
+        )
+      )
     }
   }
 
@@ -346,6 +401,8 @@ export const useSettingsStore = defineStore('settings', () => {
     updateApiKey,
     updateBaseUrl,
     updateModel,
+    addModel,
+    updateModelContextWindow,
     fetchModels,
     updateTemperature,
     resetSettings

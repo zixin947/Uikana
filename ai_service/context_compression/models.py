@@ -13,6 +13,7 @@ from pydantic import (
 
 from embedding_runtime import EmbeddingRuntimeInternalIn
 
+ContextWindowTokens = Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
 Sha256 = Annotated[
     str,
     StringConstraints(
@@ -53,6 +54,9 @@ class ContextProviderUsageInternalIn(_StrictModel):
 class ContextEstimateInternalIn(_StrictModel):
     conversation_id: str = Field(alias="conversationId", min_length=1)
     model: str = Field(min_length=1)
+    context_window_tokens: ContextWindowTokens | None = Field(
+        default=None, alias="contextWindowTokens"
+    )
     segments: list[ContextSegmentInternalIn] = Field(repr=False)
     tool_schema_bytes: int = Field(alias="toolSchemaBytes", ge=0)
     extension_schema_bytes: int = Field(alias="extensionSchemaBytes", ge=0)
@@ -91,6 +95,9 @@ class ContextProtectedStateInternalIn(_StrictModel):
 class ContextSummarizerRuntimeInternalIn(_StrictModel):
     base_url: str = Field(alias="baseUrl", repr=False)
     model: str
+    context_window_tokens: ContextWindowTokens | None = Field(
+        default=None, alias="contextWindowTokens"
+    )
     api_key: SecretStr = Field(alias="apiKey", repr=False)
 
 
