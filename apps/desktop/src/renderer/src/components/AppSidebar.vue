@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ChevronRight,
   Folder,
   FolderOpen,
   MoreHorizontal,
@@ -693,12 +692,12 @@ function clearDragState(): void {
               class="folder-toggle"
               type="button"
               :aria-label="group.isCollapsed ? '展开文件夹' : '折叠文件夹'"
+              :aria-expanded="!group.isCollapsed"
               :title="group.isCollapsed ? '展开文件夹' : '折叠文件夹'"
               @click="handleFolderHeaderClick(group.folder.id)"
             >
-              <ChevronRight :class="{ open: !group.isCollapsed }" :size="15" />
-              <Folder v-if="group.isCollapsed" :size="15" />
-              <FolderOpen v-else :size="15" />
+              <Folder v-if="group.isCollapsed" :size="15" aria-hidden="true" />
+              <FolderOpen v-else :size="15" aria-hidden="true" />
             </button>
 
             <input
@@ -1246,16 +1245,11 @@ function clearDragState(): void {
 }
 
 .folder-toggle {
-  display: inline-grid;
+  display: grid;
+  min-width: 0;
   height: 36px;
-  grid-template-columns: 16px 16px;
-  align-items: center;
-  justify-content: center;
+  place-items: center;
   padding: 0;
-}
-
-.folder-toggle .open {
-  transform: rotate(90deg);
 }
 
 .folder-title-button,
@@ -1497,13 +1491,6 @@ function clearDragState(): void {
   min-height: 34px;
   padding: 0 3px;
   background: transparent !important;
-}
-.folder-toggle {
-  width: 20px;
-  min-width: 0;
-}
-.folder-toggle > svg:first-child {
-  display: none;
 }
 .folder-title-button {
   gap: 6px;
