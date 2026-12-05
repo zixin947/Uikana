@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  ArrowUp,
+  CornerDownLeft,
   MoreHorizontal,
   Mic,
   Check,
@@ -511,24 +511,13 @@ function stopGenerationTimer(): void {
 <template>
   <footer class="composer">
     <section class="composer-panel">
-      <div v-if="isGenerating" class="generation-control" role="status" aria-live="polite">
-        <span class="singing-pill">
-          <span class="singing-dot" />
-          <span>正在处理 · {{ generationElapsedSeconds }}s</span>
-          <span v-if="generatedTokenCount > 0" class="token-count">
-            ~{{ generatedTokenCount }} tokens
-          </span>
+      <div v-if="isGenerating" class="generation-control">
+        <span class="generation-dot" aria-hidden="true" />
+        <span>正在处理</span>
+        <span class="generation-elapsed" role="timer">· {{ generationElapsedSeconds }}s</span>
+        <span v-if="generatedTokenCount > 0" class="token-count">
+          约 {{ generatedTokenCount.toLocaleString() }} tokens
         </span>
-
-        <button
-          class="stop-button"
-          type="button"
-          aria-label="停止生成"
-          @click="handleStopGeneration"
-        >
-          <Square class="stop-icon" :size="13" />
-          停止
-        </button>
       </div>
 
       <FloatingPanel :open="isCollaborationMenuOpen" :anchor="collaborationButtonRef"
@@ -638,6 +627,7 @@ function stopGenerationTimer(): void {
                 nativeGoal.status === 'running' &&
                 chatStore.activeAgentRuns[0]?.status === 'running'
               "
+              class="mode-action"
               type="button"
               @click="chatStore.pauseGoal(chatStore.activeAgentRuns[0].id)"
             >
@@ -645,6 +635,7 @@ function stopGenerationTimer(): void {
             </button>
             <button
               v-if="['paused', 'stopped', 'blocked', 'cancelled'].includes(nativeGoal.status)"
+              class="mode-action"
               type="button"
               :disabled="isGenerating || hasPendingAgentRun"
               @click="chatStore.resumeGoal()"
@@ -782,6 +773,7 @@ function stopGenerationTimer(): void {
 
       <ComposerInput
         ref="composerInput"
+        class="composer-editor"
         :disabled="!canUseAi"
         :placeholder="
           canUseAi
@@ -801,11 +793,13 @@ function stopGenerationTimer(): void {
             class="tool-button icon-only"
             type="button"
             aria-label="协作方式"
-            :class="{ active: isCollaborationMenuOpen }"
+            :aria-expanded="isCollaborationMenuOpen"
+            title="协作方式"
+            :class="{ active: isCollaborationMenuOpen || isPlanModeEnabled || isGoalModeEnabled }"
             :disabled="!canUseAi"
             @click="toggleCollaborationMenu"
           >
-            <SlidersHorizontal :size="17" />
+            <SlidersHorizontal :size="16" />
           </button>
           <button
             class="tool-button icon-only"
@@ -823,8 +817,8 @@ function stopGenerationTimer(): void {
             :disabled="!canUseAi || isGenerating || isSelectingContextFile"
             @click="handleSelectContextFile"
           >
-            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="17" />
-            <Paperclip v-else :size="17" />
+            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="16" />
+            <Paperclip v-else :size="16" />
           </button>
           <button
             class="tool-button icon-only"
@@ -834,20 +828,24 @@ function stopGenerationTimer(): void {
             :disabled="!canUseAi || isReadingAttachments"
             @click="composerInput?.selectImages()"
           >
-            <ImagePlus :size="17" />
+            <ImagePlus :size="16" />
           </button>
           <button
             ref="toolbarMoreRef"
-            class="tool-button toolbar-more"
+            class="tool-button icon-only"
+            type="button"
+            :class="{ active: isToolbarMenuOpen }"
             :aria-expanded="isToolbarMenuOpen"
             aria-label="更多对话选项"
             title="上下文、Skills、审批与知识检索"
             @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
-            <MoreHorizontal :size="18" />
+            <MoreHorizontal :size="16" />
           </button>
           <button
-            class="tool-button current-approval"
+            class="tool-button icon-only"
+            type="button"
+            :aria-expanded="isToolbarMenuOpen"
             :title="'当前审批模式 · ' + (activeToolApprovalMode === 'ask' ? '询问' : '自动')"
             :aria-label="
               '当前审批模式 · ' +
@@ -857,13 +855,18 @@ function stopGenerationTimer(): void {
             @pointerdown.stop
             @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
-            <ShieldCheck :size="15" />
+            <ShieldCheck :size="16" />
           </button>
+        </div>
+
+        <div class="toolbar-right">
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
               class="tool-select"
               type="button"
               aria-haspopup="listbox"
+              :aria-label="`选择模型，当前模型 ${modelLabel}`"
+              :title="modelLabel"
               :aria-expanded="isModelMenuOpen"
               :class="{ active: isModelMenuOpen }"
               :disabled="!canUseAi || isGenerating"
@@ -907,14 +910,16 @@ function stopGenerationTimer(): void {
             >
           </div>
           <button
-            v-if="!isGenerating"
             class="send-button"
             type="button"
-            :disabled="!canSend"
-            aria-label="发送消息"
-            @click="handleSend"
+            :class="{ stopping: isGenerating }"
+            :disabled="!isGenerating && !canSend"
+            :aria-label="isGenerating ? '停止生成' : '发送消息'"
+            :title="isGenerating ? '停止生成' : '发送消息 · Enter'"
+            @click="isGenerating ? handleStopGeneration() : handleSend()"
           >
-            <ArrowUp class="send-icon" :size="20" />
+            <Square v-if="isGenerating" class="stop-icon" :size="13" aria-hidden="true" />
+            <CornerDownLeft v-else :size="17" aria-hidden="true" />
           </button>
         </div>
         <FloatingPanel :open="isToolbarMenuOpen" :anchor="toolbarMoreRef" :width="340"
@@ -1147,25 +1152,37 @@ function stopGenerationTimer(): void {
 .composer {
   position: relative;
   z-index: 8;
-  overflow: visible;
-  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.16);
-  padding: clamp(14px, 2vw, 18px) clamp(16px, 2.4vw, 24px);
+  display: flex;
+  max-height: 58dvh;
+  flex: 0 0 auto;
+  padding: 8px clamp(10px, 3cqw, 18px) 16px;
 }
 
 .composer-panel {
-  box-sizing: border-box;
-  position: relative;
-  display: grid;
+  --composer-gutter: 12px;
+  --composer-editor-min-height: 88px;
+  --composer-chip-border: color-mix(in srgb, var(--ui-border) 89%, var(--ui-text));
+  --composer-chip-bg: rgba(var(--ui-text-rgb), 0.035);
+  container-type: inline-size;
+  display: flex;
   width: 100%;
   min-width: 0;
-  overflow: visible;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.26);
-  border-radius: 18px;
-  background:
-    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.07), transparent 64px), var(--ui-bg);
-  box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(var(--ui-text-rgb), 0.04);
+  max-width: 960px;
+  min-height: 0;
+  flex-direction: column;
+  margin-inline: auto;
+  border: 1px solid var(--composer-chip-border);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface);
+}
+
+.composer-panel:focus-within {
+  border-color: color-mix(in srgb, var(--ui-border) 74%, var(--ui-text));
+}
+
+.composer-editor {
+  min-height: var(--composer-editor-min-height);
+  flex: 0 1 auto;
 }
 
 .collaboration-popover {
@@ -1274,174 +1291,112 @@ function stopGenerationTimer(): void {
   transform: translateX(18px);
 }
 
-.input-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px;
-  min-width: 0;
-  padding: 16px;
-}
-
-.context-file-area {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  padding: 12px 16px 0;
-}
-
-.workspace-reference-list {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
+.context-file-area,
+.workspace-reference-list,
 .selected-skill-list {
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
-  gap: 7px;
-}
-
-.selected-skill {
-  display: inline-grid;
-  max-width: min(300px, 100%);
-  min-width: 0;
-  min-height: 28px;
-  grid-template-columns: 15px minmax(0, 1fr) 22px;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.28);
-  border-radius: 8px;
-  background: rgba(var(--ui-accent-rgb), 0.08);
-  color: var(--ui-accent);
-  padding: 0 3px 0 8px;
-}
-
-.selected-skill > span {
-  overflow: hidden;
-  font-size: 11px;
-  font-weight: 750;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.selected-skill button {
-  display: grid;
-  width: 22px;
-  height: 22px;
-  place-items: center;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-subtle);
-  cursor: pointer;
-  padding: 0;
-}
-
-.workspace-reference {
-  display: inline-grid;
-  max-width: min(420px, 100%);
-  min-width: 0;
-  min-height: 30px;
-  grid-template-columns: 16px minmax(0, 1fr) 24px;
+  align-content: flex-start;
   align-items: center;
   gap: 6px;
-  border: 1px solid rgba(var(--ui-info-rgb), 0.32);
-  border-radius: 8px;
-  background: rgba(var(--ui-info-rgb), 0.08);
-  color: var(--ui-info);
-  padding: 0 4px 0 8px;
 }
 
-.workspace-reference > span {
-  overflow: hidden;
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+/* 大量引用可单独滚动，编辑区和底部操作仍有空间。 */
+.context-file-area {
+  min-height: 30px;
+  flex: 0 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px var(--composer-gutter) 0;
 }
 
-.workspace-reference > button {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  border: 0;
+.context-file,
+.workspace-reference,
+.selected-skill {
+  display: inline-flex;
+  max-width: min(320px, 100%);
+  min-width: 0;
+  min-height: 28px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--composer-chip-border);
   border-radius: 6px;
-  background: transparent;
-  color: var(--ui-info);
-  cursor: pointer;
-  padding: 0;
-}
-
-.workspace-reference > button:hover {
-  background: rgba(var(--ui-danger-rgb), 0.12);
-  color: var(--ui-danger);
+  background: var(--composer-chip-bg);
+  color: var(--ui-secondary);
+  padding: 2px 4px 2px 7px;
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 .context-file {
-  display: grid;
-  width: min(360px, 100%);
-  min-width: 0;
-  grid-template-columns: 34px minmax(0, 1fr) 30px;
-  align-items: center;
-  gap: 10px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
-  border-radius: 8px;
-  background: rgba(var(--ui-accent-rgb), 0.08);
-  padding: 8px 9px;
+  min-height: 38px;
+}
+
+.context-file-icon,
+.workspace-reference > svg,
+.selected-skill > svg {
+  flex: 0 0 auto;
+  color: var(--ui-muted);
 }
 
 .context-file-icon {
   display: grid;
-  width: 34px;
-  height: 34px;
+  width: 24px;
+  height: 24px;
   place-items: center;
-  border-radius: 7px;
-  background: rgba(var(--ui-accent-rgb), 0.14);
-  color: var(--ui-accent);
+  border-radius: 4px;
+  background: var(--ui-hover);
+}
+
+.mode-chip .context-file-icon {
+  color: var(--ui-info);
 }
 
 .context-file-copy {
   display: grid;
   min-width: 0;
-  gap: 2px;
 }
 
 .context-file-copy strong,
-.context-file-copy small {
+.context-file-copy small,
+.workspace-reference > span,
+.selected-skill > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .context-file-copy strong {
-  color: var(--ui-text);
-  font-size: 13px;
+  font-weight: 600;
 }
 
 .context-file-copy small {
-  color: var(--ui-subtle);
-  font-size: 11px;
+  color: var(--ui-muted);
+  font-size: 10px;
 }
 
-.context-file-remove {
+.context-file-remove,
+.workspace-reference button,
+.selected-skill button {
   display: grid;
-  width: 30px;
-  height: 30px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
   place-items: center;
   border: 0;
-  border-radius: 7px;
+  border-radius: 4px;
   background: transparent;
-  color: var(--ui-subtle);
+  color: var(--ui-muted);
   cursor: pointer;
   padding: 0;
 }
 
-.context-file-remove:hover {
-  background: rgba(var(--ui-danger-rgb), 0.12);
-  color: var(--ui-danger);
+.context-file-remove:hover,
+.workspace-reference button:hover,
+.selected-skill button:hover {
+  background: var(--ui-hover);
+  color: var(--ui-text);
 }
 
 .mode-actions {
@@ -1476,13 +1431,15 @@ function stopGenerationTimer(): void {
 
 .goal-state-panel {
   display: grid;
-  width: min(520px, 100%);
+  width: 100%;
+  min-width: 0;
   gap: 8px;
   border: 1px solid rgba(var(--ui-success-rgb), 0.2);
   border-radius: 10px;
   background: rgba(var(--ui-success-rgb), 0.07);
   color: var(--ui-text);
   padding: 10px 12px;
+  overflow-wrap: anywhere;
 }
 
 .goal-state-header {
@@ -1565,6 +1522,7 @@ function stopGenerationTimer(): void {
 }
 
 .context-file-error {
+  width: 100%;
   margin: 0;
   color: var(--ui-danger);
   font-size: 12px;
@@ -1572,6 +1530,7 @@ function stopGenerationTimer(): void {
 }
 
 .rag-retrieval-status {
+  width: 100%;
   margin: 0;
   color: var(--ui-accent);
   font-size: 12px;
@@ -1582,152 +1541,165 @@ function stopGenerationTimer(): void {
   color: var(--ui-accent);
 }
 
-.input-row textarea {
-  box-sizing: border-box;
-  width: 100%;
+.generation-control {
+  display: flex;
   min-width: 0;
-  min-height: 70px;
-  max-height: 180px;
-  resize: none;
-  border: 0;
-  background: transparent;
-  color: var(--ui-text);
-  outline: none;
-  padding: 2px 0;
-  font-size: 16px;
-  line-height: 1.6;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 9px var(--composer-gutter) 0;
+  color: var(--ui-secondary);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
-.input-row textarea::placeholder {
-  color: var(--ui-subtle);
-}
-.input-row textarea:disabled {
-  cursor: not-allowed;
-  opacity: 0.64;
-}
-
-.send-button {
-  display: grid;
-  width: 52px;
-  height: 52px;
-  align-self: start;
-  place-items: center;
-  border: 0;
-  border-radius: 14px;
-  background: var(--ui-accent);
-  color: var(--ui-bg);
-  cursor: pointer;
-  transition:
-    opacity 160ms ease,
-    transform 160ms ease,
-    background 160ms ease;
+.generation-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--ui-info);
+  animation: generation-pulse 1.6s ease-in-out infinite;
 }
 
-.send-icon {
-  display: block;
-  stroke-width: 2.7;
+.generation-elapsed,
+.token-count {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.token-count {
+  margin-inline-start: 3px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--composer-chip-border);
+  color: var(--ui-muted);
+}
+
+@keyframes generation-pulse {
+  50% {
+    opacity: 0.42;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .generation-dot {
+    animation: none;
+  }
 }
 
 .loading-icon {
   animation: spin 900ms linear infinite;
 }
 
-.send-button:not(:disabled):hover {
-  background: var(--ui-accent);
-  transform: translateY(-1px);
+.toolbar {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 8px;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.toolbar-left {
+  flex: 0 0 auto;
+}
+
+.toolbar-right {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+
+.toolbar-left .tool-button,
+.toolbar-right .tool-select,
+.send-button {
+  height: 32px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-muted);
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out;
+}
+
+.toolbar-left .tool-button,
+.send-button {
+  display: grid;
+  width: 32px;
+  flex: 0 0 32px;
+  place-items: center;
+  padding: 0;
+}
+
+.toolbar :is(.tool-button, .tool-select, .send-button):not(:disabled):hover,
+.toolbar :is(.tool-button, .tool-select).active {
+  background: var(--ui-hover);
+  color: var(--ui-text);
+}
+
+.toolbar :is(.tool-button, .tool-select, .send-button):focus-visible {
+  outline: 2px solid var(--ui-info);
+  outline-offset: 1px;
+}
+
+.toolbar-right .model-popover-anchor {
+  max-width: 224px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.toolbar-right .tool-select {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 5px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.toolbar-right .tool-icon {
+  color: inherit;
+}
+
+.send-button {
+  cursor: pointer;
+  transition-property: background-color;
+}
+
+.send-button:not(:disabled) {
+  background: var(--ui-accent-soft);
+  color: var(--ui-text);
 }
 
 .send-button:disabled {
+  opacity: 0.55;
   cursor: not-allowed;
-  opacity: 0.45;
 }
 
-.generation-control {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 8px 14px 0;
-}
-
-.singing-pill,
-.stop-button {
-  display: inline-flex;
-  min-height: 34px;
-  align-items: center;
-  gap: 8px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 800;
-  white-space: nowrap;
-}
-
-.singing-pill {
-  min-width: 0;
-  border: 1px solid rgba(var(--ui-info-rgb), 0.62);
-  background: rgba(var(--ui-info-rgb), 0.1);
-  color: var(--ui-info);
-  padding: 0 12px;
-}
-
-.singing-dot {
-  width: 8px;
-  height: 8px;
-  flex: 0 0 auto;
-  border-radius: 999px;
-  background: var(--ui-info);
-  box-shadow: 0 0 0 4px rgba(var(--ui-info-rgb), 0.12);
-}
-
-.token-count {
-  overflow: hidden;
-  max-width: 116px;
-  color: var(--ui-info);
-  font-size: 12px;
-  text-overflow: ellipsis;
-}
-
-.stop-button {
-  flex: 0 0 auto;
-  border: 1px solid rgba(var(--ui-danger-rgb), 0.58);
-  background: rgba(var(--ui-danger-rgb), 0.12);
+.send-button.stopping {
+  background: rgba(var(--ui-danger-rgb), 0.13);
   color: var(--ui-danger);
-  cursor: pointer;
-  padding: 0 14px;
-  transition:
-    border-color 160ms ease,
-    background 160ms ease,
-    color 160ms ease;
 }
 
-.stop-button:hover {
-  border-color: rgba(var(--ui-danger-rgb), 0.78);
-  background: rgba(var(--ui-danger-rgb), 0.2);
+.toolbar .send-button.stopping:hover {
+  background: rgba(var(--ui-danger-rgb), 0.22);
   color: var(--ui-danger);
 }
 
 .stop-icon {
   fill: currentColor;
   stroke-width: 0;
-}
-
-.toolbar {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.14);
-  background: rgba(var(--ui-text-rgb), 0.018);
-  padding: 10px 14px 12px;
-}
-
-.toolbar-left {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  gap: 10px;
 }
 
 .tool-button,
@@ -1757,8 +1729,8 @@ function stopGenerationTimer(): void {
   opacity: 0.42;
 }
 
-.tool-button:hover,
-.tool-select:hover {
+.tool-button:not(:disabled):hover,
+.tool-select:not(:disabled):hover {
   border-color: rgba(var(--ui-accent-rgb), 0.44);
   background: rgba(var(--ui-accent-rgb), 0.1);
   color: var(--ui-text);
@@ -1769,13 +1741,6 @@ function stopGenerationTimer(): void {
   border-color: rgba(var(--ui-accent-rgb), 0.5);
   background: rgba(var(--ui-accent-rgb), 0.16);
   color: var(--ui-text);
-}
-
-.tool-button.icon-only {
-  width: 42px;
-  justify-content: center;
-  padding: 0;
-  color: var(--ui-accent);
 }
 
 .tool-button.danger {
@@ -2305,67 +2270,6 @@ function stopGenerationTimer(): void {
   }
 }
 
-@media (max-width: 640px) {
-  .collaboration-popover {
-    right: 14px;
-    left: 14px;
-    width: auto;
-  }
-
-  .input-row {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 14px;
-  }
-
-  .send-button {
-    width: 46px;
-    height: 46px;
-    justify-self: end;
-  }
-
-  .singing-pill {
-    flex: 1 1 auto;
-  }
-
-  .token-count {
-    display: none;
-  }
-
-  .tool-select {
-    width: 100%;
-    max-width: none;
-    justify-content: flex-start;
-  }
-
-  .tool-popover-anchor {
-    width: 100%;
-  }
-
-  .effort-popover {
-    right: 0;
-    left: auto;
-    width: min(220px, 100%);
-  }
-
-  .model-popover {
-    right: 0;
-    left: auto;
-    width: min(300px, 100%);
-  }
-
-  .skill-popover {
-    right: 0;
-    left: auto;
-    width: min(320px, 100%);
-  }
-
-  .slash-skill-picker {
-    right: 0;
-    left: auto;
-    width: min(360px, 100%);
-  }
-}
-
 @media (max-width: 520px) {
   .collaboration-item {
     grid-template-columns: 28px minmax(0, 1fr) 46px;
@@ -2374,97 +2278,46 @@ function stopGenerationTimer(): void {
   .collaboration-copy span {
     white-space: normal;
   }
+}
+
+@media (max-height: 639px) {
+  .composer {
+    padding-block: 6px 10px;
+  }
+
+  .composer-panel {
+    --composer-editor-min-height: 58px;
+  }
+}
+
+@container (max-width: 360px) {
+  .toolbar-left {
+    gap: 1px;
+  }
+
+  .toolbar-left .tool-button {
+    width: 28px;
+    flex-basis: 28px;
+  }
+}
+
+@container (max-width: 284px) {
+  .toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding-block-start: 0;
+  }
 
   .toolbar-left {
-    gap: 8px;
+    flex-wrap: wrap;
   }
 
-  .tool-button,
-  .tool-select {
-    min-height: 34px;
-    font-size: 13px;
-    padding: 0 10px;
+  .toolbar-right {
+    margin-inline-start: 0;
   }
 }
 
-/* 主行使用容器宽度分配，次要控制保留在可滚动浮层中。 */
-.composer {
-  padding: 12px clamp(12px, 3cqw, 28px) 18px;
-  max-height: 58dvh;
-  overflow-y: auto;
-}
-.composer-panel {
-  max-width: 920px;
-  margin-inline: auto;
-  border-radius: 15px;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-surface);
-  box-shadow: 0 3px 18px rgba(var(--ui-text-rgb), 0.04);
-}
-.input-row {
-  grid-template-columns: minmax(0, 1fr) 38px;
-  align-items: end;
-  gap: 8px;
-  padding: 15px 15px 8px;
-}
-.input-row textarea {
-  min-height: 64px;
-  max-height: 180px;
-  font-family: var(--ui-font);
-  font-size: 14px;
-  line-height: 1.6;
-}
-.send-button {
-  width: 34px;
-  height: 34px;
-  grid-column: auto;
-  justify-self: end;
-  border-radius: 10px;
-  background: var(--ui-accent);
-  color: var(--ui-on-accent);
-}
-.toolbar {
-  display: flex;
-  gap: 8px;
-  padding: 6px 10px 10px;
-  border-top: 0;
-}
-.toolbar-left {
-  display: flex;
-  flex: 1;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.toolbar-left .model-popover-anchor {
-  flex: 1;
-  min-width: 0;
-  max-width: 240px;
-  width: auto;
-}
-.toolbar-left .model-popover-anchor .tool-select {
-  width: 100%;
-  min-width: 0;
-  justify-content: flex-start;
-}
-.toolbar-left .model-popover-anchor .tool-select span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.toolbar-left .tool-button {
-  flex: 0 0 30px;
-  padding: 6px;
-  height: 30px;
-  border: 0;
-  background: transparent;
-}
-.toolbar-left .tool-select {
-  border: 0;
-  background: transparent;
-  height: 30px;
-}
 .toolbar-options {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2485,71 +2338,5 @@ function stopGenerationTimer(): void {
 .toolbar-options .tool-popover-anchor {
   min-width: 0;
   width: auto;
-}
-.drag-over .composer-panel {
-  outline: 2px solid var(--ui-accent);
-}
-.drop-hint {
-  color: var(--ui-warning);
-  font-size: 12px;
-}
-
-.composer {
-  padding: 12px 18px 16px;
-}
-.composer-panel {
-  border-radius: 7px;
-  background: var(--ui-bg);
-  box-shadow: none;
-  max-width: 960px;
-}
-.input-row {
-  grid-template-columns: minmax(0, 1fr);
-  padding: 12px 14px 4px;
-}
-.input-row textarea {
-  min-height: 72px;
-  font-size: 13px;
-}
-.toolbar {
-  padding: 10px 12px;
-}
-.toolbar-left {
-  width: 100%;
-}
-.toolbar-left .model-popover-anchor {
-  margin-left: auto;
-  max-width: 220px;
-}
-.toolbar-left .tool-button {
-  height: 29px;
-  min-height: 29px;
-  flex-basis: 28px;
-  color: var(--ui-muted);
-}
-.toolbar-left .model-popover-anchor .tool-select {
-  font-size: 11px;
-  min-height: 29px;
-  height: 29px;
-}
-.toolbar-left .send-button {
-  flex: 0 0 30px;
-  width: 30px;
-  height: 30px;
-  margin-left: 3px;
-  background: var(--ui-text);
-  color: var(--ui-bg);
-  border-radius: 6px;
-}
-@container (max-width: 420px) {
-  .toolbar-left {
-    gap: 1px;
-  }
-  .toolbar-left .model-popover-anchor {
-    max-width: 145px;
-  }
-  .toolbar-left .current-approval {
-    display: none;
-  }
 }
 </style>

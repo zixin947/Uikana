@@ -465,8 +465,8 @@ onBeforeUnmount(() => {
         :key="tool.id"
         class="draft-chip"
         :title="`${tool.serverName} / ${tool.name}`"
-        ><Hash :size="13" />{{ tool.name
-        }}<button
+        ><Hash :size="13" /><span class="draft-name">{{ tool.name }}</span
+        ><button
           type="button"
           :aria-label="`移除工具 ${tool.name}`"
           @click="current.tools = current.tools.filter((item) => item.id !== tool.id)"
@@ -478,8 +478,8 @@ onBeforeUnmount(() => {
         :key="file.id"
         class="draft-chip"
         :title="`${file.name} · 文本附件`"
-        ><FileText :size="13" />{{ file.name
-        }}<small>{{ file.attachmentId ? '已上传' : '文本快照' }}</small
+        ><FileText :size="13" /><span class="draft-name">{{ file.name }}</span
+        ><small>{{ file.attachmentId ? '已上传' : '文本快照' }}</small
         ><button
           type="button"
           :aria-label="`移除快照 ${file.name}`"
@@ -491,7 +491,7 @@ onBeforeUnmount(() => {
         ><ChatAttachmentImage
           :id="image.id"
           :conversation-id="chat.activeConversationId"
-          :name="image.name" /><span>{{ image.name }}</span
+          :name="image.name" /><span class="draft-name" :title="image.name">{{ image.name }}</span
         ><button
           type="button"
           :aria-label="`移除图片 ${image.name}`"
@@ -587,9 +587,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .composer-input {
-  min-width: 0;
   position: relative;
-  border-radius: 10px;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border-radius: var(--ui-radius);
 }
 .composer-input.dragging {
   outline: 1px solid var(--ui-accent);
@@ -599,8 +601,9 @@ textarea {
   display: block;
   box-sizing: border-box;
   width: 100%;
-  min-height: 58px;
-  max-height: 220px;
+  min-height: var(--composer-editor-min-height, 58px);
+  max-height: clamp(58px, 27dvh, 220px);
+  flex: 0 1 auto;
   overflow-y: auto;
   resize: none;
   border: 0;
@@ -610,41 +613,63 @@ textarea {
   font: inherit;
   font-size: 14px;
   line-height: 1.65;
-  padding: 12px 14px;
+  padding: 12px var(--composer-gutter, 12px) 8px;
 }
 textarea::placeholder {
-  color: var(--ui-subtle);
+  color: var(--ui-muted);
+}
+textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
 }
 .draft-items {
   display: flex;
+  min-height: 0;
+  flex: 0 1 auto;
   flex-wrap: wrap;
+  align-content: flex-start;
   gap: 6px;
-  padding: 8px 12px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px var(--composer-gutter, 12px) 0;
 }
 .draft-chip,
 .image-draft {
   display: inline-flex;
   min-width: 0;
-  max-width: 100%;
+  max-width: min(320px, 100%);
+  min-height: 28px;
   align-items: center;
-  gap: 5px;
-  border: 1px solid var(--ui-border);
-  border-radius: 7px;
-  padding: 4px 6px;
+  gap: 6px;
+  border: 1px solid var(--composer-chip-border, var(--ui-border));
+  border-radius: 6px;
+  background: var(--composer-chip-bg, transparent);
+  color: var(--ui-secondary);
+  padding: 2px 4px 2px 7px;
+  font-size: 12px;
+}
+.draft-chip > svg,
+.draft-chip small {
+  flex: 0 0 auto;
   color: var(--ui-muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
 }
 .draft-chip small {
-  color: var(--ui-subtle);
   font-size: 10px;
+}
+.draft-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .draft-items button {
   display: grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
   place-items: center;
-  flex-shrink: 0;
-  padding: 2px;
-  color: inherit;
+  padding: 0;
+  color: var(--ui-muted);
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -655,22 +680,17 @@ textarea::placeholder {
   background: var(--ui-hover);
 }
 .image-draft :deep(img) {
-  width: 46px;
-  height: 40px;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 4px;
   object-fit: contain;
-}
-.image-draft span {
-  display: grid;
-  gap: 3px;
-}
-.image-draft small {
-  color: var(--ui-subtle);
 }
 .input-notice {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 12px;
+  margin: 4px var(--composer-gutter, 12px);
   font-size: 11px;
   color: var(--ui-muted);
 }
