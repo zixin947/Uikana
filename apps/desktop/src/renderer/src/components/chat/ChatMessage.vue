@@ -5,7 +5,6 @@ import {
   FileText,
   Folder,
   GitBranch,
-  History,
   Pencil,
   RotateCcw,
   Trash2,
@@ -15,10 +14,6 @@ import { computed, ref } from 'vue'
 import { contextMessage, parseMessageContext } from '../../lib/composerContext'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import type { ChatMessage } from '../../stores/chat'
-import { useChatStore } from '../../stores/chat'
-import { useServicesStore } from '../../stores/services'
-import { inputStateLabels } from '../../stores/agentHarness'
-import type { RunInputReceiptOut } from '../../stores/agentHarness'
 import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
@@ -27,12 +22,10 @@ import MarkdownRenderer from './MarkdownRenderer.vue'
 const props = defineProps<{
   message: ChatMessage
   conversationId: string
-  runInput?: RunInputReceiptOut
   canRetry: boolean
   canEdit: boolean
   canDelete: boolean
   canBranch: boolean
-  canRestore?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -40,17 +33,10 @@ const emit = defineEmits<{
   edit: [messageId: string, content: string]
   retry: [messageId: string]
   branch: [messageId: string]
-  restore: [messageId: string]
-  executePlan: [messageId: string]
-  revisePlan: [messageId: string]
-  dismissPlan: [messageId: string]
 }>()
 
-const chat = useChatStore()
-const services = useServicesStore()
-const followUpSent = computed(() => props.runInput && chat.followUpSent(props.runInput))
 const messageContext = computed(() =>
-  props.message.role === 'user' && !props.runInput
+  props.message.role === 'user'
     ? parseMessageContext(props.message.content)
     : { text: props.message.content, snapshots: [], tools: [] }
 )
@@ -135,18 +121,6 @@ function handleBranch(): void {
   emit('branch', props.message.id)
 }
 
-function executePlan(): void {
-  emit('executePlan', props.message.id)
-}
-
-function revisePlan(): void {
-  emit('revisePlan', props.message.id)
-}
-
-function dismissPlan(): void {
-  emit('dismissPlan', props.message.id)
-}
-
 // 在消息附件中使用紧凑格式展示文件大小。
 function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
@@ -206,31 +180,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
     >
       思考中…
     </p>
-    <div v-if="runInput" class="input-receipt" role="status">
-      <span>第 {{ runInput.sequence }} 条补充 · {{ inputStateLabels[runInput.state] }}</span>
-      <button
-        v-if="runInput.state === 'follow_up'"
-        type="button"
-        :disabled="
-          !services.canUseAi ||
-          chat.isGenerating ||
-          chat.hasPendingAgentRun ||
-          chat.inputHistoryPending ||
-          followUpSent
-        "
-        @click="chat.sendFollowUp(runInput.runId, runInput.inputId)"
-      >
-        {{ followUpSent ? '已发起下轮' : '作为下轮发送' }}
-      </button>
-      <button
-        v-if="runInput.state === 'unconfirmed'"
-        type="button"
-        :disabled="!services.canLoadBusinessData"
-        @click="chat.refreshAgentRun(runInput.runId)"
-      >
-        核对状态
-      </button>
-    </div>
     <div v-if="messageContext.tools.length" class="message-references">
       <span
         v-for="tool in messageContext.tools"
@@ -244,27 +193,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
       <summary><FileText :size="14" />{{ file.name }}<small>文本快照</small></summary>
       <pre>{{ file.content }}</pre>
     </details>
-
-    <div v-if="message.planStatus === 'pending'" class="plan-confirm-card">
-      <div>
-        <strong>计划已生成</strong>
-        <small>确认前 Uikana 不会执行写文件、命令、提交或发布等副作用操作。</small>
-      </div>
-      <div class="plan-confirm-actions">
-        <button type="button" class="edit-button primary" @click="executePlan">
-          <Check :size="14" />
-          开始执行
-        </button>
-        <button type="button" class="edit-button ghost" @click="revisePlan">
-          <Pencil :size="14" />
-          修改计划
-        </button>
-        <button type="button" class="edit-button ghost" @click="dismissPlan">
-          <X :size="14" />
-          退出计划
-        </button>
-      </div>
-    </div>
 
     <div v-if="message.imageAttachmentIds?.length" class="message-images" aria-label="图片附件">
       <ChatAttachmentImage
@@ -362,16 +290,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
         @click="startEdit"
       >
         <Pencil :size="14" />
-      </button>
-      <button
-        v-if="canRestore"
-        class="message-action"
-        type="button"
-        :aria-label="message.role === 'user' ? '回退到本轮起点' : '恢复到本轮结束'"
-        :title="message.role === 'user' ? '回退到本轮起点' : '恢复到本轮结束'"
-        @click="emit('restore', message.id)"
-      >
-        <History :size="14" />
       </button>
 
       <button

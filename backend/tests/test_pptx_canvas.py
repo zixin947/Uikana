@@ -14,8 +14,8 @@ from pptx.util import Inches, Pt
 
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
-from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
+from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore
 
 pytestmark = pytest.mark.anyio
@@ -25,7 +25,7 @@ async def bind_workspace(store: LocalStore, workspace: Path) -> None:
     await ChatHistoryService(store).create_conversation(
         ConversationCreateIn(id="pptx-conv", title="PPTX 画布")
     )
-    await AgentRuntimeService(store).save_workspace(
+    await WorkspaceSettingsService(store).save_workspace(
         "pptx-conv", WorkspaceIn(workspacePath=str(workspace))
     )
 

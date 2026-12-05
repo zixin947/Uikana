@@ -15,9 +15,9 @@ from pypdf import PdfWriter
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services import workspace_files as workspace_files_module
-from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
 from app.services.workspace_files import PREVIEW_LIMIT
+from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore
 
 pytestmark = pytest.mark.anyio
@@ -27,7 +27,7 @@ async def bind_workspace(store: LocalStore, workspace: Path) -> None:
     await ChatHistoryService(store).create_conversation(
         ConversationCreateIn(id="conv", title="文件工作区")
     )
-    await AgentRuntimeService(store).save_workspace(
+    await WorkspaceSettingsService(store).save_workspace(
         "conv", WorkspaceIn(workspacePath=str(workspace))
     )
 
@@ -493,7 +493,7 @@ async def test_missing_unbound_and_unknown_workspace_errors(
         unknown = await client.get("/api/v1/conversations/missing/workspace/tree")
         missing_workspace = tmp_path / "removed-workspace"
         missing_workspace.mkdir()
-        await AgentRuntimeService(local_store).save_workspace(
+        await WorkspaceSettingsService(local_store).save_workspace(
             "conv", WorkspaceIn(workspacePath=str(missing_workspace))
         )
         missing_workspace.rmdir()

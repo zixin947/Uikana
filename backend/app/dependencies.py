@@ -4,7 +4,6 @@ from fastapi import Depends
 
 from app.config import get_config
 from app.services.ai_client import AiServiceClient
-from app.services.context_compression import ContextCompressionService
 from app.services.extensions import ExtensionRegistryService
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
 from app.services.mcp import McpService
@@ -55,15 +54,6 @@ def get_rag_service(
     )
 
 
-def get_context_compression_service(
-    store: LocalStore = Depends(get_store),
-    ai_client: AiServiceClient = Depends(get_ai_service_client),
-    settings_service: SettingsService = Depends(get_settings_service),
-    rag_service: RagService = Depends(get_rag_service),
-) -> ContextCompressionService:
-    return ContextCompressionService(store, ai_client, settings_service, rag_service)
-
-
 def get_skill_service(store: LocalStore = Depends(get_store)) -> SkillService:
     return SkillService(store)
 
@@ -76,11 +66,9 @@ def get_extension_registry_service(
 
 def get_mcp_service(
     store: LocalStore = Depends(get_store),
-    ai_client: AiServiceClient = Depends(get_ai_service_client),
 ) -> McpService:
     config = get_config()
     return McpService(
         store,
-        ai_client,
         MacOSMcpSecretStore(config.keychain_service),
     )

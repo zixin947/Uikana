@@ -149,7 +149,7 @@ const PORTS: Record<ServiceId, number> = {
 
 const HEALTH_PATHS: Record<ServiceId, string> = {
   business_api: '/api/v1/system/health',
-  ai_service: '/internal/v1/runtime/health'
+  ai_service: '/internal/v1/rag/health'
 }
 
 const LOG_NAMES: Record<ServiceId, string> = {
@@ -277,11 +277,7 @@ function isAiHealth(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false
   const value = payload as Record<string, unknown>
   return (
-    typeof value['runtimeInstanceId'] === 'string' &&
-    typeof value['runtimeEpoch'] === 'number' &&
-    typeof value['startedAt'] === 'number' &&
-    Array.isArray(value['activeRunIds']) &&
-    Array.isArray(value['activeJobIds'])
+    value['status'] === 'ok' && value['service'] === 'ai_service' && value['capability'] === 'rag'
   )
 }
 
@@ -685,6 +681,15 @@ export class ServiceSupervisor {
           '开发环境缺少仓库根目录或已锁定的 uv 可执行文件。'
         )
       }
+      if (id === 'business_api' && process.platform === 'darwin') {
+        const kernel = join(
+          repositoryRoot,
+          'apps/desktop/resources/kernel',
+          'darwin-' + this.options.arch,
+          'kernel'
+        )
+        environment['UIKANA_KERNEL_BINARY'] ||= kernel
+      }
       return id === 'ai_service'
         ? {
             executable,
@@ -710,6 +715,13 @@ export class ServiceSupervisor {
     }
 
     const serviceRoot = resolve(this.options.resourcesPath, 'services', this.options.arch)
+    if (id === 'business_api' && process.platform === 'darwin') {
+      environment['UIKANA_KERNEL_BINARY'] = join(
+        this.options.resourcesPath,
+        'kernel',
+        'kernel'
+      )
+    }
     const executable =
       id === 'business_api'
         ? join(serviceRoot, 'business_api', 'uikana-business-api')

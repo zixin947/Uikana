@@ -5,7 +5,6 @@ import { FileText, Globe, Search, MessageSquare, Plus, Settings, Terminal, X } f
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
-import { useTerminalJobsStore } from '../../stores/terminalJobs'
 import { useWorkspaceFilesStore, type WorkspaceEntry } from '../../stores/workspaceFiles'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import { integrationPages } from '../../lib/integrationPages'
@@ -27,7 +26,6 @@ interface MessageHit {
 const ui = useInterfaceStore()
 const chat = useChatStore()
 const settings = useSettingsStore()
-const terminal = useTerminalJobsStore()
 const workspace = useWorkspaceFilesStore()
 const { paletteOpen } = storeToRefs(ui)
 const dialog = ref<HTMLElement | null>(null)
@@ -95,12 +93,12 @@ const actions: Match[] = [
   },
   {
     id: 'terminal',
-    title: '打开终端任务',
+    title: '打开命令记录',
     detail: '⌘ J',
     icon: Terminal,
     activate: () => {
       ui.showPage('chat')
-      terminal.openPanel()
+      ui.commandActivityOpen = true
       close()
     }
   },

@@ -1,70 +1,43 @@
+import { isUuid } from '../lib/uuid'
 import { useComposerDraftsStore } from './composerDrafts'
-import { useRunOptionsStore } from './runOptions'
-import type { ProjectCheckStatus, RunOptionsIn } from './runOptions'
 import type { ComposerDraft, ImageDraft } from './composerDrafts'
 import {
   ComposerMaterialError,
   composerTextMaterials,
   textAttachmentSize
 } from '../lib/composerContext'
-import {
-  acceptsRunInput,
-  canResumeClarification,
-  clarificationTicket,
-  isUuid,
-  mergeInputReceipt,
-  parseInputReceipt,
-  validRunInputText
-} from './agentHarness'
-import type { RunInputDraft, RunInputIn, RunInputReceiptOut } from './agentHarness'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
-import { useFileChangesStore } from './fileChanges'
 import { useServicesStore } from './services'
 import { canStartChatGeneration, useRagStore } from './rag'
 import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 import { createSkillIdsRequest, useExtensionsStore } from './extensions'
-import {
-  ChatStreamError,
-  contextBudgetErrorMessage,
-  formatChatStreamError,
-  isContextBudgetError
-} from './chatErrors'
-import { useTerminalJobsStore } from './terminalJobs'
-import { isCompactCommand, useContextCompressionStore } from './contextCompression'
-import {
-  agentLoopErrorMessage,
-  agentLoopRunStatus,
-  compareAgentLoop,
-  normalizeAgentLoop
-} from './agentLoop'
-import type { AgentLoopSummaryOut } from './agentLoop'
+import { ChatStreamError, formatChatStreamError } from './chatErrors'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
 export type ToolApprovalMode = 'ask' | 'auto' | 'yolo'
 export type CollaborationMode = 'chat' | 'plan' | 'goal'
-export type GoalStatus = 'idle' | 'running' | 'waiting_confirmation' | 'blocked' | 'completed'
+
 export type PlanStatus = 'pending' | 'accepted' | 'dismissed'
-export type PersistedPlanStatus = 'pending' | 'confirmed' | 'revising' | 'exited'
+
 export type WorkspaceAccessStatus = 'unknown' | 'ok' | 'missing' | 'denied' | 'partial'
 export type FileToolName = 'read_file' | 'write_file' | 'edit_file'
 export type ApprovalStatus = 'pending' | 'resolved' | 'expired' | 'interrupted'
-export type ApprovalDecision = 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'deny'
+export type ApprovalDecision = 'allow_once' | 'deny'
 type ApprovalApiDecision = 'approved' | 'denied'
-type ApprovalDecisionScope = 'once' | 'conversation' | 'workspace' | null
+type ApprovalDecisionScope = 'once'
 export type AgentRunStatus =
   | 'running'
   | 'waiting_host'
   | 'waiting_approval'
-  | 'waiting_confirmation'
+  | 'paused'
   | 'completed'
   | 'failed'
   | 'cancelled'
   | 'interrupted'
-export type CommandJobStatus = 'running' | 'succeeded' | 'failed' | 'killed' | 'interrupted'
 
 export interface TextFileAttachment {
   id?: string
@@ -103,57 +76,7 @@ export interface ChatMessage {
   workspaceReferences?: WorkspaceContextReference[]
   ragCitations?: RagCitation[]
   planStatus?: PlanStatus
-  planId?: string
   completedRunId?: string
-}
-
-export interface PlanOut {
-  id: string
-  conversationId: string
-  sourceMessageId?: string | null
-  assistantMessageId?: string | null
-  status: PersistedPlanStatus
-  revision: number
-  contentMarkdown: string
-  managedGoal?: boolean
-  createdAt: number
-  updatedAt: number
-  confirmedAt?: number | null
-  exitedAt?: number | null
-}
-
-export interface GoalTodo {
-  id: string
-  text: string
-  status: 'pending' | 'in_progress' | 'completed' | 'blocked'
-}
-
-export interface GoalEvidence {
-  id: string
-  kind: 'verification' | 'diff' | 'files' | 'manual'
-  summary: string
-  command?: string | null
-  paths: string[]
-  createdAt: number
-}
-
-export interface GoalRuntimeState {
-  summary: string
-  todos: GoalTodo[]
-  evidence: string[]
-  evidenceDetails: GoalEvidence[]
-  verificationStatus: 'unknown' | 'pending' | 'passed' | 'failed'
-  updatedAt: number
-}
-
-export interface GoalOut extends GoalRuntimeState {
-  id: string
-  conversationId: string
-  status: GoalStatus
-  userPrompt: string
-  createdAt: number
-  completedAt?: number | null
-  stoppedAt?: number | null
 }
 
 export interface Conversation {
@@ -169,8 +92,6 @@ export interface Conversation {
   toolApprovalMode?: ToolApprovalMode
   ragEnabled?: boolean
   collaborationMode?: CollaborationMode
-  goalText?: string | null
-  goalStatus?: GoalStatus
 }
 
 export type ConversationFolderKind = 'manual' | 'workspace'
@@ -202,8 +123,6 @@ interface ChatStreamErrorPayload {
 interface ChatStreamDonePayload {
   status?: string
   runId?: string
-  planId?: string
-  loop?: AgentLoopSummaryOut | null
 }
 
 interface AgentRuntimeOwner {
@@ -214,12 +133,9 @@ interface AgentRuntimeOwner {
 interface SendDraftOptions {
   skillIds?: string[]
   collaborationMode?: CollaborationMode
-  planId?: string
   followUpMessageId?: string
-  admitted?: RunOptionsIn
-  goalPlanning?: boolean
-  goalPlannerModel?: string
-  renewal?: { requestId: string; expectedRevision: number }
+  resumeGoal?: boolean
+  resetSession?: boolean
 }
 
 interface ConversationsOut {
@@ -300,8 +216,6 @@ export interface AgentApproval {
   tool: string
   subject: string
   args?: Record<string, unknown>
-  approvalScope?: 'once'
-  teamProjectId?: string
   provider?: 'builtin' | 'mcp'
   mcpServerId?: string
   mcpServerName?: string
@@ -311,95 +225,33 @@ export interface AgentApproval {
   resolvedAt?: number | null
 }
 
+export interface KernelGoal {
+  status: string
+  objective: string
+  continuations?: number
+  stopCause?: string
+}
+
+export interface KernelStep {
+  toolCallId: string
+  toolName: string
+  args: Record<string, unknown>
+  status: string
+}
+
 export interface AgentRun {
+  goal?: KernelGoal
+  steps?: KernelStep[]
+  approvals?: unknown[]
   id: string
   conversationId: string
   status: AgentRunStatus
   error?: string
   createdAt?: number
   updatedAt?: number
-  loop?: AgentLoopSummaryOut | null
   finishedAt?: number | null
   cancelRequested?: boolean
   triggerMessageId?: string | null
-  inputs?: RunInputReceiptOut[] | null
-  projectChecks?: ProjectCheckStatus[] | null
-  parentRunId?: string
-  turnEnd?: { messageId: string; ordinal: number }
-  turnStartMessageId?: string
-  subtaskProfile?: string
-  subtaskWritable?: boolean
-  teamSessionId?: string
-  teamProjectId?: string
-  teamProjectTitle?: string
-  inputEnabled?: boolean
-}
-
-export type AgentOperationStatus =
-  | 'requested'
-  | 'waiting_host'
-  | 'waiting_approval'
-  | 'running'
-  | 'succeeded'
-  | 'failed'
-  | 'cancelled'
-  | 'interrupted'
-
-export interface AgentOperation {
-  id: string
-  runId: string
-  conversationId: string
-  operationType: string
-  executor: 'ai_runtime' | 'business_api'
-  status: AgentOperationStatus
-  subjectType?: string | null
-  subjectId?: string | null
-  childRunIds?: string[]
-  approvalId?: string | null
-  publicSummary: string
-  errorCode?: string | null
-  requiresUserAction: boolean
-  createdAt: number
-  updatedAt: number
-  finishedAt?: number | null
-}
-
-interface AgentOperationsOut {
-  conversationId: string
-  items: AgentOperation[]
-}
-
-export interface FileToolActivity {
-  id: string
-  conversationId: string
-  runId: string
-  toolName: FileToolName
-  relativePath: string
-  status: 'running' | 'completed' | 'failed'
-  errorCode?: string
-  error?: string
-  updatedAt: number
-}
-
-export interface CommandJob {
-  id: string
-  conversationId: string
-  runId?: string
-  command: string
-  cwd?: string
-  status: CommandJobStatus
-  output: string
-  outputCursor: number
-  outputTruncated?: boolean
-  exitCode?: number | null
-  updatedAt?: number
-}
-
-interface CommandJobOutputOut {
-  output?: string
-  cursor?: number
-  outputCursor?: number
-  truncated?: boolean
 }
 
 interface ApprovalDecisionPayload {
@@ -443,11 +295,8 @@ function cloneAttachments(attachments?: TextFileAttachment[]): TextFileAttachmen
 
 export const useChatStore = defineStore('chat', () => {
   const servicesStore = useServicesStore()
-  const runOptions = useRunOptionsStore()
   const ragStore = useRagStore()
   const extensionsStore = useExtensionsStore()
-  const terminalJobsStore = useTerminalJobsStore()
-  const contextCompressionStore = useContextCompressionStore()
   // 单层会话文件夹列表，排序由侧栏按文件夹与子会话活动时间计算。
   const folders = ref<ConversationFolder[]>([])
 
@@ -457,7 +306,6 @@ export const useChatStore = defineStore('chat', () => {
   // 按会话 ID 分组保存的消息记录。
   const messages = ref<Record<string, ChatMessage[]>>({})
   // 预算拒绝的新消息仍是待发送项；下次发送替换它，不重复收集旧输入与附件。
-  const budgetPendingMessageIds = new Map<string, string>()
 
   // 按会话 ID 保存上下文清除分隔线所在的消息 ID。
   const contextDividers = ref<Record<string, string[]>>({})
@@ -466,23 +314,9 @@ export const useChatStore = defineStore('chat', () => {
   const toolSettings = ref<Record<string, ToolSettingsOut>>({})
   const agentRuns = ref<Record<string, AgentRun>>({})
   const approvals = ref<Record<string, AgentApproval>>({})
-  const agentOperations = ref<Record<string, AgentOperation>>({})
-  const pendingAssistantMessageIdsByRun = ref<Record<string, string>>({})
-  const plans = ref<Record<string, PlanOut | null>>({})
-  const goalStates = ref<Record<string, GoalRuntimeState | null>>({})
-  const goalIds = ref<Record<string, string | null>>({})
-  const admitting = ref(false)
-  const confirming = ref(false)
-  const confirmedRun = ref<{ runId: string; checkpointId: string; tag: string } | null>(null)
-  const committedGoalMessages = new Map<string, { conversationId: string; messageId: string }>()
   const cancellingRuns = ref<string[]>([])
   let anchorSupport: { generation: number; supported: boolean } | undefined
-  let goalReadNumber = 0
-  const fileToolActivities = ref<Record<string, FileToolActivity>>({})
-  const commandJobs = ref<Record<string, CommandJob>>({})
-  const commandJobOrder = ref<Record<string, string[]>>({})
   // 聊天 Thinking 区只展示本轮正在执行的一条命令；完整历史由 Terminal Store 管理。
-  const activeThinkingCommandId = ref('')
 
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
@@ -494,25 +328,14 @@ export const useChatStore = defineStore('chat', () => {
   let agentRuntimeGeneration = 0
   let replyRevision = 0
   const runtimeReadControllers = new Set<AbortController>()
-  const resumeOwners = new Map<string, AgentRuntimeOwner>()
   const approvalOwners = new Map<string, AgentRuntimeOwner>()
-  const finalMessageIdsByRun = new Map<string, string>()
-  const pendingHistoryCommitsByRun = new Map<string, () => void>()
   const isLoadingAgentRuns = ref(false)
   const agentRunsError = ref('')
-  const resumingRunIds = ref<string[]>([])
   let runListRequest: Promise<void> | null = null
   let historyReadNumber = 0
   const runDetailReads = new Map<string, Promise<boolean>>()
-  const inputErrors = ref(new Map<string, string>())
-  const postingInputKeys = ref(new Set<string>())
-  const sentFollowUps = ref(new Set<string>())
-  const inputHistoryPending = ref(false)
   const attachmentPreparation = shallowRef<AbortController | null>(null)
   const isPreparingAttachments = computed(() => Boolean(attachmentPreparation.value))
-  let inputBodyRead: { ids: Set<string>; promise: Promise<void> } | null = null
-  const clarificationResumes = new Map<string, RunInputReceiptOut>()
-  const autoResumedTickets = new Set<string>()
 
   function captureRuntimeOwner(): AgentRuntimeOwner {
     return { conversationId: activeConversationId.value, generation: agentRuntimeGeneration }
@@ -527,26 +350,15 @@ export const useChatStore = defineStore('chat', () => {
 
   function invalidateRuntimeReads(): void {
     agentRuntimeGeneration += 1
-    runOptions.setContext(activeConversationId.value)
-    admitting.value = false
-    confirming.value = false
-    confirmedRun.value = null
-    goalReadNumber++
+
     for (const controller of runtimeReadControllers) controller.abort()
     runtimeReadControllers.clear()
     attachmentPreparation.value?.abort()
     attachmentPreparation.value = null
     runListRequest = null
     runDetailReads.clear()
-    inputBodyRead = null
-    clarificationResumes.clear()
-    autoResumedTickets.clear()
-    postingInputKeys.value.clear()
-    inputErrors.value.clear()
-    inputHistoryPending.value = false
     isLoadingAgentRuns.value = false
     agentRunsError.value = ''
-    resumingRunIds.value = []
     // 切换上下文只解除当前界面的归属，不向旧 run 发送取消。
     activeChatStreamController = null
     activeChatRunId = null
@@ -610,8 +422,6 @@ export const useChatStore = defineStore('chat', () => {
   // 标记当前是否正在从某条消息创建分支会话，避免重复点击。
   const isBranchingConversation = ref(false)
 
-  const pendingDeleteConversationWithJobs = ref<Conversation | null>(null)
-
   // 保存聊天持久化读写错误，方便在 UI 上提示。
   const chatHistoryError = ref('')
 
@@ -631,7 +441,6 @@ export const useChatStore = defineStore('chat', () => {
   watch(
     activeConversationId,
     (conversationId) => {
-      activeThinkingCommandId.value = ''
       toolSettingsError.value = ''
       const cancelled = toolSettingsRequestRegistry.cancelExcept(conversationId)
       if (!cancelled.length) return
@@ -669,73 +478,20 @@ export const useChatStore = defineStore('chat', () => {
       .filter((run) => run.conversationId === activeConversationId.value)
       .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
   )
-  const optionsRun = computed(() =>
-    activeAgentRuns.value.find((r) => r.id === runOptions.current?.currentRunId)
-  )
-  const restorableTurns = computed(
-    () =>
-      new Map(
-        activeAgentRuns.value.flatMap((run) => {
-          if (run.parentRunId) return []
-          return [
-            ...(run.status === 'completed' && run.turnEnd
-              ? [[run.turnEnd.messageId, run.id] as const]
-              : []),
-            ...(run.finishedAt && run.turnStartMessageId
-              ? [[run.turnStartMessageId, run.id] as const]
-              : [])
-          ]
-        })
-      )
-  )
-  const activeGoalId = computed(() => goalIds.value[activeConversationId.value] ?? null)
-  const managedGoal = computed(
-    () =>
-      !!runOptions.current?.autoContinue &&
-      (!activeGoalId.value || activeGoalId.value === runOptions.current.goalId)
-  )
-  const managedConfirmation = computed(() => {
-    const run = optionsRun.value
-    return (
-      managedGoal.value &&
-      !!run &&
-      run.status === 'waiting_host' &&
-      run.loop?.phase === 'waiting_input' &&
-      !!run.loop.checkpointId &&
-      !clarificationTicket(run) &&
-      !run.loop.pendingApprovalIds.length &&
-      !run.loop.pendingJobIds.length &&
-      !run.loop.pendingChangeIds.length &&
-      !run.loop.pendingOperationIds.length &&
-      !run.projectChecks?.some((status) => status !== 'passed') &&
-      !!runOptions.current &&
-      ['waiting', 'paused'].includes(runOptions.current.state) &&
-      runOptions.current.goalId === activeGoalId.value &&
-      !!runOptions.etag &&
-      runOptions.state === 'ready'
-    )
-  })
-  const inputReceiptsByMessage = computed(() => {
-    const receipts = new Map<string, RunInputReceiptOut>()
-    for (const run of activeAgentRuns.value.filter((entry) => !entry.parentRunId))
-      for (const receipt of run.inputs ?? []) receipts.set(receipt.messageId, receipt)
-    return receipts
-  })
-  const activeInputRuns = computed(() => {
-    const drafts = composerDrafts.get(activeConversationId.value).runInputs
-    return activeAgentRuns.value.filter(
-      (run) => acceptsRunInput(run) || drafts.some((item) => item.runId === run.id)
-    )
-  })
   const hasPendingAgentRun = computed(() =>
-    activeAgentRuns.value.some((run) =>
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status)
-        ? false
-        : run.loop
-          ? run.loop.phase !== 'terminal'
-          : ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
+    activeAgentRuns.value.some(
+      (run) => run.status === 'running' || run.status === 'waiting_approval'
     )
   )
+  const nativeGoals = ref<Record<string, KernelGoal>>({})
+  const nativePlans = ref<Record<string, { content: string; status: string }[]>>({})
+  const contextNotices = ref<Record<string, string>>({})
+  const contextUsage = ref<Record<string, { used: number; size: number }>>({})
+  const isCompacting = ref(false)
+  const nativeGoal = computed(() => nativeGoals.value[activeConversationId.value])
+  const nativePlan = computed(() => nativePlans.value[activeConversationId.value] ?? [])
+  const nativeContextNotice = computed(() => contextNotices.value[activeConversationId.value])
+  const nativeContextUsage = computed(() => contextUsage.value[activeConversationId.value])
 
   const activeContextLength = computed<ContextLength>(() => {
     return activeConversation.value?.contextLength ?? defaultContextLength
@@ -746,30 +502,13 @@ export const useChatStore = defineStore('chat', () => {
       activeConversation.value?.ragEnabled ?? ragStore.settings?.defaultConversationEnabled ?? true
     )
   })
-  const activeCollaborationMode = computed<CollaborationMode>(
-    () => activeConversation.value?.collaborationMode ?? 'chat'
+  const activeContextDividers = computed(
+    () => contextDividers.value[activeConversationId.value] ?? []
   )
-  const activeGoalText = computed(() => activeConversation.value?.goalText ?? '')
-  const activeGoalStatus = computed<GoalStatus>(
-    () => activeConversation.value?.goalStatus ?? 'idle'
-  )
-  const activePlan = computed(() =>
-    activeConversationId.value ? (plans.value[activeConversationId.value] ?? null) : null
-  )
-  const activeGoalState = computed(() =>
-    activeConversationId.value ? (goalStates.value[activeConversationId.value] ?? null) : null
-  )
-
-  const activeContextDividers = computed(() => {
-    return activeConversationId.value
-      ? (contextDividers.value[activeConversationId.value] ?? [])
-      : []
-  })
-
   const contextDividerSet = computed(() => new Set(activeContextDividers.value))
-
-  const canClearContext = computed(() => activeMessages.value.length > 0 && !isGenerating.value)
-
+  const canClearContext = computed(
+    () => activeMessages.value.length > 0 && !isGenerating.value && !hasPendingAgentRun.value
+  )
   const activeWorkspace = computed(() => {
     return activeConversationId.value
       ? (workspaces.value[activeConversationId.value] ?? {
@@ -804,28 +543,14 @@ export const useChatStore = defineStore('chat', () => {
     return (
       toolSettings.value[activeConversationId.value]?.toolApprovalMode ??
       activeConversation.value?.toolApprovalMode ??
-      'ask'
+      'auto'
     )
-  })
-
-  const activeCommandJobs = computed(() => {
-    const conversationId = activeConversationId.value
-    const ids = conversationId ? (commandJobOrder.value[conversationId] ?? []) : []
-
-    return ids.map((id) => commandJobs.value[id]).filter((job): job is CommandJob => Boolean(job))
   })
 
   const activeApprovals = computed(() => {
     return Object.values(approvals.value).filter(
       (approval) => agentRuns.value[approval.runId]?.conversationId === activeConversationId.value
     )
-  })
-
-  const activeFileToolActivities = computed(() => {
-    return Object.values(fileToolActivities.value)
-      .filter((activity) => activity.conversationId === activeConversationId.value)
-      .sort((left, right) => right.updatedAt - left.updatedAt)
-      .slice(0, 6)
   })
 
   // 粗略估算当前正在生成内容的 token 数，Demo 阶段用于状态条展示。
@@ -885,8 +610,6 @@ export const useChatStore = defineStore('chat', () => {
     if (unsavedConversationIds.value.has(conversationId)) return
     void loadMessagesForConversation(conversationId, true)
     void loadRuntimeStateForConversation(conversationId)
-    void loadActivePlanForConversation(conversationId)
-    void loadActiveGoalForConversation(conversationId)
   }
 
   // 重命名会话标题；如果标题为空，则使用默认标题。
@@ -909,10 +632,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // 删除一个会话，并在必要时切换到下一个可用会话。
-  async function deleteConversation(
-    conversationId: string,
-    options: { confirmTerminateJobs?: boolean } = {}
-  ): Promise<void> {
+  async function deleteConversation(conversationId: string): Promise<void> {
     const targetConversation = conversations.value.find(
       (conversation) => conversation.id === conversationId
     )
@@ -922,9 +642,8 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     try {
-      await deleteConversationRemote(conversationId, Boolean(options.confirmTerminateJobs))
+      await deleteConversationRemote(conversationId)
       removeConversationLocal(conversationId)
-      pendingDeleteConversationWithJobs.value = null
       await saveDesktopStateRemote(activeConversationId.value || null)
 
       if (conversations.value.length === 0) {
@@ -937,32 +656,8 @@ export const useChatStore = defineStore('chat', () => {
         void loadRuntimeStateForConversation(activeConversationId.value)
       }
     } catch (error) {
-      if (
-        error instanceof ApiRequestError &&
-        error.status === 409 &&
-        error.code === 'conversation_has_running_jobs'
-      ) {
-        pendingDeleteConversationWithJobs.value = targetConversation
-        chatHistoryError.value = '此会话仍有运行中的后台任务，请确认是否终止任务并删除会话。'
-        return
-      }
-
       chatHistoryError.value = getReadableErrorMessage(error, '删除会话失败')
     }
-  }
-
-  async function confirmDeleteConversationWithJobs(): Promise<void> {
-    const conversation = pendingDeleteConversationWithJobs.value
-
-    if (!conversation) {
-      return
-    }
-
-    await deleteConversation(conversation.id, { confirmTerminateJobs: true })
-  }
-
-  function cancelDeleteConversationWithJobs(): void {
-    pendingDeleteConversationWithJobs.value = null
   }
 
   function removeConversationLocal(conversationId: string): void {
@@ -974,13 +669,6 @@ export const useChatStore = defineStore('chat', () => {
     delete contextDividers.value[conversationId]
     delete workspaces.value[conversationId]
     delete toolSettings.value[conversationId]
-    delete commandJobOrder.value[conversationId]
-    fileToolActivities.value = Object.fromEntries(
-      Object.entries(fileToolActivities.value).filter(
-        ([, activity]) => activity.conversationId !== conversationId
-      )
-    )
-
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
     }
@@ -1183,8 +871,6 @@ export const useChatStore = defineStore('chat', () => {
         if (!ownsRuntime(owner)) return
         await loadRuntimeStateForConversation(owner.conversationId)
         if (!ownsRuntime(owner)) return
-        await loadActivePlanForConversation(owner.conversationId)
-        if (ownsRuntime(owner)) await loadActiveGoalForConversation(owner.conversationId)
       }
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '读取聊天记录失败')
@@ -1193,23 +879,17 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function loadMessagesForConversation(
-    conversationId: string,
-    force = false,
-    initializeInputs = true
-  ): Promise<void> {
+  async function loadMessagesForConversation(conversationId: string, force = false): Promise<void> {
     if (!conversationId || (!force && messages.value[conversationId]?.length)) {
       return
     }
 
-    const compressionGeneration = contextCompressionStore.contextGeneration
     const owner = captureRuntimeOwner()
     const revision = replyRevision
-    const pendingIds = new Set(Object.values(pendingAssistantMessageIdsByRun.value))
+    const pendingIds = new Set<string>()
     const streamingMessage =
       isGenerating.value && activeMessages.value.findLast((m) => m.role === 'assistant')
     if (streamingMessage) pendingIds.add(streamingMessage.id)
-    if (initializeInputs) inputHistoryPending.value = true
     try {
       const data = await requestJson<MessagesOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -1221,82 +901,11 @@ export const useChatStore = defineStore('chat', () => {
       const ids = new Set(persisted.map((m) => m.id))
       const live = activeMessages.value.filter((m) => pendingIds.has(m.id) && !ids.has(m.id))
       messages.value[conversationId] = [...persisted, ...live]
-      reconcileInputDrafts()
-      void hydrateInputMessages()
+
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
-      if (activeConversationId.value !== conversationId) return
-      if (contextCompressionStore.contextGeneration !== compressionGeneration) return
-      if (contextCompressionStore.activeConversationId !== conversationId) {
-        await contextCompressionStore.activateConversation(
-          conversationId,
-          data.contextEvents ?? [],
-          false
-        )
-      } else {
-        contextCompressionStore.restoreTimelineEvents(conversationId, data.contextEvents ?? [])
-      }
     } catch (error) {
       if (!ownsRuntime(owner)) return
       chatHistoryError.value = getReadableErrorMessage(error, '读取会话消息失败')
-    }
-  }
-
-  async function loadActivePlanForConversation(conversationId: string): Promise<void> {
-    if (!conversationId || !servicesStore.canLoadBusinessData) {
-      return
-    }
-
-    try {
-      const data = await requestJson<{ plan: PlanOut | null }>(
-        `/api/v1/conversations/${encodeURIComponent(conversationId)}/plans/active`,
-        undefined,
-        '读取计划失败'
-      )
-      const plan = data.plan ? normalizePlan(data.plan) : null
-      plans.value[conversationId] = plan
-      if (plan) {
-        restorePlanCard(conversationId, plan)
-      }
-    } catch (error) {
-      chatHistoryError.value = getReadableErrorMessage(error, '读取计划失败')
-    }
-  }
-
-  async function loadActiveGoalForConversation(
-    conversationId: string
-  ): Promise<GoalOut | null | undefined> {
-    if (!conversationId || !servicesStore.canLoadBusinessData) {
-      return
-    }
-
-    const owner = captureRuntimeOwner()
-    const number = ++goalReadNumber
-    try {
-      const data = await requestJson<{ goal: GoalOut | null }>(
-        `/api/v1/conversations/${encodeURIComponent(conversationId)}/goal`,
-        undefined,
-        '读取目标失败'
-      )
-      const goal = data.goal ? normalizeGoalOut(data.goal) : null
-      if (
-        !ownsRuntime(owner) ||
-        number !== goalReadNumber ||
-        conversationId !== owner.conversationId
-      )
-        return
-      if (goal && (goal.conversationId !== conversationId || !data.goal?.id))
-        throw new Error('目标归属无效。')
-      goalIds.value[conversationId] =
-        goal && goal.status !== 'completed' && !goal.stoppedAt ? goal.id : null
-      goalStates.value[conversationId] = goal ? goalToRuntimeState(goal) : null
-      if (goal) {
-        syncConversationGoal(conversationId, goal)
-      }
-      return goal
-    } catch (error) {
-      if (ownsRuntime(owner) && number === goalReadNumber)
-        chatHistoryError.value = getReadableErrorMessage(error, '读取目标失败')
-      return undefined
     }
   }
 
@@ -1306,11 +915,9 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     await Promise.all([
-      runOptions.refresh(),
       loadWorkspace(conversationId),
       loadToolSettings(conversationId),
-      loadCommandJobs(conversationId),
-      loadAgentOperations(conversationId),
+
       loadAgentRuns(conversationId)
     ])
   }
@@ -1353,23 +960,11 @@ export const useChatStore = defineStore('chat', () => {
             if (item.conversationId === conversationId && item.id)
               upsertAgentRun(normalizeAgentRun(item))
           }
-          // 列表只负责定位。终态 run 也可能有待下轮发送的文字，回执须逐个读详情。
-          const ids = data.items
-            .filter((item) => item.conversationId === conversationId && isUuid(item.id))
-            .map((item) => item.id)
-          for (let offset = 0; offset < ids.length && ownsRuntime(owner); offset += 4) {
-            const results = await Promise.all(ids.slice(offset, offset + 4).map(readRunDetail))
-            if (results.includes(false)) throw new Error('部分运行回执尚未读回，请刷新执行状态。')
-          }
           cursor = typeof data.nextCursor === 'string' ? data.nextCursor : null
           if (cursor !== null && seen.has(cursor))
             throw new Error('Agent 运行状态分页未完成，请稍后刷新。')
           if (cursor !== null) seen.add(cursor)
         } while (cursor !== null && ownsRuntime(owner))
-        if (ownsRuntime(owner)) {
-          inputHistoryPending.value = false
-          await hydrateInputMessages()
-        }
       } catch (error) {
         if (!ownsRuntime(owner) || controller.signal.aborted) return
         agentRunsError.value = getAgentRuntimeError(error, '读取 Agent 运行状态失败，请手动刷新。')
@@ -1396,58 +991,27 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function fetchRunDetail(runId: string): Promise<boolean> {
-    const run = agentRuns.value[runId]
+    const owner = captureRuntimeOwner()
     if (
-      !run ||
-      run.conversationId !== activeConversationId.value ||
+      agentRuns.value[runId]?.conversationId !== owner.conversationId ||
       !servicesStore.canLoadBusinessData
     )
       return false
-    const owner = captureRuntimeOwner()
     const controller = new AbortController()
     runtimeReadControllers.add(controller)
     try {
-      const data = await requestJson<AgentRun>(
+      const run = await requestJson<AgentRun>(
         `/api/v1/agent-runs/${encodeURIComponent(runId)}`,
-        {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-        },
-        '刷新 Agent 运行状态失败'
+        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
+        '刷新 Kernel 回合失败'
       )
-      if (!ownsRuntime(owner) || data.id !== runId || data.conversationId !== owner.conversationId)
+      if (!ownsRuntime(owner) || run.id !== runId || run.conversationId !== owner.conversationId)
         return false
-      upsertAgentRun(normalizeAgentRun(data))
-      const current = agentRuns.value[runId]
-      if (!data.loop || compareAgentLoop(current.loop, data.loop) !== 'stale') {
-        if (
-          data.projectChecks != null &&
-          (!Array.isArray(data.projectChecks) ||
-            data.projectChecks.length > 12 ||
-            !data.projectChecks.every((v) => ['pending', 'passed', 'failed'].includes(v)))
-        ) {
-          current.projectChecks = null
-          throw new Error('项目检查投影无效，请重新核对。')
-        }
-        current.projectChecks = data.projectChecks ?? null
-      }
-      if (data.inputs == null) {
-        current.inputs ??= null
-      } else {
-        if (!Array.isArray(data.inputs) || data.inputs.length > 32)
-          throw new Error('运行回执无效，请刷新状态。')
-        let inputs = current.inputs ?? []
-        for (const raw of data.inputs) {
-          const receipt = parseInputReceipt(raw, owner.conversationId, runId)
-          if (!receipt) throw new Error('运行回执归属或格式无效，请刷新状态。')
-          inputs = mergeInputReceipt(inputs, receipt)
-        }
-        current.inputs = inputs
-      }
-      reconcileInputDrafts()
+      upsertAgentRun(normalizeAgentRun(run))
       return true
     } catch (error) {
-      if (ownsRuntime(owner) && !controller.signal.aborted)
-        runtimeError.value = getAgentRuntimeError(error, '刷新状态失败，请手动重试。')
+      if (ownsRuntime(owner))
+        agentRunsError.value = getReadableErrorMessage(error, '刷新 Kernel 回合失败')
       return false
     } finally {
       runtimeReadControllers.delete(controller)
@@ -1456,321 +1020,10 @@ export const useChatStore = defineStore('chat', () => {
 
   async function refreshAgentRun(runId: string): Promise<void> {
     const owner = captureRuntimeOwner()
-    if ((await readRunDetail(runId)) && ownsRuntime(owner)) await hydrateInputMessages(runId)
-  }
-
-  function reconcileInputDrafts(): void {
-    const draft = composerDrafts.get(activeConversationId.value)
-    if (!draft.runInputs.some((item) => item.inputId)) return
-    // GET/SSE 没有正文。只在历史原文、票据和 ID 都吻合时清理未确认草稿。
-    draft.runInputs = draft.runInputs.filter((item) => {
-      const receipt = agentRuns.value[item.runId]?.inputs?.find((r) => r.inputId === item.inputId)
-      return !(
-        receipt &&
-        receipt.conversationId === activeConversationId.value &&
-        receipt.replyToCheckpointId === item.replyToCheckpointId &&
-        activeMessages.value.some(
-          (m) => m.id === receipt.messageId && m.role === 'user' && m.content === item.text
-        )
-      )
-    })
+    if (ownsRuntime(owner)) await readRunDetail(runId)
   }
 
   // 只合并缺失的受理消息，不能用全量历史覆盖正在增长的助手正文和 Thinking。
-  async function hydrateInputMessages(refreshRunId?: string): Promise<void> {
-    const owner = captureRuntimeOwner()
-    const ids = new Set(inputReceiptsByMessage.value.keys())
-    const reread = new Map<string, ChatMessage>()
-    for (const message of activeMessages.value) {
-      if (refreshRunId && inputReceiptsByMessage.value.get(message.id)?.runId === refreshRunId)
-        reread.set(message.id, message)
-      else ids.delete(message.id)
-    }
-    if (!ids.size) return
-    if (inputBodyRead) {
-      const covered = [...ids].every((id) => inputBodyRead!.ids.has(id))
-      await inputBodyRead.promise
-      if (!covered && ownsRuntime(owner)) await hydrateInputMessages(refreshRunId)
-      return
-    }
-    const controller = new AbortController()
-    runtimeReadControllers.add(controller)
-    const reading = (async () => {
-      try {
-        const data = await requestJson<MessagesOut>(
-          `/api/v1/conversations/${encodeURIComponent(owner.conversationId)}/messages`,
-          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
-          '读取补充原文失败'
-        )
-        if (!ownsRuntime(owner)) return
-        const local = activeMessages.value
-        const remote = new Map(data.messages.map((m) => [m.id, m]))
-        for (const [id, previous] of reread) {
-          ids.delete(id)
-          const at = local.indexOf(previous)
-          if (at < 0) continue
-          const saved = remote.get(id)
-          if (!saved) local.splice(at, 1)
-          else if (saved.role === 'user' && typeof saved.content === 'string')
-            local[at] = normalizeMessage(saved)
-        }
-        const byId = new Set(local.map((m) => m.id))
-        let nextId: string | undefined
-        for (const message of [...data.messages].reverse()) {
-          if (byId.has(message.id)) {
-            nextId = message.id
-            continue
-          }
-          if (
-            !ids.has(message.id) ||
-            message.role !== 'user' ||
-            typeof message.content !== 'string'
-          )
-            continue
-          const receipt = inputReceiptsByMessage.value.get(message.id)
-          const before = nextId ?? (receipt && pendingAssistantMessageIdsByRun.value[receipt.runId])
-          const at = local.findIndex((m) => m.id === before)
-          local.splice(at < 0 ? local.length : at, 0, normalizeMessage(message))
-          byId.add(message.id)
-          nextId = message.id
-        }
-        reconcileInputDrafts()
-      } catch {
-        if (ownsRuntime(owner)) runtimeError.value = '补充原文尚未读回，可刷新运行状态。'
-      } finally {
-        runtimeReadControllers.delete(controller)
-      }
-    })()
-    const read = { ids, promise: reading }
-    inputBodyRead = read
-    try {
-      await reading
-    } finally {
-      if (inputBodyRead === read) inputBodyRead = null
-    }
-  }
-
-  function runInputDraft(runId: string, ticket: string | null): RunInputDraft | undefined {
-    return composerDrafts
-      .get(activeConversationId.value)
-      .runInputs.find((item) => item.runId === runId && item.replyToCheckpointId === ticket)
-  }
-
-  function isPostingRunInput(runId: string, inputId: string | null): boolean {
-    return postingInputKeys.value.has(JSON.stringify([activeConversationId.value, runId, inputId]))
-  }
-
-  function setRunInputText(runId: string, ticket: string | null, text: string): void {
-    const run = agentRuns.value[runId]
-    if (!run || run.conversationId !== activeConversationId.value) return
-    const draft = runInputDraft(runId, ticket)
-    if (draft?.inputId) return
-    const current = composerDrafts.get(run.conversationId)
-    if (draft) {
-      if (text) draft.text = text
-      else current.runInputs = current.runInputs.filter((item) => item !== draft)
-    } else if (text && acceptsRunInput(run) && ticket === clarificationTicket(run)) {
-      current.runInputs.push({ runId, replyToCheckpointId: ticket, text, inputId: null })
-    }
-    inputErrors.value.delete(`${runId}/${ticket ?? ''}`)
-  }
-
-  function scheduleClarificationResume(receipt: RunInputReceiptOut): void {
-    const run = agentRuns.value[receipt.runId]
-    if (
-      !receipt.replyToCheckpointId ||
-      !run ||
-      clarificationTicket(run) !== receipt.replyToCheckpointId ||
-      !['queued', 'consumed'].includes(receipt.state)
-    )
-      return
-    const key = `${run.id}/${receipt.replyToCheckpointId}`
-    if (autoResumedTickets.has(key)) return
-    clarificationResumes.set(run.id, receipt)
-    resumeAfterInput()
-  }
-
-  function resumeAfterInput(): void {
-    if (isGenerating.value) return
-    for (const [id, receipt] of clarificationResumes) {
-      clarificationResumes.delete(id)
-      const run = agentRuns.value[id]
-      if (
-        run?.conversationId === activeConversationId.value &&
-        clarificationTicket(run) === receipt.replyToCheckpointId &&
-        run.inputs?.some(
-          (r) => r.inputId === receipt.inputId && ['queued', 'consumed'].includes(r.state)
-        )
-      ) {
-        void resumeAgentRun(id)
-        break
-      }
-    }
-  }
-
-  async function submitRunInput(runId: string, ticket: string | null): Promise<void> {
-    const owner = captureRuntimeOwner()
-    const run = agentRuns.value[runId]
-    const draft = runInputDraft(runId, ticket)
-    if (
-      !run ||
-      run.conversationId !== owner.conversationId ||
-      !draft ||
-      !servicesStore.canLoadBusinessData ||
-      isPostingRunInput(runId, draft.inputId)
-    )
-      return
-    const key = `${runId}/${ticket ?? ''}`
-    if (!validRunInputText(draft.text)) {
-      inputErrors.value.set(key, '请输入 1 至 4096 个字符的非空白文字，最多 16 KiB。')
-      return
-    }
-    draft.inputId ??= crypto.randomUUID()
-    const body: RunInputIn = {
-      conversationId: owner.conversationId,
-      inputId: draft.inputId,
-      text: draft.text,
-      replyToCheckpointId: ticket
-    }
-    const requestKey = JSON.stringify([owner.conversationId, runId, body.inputId])
-    postingInputKeys.value.add(requestKey)
-    inputErrors.value.delete(key)
-    const controller = new AbortController()
-    runtimeReadControllers.add(controller)
-    try {
-      const raw = await requestJson<RunInputReceiptOut>(
-        `/api/v1/agent-runs/${encodeURIComponent(runId)}/inputs`,
-        {
-          method: 'POST',
-          headers: jsonHeaders(),
-          body: JSON.stringify(body),
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-        },
-        '提交补充失败',
-        [200, 201]
-      )
-      if (!ownsRuntime(owner)) return
-      const receipt = parseInputReceipt(raw, owner.conversationId, runId)
-      if (!receipt || receipt.inputId !== body.inputId || receipt.replyToCheckpointId !== ticket)
-        throw new Error('回执不匹配')
-      const current = agentRuns.value[runId]
-      current.inputs = mergeInputReceipt(current.inputs ?? [], receipt)
-      const accepted = current.inputs.find((item) => item.inputId === receipt.inputId)
-      if (
-        !accepted ||
-        accepted.messageId !== receipt.messageId ||
-        accepted.sequence !== receipt.sequence ||
-        accepted.replyToCheckpointId !== ticket ||
-        (accepted.revision === receipt.revision && accepted.state !== receipt.state)
-      )
-        throw new Error('回执身份冲突')
-      const original = composerDrafts.get(owner.conversationId)
-      original.runInputs = original.runInputs.filter((item) => item !== draft)
-      scheduleClarificationResume(accepted)
-      if (!run.parentRunId) await hydrateInputMessages()
-    } catch (error) {
-      if (!ownsRuntime(owner) || runInputDraft(runId, ticket)?.inputId !== body.inputId) return
-      // 只有确定未受理的 4xx 才解锁原文。未知错误绝不回显服务端正文。
-      const rejections: Record<string, string> = {
-        agent_run_not_found: '找不到属于当前会话的运行。',
-        agent_input_unsupported: '该运行不支持文字补充。',
-        agent_input_conflict: '输入编号与原请求冲突，请核对原文。',
-        agent_input_limit: '该运行已达到 32 条补充上限。',
-        agent_input_invalid: '补充文字或澄清票据无效。'
-      }
-      const rejected =
-        error instanceof ApiRequestError && error.status >= 400 && error.status < 500
-          ? rejections[error.code]
-          : undefined
-      if (rejected) draft.inputId = null
-      inputErrors.value.set(key, rejected ?? '受理结果尚未确认。可刷新状态或重试原请求。')
-    } finally {
-      runtimeReadControllers.delete(controller)
-      if (ownsRuntime(owner)) postingInputKeys.value.delete(requestKey)
-    }
-  }
-
-  function followUpSent(receipt: RunInputReceiptOut): boolean {
-    return (
-      sentFollowUps.value.has(
-        JSON.stringify([receipt.conversationId, receipt.runId, receipt.inputId])
-      ) || activeAgentRuns.value.some((run) => run.triggerMessageId === receipt.messageId)
-    )
-  }
-
-  async function sendFollowUp(runId: string, inputId: string): Promise<void> {
-    const run = agentRuns.value[runId]
-    const receipt = run?.inputs?.find((item) => item.inputId === inputId)
-    if (
-      !receipt ||
-      run.conversationId !== activeConversationId.value ||
-      receipt.state !== 'follow_up' ||
-      followUpSent(receipt) ||
-      !canStartGeneration()
-    )
-      return
-    const original = activeMessages.value.find(
-      (m) => m.id === receipt.messageId && m.role === 'user'
-    )
-    if (!original || !servicesStore.canUseAi) return
-    // 原消息已由 Business 持久化。仅以其原 ID 和文字触发普通聊天，不复制上轮操作。
-    await generateAssistantReply({ followUpMessageId: original.id }, [original], () => {
-      sentFollowUps.value.add(JSON.stringify([run.conversationId, runId, inputId]))
-    })
-  }
-
-  async function continueAgentRunAfterFileDecision(runId: string): Promise<void> {
-    const run = agentRuns.value[runId]
-    if (
-      run?.conversationId === activeConversationId.value &&
-      run.status === 'waiting_host' &&
-      !clarificationTicket(run) &&
-      (!run.loop || run.loop.phase === 'waiting_input')
-    )
-      await resumeAgentRun(runId)
-  }
-
-  async function loadAgentOperations(conversationId: string): Promise<void> {
-    if (
-      !conversationId ||
-      conversationId !== activeConversationId.value ||
-      !servicesStore.canLoadBusinessData
-    )
-      return
-    const owner = captureRuntimeOwner()
-    const controller = new AbortController()
-    runtimeReadControllers.add(controller)
-    try {
-      const data = await requestJson<AgentOperationsOut>(
-        `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent-operations`,
-        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
-        '读取 Agent 事务状态失败'
-      )
-      if (!ownsRuntime(owner)) return
-      for (const item of data.items ?? []) {
-        const operation = normalizeAgentOperation(item)
-        if (
-          operation.conversationId !== conversationId ||
-          (agentOperations.value[operation.id]?.updatedAt ?? 0) > operation.updatedAt
-        )
-          continue
-        agentOperations.value[operation.id] = operation
-        if (['requested', 'waiting_host', 'running'].includes(operation.status)) {
-          upsertAgentRun({
-            id: operation.runId,
-            conversationId: operation.conversationId,
-            status: 'waiting_host',
-            updatedAt: operation.updatedAt
-          })
-        }
-      }
-    } catch (error) {
-      if (!ownsRuntime(owner) || controller.signal.aborted) return
-      runtimeError.value = getReadableErrorMessage(error, '读取 Agent 事务状态失败')
-    } finally {
-      runtimeReadControllers.delete(controller)
-    }
-  }
 
   async function loadWorkspace(conversationId: string): Promise<void> {
     try {
@@ -1947,93 +1200,6 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  async function loadCommandJobs(conversationId: string): Promise<void> {
-    try {
-      const jobs = await requestJson<CommandJob[]>(
-        `/api/v1/conversations/${encodeURIComponent(conversationId)}/command-jobs`,
-        undefined,
-        '读取后台任务失败'
-      )
-      commandJobOrder.value[conversationId] = []
-      for (const job of jobs.map(normalizeCommandJob)) {
-        upsertCommandJob(job)
-      }
-      runtimeError.value = ''
-    } catch (error) {
-      runtimeError.value = getReadableErrorMessage(error, '读取后台任务失败')
-    }
-  }
-
-  async function refreshCommandJob(jobId: string): Promise<void> {
-    if (!servicesStore.canUseAi) {
-      runtimeError.value = servicesStore.aiUnavailableMessage
-      return
-    }
-    try {
-      upsertCommandJob(
-        normalizeCommandJob(
-          await requestJson<CommandJob>(
-            `/api/v1/command-jobs/${encodeURIComponent(jobId)}`,
-            undefined,
-            '刷新后台任务失败'
-          )
-        )
-      )
-      await fetchCommandJobOutput(jobId)
-    } catch (error) {
-      runtimeError.value = getReadableErrorMessage(error, '刷新后台任务失败')
-    }
-  }
-
-  async function fetchCommandJobOutput(jobId: string): Promise<void> {
-    if (!servicesStore.canUseAi) {
-      runtimeError.value = servicesStore.aiUnavailableMessage
-      return
-    }
-    const job = commandJobs.value[jobId]
-    const cursor = job?.outputCursor ?? 0
-
-    try {
-      const data = await requestJson<CommandJobOutputOut>(
-        `/api/v1/command-jobs/${encodeURIComponent(jobId)}/output?cursor=${encodeURIComponent(String(cursor))}`,
-        undefined,
-        '读取任务输出失败'
-      )
-
-      if (!job) {
-        return
-      }
-
-      mergeCommandJobOutput(jobId, {
-        output: data.output,
-        cursor: data.cursor ?? data.outputCursor,
-        truncated: data.truncated
-      })
-    } catch (error) {
-      runtimeError.value = getReadableErrorMessage(error, '读取任务输出失败')
-    }
-  }
-
-  async function killCommandJob(jobId: string): Promise<void> {
-    if (!servicesStore.canUseAi) {
-      runtimeError.value = servicesStore.aiUnavailableMessage
-      return
-    }
-    try {
-      upsertCommandJob(
-        normalizeCommandJob(
-          await requestJson<CommandJob>(
-            `/api/v1/command-jobs/${encodeURIComponent(jobId)}/kill`,
-            { method: 'POST' },
-            '终止后台任务失败'
-          )
-        )
-      )
-    } catch (error) {
-      runtimeError.value = getReadableErrorMessage(error, '终止后台任务失败')
-    }
-  }
-
   async function resolveApproval(
     approval: AgentApproval,
     decision: ApprovalDecision
@@ -2072,8 +1238,6 @@ export const useChatStore = defineStore('chat', () => {
         approval.id,
         approvalPayload.decision === 'approved'
       )
-
-      await resumeAgentRun(approval.runId)
     } catch (error) {
       if (!ownsRuntime(owner)) return
       if (error instanceof ApiRequestError && error.status === 409) {
@@ -2155,52 +1319,6 @@ export const useChatStore = defineStore('chat', () => {
     } finally {
       isBranchingConversation.value = false
     }
-  }
-
-  async function openRestoredBranch(source: string, branchId: string): Promise<boolean> {
-    const owner = captureRuntimeOwner()
-    if (owner.conversationId !== source) return false
-    const result = await requestJson<ConversationsOut>(
-      '/api/v1/conversations',
-      { signal: AbortSignal.timeout(30_000) },
-      '读取恢复分支失败'
-    )
-    const branch = result.conversations.find((conversation) => conversation.id === branchId)
-    if (!ownsRuntime(owner) || !branch) return false
-    const folder = result.folders?.find((item) => item.id === branch.folderId)
-    if (folder) upsertFolder(normalizeFolder(folder))
-    upsertConversation(normalizeConversation(branch))
-    selectConversation(branchId)
-    return true
-  }
-
-  async function finishTurnRewind(
-    source: string,
-    archiveId: string,
-    text: string
-  ): Promise<boolean> {
-    const owner = captureRuntimeOwner()
-    if (owner.conversationId !== source) return false
-    const result = await requestJson<ConversationsOut>(
-      '/api/v1/conversations',
-      { signal: AbortSignal.timeout(30_000) },
-      '读取回退备份失败'
-    )
-    const archive = result.conversations.find((row) => row.id === archiveId)
-    if (!archive || !ownsRuntime(owner)) return false
-    const folder = result.folders?.find((row) => row.id === archive.folderId)
-    const original = result.conversations.find((row) => row.id === source)
-    if (folder) upsertFolder(normalizeFolder(folder))
-    if (original) upsertConversation(normalizeConversation(original))
-    upsertConversation(normalizeConversation(archive))
-    chatHistoryError.value = ''
-    await loadMessagesForConversation(source, true, false)
-    if (!ownsRuntime(owner) || chatHistoryError.value) return false
-    const draft = composerDrafts.get(source)
-    if (!draft.text.trim()) draft.text = text
-    else if (draft.text !== text && !draft.text.startsWith(`${text}\n\n`))
-      draft.text = `${text}\n\n${draft.text}`
-    return true
   }
 
   async function createFolder(name: string): Promise<void> {
@@ -2360,7 +1478,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     isStopRequested.value = true
-    if (runOptions.current?.autoContinue && runOptions.occupied) void revokeRunOptions()
+
     // 请求服务端取消整个任务树，客户端停止读取不代替取消回执。
     if (activeChatRunId) void cancelAgentRun(activeChatRunId)
     activeChatStreamController?.abort()
@@ -2442,1073 +1560,224 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  function latestUserContent(sourceMessages: { role: MessageRole; content: string }[]): string {
-    return [...sourceMessages].reverse().find((message) => message.role === 'user')?.content ?? ''
-  }
-
-  function updateConversationCollaborationLocal(
-    conversationId: string,
-    payload: {
-      collaborationMode: CollaborationMode
-      goalText?: string | null
-      goalStatus?: GoalStatus
-    }
-  ): void {
-    conversations.value = conversations.value.map((conversation) =>
-      conversation.id === conversationId
-        ? {
-            ...conversation,
-            collaborationMode: payload.collaborationMode,
-            goalText: payload.goalText,
-            goalStatus: payload.goalStatus ?? conversation.goalStatus ?? 'idle',
-            updatedAt: Date.now()
-          }
-        : conversation
-    )
-  }
-
-  function markPlanStatus(messageId: string, status: PlanStatus): void {
-    const { message } = findMessage(messageId)
-    if (!message) return
-    message.planStatus = status
-  }
-
   // 模型上下文文件正文由业务 API 根据 attachmentIds 读取，前端不再拼接正文。
   function createRequestMessageContent(message: ChatMessage): string {
     return message.content
   }
 
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
-  function failAgentProtocol(runId: string | undefined, conversationId: string): void {
-    if (!runId) return
-    const previous = agentRuns.value[runId]
-    if (previous && previous.conversationId !== conversationId) return
-    agentRuns.value[runId] = {
-      ...previous,
-      id: runId,
-      conversationId,
-      status: 'failed',
-      error: 'agent_protocol_invalid',
-      updatedAt: Date.now()
-    }
-  }
-
-  function markCancellationRequested(runId: string, conversationId: string): void {
-    const previous = agentRuns.value[runId]
-    if (previous && previous.conversationId !== conversationId) return
-    agentRuns.value[runId] = {
-      ...previous,
-      id: runId,
-      conversationId,
-      status: 'cancelled',
-      cancelRequested: true,
-      updatedAt: Date.now()
-    }
-    // 停止意图不伪造服务端 loop 版本或后台任务终态，只读对账真实取消结果。
-    void refreshAgentRun(runId)
-  }
-
-  function completeAssistantStream(
-    done: ChatStreamDonePayload,
-    conversationId: string,
-    assistantMessage: ChatMessage,
-    expectedRunId = ''
-  ): boolean {
-    assistantMessage = findMessage(assistantMessage.id).message ?? assistantMessage
-    const runId =
-      done.runId ||
-      expectedRunId ||
-      Object.keys(pendingAssistantMessageIdsByRun.value).find(
-        (id) => pendingAssistantMessageIdsByRun.value[id] === assistantMessage.id
-      ) ||
-      ''
-    const loop = normalizeAgentLoop(done.loop)
-    const status =
-      done.status === 'plan_ready'
-        ? 'completed'
-        : done.status === 'goal_waiting_confirmation'
-          ? 'waiting_host'
-          : done.status
-    if (
-      ![
-        'running',
-        'waiting_approval',
-        'waiting_host',
-        'completed',
-        'failed',
-        'cancelled',
-        'interrupted'
-      ].includes(String(status)) ||
-      (done.loop != null && !loop) ||
-      (loop && agentLoopRunStatus(loop) !== status)
-    ) {
-      failAgentProtocol(runId, conversationId)
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    }
-    const existing = runId ? agentRuns.value[runId] : undefined
-    if (existing && existing.conversationId !== conversationId)
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    const relation = loop ? compareAgentLoop(existing?.loop, loop) : null
-    if (relation === 'conflict') {
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    }
-    if (relation === 'stale') {
-      assistantMessage.content = ''
-      return false
-    }
-    if (status === 'cancelled' && !loop) {
-      if (runId) {
-        markCancellationRequested(runId, conversationId)
-        delete pendingAssistantMessageIdsByRun.value[runId]
-        if (finalMessageIdsByRun.has(runId)) return false
-        finalMessageIdsByRun.set(runId, assistantMessage.id)
-      }
-      assistantMessage.content = '已请求停止本轮执行，后台任务状态请在 Terminal 中确认。'
-      delete assistantMessage.thinking
-      return true
-    }
-    if (
-      !loop &&
-      existing?.loop &&
-      ['completed', 'failed', 'interrupted'].includes(String(status)) &&
-      agentLoopRunStatus(existing.loop) !== status
-    ) {
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    }
-    if (runId)
-      upsertAgentRun({
-        id: runId,
-        conversationId,
-        status: status as AgentRunStatus,
-        ...(loop ? { loop } : {}),
-        updatedAt: Date.now()
-      })
-    const current = runId ? agentRuns.value[runId] : undefined
-    const waiting = loop
-      ? loop.phase !== 'terminal'
-      : ['running', 'waiting_host', 'waiting_approval'].includes(String(status))
-    if (waiting || (current?.loop && current.loop.phase !== 'terminal')) {
-      assistantMessage.content = ''
-      if (runId) pendingAssistantMessageIdsByRun.value[runId] = assistantMessage.id
-      return false
-    }
-    if (runId && finalMessageIdsByRun.has(runId)) return false
-    if (status === 'failed' && !assistantMessage.content.trim()) {
-      assistantMessage.content =
-        agentLoopErrorMessage(loop?.code ?? '') || '本轮任务未完成，已保留执行进度。'
-    }
-    if (status === 'cancelled' || status === 'interrupted') {
-      assistantMessage.content ||=
-        status === 'cancelled' ? '本轮执行已取消。' : '本轮执行已中断，请检查已完成的进度。'
-    }
-    if (runId) {
-      delete pendingAssistantMessageIdsByRun.value[runId]
-      finalMessageIdsByRun.set(runId, assistantMessage.id)
-      if (done.status === 'completed' && loop?.phase === 'terminal' && isUuid(runId))
-        assistantMessage.completedRunId = runId
-    }
-    delete assistantMessage.thinking
-    return true
-  }
 
   async function generateAssistantReply(
     options: SendDraftOptions = {},
     sourceMessages = activeMessages.value,
-    beforePersist?: () => void,
-    onBudgetRejected?: () => void
+    beforePersist?: () => void
   ): Promise<boolean> {
-    if (!canStartGeneration()) {
+    if (!canStartGeneration()) return false
+    if (!useSettingsStore().isModelReady) {
+      runtimeError.value = '请先在设置中配置模型和 API Key。'
       return false
     }
 
-    const settingsStore = useSettingsStore()
-
-    if (!settingsStore.isModelReady) {
-      addMessage('assistant', '请先在 Settings 中填写 API Key、Base URL 和模型名称。')
-      return false
-    }
-
+    const conversationId = activeConversationId.value
+    const trigger = sourceMessages.findLast((message) => message.role === 'user')
+    if (!conversationId || !trigger) return false
     replyRevision += 1
     isGenerating.value = true
     runtimeError.value = ''
     generationStartedAt.value = Date.now()
     isStopRequested.value = false
-    activeThinkingCommandId.value = ''
-
-    const eligibleMessages = sourceMessages.filter((message) => {
-      const receipt = inputReceiptsByMessage.value.get(message.id)
-      return !receipt || receipt.state === 'consumed' || message.id === options.followUpMessageId
-    })
-    const requestMessages = eligibleMessages.map((message) => ({
-      id: message.id,
-      role: message.role,
-      content: createRequestMessageContent(message),
-      ...(message.imageAttachmentIds ? { imageAttachmentIds: message.imageAttachmentIds } : {})
-    }))
-    const conversationId = activeConversationId.value
-    const collaborationMode = options.followUpMessageId
-      ? 'chat'
-      : options.collaborationMode === 'plan'
-        ? 'plan'
-        : options.collaborationMode === 'goal' || activeCollaborationMode.value === 'goal'
-          ? 'goal'
-          : 'chat'
-    const goalText =
-      collaborationMode === 'goal'
-        ? activeGoalText.value || latestUserContent(requestMessages)
-        : undefined
-    const ragMode = ragStore.consumeNextRagMode()
-    const skillIds = [
-      ...new Set([...extensionsStore.selectedSkillIds(conversationId), ...(options.skillIds ?? [])])
-    ]
-    const assistantMessage = addMessage('assistant', '', undefined, { persist: false })
-    const streamController = new AbortController()
-    const owner = captureRuntimeOwner()
-    activeChatStreamController = streamController
+    const controller = new AbortController()
+    const assistant = addMessage('assistant', '', undefined, { persist: false })
+    activeChatStreamController = controller
     activeChatRunId = null
-    let budgetBlocked = false
-    let persistFinal = false
+    let runId: string | undefined
 
     try {
-      // 历史 GET 可能只有 name/size/content。显式重发这条消息时恢复附件，普通历史读取不上传。
-      const trigger = eligibleMessages.findLast((m) => m.role === 'user')
-      const missing = options.followUpMessageId
-        ? []
-        : (trigger?.attachments?.filter((a) => !a.id) ?? [])
-      if (missing.length) {
-        try {
-          for (const file of missing) {
-            const content = file.content ?? ''
-            const size = textAttachmentSize(content)
-            const saved = await uploadTextMaterial(
-              { name: file.name, content, mimeType: 'text/plain', size },
-              conversationId,
-              streamController.signal
-            )
-            if (!ownsRuntime(owner) || streamController.signal.aborted)
-              throw new Error('请求已结束')
-            file.id = saved
-          }
-        } catch {
-          if (ownsRuntime(owner))
-            contextFileError.value = '原消息的附件尚未就绪，已保留历史，可重试。'
-          if (messages.value[conversationId])
-            messages.value[conversationId] = messages.value[conversationId].filter(
-              (m) => m.id !== assistantMessage.id
-            )
-          return false
-        }
+      await chatHistoryMutationQueue
+      for (const file of trigger.attachments ?? []) {
+        if (file.id) continue
+        const content = file.content ?? ''
+        file.id = await uploadTextMaterial(
+          { name: file.name, content, mimeType: 'text/plain', size: textAttachmentSize(content) },
+          conversationId,
+          controller.signal
+        )
       }
-      const attachmentIds = options.followUpMessageId ? [] : collectAttachmentIds(eligibleMessages)
-      const donePayload = await streamAssistantReply(
+      const attachmentIds = collectAttachmentIds([trigger])
+      const dividers = new Set(contextDividers.value[conversationId] ?? [])
+      const start = sourceMessages.findLastIndex((message) => dividers.has(message.id))
+      const contextMessages = sourceMessages.slice(start + 1)
+      const requestMessages = (contextMessages.includes(trigger) ? contextMessages : [trigger]).map(
+        (message) => ({
+          id: message.id,
+          role: message.role,
+          content: createRequestMessageContent(message),
+          ...(message.imageAttachmentIds ? { imageAttachmentIds: message.imageAttachmentIds } : {})
+        })
+      )
+      const skillIds = [
+        ...new Set([
+          ...extensionsStore.selectedSkillIds(conversationId),
+          ...(options.skillIds ?? [])
+        ])
+      ]
+      const done = await streamAssistantReply(
         {
           conversationId,
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {}),
-          ...(ragMode ? { ragMode } : {}),
-          ...(collaborationMode !== 'chat' ? { collaborationMode } : {}),
-          ...(goalText ? { goalText } : {}),
-          ...(options.planId ? { planId: options.planId } : {}),
-          ...(options.goalPlanning
-            ? { goalPlanning: true, goalPlannerModel: options.goalPlannerModel }
-            : createSkillIdsRequest(skillIds))
+          ...createSkillIdsRequest(skillIds),
+          ragMode: ragStore.consumeNextRagMode(),
+          collaborationMode: options.collaborationMode,
+          resumeGoal: options.resumeGoal,
+          resetSession: options.resetSession
         },
-        streamController.signal,
-        (delta) => {
-          if (ownsRuntime(owner)) appendMessageContent(assistantMessage.id, delta)
-        },
+        controller.signal,
+        (delta) => appendMessageContent(assistant.id, delta),
         (data) => {
-          if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
-        },
-        options.admitted?.autoContinue === true || Boolean(options.renewal),
-        options.renewal
+          if (isPlainRecord(data) && typeof data.runId === 'string') runId = data.runId
+          handleToolStreamMessage(data, conversationId, assistant.id)
+        }
       )
-      if (!ownsRuntime(owner)) return false
-      persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage)
-      removeCommittedGoalPlaceholder(donePayload, conversationId, assistantMessage)
-      if (options.followUpMessageId && donePayload.runId && agentRuns.value[donePayload.runId])
-        agentRuns.value[donePayload.runId].triggerMessageId = options.followUpMessageId
-      if (!persistFinal && beforePersist && donePayload.runId)
-        pendingHistoryCommitsByRun.set(donePayload.runId, beforePersist)
-      if (donePayload.status === 'plan_ready') {
-        assistantMessage.planStatus = 'pending'
-        if (donePayload.planId) {
-          assistantMessage.planId = donePayload.planId
-        }
-      }
-      if (donePayload.status === 'goal_waiting_confirmation') {
-        updateConversationCollaborationLocal(conversationId, {
-          collaborationMode: 'goal',
-          goalText: goalText ?? activeGoalText.value,
-          goalStatus: 'waiting_confirmation'
-        })
-        queueChatHistoryMutation(async () => {
-          await updateConversationRemote(conversationId, {
-            collaborationMode: 'goal',
-            goalText: goalText ?? activeGoalText.value,
-            goalStatus: 'waiting_confirmation',
-            updatedAt: Date.now()
-          })
-        }, '保存目标状态失败')
-      }
-
-      if (!assistantMessage.content.trim()) {
-        if (persistFinal) {
-          replaceMessageContent(
-            assistantMessage.id,
-            isStopRequested.value ? '已停止生成。' : '模型没有返回内容。',
-            { persist: false }
-          )
-        }
-      }
-    } catch (error) {
-      if (!ownsRuntime(owner)) return false
-      if (isContextBudgetError(error)) {
-        budgetBlocked = true
-        onBudgetRejected?.()
-        streamController.abort()
-        if (activeConversationId.value === conversationId) {
-          runtimeError.value = contextBudgetErrorMessage
-        }
-        // 预算拒绝不是助手回复，保留用户历史，只移除本轮未持久化占位。
-        messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
-          (item) => item.id !== assistantMessage.id
-        )
-      } else if (!isStopRequested.value) {
-        runtimeError.value = getReadableErrorMessage(error, '执行连接中断，请刷新状态后手动重试。')
-        const runId = Object.keys(pendingAssistantMessageIdsByRun.value).find(
-          (id) => pendingAssistantMessageIdsByRun.value[id] === assistantMessage.id
-        )
-        if (error instanceof ChatStreamError && error.code === 'agent_protocol_invalid') {
-          streamController.abort()
-          failAgentProtocol(runId, conversationId)
-        }
-        if (runId) {
-          assistantMessage.content = ''
-          if (
-            isUuid(runId) &&
-            !(error instanceof ChatStreamError && error.code === 'agent_protocol_invalid')
-          )
-            void refreshAgentRun(runId)
-          return true
-        }
-        if (options.followUpMessageId || options.admitted || options.renewal) {
-          messages.value[conversationId] = activeMessages.value.filter(
-            (m) => m.id !== assistantMessage.id
-          )
-          void loadAgentRuns(conversationId)
-          return false
-        }
-        const message = error instanceof Error ? error.message : '模型调用失败'
-        replaceMessageContent(
-          assistantMessage.id,
-          message.startsWith('Agent 已停止继续调用工具') ? message : `模型调用失败：${message}`,
-          { persist: false }
-        )
-      } else if (!assistantMessage.content.trim()) {
-        replaceMessageContent(assistantMessage.id, '已停止生成。', { persist: false })
-      }
-    } finally {
-      if (persistFinal && !budgetBlocked && ownsRuntime(owner)) {
+      if (done.status === 'completed' || done.status === 'paused') {
         beforePersist?.()
-        if (
-          sourceMessages.some(
-            (message) => message.id === budgetPendingMessageIds.get(conversationId)
-          )
-        ) {
-          budgetPendingMessageIds.delete(conversationId)
-        }
+        if (!assistant.content.trim() && done.status === 'completed')
+          replaceMessageContent(assistant.id, '本轮已结束，模型未返回正文。', { persist: false })
       }
-      if (
-        persistFinal &&
-        !budgetBlocked &&
-        assistantMessage.content.trim() &&
-        conversationId &&
-        messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
-      ) {
+      if (assistant.content.trim() && findMessage(assistant.id).message) {
         queueChatHistoryMutation(async () => {
-          await createMessageRemote(conversationId, assistantMessage)
+          await createMessageRemote(conversationId, assistant)
         }, '保存助手回复失败')
+      } else {
+        messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
+          (item) => item.id !== assistant.id
+        )
       }
-
-      if (activeChatStreamController === streamController) {
+      return done.status === 'completed' || done.status === 'paused'
+    } catch (error) {
+      if (activeConversationId.value === conversationId) {
+        runtimeError.value = getReadableErrorMessage(error, 'Kernel 回合未完成。')
+        if (runId) void refreshAgentRun(runId)
+      }
+      messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
+        (item) => item.id !== assistant.id
+      )
+      return false
+    } finally {
+      if (activeChatStreamController === controller) {
         isGenerating.value = false
         generationStartedAt.value = null
         isStopRequested.value = false
-        if (persistFinal) activeThinkingCommandId.value = ''
         activeChatStreamController = null
         activeChatRunId = null
-        resumeAfterInput()
       }
     }
-    return !budgetBlocked
   }
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
     const conversationId = activePersistedConversationId.value
     if (!conversationId) return
-    const originalDraft = composerDrafts.capture(conversationId)
-    if (isCompactCommand(draft.value.trim())) {
-      draft.value = ''
+    const original = composerDrafts.capture(conversationId)
+    if (/^\s*\/compact\s*$/i.test(original.text)) {
       await requestManualContextCompression()
+      if (activeConversationId.value === conversationId && draft.value === original.text)
+        draft.value = ''
       return
     }
-    if (admitting.value || confirming.value || runOptions.writing || isGenerating.value) return
-    const ownsDifferentRegistration = (): boolean =>
-      runOptions.current?.state === 'armed' &&
-      originalDraft.runChoice?.triggerMessageId !== runOptions.current.triggerMessageId
-    if (runOptions.occupied || ownsDifferentRegistration()) {
-      const owner = captureRuntimeOwner()
-      // 回合可能刚结束，发送前从业务服务核对旧登记是否已结算。
-      if (!(await runOptions.refresh()) || !ownsRuntime(owner)) return
-      if (
-        runOptions.occupied ||
-        runOptions.writing ||
-        admitting.value ||
-        confirming.value ||
-        isGenerating.value ||
-        composerDrafts.get(conversationId).text !== originalDraft.text
-      )
-        return
-    }
-    if (ownsDifferentRegistration()) {
-      runtimeError.value = '当前会话另有待发送的登记，请先核对或撤销。'
-      return
-    }
-    const content = originalDraft.text
-    const imageAttachmentIds = originalDraft.images.map((image) => image.id)
-    if (imageAttachmentIds.some((id) => !isUuid(id))) {
-      contextFileError.value = '图片尚不能发送，请移除后重新添加。'
-      return
-    }
-
     if (!servicesStore.canUseAi) {
       runtimeError.value = servicesStore.aiUnavailableMessage
       return
     }
+    const imageIds = original.images.map((image) => image.id)
+    if (imageIds.some((id) => !isUuid(id))) {
+      contextFileError.value = '图片尚不能发送，请移除后重新添加。'
+      return
+    }
     const hasFiles =
-      originalDraft.attachments.length ||
-      originalDraft.snapshots.length ||
-      originalDraft.tools.length
-    const workspaceReferences = pendingWorkspaceReferences.value.map((reference) => ({
-      ...reference
-    }))
-
+      original.attachments.length || original.snapshots.length || original.tools.length
+    const references = pendingWorkspaceReferences.value.map((reference) => ({ ...reference }))
     if (
-      (!content.trim() && !hasFiles && !imageAttachmentIds.length && !workspaceReferences.length) ||
+      (!original.text.trim() && !hasFiles && !imageIds.length && !references.length) ||
       isPreparingAttachments.value ||
       !canStartGeneration()
-    ) {
+    )
       return
-    }
 
     const owner = captureRuntimeOwner()
-    const contextFiles = hasFiles ? await prepareDraftAttachments(originalDraft) : []
-    if (!contextFiles || !ownsRuntime(owner) || !canStartGeneration()) return
-    const independentPlanning =
-      originalDraft.runChoice?.autoContinue &&
-      !options.planId &&
-      (Boolean(options.goalPlannerModel) ||
-        !content
-          .trim()
-          .split('\n')
-          .every(
-            (line) =>
-              !line.trim() ||
-              /^\s*(?:(?:\d+[.)、]|[-*])\s*)?(运行|执行|run|execute)\s+.+$/i.test(line)
-          ))
-    if (originalDraft.runChoice && !independentPlanning) {
-      await sendSelectedDraft(owner, originalDraft, contextFiles, options)
-      return
-    }
-    const messageContent =
-      content.trim() || !imageAttachmentIds.length ? content : '请描述这张图片。'
-    const collaborationMode = independentPlanning ? 'plan' : (options.collaborationMode ?? 'chat')
-
-    renameActiveConversationFromFirstMessage(messageContent)
-    if (collaborationMode === 'goal') {
-      const nextGoalText = activeGoalText.value || messageContent
-      updateConversationCollaborationLocal(activeConversationId.value, {
-        collaborationMode: 'goal',
-        goalText: nextGoalText,
-        goalStatus: 'running'
-      })
-      queueChatHistoryMutation(async () => {
-        await updateConversationRemote(conversationId, {
-          collaborationMode: 'goal',
-          goalText: nextGoalText,
-          goalStatus: 'running',
-          updatedAt: Date.now()
-        })
-      }, '保存目标失败')
-    }
-    const pendingId = budgetPendingMessageIds.get(conversationId)
-    const pendingMessage = (messages.value[conversationId] ?? []).find(
-      (message) => message.id === pendingId && message.role === 'user'
-    )
-    const userMessage = pendingMessage
-      ? {
-          ...pendingMessage,
-          content: messageContent,
-          attachments: contextFiles,
-          ...(imageAttachmentIds.length || pendingMessage.imageAttachmentIds?.length
-            ? { imageAttachmentIds }
-            : {}),
-          workspaceReferences
-        }
-      : addMessage('user', messageContent, contextFiles.length ? contextFiles : undefined, {
-          workspaceReferences,
-          imageAttachmentIds
-        })
-    const requestMessages = activeMessages.value.map((message) =>
-      message.id === pendingMessage?.id ? userMessage : message
-    )
-    if (independentPlanning) {
-      await chatHistoryMutationQueue
-      if (!ownsRuntime(owner) || !canStartGeneration()) return
-    }
+    const files = hasFiles ? await prepareDraftAttachments(original) : []
+    if (!files || !ownsRuntime(owner) || !canStartGeneration()) return
+    const content = original.text.trim()
+      ? original.text
+      : imageIds.length
+        ? '请描述这张图片。'
+        : '请查看附件。'
+    renameActiveConversationFromFirstMessage(content)
+    addMessage('user', content, files.length ? files : undefined, {
+      workspaceReferences: references,
+      imageAttachmentIds: imageIds
+    })
     composerDrafts.clear(conversationId)
     contextFileError.value = ''
-
-    const completed = await generateAssistantReply(
-      {
-        collaborationMode,
-        skillIds: originalDraft.skillIds,
-        planId: options.planId,
-        goalPlanning: independentPlanning,
-        goalPlannerModel: independentPlanning ? options.goalPlannerModel : undefined
-      },
-      requestMessages,
-      () => {
-        budgetPendingMessageIds.delete(conversationId)
-        if (!pendingMessage) return
-        messages.value[conversationId] = messages.value[conversationId].map((message) =>
-          message.id === pendingMessage.id ? userMessage : message
-        )
-        queueChatHistoryMutation(async () => {
-          await updateMessageRemote(conversationId, userMessage.id, {
-            content: userMessage.content,
-            attachments: cloneAttachments(userMessage.attachments) ?? [],
-            ...(userMessage.imageAttachmentIds ? { imageAttachmentIds } : {})
-          })
-        }, '保存修改后的待发送消息失败')
-      },
-      () => budgetPendingMessageIds.set(conversationId, userMessage.id)
-    )
-    if (!completed && conversations.value.some((item) => item.id === conversationId))
-      composerDrafts.restoreIfEmpty(conversationId, originalDraft)
-  }
-
-  async function refreshRunOptions(): Promise<void> {
-    const owner = captureRuntimeOwner()
-    await runOptions.refresh()
-    if (!ownsRuntime(owner)) return
-    await Promise.all([loadAgentRuns(), loadActiveGoalForConversation(owner.conversationId)])
-    if (ownsRuntime(owner)) await recoverGoalMessages(owner)
-  }
-
-  async function recoverGoalMessages(owner: AgentRuntimeOwner): Promise<void> {
-    const receipts = [...committedGoalMessages.entries()].filter(
-      ([, receipt]) => receipt.conversationId === owner.conversationId
-    )
-    if (!receipts.length && !runOptions.current?.autoContinue) return
-    await loadMessagesForConversation(owner.conversationId, true, false)
-    if (!ownsRuntime(owner)) return
-    for (const [runId, receipt] of receipts) {
-      if (activeMessages.value.some((m) => m.id === receipt.messageId && m.role === 'assistant'))
-        committedGoalMessages.delete(runId)
-    }
-  }
-
-  function removeCommittedGoalPlaceholder(
-    done: ChatStreamDonePayload,
-    conversationId: string,
-    message: ChatMessage
-  ): void {
-    const expected = done.runId && finalMessageIdsByRun.get(done.runId)
-    if (done.status !== 'completed' || expected !== `goal-${done.runId}`) return
-    messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
-      (m) => m.id !== message.id
-    )
-  }
-
-  async function revokeRunOptions(): Promise<boolean> {
-    if (admitting.value || confirming.value || runOptions.writing) return false
-    const owner = captureRuntimeOwner()
-    const draft = composerDrafts.get(owner.conversationId)
-    const id = runOptions.current?.triggerMessageId ?? draft.runChoice?.triggerMessageId
-    if (id && !(await runOptions.revoke(id))) return false
-    if (!ownsRuntime(owner)) return false
-    if (!id || draft.runChoice?.triggerMessageId === id) delete draft.runChoice
-    await runOptions.refresh()
-    return true
-  }
-
-  async function setRunChoice(
-    ...[key, value]:
-      | [key: 'autoContinue' | 'projectChecks' | 'readOnlySubtasks', enabled: boolean]
-      | [key: 'teamMode', mode: 'read' | 'write' | undefined]
-      | [key: 'teamProjectIds', ids: string[]]
-      | [key: 'teamSession', target: AgentRun | undefined]
-  ): Promise<void> {
-    if (!activeConversationId.value || admitting.value || runOptions.writing || isGenerating.value)
-      return
-    const owner = captureRuntimeOwner()
-    const draft = composerDrafts.get(owner.conversationId)
-    const previous = draft.runChoice
-    if (
-      key !== 'teamProjectIds' &&
-      key !== 'teamSession' &&
-      (key === 'teamMode' ? previous?.teamMode : !!previous?.[key]) === value
-    )
-      return
-    if (
-      key === 'teamSession' &&
-      value &&
-      (value.conversationId !== owner.conversationId || !value.teamSessionId)
-    )
-      return
-    if (previous?.triggerMessageId && runOptions.state !== 'unsupported') {
-      // 对结果不明的 PUT 先读回再改选。撤销始终指向草稿的消息编号。
-      const known = await runOptions.refresh()
-      if (!ownsRuntime(owner) || !known) return
-      if (
-        runOptions.current?.triggerMessageId === previous.triggerMessageId &&
-        runOptions.current.state === 'armed' &&
-        !(await runOptions.revoke(previous.triggerMessageId))
-      )
-        return
-    }
-    if (!ownsRuntime(owner)) return
-    const next = {
-      autoContinue: previous?.autoContinue ?? false,
-      projectChecks: previous?.projectChecks ?? false,
-      readOnlySubtasks: previous?.readOnlySubtasks ?? false,
-      teamMode: previous?.teamMode,
-      teamProjectIds: previous?.teamProjectIds,
-      continueSubtaskId: previous?.continueSubtaskId,
-      goalId: null as string | null,
-      triggerMessageId: null
-    }
-    if (key === 'teamMode') {
-      next.teamMode = value
-      next.continueSubtaskId = undefined
-    } else if (key === 'teamProjectIds') {
-      next.teamProjectIds = [...new Set(value)].slice(0, 4)
-      next.autoContinue = false
-    } else if (key === 'teamSession') {
-      next.continueSubtaskId = value?.teamSessionId
-      if (value) {
-        next.teamMode = value.subtaskWritable ? 'write' : 'read'
-        next.teamProjectIds = value.teamProjectId ? [value.teamProjectId] : undefined
-        next.autoContinue = false
-      }
-    } else next[key] = value
-    if (!next.teamMode || next.autoContinue) {
-      next.teamProjectIds = undefined
-      next.continueSubtaskId = undefined
-    }
-    if (next.autoContinue) next.goalId = previous?.goalId ?? activeGoalId.value
-    if (next.autoContinue || next.projectChecks || next.readOnlySubtasks || next.teamMode)
-      draft.runChoice = next
-    else delete draft.runChoice
-    runtimeError.value = ''
-  }
-
-  async function sendSelectedDraft(
-    owner: AgentRuntimeOwner,
-    draft: ComposerDraft,
-    files: TextFileAttachment[],
-    options: SendDraftOptions
-  ): Promise<void> {
-    const cid = owner.conversationId
-    const imageAttachmentIds = draft.images.map((image) => image.id)
-    const messageContent =
-      draft.text.trim() || !imageAttachmentIds.length ? draft.text : '请描述这张图片。'
-    const live = composerDrafts.get(cid)
-    if (!draft.runChoice || !live.runChoice || admitting.value) return
-    const choice = live.runChoice
-    choice.triggerMessageId ??= createId('msg')
-    draft.runChoice.triggerMessageId = choice.triggerMessageId
-    const trigger = choice.triggerMessageId
-    const sameDraft = (): boolean =>
-      ownsRuntime(owner) &&
-      live === composerDrafts.get(cid) &&
-      JSON.stringify({ ...live, runInputs: [] }) === JSON.stringify({ ...draft, runInputs: [] })
-    admitting.value = true
-    runtimeError.value = ''
-    try {
-      if (!useSettingsStore().isModelReady) {
-        runtimeError.value = '请先配置可用的模型。'
-        return
-      }
-      if (choice.autoContinue && options.collaborationMode === 'plan') {
-        runtimeError.value = '请先退出计划模式，再启动持续目标。'
-        return
-      }
-      if (choice.autoContinue) {
-        let goal = await loadActiveGoalForConversation(cid)
-        if (!sameDraft() || goal === undefined) return
-        if (choice.goalId && choice.goalId !== goal?.id) {
-          runtimeError.value = '活动目标已变化，请重新选择。'
-          return
-        }
-        if (!goal) {
-          if (!draft.text.trim()) {
-            runtimeError.value = '请填写要建立的持续目标。'
-            return
-          }
-          if (!(await runOptions.refresh()) || !sameDraft()) {
-            if (ownsRuntime(owner)) runtimeError.value = '当前服务尚不能登记持续目标，已保留草稿。'
-            return
-          }
-          await updateConversationRemote(cid, {
-            collaborationMode: 'goal',
-            goalText: draft.text,
-            goalStatus: 'running'
-          })
-          if (!sameDraft()) return
-          goal = await loadActiveGoalForConversation(cid)
-        }
-        if (!sameDraft()) return
-        if (!goal || !activeGoalId.value || goal.id !== activeGoalId.value) {
-          runtimeError.value = '活动目标尚未核实，草稿已保留。'
-          return
-        }
-        choice.goalId = draft.runChoice.goalId = goal.id
-      }
-      const request: RunOptionsIn = {
-        triggerMessageId: trigger,
-        autoContinue: choice.autoContinue,
-        goalId: choice.autoContinue ? choice.goalId : null,
-        projectChecks: choice.projectChecks,
-        ...(choice.readOnlySubtasks ? { readOnlySubtasks: true } : {}),
-        ...(choice.teamMode ? { teamMode: choice.teamMode } : {}),
-        ...(choice.teamProjectIds?.length ? { teamProjectIds: choice.teamProjectIds } : {}),
-        ...(choice.continueSubtaskId ? { continueSubtaskId: choice.continueSubtaskId } : {})
-      }
-      if (!(await runOptions.arm(request)) || !sameDraft()) return
-      await chatHistoryMutationQueue
-      if (!sameDraft()) return
-      let user = activeMessages.value.find((m) => m.id === trigger)
-      if (!user) {
-        const message: ChatMessage = {
-          id: trigger,
-          role: 'user',
-          content: messageContent,
-          createdAt: Date.now(),
-          ...(files.length ? { attachments: files } : {}),
-          ...(imageAttachmentIds.length ? { imageAttachmentIds } : {}),
-          ...(draft.references.length ? { workspaceReferences: draft.references } : {})
-        }
-        try {
-          await createMessageRemote(cid, message)
-          user = message
-        } catch (error) {
-          if (!(error instanceof ApiRequestError && error.code === 'message_exists')) throw error
-          const data = await requestJson<MessagesOut>(
-            `/api/v1/conversations/${encodeURIComponent(cid)}/messages`,
-            undefined,
-            '核对原消息失败'
-          )
-          user = data.messages.find((m) => m.id === trigger)
-        }
-      }
-      if (!sameDraft()) return
-      if (
-        !user ||
-        user.role !== 'user' ||
-        user.content !== messageContent ||
-        (user.imageAttachmentIds?.length ?? 0) !== imageAttachmentIds.length ||
-        imageAttachmentIds.some((id, i) => id !== user?.imageAttachmentIds?.[i]) ||
-        (user.attachments?.length ?? 0) !== files.length ||
-        files.some(
-          (f, i) =>
-            f.name !== user!.attachments?.[i]?.name || f.content !== user!.attachments?.[i]?.content
-        )
-      ) {
-        runtimeError.value = '此消息编号已经绑定其他内容，请撤销原登记后重新发送。'
-        return
-      }
-      if (!activeMessages.value.some((m) => m.id === trigger))
-        messages.value[cid] = [...activeMessages.value, user]
-      // 从历史 GET 恢复的材料仍使用草稿中已取得的附件 ID。
-      const source = [
-        ...activeMessages.value.filter((m) => m.id !== trigger),
-        { ...user, attachments: files }
-      ]
-      admitting.value = false
-      composerDrafts.clear(cid)
-      const accepted = await generateAssistantReply(
-        {
-          ...options,
-          collaborationMode: choice.autoContinue ? 'goal' : options.collaborationMode,
-          skillIds: draft.skillIds,
-          admitted: request
-        },
-        source
-      )
-      if (!accepted && conversations.value.some((c) => c.id === cid))
-        composerDrafts.restoreIfEmpty(cid, draft)
-      if (ownsRuntime(owner)) await refreshRunOptions()
-    } catch {
-      if (ownsRuntime(owner))
-        runtimeError.value = '本次发送尚未确认，草稿已保留。请刷新后核对原消息。'
-    } finally {
-      if (ownsRuntime(owner)) admitting.value = false
-    }
+    await generateAssistantReply({ ...options, skillIds: original.skillIds })
   }
 
   async function requestManualContextCompression(): Promise<void> {
     const conversationId = activeConversationId.value
-    if (!conversationId) {
-      contextCompressionStore.setManualBlocked('当前没有可压缩的会话。')
-      return
-    }
-    if (isGenerating.value) {
-      contextCompressionStore.setManualBlocked('当前正在生成回复，请完成或停止后再压缩。')
-      return
-    }
-
-    if (activeApprovals.value.some((approval) => approval.status === 'pending')) {
-      contextCompressionStore.setManualBlocked('当前仍有待处理审批，请完成审批后再压缩。')
-      return
-    }
-
-    const blockingRun = Object.values(agentRuns.value).find(
-      (run) =>
-        run.conversationId === conversationId &&
-        (run.status === 'waiting_host' || run.status === 'waiting_approval')
-    )
-    if (blockingRun?.status === 'waiting_approval') {
-      contextCompressionStore.setManualBlocked('当前仍有待处理审批，请完成审批后再压缩。')
-      return
-    }
-    if (blockingRun?.status === 'waiting_host') {
-      contextCompressionStore.setManualBlocked('当前任务正在等待宿主完成，请稍后再压缩。')
-      return
-    }
-
-    if (contextCompressionStore.activeConversationId !== conversationId) {
-      await contextCompressionStore.activateConversation(conversationId)
-    }
-    await contextCompressionStore.requestManualCompression()
-  }
-
-  async function executePlan(messageId: string): Promise<void> {
-    const owner = captureRuntimeOwner()
-    const { message } = findMessage(messageId)
-    const planId = message?.planId ?? activePlan.value?.id
-    if (!planId) {
-      runtimeError.value = '计划尚未保存完成，请稍后再试。'
-      return
-    }
-    const plan = await decidePlanRemote(activeConversationId.value, planId, {
-      decision: 'start',
-      assistantMessageId: messageId
-    })
-    if (!ownsRuntime(owner)) return
-    plans.value[activeConversationId.value] =
-      normalizePlan(plan).status === 'confirmed' ? null : normalizePlan(plan)
-    markPlanStatus(messageId, 'accepted')
-    if (plan.managedGoal) {
-      const goal = await updateConversationRemote(owner.conversationId, {
-        collaborationMode: 'goal',
-        goalText: plan.contentMarkdown,
-        goalStatus: 'running'
-      })
-      if (!ownsRuntime(owner)) return
-      upsertConversation(normalizeConversation(goal))
-      const draftState = composerDrafts.get(owner.conversationId)
-      draftState.runChoice = {
-        ...(draftState.runChoice ?? { projectChecks: false }),
-        autoContinue: true,
-        goalId: null,
-        triggerMessageId: null
-      }
-    }
-    draft.value = '我确认这个计划，请按计划开始执行。'
-    await sendDraft({
-      collaborationMode:
-        plan.managedGoal || activeCollaborationMode.value === 'goal' ? 'goal' : 'chat',
-      planId
-    })
-  }
-
-  function revisePlan(messageId: string): void {
-    const planId = findMessage(messageId).message?.planId ?? activePlan.value?.id
-    if (planId) {
-      queueChatHistoryMutation(async () => {
-        const plan = await decidePlanRemote(activeConversationId.value, planId, {
-          decision: 'revise',
-          assistantMessageId: messageId
-        })
-        plans.value[activeConversationId.value] = normalizePlan(plan)
-      }, '修改计划状态失败')
-    }
-    markPlanStatus(messageId, 'dismissed')
-    draft.value = '请基于刚才的计划继续修改：'
-  }
-
-  function dismissPlan(messageId: string): void {
-    const planId = findMessage(messageId).message?.planId ?? activePlan.value?.id
-    if (planId) {
-      queueChatHistoryMutation(async () => {
-        await decidePlanRemote(activeConversationId.value, planId, {
-          decision: 'exit',
-          assistantMessageId: messageId
-        })
-        plans.value[activeConversationId.value] = null
-      }, '退出计划失败')
-    }
-    markPlanStatus(messageId, 'dismissed')
-  }
-
-  async function clearGoal(): Promise<void> {
-    const conversationId = activeConversationId.value
-    if (!conversationId) return
-    if (managedGoal.value && runOptions.current?.state !== 'closed') {
-      if (!(await revokeRunOptions()) || conversationId !== activeConversationId.value) return
-    }
-    updateConversationCollaborationLocal(conversationId, {
-      collaborationMode: 'chat',
-      goalText: null,
-      goalStatus: 'idle'
-    })
-    queueChatHistoryMutation(async () => {
-      await updateConversationRemote(conversationId, {
-        collaborationMode: 'chat',
-        goalText: null,
-        goalStatus: 'idle',
-        updatedAt: Date.now()
-      })
-    }, '清除目标失败')
-  }
-
-  async function confirmGoalCompleted(): Promise<void> {
-    const conversationId = activeConversationId.value
-    if (!conversationId) return
-    if (managedGoal.value) {
-      const run = optionsRun.value
-      const tag = runOptions.etag
-      const checkpoint = run?.loop?.checkpointId
-      if (
-        confirming.value ||
-        isGenerating.value ||
-        !managedConfirmation.value ||
-        !run ||
-        !tag ||
-        !checkpoint
+    if (!conversationId || !canStartGeneration() || isCompacting.value) return
+    isCompacting.value = true
+    try {
+      const result = await requestJson<{ compacted?: boolean; detail?: string }>(
+        `/api/v1/conversations/${encodeURIComponent(conversationId)}/kernel/compact`,
+        { method: 'POST', signal: AbortSignal.timeout(130_000) },
+        '压缩会话失败'
       )
-        return
-      const owner = captureRuntimeOwner()
-      confirming.value = true
-      try {
-        if (
-          confirmedRun.value?.tag !== tag ||
-          confirmedRun.value?.runId !== run.id ||
-          confirmedRun.value?.checkpointId !== checkpoint
-        ) {
-          await requestJson<Conversation>(
-            `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
-            {
-              method: 'PATCH',
-              headers: { ...jsonHeaders(), 'If-Match': tag },
-              body: JSON.stringify({ goalStatus: 'completed' })
-            },
-            '确认目标验收失败'
-          )
-          if (!ownsRuntime(owner)) return
-          confirmedRun.value = { runId: run.id, checkpointId: checkpoint, tag }
-        }
-        await resumeAgentRun(run.id)
-        if (ownsRuntime(owner)) await refreshRunOptions()
-      } catch (error) {
-        if (ownsRuntime(owner)) {
-          runtimeError.value = getReadableErrorMessage(error, '验收状态已变化，请重新核对。')
-          await runOptions.refresh()
-        }
-      } finally {
-        if (ownsRuntime(owner)) confirming.value = false
-      }
-      return
+      contextNotices.value[conversationId] =
+        result.compacted === false
+          ? 'Kernel 检查后保留了当前上下文。'
+          : 'Kernel 已压缩会话上下文。'
+    } catch (error) {
+      contextNotices.value[conversationId] = getReadableErrorMessage(error, '压缩会话失败')
+    } finally {
+      isCompacting.value = false
     }
-    updateConversationCollaborationLocal(conversationId, {
-      collaborationMode: 'chat',
-      goalText: activeGoalText.value,
-      goalStatus: 'completed'
-    })
-    queueChatHistoryMutation(async () => {
-      await updateConversationRemote(conversationId, {
-        collaborationMode: 'chat',
-        goalText: activeGoalText.value,
-        goalStatus: 'completed',
-        updatedAt: Date.now()
-      })
-    }, '确认目标完成失败')
   }
 
   async function resumeGoal(): Promise<void> {
-    const conversationId = activeConversationId.value
-    const goalText = activeGoalText.value
-    if (!conversationId || !goalText) return
-    if (managedGoal.value && runOptions.current?.state !== 'closed') {
-      const run = optionsRun.value
-      if (run?.status === 'waiting_host' && !managedConfirmation.value) await resumeAgentRun(run.id)
-      else await refreshRunOptions()
-      return
-    }
-    updateConversationCollaborationLocal(conversationId, {
-      collaborationMode: 'goal',
-      goalText,
-      goalStatus: 'running'
-    })
-    queueChatHistoryMutation(async () => {
-      await updateConversationRemote(conversationId, {
-        collaborationMode: 'goal',
-        goalText,
-        goalStatus: 'running',
-        updatedAt: Date.now()
-      })
-    }, '恢复目标失败')
-    draft.value =
-      '继续推进当前目标。请基于上方已持久化的 Todo 和 Evidence，只处理尚未完成或阻塞的步骤；每完成一步必须调用 complete_step 写入证据，全部完成后再请求我确认。'
-    await sendDraft({ collaborationMode: 'goal' })
+    if (!nativeGoal.value || !canStartGeneration()) return
+    await generateAssistantReply({ collaborationMode: 'goal', resumeGoal: true })
   }
 
-  async function renewGoalBudget(): Promise<void> {
+  async function pauseGoal(runId: string): Promise<void> {
     const owner = captureRuntimeOwner()
-    const option = runOptions.current
-    if (!owner.conversationId || !option || !canRenewGoal.value) return
-    const renewal =
-      option.pendingRenewal ??
-      (option.canRenew
-        ? { requestId: crypto.randomUUID(), expectedRevision: option.revision }
-        : null)
-    if (!renewal) return
-    await generateAssistantReply({ collaborationMode: 'goal', renewal })
-    if (ownsRuntime(owner)) await refreshRunOptions()
+    try {
+      const goal = await requestJson<KernelGoal>(
+        `/api/v1/agent-runs/${encodeURIComponent(runId)}/goal/pause`,
+        { method: 'POST' },
+        '暂停目标失败'
+      )
+      if (ownsRuntime(owner)) nativeGoals.value[owner.conversationId] = goal
+    } catch (error) {
+      if (ownsRuntime(owner)) runtimeError.value = getReadableErrorMessage(error, '暂停目标失败')
+    }
   }
 
-  const canRenewGoal = computed(
-    () =>
-      servicesStore.canUseAi &&
-      canStartGeneration() &&
-      Boolean(runOptions.current?.canRenew || runOptions.current?.pendingRenewal)
-  )
+  async function steerRun(runId: string, text: string): Promise<boolean> {
+    const owner = captureRuntimeOwner()
+    if (!text.trim() || agentRuns.value[runId]?.conversationId !== owner.conversationId)
+      return false
+    try {
+      await requestJson(
+        `/api/v1/agent-runs/${encodeURIComponent(runId)}/steer`,
+        { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ text: text.trim() }) },
+        'Kernel 未接收指引'
+      )
+      return true
+    } catch (error) {
+      if (ownsRuntime(owner)) runtimeError.value = getReadableErrorMessage(error, '发送指引失败')
+      return false
+    }
+  }
 
   // 删除最后一条助手回复，并基于剩余上下文重新生成。
   async function retryLastAssistantMessage(): Promise<void> {
@@ -3531,25 +1800,22 @@ export const useChatStore = defineStore('chat', () => {
     if (!latestMessage || latestMessage.role !== 'assistant' || !hasUserBeforeAssistant) {
       return
     }
-    const trigger = conversationMessages
-      .slice(0, -1)
-      .findLast(
-        (m) =>
-          m.role === 'user' &&
-          (!inputReceiptsByMessage.value.has(m.id) ||
-            inputReceiptsByMessage.value.get(m.id)?.state === 'consumed')
-      )
+    const trigger = conversationMessages.slice(0, -1).findLast((m) => m.role === 'user')
     if (!trigger) return
 
-    await generateAssistantReply({}, conversationMessages.slice(0, latestAssistantIndex), () => {
-      messages.value[conversationId] = messages.value[conversationId].filter(
-        (message) => message.id !== latestMessage.id
-      )
-      touchConversation(conversationId)
-      queueChatHistoryMutation(async () => {
-        await truncateMessagesRemote(conversationId, latestMessage.id, true)
-      }, '截断会话消息失败')
-    })
+    await generateAssistantReply(
+      { resetSession: true },
+      conversationMessages.slice(0, latestAssistantIndex),
+      () => {
+        messages.value[conversationId] = messages.value[conversationId].filter(
+          (message) => message.id !== latestMessage.id
+        )
+        touchConversation(conversationId)
+        queueChatHistoryMutation(async () => {
+          await truncateMessagesRemote(conversationId, latestMessage.id, true)
+        }, '截断会话消息失败')
+      }
+    )
   }
 
   // 编辑已发送的用户消息后重发：保留该用户消息，截断它之后的上下文。
@@ -3578,10 +1844,6 @@ export const useChatStore = defineStore('chat', () => {
       ...conversationMessages[targetMessageIndex],
       content: normalizedContent
     }
-    if (inputReceiptsByMessage.value.has(messageId)) {
-      runtimeError.value = '请通过补充回执核对原文或显式发送待下轮消息。'
-      return
-    }
     if (
       conversationMessages[targetMessageIndex].content.includes('<uikana-context') &&
       !normalizedContent.includes('<uikana-context')
@@ -3591,7 +1853,7 @@ export const useChatStore = defineStore('chat', () => {
     }
     const requestMessages = [...conversationMessages.slice(0, targetMessageIndex), targetMessage]
     const oldIds = new Set(conversationMessages.map((message) => message.id))
-    const completed = await generateAssistantReply({}, requestMessages, () => {
+    const completed = await generateAssistantReply({ resetSession: true }, requestMessages, () => {
       messages.value[conversationId] = [
         ...requestMessages,
         ...messages.value[conversationId].filter((message) => !oldIds.has(message.id))
@@ -3616,11 +1878,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function canStartGeneration(): boolean {
-    if (
-      extensionsStore.isSavingOverrides ||
-      hasPendingAgentRun.value ||
-      inputHistoryPending.value
-    ) {
+    if (extensionsStore.isSavingOverrides || hasPendingAgentRun.value || isCompacting.value) {
       return false
     }
     return canStartChatGeneration({
@@ -3643,200 +1901,62 @@ export const useChatStore = defineStore('chat', () => {
       ragMode?: 'disabled'
       skillIds?: string[]
       collaborationMode?: CollaborationMode
-      goalText?: string
-      planId?: string
-      goalPlanning?: boolean
-      goalPlannerModel?: string
+      resumeGoal?: boolean
+      resetSession?: boolean
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
-    onMessage: (data: unknown) => void,
-    allowManaged = false,
-    renewal?: SendDraftOptions['renewal']
+    onMessage: (data: unknown) => void
   ): Promise<ChatStreamDonePayload> {
     servicesStore.assertAiReady()
-    const response = await fetch(
-      `${businessApiBaseUrl}/api/v1/chat/${renewal ? 'goal/renew' : 'stream'}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream'
-        },
-        body: JSON.stringify(
-          renewal ? { conversationId: request.conversationId, ...renewal } : request
-        ),
-        signal
-      }
-    )
-
-    if (!response.ok || !response.body) {
-      throw await readHttpError(response)
+    const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
+      method: 'POST',
+      headers: { ...jsonHeaders(), Accept: 'text/event-stream' },
+      body: JSON.stringify(request),
+      signal
+    })
+    if (!response.ok) {
+      const error = await response.json().catch(() => null)
+      const detail = isPlainRecord(error?.detail) ? error.detail : error
+      throw new ChatStreamError(
+        String(detail?.code ?? ''),
+        String(detail?.message ?? '模型调用失败')
+      )
     }
-
-    return readAssistantStream(response, signal, onDelta, onMessage, '', allowManaged)
-  }
-
-  async function readAssistantStream(
-    response: Response,
-    signal: AbortSignal,
-    onDelta: (delta: string) => void,
-    onMessage: (data: unknown) => void,
-    expectedRunId = '',
-    allowManaged = false
-  ): Promise<ChatStreamDonePayload> {
-    if (!response.body) throw new Error('执行连接未返回数据，请刷新状态后重试。')
-
+    if (!response.body) throw new Error('模型服务没有返回响应流。')
     const reader = response.body.getReader()
-    const cancelReader = (): void => {
-      void reader.cancel().catch(() => {})
-    }
-    signal.addEventListener('abort', cancelReader, { once: true })
     const decoder = new TextDecoder()
     let buffer = ''
-    let donePayload: ChatStreamDonePayload | undefined
-    let streamRunId = expectedRunId
-    let committed = false
-    const checkpointDeltas = new Map<string, string>()
-    let finalCandidate = ''
-    const handleMessage = (data: unknown): void => {
-      if (!isPlainRecord(data)) return
-      if (data.conversationId && data.conversationId !== activeConversationId.value) return
-      const runId = typeof data.runId === 'string' ? data.runId : ''
-      if (
-        ['agent_loop_state', 'agent_input_status'].includes(String(data.kind)) &&
-        isUuid(data.parentRunId)
-      ) {
-        if (
-          (data.rootRunId ?? data.parentRunId) === streamRunId &&
-          isUuid(runId) &&
-          runId !== streamRunId
-        )
-          onMessage(data)
-        return
-      }
-      if (data.kind === 'goal_turn_committed') {
-        if (
-          !allowManaged ||
-          !isUuid(runId) ||
-          runId !== streamRunId ||
-          data.messageId !== `goal-${runId}`
-        )
-          return
-        committed = true
-        checkpointDeltas.clear()
-        finalCandidate = ''
-        onMessage(data)
-        return
-      }
-      if (data.kind === 'agent_input_status' && (!streamRunId || runId !== streamRunId)) return
-      if (streamRunId && runId && runId !== streamRunId) {
-        if (
-          !allowManaged ||
-          !committed ||
-          data.kind !== 'assistant_start' ||
-          !isUuid(runId) ||
-          finalMessageIdsByRun.has(runId)
-        )
-          return
-        committed = false
-      }
-      if (runId) streamRunId = runId
+    let runId = ''
+    const message = (data: unknown): void => {
+      if (!isPlainRecord(data) || data.runtimeOwner !== 'kernel') return
+      if (typeof data.runId !== 'string' || !isUuid(data.runId)) return
+      if (runId && runId !== data.runId) return
+      runId = data.runId
       onMessage(data)
     }
-    const handleDelta = (delta: string, checkpointId?: string): void => {
-      if (donePayload || (streamRunId && finalMessageIdsByRun.has(streamRunId))) return
-      if (checkpointId)
-        checkpointDeltas.set(checkpointId, (checkpointDeltas.get(checkpointId) ?? '') + delta)
-      else if (streamRunId && agentRuns.value[streamRunId]?.loop) finalCandidate += delta
-      else onDelta(delta)
-    }
-
     try {
       while (true) {
-        const { done, value } = await reader.read()
-
-        if (done) {
-          break
+        const part = await reader.read()
+        buffer += part.done ? decoder.decode() : decoder.decode(part.value, { stream: true })
+        const consumed = consumeSseBuffer(buffer, onDelta, message, part.done)
+        buffer = consumed.buffer
+        if (consumed.donePayload) {
+          const done = consumed.donePayload
+          if (done.runId && done.runId !== runId) throw new Error('回合响应归属无效。')
+          if (!['completed', 'paused', 'cancelled'].includes(done.status ?? ''))
+            throw new Error('回合返回了无效终态。')
+          return done
         }
-
-        buffer += decoder.decode(value, { stream: true })
-        const result = consumeSseBuffer(buffer, handleDelta, handleMessage)
-        buffer = result.buffer
-        donePayload = result.donePayload ?? donePayload
-        if (donePayload) break
-      }
-
-      buffer += decoder.decode()
-      if (!donePayload) {
-        const result = consumeSseBuffer(buffer, handleDelta, handleMessage, true)
-        donePayload = result.donePayload
+        if (part.done) throw new Error('Kernel 连接中断，当前回合未确认结束。')
       }
     } catch (error) {
-      if (signal.aborted) {
-        return { status: 'cancelled', ...(streamRunId ? { runId: streamRunId } : {}) }
-      }
-      await reader.cancel().catch(() => {})
+      if (signal.aborted) return { status: 'cancelled', runId }
       throw error
     } finally {
-      signal.removeEventListener('abort', cancelReader)
+      await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
-    if (signal.aborted) return { status: 'cancelled', runId: streamRunId }
-    if (!donePayload) {
-      if (signal.aborted) return { status: 'cancelled', runId: streamRunId }
-      throw new Error('执行连接已断开，运行状态尚未确认；请刷新状态后手动继续。')
-    }
-    if (streamRunId && donePayload.runId && streamRunId !== donePayload.runId)
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    donePayload.runId ||= streamRunId || undefined
-    const loop = normalizeAgentLoop(donePayload.loop)
-    if (donePayload.loop != null && !loop)
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    const currentLoop = streamRunId ? agentRuns.value[streamRunId]?.loop : null
-    const relation = loop ? compareAgentLoop(currentLoop, loop) : null
-    if (relation === 'conflict')
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    const acceptedFinal =
-      loop?.phase === 'terminal' &&
-      (relation === 'newer' || relation === 'duplicate') &&
-      agentLoopRunStatus(loop) ===
-        (donePayload.status === 'plan_ready' ? 'completed' : donePayload.status)
-    if (
-      acceptedFinal &&
-      checkpointDeltas.size &&
-      (!loop?.checkpointId || [...checkpointDeltas.keys()].some((id) => id !== loop.checkpointId))
-    ) {
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-    }
-    if (
-      acceptedFinal &&
-      loop &&
-      loop.checkpointId &&
-      !(streamRunId && finalMessageIdsByRun.has(streamRunId))
-    ) {
-      const candidate = checkpointDeltas.get(loop.checkpointId)
-      if (candidate) onDelta(candidate)
-    } else if (
-      acceptedFinal &&
-      finalCandidate &&
-      !(streamRunId && finalMessageIdsByRun.has(streamRunId))
-    ) {
-      onDelta(finalCandidate)
-    }
-    return donePayload
   }
 
   function consumeSseBuffer(
@@ -3947,551 +2067,86 @@ export const useChatStore = defineStore('chat', () => {
     return ['message', 'delta', 'done', 'error', 'abort'].includes(event)
   }
 
-  async function resumeAgentRun(runId: string): Promise<void> {
-    const conversationId = agentRuns.value[runId]?.conversationId ?? activeConversationId.value
-
-    if (
-      !conversationId ||
-      conversationId !== activeConversationId.value ||
-      (resumeOwners.has(runId) && ownsRuntime(resumeOwners.get(runId)!)) ||
-      isGenerating.value ||
-      finalMessageIdsByRun.has(runId) ||
-      agentRuns.value[runId]?.loop?.phase === 'terminal' ||
-      (agentRuns.value[runId] &&
-        clarificationTicket(agentRuns.value[runId]) &&
-        !canResumeClarification(agentRuns.value[runId])) ||
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(agentRuns.value[runId]?.status)
-    ) {
-      return
-    }
-
-    if (!servicesStore.canUseAi) {
-      runtimeError.value = servicesStore.aiUnavailableMessage
-      return
-    }
-
-    const owner = captureRuntimeOwner()
-    const run = agentRuns.value[runId]
-    const ticket = run && clarificationTicket(run)
-    if (ticket) {
-      autoResumedTickets.add(`${runId}/${ticket}`)
-      clarificationResumes.delete(runId)
-    }
-    resumeOwners.set(runId, owner)
-    resumingRunIds.value = [...resumingRunIds.value, runId]
-    replyRevision += 1
-    isGenerating.value = true
-    runtimeError.value = ''
-    generationStartedAt.value = Date.now()
-    activeThinkingCommandId.value = ''
-    const pendingMessageId = pendingAssistantMessageIdsByRun.value[runId]
-    const pendingMessage = pendingMessageId ? findMessage(pendingMessageId).message : undefined
-    const assistantMessage =
-      pendingMessage ?? addMessage('assistant', '', undefined, { persist: false })
-    const streamController = new AbortController()
-    activeChatStreamController = streamController
-    activeChatRunId = runId
-    let persistFinal = false
-
-    try {
-      servicesStore.assertAiReady()
-      const response = await fetch(
-        `${businessApiBaseUrl}/api/v1/agent-runs/${encodeURIComponent(runId)}/resume/stream`,
-        {
-          method: 'POST',
-          headers: { Accept: 'text/event-stream' },
-          signal: streamController.signal
-        }
-      )
-
-      if (!response.ok || !response.body) {
-        throw await readHttpError(response)
-      }
-
-      const donePayload = await readAssistantStream(
-        response,
-        streamController.signal,
-        (delta) => {
-          if (ownsRuntime(owner)) appendMessageContent(assistantMessage.id, delta)
-        },
-        (data) => {
-          if (ownsRuntime(owner)) handleToolStreamMessage(data, conversationId, assistantMessage.id)
-        },
-        runId,
-        managedGoal.value && runOptions.current?.currentRunId === runId
-      )
-      if (!ownsRuntime(owner)) return
-      persistFinal = completeAssistantStream(donePayload, conversationId, assistantMessage, runId)
-      removeCommittedGoalPlaceholder(donePayload, conversationId, assistantMessage)
-      if (persistFinal) {
-        pendingHistoryCommitsByRun.get(runId)?.()
-        pendingHistoryCommitsByRun.delete(runId)
-      }
-    } catch (error) {
-      if (!streamController.signal.aborted && ownsRuntime(owner)) {
-        if (error instanceof ChatStreamError && error.code === 'agent_protocol_invalid') {
-          streamController.abort()
-          failAgentProtocol(runId, conversationId)
-          assistantMessage.content = ''
-        }
-        if (activeConversationId.value === conversationId) {
-          runtimeError.value = getAgentRuntimeError(error, '恢复执行失败，请刷新后手动重试。')
-        }
-        if (
-          (isUuid(runId) &&
-            !(error instanceof ChatStreamError && error.code === 'agent_protocol_invalid')) ||
-          (error instanceof ChatStreamError && error.code === 'agent_checkpoint_conflict')
-        )
-          void refreshAgentRun(runId)
-        if (!pendingMessage) {
-          messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
-            (item) => item.id !== assistantMessage.id
-          )
-        }
-      }
-    } finally {
-      if (
-        persistFinal &&
-        ownsRuntime(owner) &&
-        assistantMessage.content.trim() &&
-        conversationId &&
-        messages.value[conversationId]?.some((item) => item.id === assistantMessage.id)
-      ) {
-        queueChatHistoryMutation(async () => {
-          await createMessageRemote(conversationId, assistantMessage)
-        }, '保存助手回复失败')
-      }
-
-      if (resumeOwners.get(runId) === owner) resumeOwners.delete(runId)
-      if (ownsRuntime(owner))
-        resumingRunIds.value = resumingRunIds.value.filter((id) => id !== runId)
-      if (activeChatStreamController === streamController) {
-        isGenerating.value = false
-        generationStartedAt.value = null
-        isStopRequested.value = false
-        if (persistFinal) activeThinkingCommandId.value = ''
-        activeChatStreamController = null
-        activeChatRunId = null
-        resumeAfterInput()
-      }
-    }
-  }
-
   function handleToolStreamMessage(
     data: unknown,
     conversationId: string,
     assistantMessageId?: string
   ): void {
-    if (!data || typeof data !== 'object' || !('kind' in data)) {
+    if (
+      !isPlainRecord(data) ||
+      data.runtimeOwner !== 'kernel' ||
+      data.conversationId !== conversationId
+    )
+      return
+    const runId = String(data.runId)
+    if (agentRuns.value[runId] && agentRuns.value[runId].conversationId !== conversationId) return
+    const kind = String(data.kind)
+    if (kind === 'assistant_start') {
+      if (activeConversationId.value === conversationId) activeChatRunId = runId
+      upsertAgentRun({
+        id: runId,
+        conversationId,
+        status: 'running',
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      })
       return
     }
-
-    const payload = data as Record<string, unknown>
-    if (
-      activeConversationId.value !== conversationId ||
-      (payload.conversationId && payload.conversationId !== conversationId)
-    )
+    if (kind === 'thinking_delta' && assistantMessageId) {
+      appendMessageThinking(assistantMessageId, String(data.delta ?? ''))
       return
-    const kind = String(payload.kind ?? '')
-    const runId = typeof payload.runId === 'string' ? payload.runId : ''
-    const fileChangesStore = useFileChangesStore()
-
-    if (
-      runId &&
-      agentRuns.value[runId]?.conversationId &&
-      agentRuns.value[runId].conversationId !== conversationId
-    )
+    }
+    if (kind === 'kernel_plan' && Array.isArray(data.entries)) {
+      nativePlans.value[conversationId] = data.entries
+        .filter(isPlainRecord)
+        .map((step) => ({
+          content: String(step.content ?? ''),
+          status: String(step.status ?? 'pending')
+        }))
+        .filter((step) => step.content)
       return
-    if (kind === 'agent_input_status') {
+    }
+    if (kind === 'kernel_goal' && isPlainRecord(data.goal)) {
+      nativeGoals.value[conversationId] = normalizeNativeGoal(data.goal)
+      return
+    }
+    if (kind === 'kernel_usage') {
+      if (typeof data.used === 'number' && typeof data.size === 'number') {
+        contextUsage.value[conversationId] = { used: data.used, size: data.size }
+      }
+      return
+    }
+    if (kind === 'kernel_notice' || kind === 'kernel_compacted') {
+      contextNotices.value[conversationId] = String(data.message ?? '')
+      return
+    }
+    if (kind === 'tool_call_started' || kind === 'tool_call_done') {
       const run = agentRuns.value[runId]
-      const receipt = parseInputReceipt(payload, conversationId, runId)
-      if (!receipt || !run) return
-      run.inputs = mergeInputReceipt(run.inputs ?? [], receipt)
-      // SSE 仅确认控制状态。由同载荷的 POST 回执触发推进，原文冲突仍可安全对账。
-      reconcileInputDrafts()
-      if (!run.parentRunId) void hydrateInputMessages()
-      return
-    }
-    if (kind === 'agent_loop_state' && isUuid(payload.parentRunId)) {
-      const operation = Object.values(agentOperations.value).find(
-        (item) =>
-          item.conversationId === conversationId &&
-          item.runId === payload.parentRunId &&
-          ((item.subjectType === 'agent_run' && item.subjectId === runId) ||
-            (item.subjectType === 'agent_run_group' && item.childRunIds?.includes(runId ?? '')))
-      )
-      const loop = normalizeAgentLoop(payload.loop)
-      if (operation && loop && isUuid(runId))
-        upsertAgentRun({
-          id: runId,
-          conversationId,
-          parentRunId: operation.runId,
-          ...teamRunMetadata(payload),
-          ...(typeof payload.subtaskProfile === 'string'
-            ? { subtaskProfile: payload.subtaskProfile }
-            : {}),
-          ...(payload.subtaskWritable === true ? { subtaskWritable: true } : {}),
-          loop,
-          status: agentLoopRunStatus(loop),
-          updatedAt: Date.now()
-        })
-      return
-    }
-    if (kind === 'goal_turn_committed' && isUuid(runId) && payload.messageId === `goal-${runId}`) {
-      finalMessageIdsByRun.set(runId, payload.messageId)
-      committedGoalMessages.set(runId, { conversationId, messageId: payload.messageId })
-      delete pendingAssistantMessageIdsByRun.value[runId]
-      const message = assistantMessageId ? findMessage(assistantMessageId).message : undefined
-      if (message) {
-        delete message.thinking
-        message.content = ''
+      if (!run || typeof data.toolCallId !== 'string') return
+      const step: KernelStep = {
+        toolCallId: data.toolCallId,
+        toolName: String(data.toolName ?? ''),
+        args: isPlainRecord(data.args) ? data.args : {},
+        status:
+          kind === 'tool_call_started'
+            ? 'running'
+            : isPlainRecord(data.result) && data.result.ok === true
+              ? 'completed'
+              : 'failed'
       }
-      void recoverGoalMessages(captureRuntimeOwner())
-      void refreshAgentRun(runId)
+      const steps = run.steps ?? []
+      run.steps = [...steps.filter((item) => item.toolCallId !== step.toolCallId), step]
       return
     }
-    if (runId && assistantMessageId && !finalMessageIdsByRun.has(runId)) {
-      pendingAssistantMessageIdsByRun.value[runId] = assistantMessageId
-    }
-    if (kind === 'agent_loop_state') {
-      const loop = normalizeAgentLoop(payload.loop)
-      if (!runId || !loop) {
-        failAgentProtocol(runId, conversationId)
-        throw new ChatStreamError(
-          'agent_protocol_invalid',
-          agentLoopErrorMessage('agent_protocol_invalid')
-        )
-      }
-      upsertAgentRun({
-        id: runId,
-        conversationId,
-        status: agentLoopRunStatus(loop),
-        loop,
-        updatedAt: Date.now()
-      })
-      return
-    }
-
-    if (ragStore.consumeSseEvent(payload, conversationId, assistantMessageId)) {
-      if (assistantMessageId) {
-        const { message } = findMessage(assistantMessageId)
-        const citations = ragStore.citationsByMessageId[assistantMessageId]
-        if (message && citations)
-          message.ragCitations = citations.map((citation) => ({ ...citation }))
-      }
-      return
-    }
-
-    if (contextCompressionStore.consumeSseEvent(payload, conversationId)) {
-      return
-    }
-
-    if (runId) {
-      void fileChangesStore.registerRun(runId, conversationId)
-    }
-
-    if (fileChangesStore.consumeSseEvent(payload, conversationId)) {
-      return
-    }
-
-    if (extensionsStore.consumeSseEvent(payload, conversationId)) {
-      if (runId) {
-        upsertAgentRun({
-          id: runId,
-          conversationId,
-          status: 'running',
-          updatedAt: Date.now()
-        })
-      }
-      return
-    }
-
-    if (kind === 'workspace_access_status') {
-      applyWorkspaceAccessEvent(payload, conversationId)
-      return
-    }
-
-    if (kind === 'plan_proposed' && isPlainRecord(payload.plan)) {
-      const plan = normalizePlan(payload.plan as unknown as PlanOut)
-      plans.value[conversationId] = plan
-      if (assistantMessageId) {
-        const { message } = findMessage(assistantMessageId)
-        if (message) {
-          message.planStatus = 'pending'
-          message.planId = plan.id
-        }
-      }
-      return
-    }
-
-    if ((kind === 'thinking_delta' || kind === 'agent_thinking') && assistantMessageId) {
-      appendMessageThinking(
-        assistantMessageId,
-        String(kind === 'agent_thinking' ? (payload.content ?? '') : (payload.delta ?? ''))
-      )
-      return
-    }
-
-    if (kind === 'agent_operation_status' && isPlainRecord(payload.operation)) {
-      const operation = normalizeAgentOperation(payload.operation)
-      if (operation.conversationId !== conversationId) return
-      const previous = agentOperations.value[operation.id]
-      agentOperations.value[operation.id] = operation
-      if (assistantMessageId && previous?.status !== operation.status) {
-        const suffix = formatAgentOperationStatus(operation.status)
-        appendMessageThinking(
-          assistantMessageId,
-          `${operation.publicSummary}${suffix ? ` · ${suffix}` : ''}\n`
-        )
-      }
-      if (['requested', 'waiting_host', 'running'].includes(operation.status)) {
-        upsertAgentRun({
-          id: operation.runId,
-          conversationId: operation.conversationId || conversationId,
-          status: 'waiting_host',
-          updatedAt: operation.updatedAt
-        })
-      }
-      return
-    }
-
-    if (kind === 'goal_state') {
-      if (isPlainRecord(payload.goal)) {
-        const goal = normalizeGoalOut(payload.goal as unknown as GoalOut)
-        goalStates.value[conversationId] = goalToRuntimeState(goal)
-        syncConversationGoal(conversationId, goal)
-      } else {
-        goalStates.value[conversationId] = normalizeGoalRuntimeState(payload)
-      }
-      return
-    }
-
-    if (kind === 'assistant_start' && runId) {
-      if (isGenerating.value && isUuid(runId)) activeChatRunId = runId
-      upsertAgentRun({
-        id: runId,
-        conversationId,
-        status: 'running',
-        updatedAt: Date.now()
-      })
-      return
-    }
-
-    if (
-      (kind === 'tool_call_started' ||
-        kind === 'tool_call_progress' ||
-        kind === 'tool_call_done') &&
-      runId
-    ) {
-      const toolName = String(payload.toolName ?? '')
-
-      if (isFileToolName(toolName)) {
-        upsertFileToolActivity(payload, conversationId, runId, toolName, kind)
-      }
-
-      upsertAgentRun({
-        id: runId,
-        conversationId,
-        status: 'running',
-        updatedAt: Date.now()
-      })
-      return
-    }
-
-    if (kind === 'approval_requested') {
-      const approval = normalizeApproval(payload, runId)
+    if (kind === 'approval_requested' || kind === 'approval_resolved') {
+      const approval = normalizeApproval(data, runId)
       approvals.value[approval.id] = approval
-      upsertAgentRun({
-        id: approval.runId,
-        conversationId,
-        status: 'waiting_approval'
-      })
+      const run = agentRuns.value[runId]
+      if (run) run.status = kind === 'approval_requested' ? 'waiting_approval' : 'running'
       return
     }
-
-    if (kind === 'approval_resolved') {
-      const approval = normalizeApproval(payload, runId)
-      approvals.value[approval.id] = approval
-      return
-    }
-
-    terminalJobsStore.consumeChatCommandEvent(payload, conversationId)
-
-    if (kind === 'command_job_started' || kind === 'command_job_status') {
-      const source = isPlainRecord(payload.job) ? payload.job : payload
-      const job = normalizeCommandJob({ ...source, conversationId })
-      upsertCommandJob(job)
-
-      if (kind === 'command_job_started' && job.status === 'running') {
-        // 后开始的命令直接替换上一条，聊天区不累积历史命令。
-        activeThinkingCommandId.value = job.id
-      }
-      return
-    }
-
-    if (kind === 'command_job_output') {
-      const jobId = String(payload.jobId ?? payload.id ?? '')
-
-      if (jobId) {
-        appendCommandJobOutput(jobId, conversationId, payload)
-      }
-      return
-    }
-
-    if (kind === 'run_status') {
-      upsertAgentRun(normalizeAgentRun({ ...payload, conversationId }))
-      if (
-        runId &&
-        ['completed', 'failed', 'interrupted', 'cancelled'].includes(String(payload.status))
-      ) {
-        void fileChangesStore.loadRunChanges(runId, true)
-      }
-    }
-  }
-
-  function applyWorkspaceAccessEvent(
-    payload: Record<string, unknown>,
-    conversationId: string
-  ): void {
-    const currentWorkspace = workspaces.value[conversationId]
-    const accessStatus = normalizeWorkspaceAccessStatus(payload.accessStatus)
-
-    if (!currentWorkspace && !payload.workspacePath) {
-      return
-    }
-
-    const nextWorkspace = normalizeWorkspace({
-      ...currentWorkspace,
-      workspaceId:
-        typeof payload.workspaceId === 'string'
-          ? payload.workspaceId
-          : (currentWorkspace?.workspaceId ?? null),
-      workspacePath:
-        typeof payload.workspacePath === 'string'
-          ? payload.workspacePath
-          : (currentWorkspace?.workspacePath ?? null),
-      accessStatus,
-      runtimeOwner:
-        typeof payload.runtimeOwner === 'string'
-          ? payload.runtimeOwner
-          : (currentWorkspace?.runtimeOwner ?? null),
-      accessCheckedAt:
-        numberOrUndefined(payload.checkedAt ?? payload.accessCheckedAt) ?? Date.now(),
-      accessErrorCode:
-        typeof (payload.errorCode ?? payload.accessErrorCode) === 'string'
-          ? String(payload.errorCode ?? payload.accessErrorCode)
-          : null,
-      missing: accessStatus === 'missing'
-    })
-    workspaces.value[conversationId] = nextWorkspace
-    mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
-
-    const message = typeof payload.message === 'string' ? payload.message : ''
-    const translated = translateApiErrorCode(nextWorkspace.accessErrorCode ?? undefined)
-    workspaceError.value =
-      accessStatus === 'ok' || accessStatus === 'unknown' ? '' : translated || message
-  }
-
-  function upsertFileToolActivity(
-    payload: Record<string, unknown>,
-    conversationId: string,
-    runId: string,
-    toolName: FileToolName,
-    kind: string
-  ): void {
-    const args = isPlainRecord(payload.args) ? payload.args : {}
-    const result = isPlainRecord(payload.result) ? payload.result : {}
-    const id = String(payload.toolCallId ?? `${runId}:${toolName}:${getToolRelativePath(args)}`)
-    const errorCode = String(result.code ?? payload.errorCode ?? '')
-    const rawError = String(payload.error ?? result.message ?? '')
-    const failed = kind === 'tool_call_done' && (result.ok === false || Boolean(rawError))
-    const existing = fileToolActivities.value[id]
-    const relativePath = Object.keys(args).length
-      ? getToolRelativePath(args)
-      : (existing?.relativePath ?? '未提供相对路径')
-    const readableError = failed
-      ? translateApiErrorCode(errorCode) || rawError || '文件工具执行失败，请检查工作区访问状态。'
-      : ''
-
-    fileToolActivities.value[id] = {
-      id,
-      conversationId,
-      runId,
-      toolName,
-      relativePath,
-      status: kind === 'tool_call_done' ? (failed ? 'failed' : 'completed') : 'running',
-      ...(errorCode ? { errorCode } : {}),
-      ...(readableError ? { error: readableError } : {}),
-      updatedAt: Date.now()
-    }
-
-    if (failed) {
-      runtimeError.value = readableError
-    }
-  }
-
-  function appendCommandJobOutput(
-    jobId: string,
-    conversationId: string,
-    payload: Record<string, unknown>
-  ): void {
-    if (commandJobs.value[jobId]) {
-      mergeCommandJobOutput(jobId, {
-        output: String(payload.output ?? payload.delta ?? ''),
-        cursor: payload.cursor ?? payload.outputCursor,
-        truncated: payload.truncated
-      })
-      return
-    }
-
-    upsertCommandJob(
-      normalizeCommandJob({
-        id: jobId,
-        conversationId,
-        command: payload.command,
-        status: 'running',
-        output: String(payload.output ?? payload.delta ?? ''),
-        outputCursor:
-          numberOrUndefined(payload.cursor ?? payload.outputCursor) ??
-          String(payload.output ?? payload.delta ?? '').length,
-        outputTruncated: payload.truncated === true
-      })
-    )
-  }
-
-  function mergeCommandJobOutput(
-    jobId: string,
-    payload: { output?: unknown; cursor?: unknown; truncated?: unknown }
-  ): void {
-    const job = commandJobs.value[jobId]
-
-    if (!job) {
-      return
-    }
-
-    const output = String(payload.output ?? '')
-    const cursor = numberOrUndefined(payload.cursor)
-    const isTruncated = payload.truncated === true
-
-    if (isTruncated) {
-      commandJobs.value[jobId] = {
-        ...job,
-        output,
-        outputCursor: Math.max(job.outputCursor, cursor ?? job.outputCursor),
-        outputTruncated: true
-      }
-      return
-    }
-
-    if (cursor !== undefined && cursor <= job.outputCursor) {
-      return
-    }
-
-    commandJobs.value[jobId] = {
-      ...job,
-      output: `${job.output}${output}`,
-      outputCursor: cursor ?? job.outputCursor + output.length
-    }
+    if (kind === 'run_status')
+      upsertAgentRun(normalizeAgentRun({ ...data, id: runId, conversationId }))
   }
 
   function touchConversation(conversationId: string): void {
@@ -4572,18 +2227,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function updateConversationRemote(
     conversationId: string,
-    payload: Partial<
-      Pick<
-        Conversation,
-        | 'title'
-        | 'updatedAt'
-        | 'contextLength'
-        | 'folderId'
-        | 'collaborationMode'
-        | 'goalText'
-        | 'goalStatus'
-      >
-    >
+    payload: Partial<Pick<Conversation, 'title' | 'updatedAt' | 'contextLength' | 'folderId'>>
   ): Promise<Conversation> {
     return requestJson<Conversation>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
@@ -4596,29 +2240,9 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  async function decidePlanRemote(
-    conversationId: string,
-    planId: string,
-    payload: { decision: 'revise' | 'start' | 'exit'; assistantMessageId?: string }
-  ): Promise<PlanOut> {
-    return requestJson<PlanOut>(
-      `/api/v1/conversations/${encodeURIComponent(conversationId)}/plans/${encodeURIComponent(planId)}/decision`,
-      {
-        method: 'POST',
-        headers: jsonHeaders(),
-        body: JSON.stringify(payload)
-      },
-      '更新计划失败'
-    )
-  }
-
-  async function deleteConversationRemote(
-    conversationId: string,
-    confirmTerminateJobs = false
-  ): Promise<void> {
-    const query = confirmTerminateJobs ? '?confirmTerminateJobs=true' : ''
+  async function deleteConversationRemote(conversationId: string): Promise<void> {
     await requestJson<{ ok: boolean }>(
-      `/api/v1/conversations/${encodeURIComponent(conversationId)}${query}`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
       {
         method: 'DELETE'
       },
@@ -4994,165 +2618,8 @@ export const useChatStore = defineStore('chat', () => {
       workspacePlatform:
         typeof conversation.workspacePlatform === 'string' ? conversation.workspacePlatform : null,
       toolApprovalMode: normalizeToolApprovalMode(conversation.toolApprovalMode),
-      ragEnabled:
-        typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined,
-      collaborationMode: normalizeCollaborationMode(conversation.collaborationMode),
-      goalText: typeof conversation.goalText === 'string' ? conversation.goalText : null,
-      goalStatus: normalizeGoalStatus(conversation.goalStatus)
+      ragEnabled: typeof conversation.ragEnabled === 'boolean' ? conversation.ragEnabled : undefined
     }
-  }
-
-  function normalizePlan(plan: PlanOut): PlanOut {
-    return {
-      id: String(plan.id),
-      conversationId: String(plan.conversationId),
-      sourceMessageId: typeof plan.sourceMessageId === 'string' ? plan.sourceMessageId : null,
-      assistantMessageId:
-        typeof plan.assistantMessageId === 'string' ? plan.assistantMessageId : null,
-      status: normalizePersistedPlanStatus(plan.status),
-      revision: Number(plan.revision) || 1,
-      contentMarkdown: String(plan.contentMarkdown ?? ''),
-      managedGoal: plan.managedGoal === true,
-      createdAt: Number(plan.createdAt) || Date.now(),
-      updatedAt: Number(plan.updatedAt) || Date.now(),
-      confirmedAt: plan.confirmedAt === null ? null : numberOrUndefined(plan.confirmedAt),
-      exitedAt: plan.exitedAt === null ? null : numberOrUndefined(plan.exitedAt)
-    }
-  }
-
-  function normalizePersistedPlanStatus(value: unknown): PersistedPlanStatus {
-    return ['confirmed', 'revising', 'exited'].includes(String(value))
-      ? (value as PersistedPlanStatus)
-      : 'pending'
-  }
-
-  function normalizeGoalRuntimeState(source: Record<string, unknown>): GoalRuntimeState {
-    const rawTodos = Array.isArray(source.todos) ? source.todos : []
-    const rawEvidence = Array.isArray(source.evidence) ? source.evidence : []
-    const rawEvidenceDetails = Array.isArray(source.evidenceDetails)
-      ? source.evidenceDetails
-      : rawEvidence
-    return {
-      summary: typeof source.summary === 'string' ? source.summary : '',
-      todos: rawTodos
-        .filter(isPlainRecord)
-        .map((item, index) => ({
-          id: typeof item.id === 'string' ? item.id : `todo-${index + 1}`,
-          text: typeof item.text === 'string' ? item.text : '',
-          status: normalizeGoalTodoStatus(item.status)
-        }))
-        .filter((item) => item.text.trim()),
-      evidence: rawEvidence.filter((item): item is string => typeof item === 'string'),
-      evidenceDetails: normalizeGoalEvidence(rawEvidenceDetails),
-      verificationStatus: normalizeVerificationStatus(source.verificationStatus),
-      updatedAt: numberOrUndefined(source.updatedAt) ?? Date.now()
-    }
-  }
-
-  function normalizeGoalOut(goal: GoalOut): GoalOut {
-    const runtimeState = normalizeGoalRuntimeState(goal as unknown as Record<string, unknown>)
-    return {
-      ...runtimeState,
-      id: String(goal.id),
-      conversationId: String(goal.conversationId),
-      status: normalizeGoalStatus(goal.status),
-      userPrompt: String(goal.userPrompt ?? ''),
-      createdAt: Number(goal.createdAt) || Date.now(),
-      completedAt: goal.completedAt === null ? null : numberOrUndefined(goal.completedAt),
-      stoppedAt: goal.stoppedAt === null ? null : numberOrUndefined(goal.stoppedAt)
-    }
-  }
-
-  function goalToRuntimeState(goal: GoalOut): GoalRuntimeState {
-    return {
-      summary: goal.summary,
-      todos: goal.todos.map((todo) => ({ ...todo })),
-      evidence: [...goal.evidence],
-      evidenceDetails: goal.evidenceDetails.map((item) => ({
-        ...item,
-        paths: [...item.paths]
-      })),
-      verificationStatus: goal.verificationStatus,
-      updatedAt: goal.updatedAt
-    }
-  }
-
-  function normalizeGoalEvidence(rawEvidence: unknown[]): GoalEvidence[] {
-    return rawEvidence
-      .map((item, index): GoalEvidence | null => {
-        if (typeof item === 'string') {
-          const summary = item.trim()
-          if (!summary) return null
-          return {
-            id: `evidence-${index + 1}`,
-            kind: 'manual',
-            summary,
-            command: null,
-            paths: [],
-            createdAt: Date.now()
-          }
-        }
-        if (!isPlainRecord(item)) return null
-        const summary = typeof item.summary === 'string' ? item.summary.trim() : ''
-        if (!summary) return null
-        const rawPaths = Array.isArray(item.paths) ? item.paths : []
-        return {
-          id: typeof item.id === 'string' && item.id.trim() ? item.id : `evidence-${index + 1}`,
-          kind: normalizeGoalEvidenceKind(item.kind),
-          summary,
-          command: typeof item.command === 'string' && item.command.trim() ? item.command : null,
-          paths: rawPaths.filter((path): path is string => typeof path === 'string'),
-          createdAt: numberOrUndefined(item.createdAt) ?? Date.now()
-        }
-      })
-      .filter((item): item is GoalEvidence => Boolean(item))
-  }
-
-  function normalizeGoalEvidenceKind(value: unknown): GoalEvidence['kind'] {
-    return ['verification', 'diff', 'files'].includes(String(value))
-      ? (value as GoalEvidence['kind'])
-      : 'manual'
-  }
-
-  function syncConversationGoal(conversationId: string, goal: GoalOut): void {
-    conversations.value = conversations.value.map((conversation) =>
-      conversation.id === conversationId
-        ? {
-            ...conversation,
-            collaborationMode: goal.status === 'completed' ? 'chat' : 'goal',
-            goalText: goal.userPrompt,
-            goalStatus: goal.status,
-            updatedAt: Math.max(conversation.updatedAt, goal.updatedAt)
-          }
-        : conversation
-    )
-  }
-
-  function normalizeGoalTodoStatus(value: unknown): GoalTodo['status'] {
-    return ['in_progress', 'completed', 'blocked'].includes(String(value))
-      ? (value as GoalTodo['status'])
-      : 'pending'
-  }
-
-  function normalizeVerificationStatus(value: unknown): GoalRuntimeState['verificationStatus'] {
-    return ['pending', 'passed', 'failed'].includes(String(value))
-      ? (value as GoalRuntimeState['verificationStatus'])
-      : 'unknown'
-  }
-
-  function restorePlanCard(conversationId: string, plan: PlanOut): void {
-    const conversationMessages = messages.value[conversationId] ?? []
-    const target =
-      (plan.assistantMessageId
-        ? conversationMessages.find((message) => message.id === plan.assistantMessageId)
-        : undefined) ??
-      [...conversationMessages].reverse().find((message) => message.role === 'assistant')
-    if (!target) {
-      return
-    }
-    target.planId = plan.id
-    target.planStatus =
-      plan.status === 'pending' || plan.status === 'revising' ? 'pending' : undefined
   }
 
   function normalizeWorkspace(workspace: WorkspaceOut): WorkspaceOut {
@@ -5220,41 +2687,10 @@ export const useChatStore = defineStore('chat', () => {
     return value === 'auto' || value === 'yolo' || value === 'ask' ? value : 'ask'
   }
 
-  function normalizeCollaborationMode(value: unknown): CollaborationMode {
-    return value === 'plan' || value === 'goal' ? value : 'chat'
-  }
-
-  function normalizeGoalStatus(value: unknown): GoalStatus {
-    return ['running', 'waiting_confirmation', 'blocked', 'completed'].includes(String(value))
-      ? (value as GoalStatus)
-      : 'idle'
-  }
-
   function normalizeWorkspaceAccessStatus(value: unknown): WorkspaceAccessStatus {
     return value === 'ok' || value === 'missing' || value === 'denied' || value === 'partial'
       ? value
       : 'unknown'
-  }
-
-  function isFileToolName(value: string): value is FileToolName {
-    return value === 'read_file' || value === 'write_file' || value === 'edit_file'
-  }
-
-  function getToolRelativePath(args: Record<string, unknown>): string {
-    const path = args.relativePath ?? args.path ?? args.filePath ?? args.targetPath
-
-    if (typeof path !== 'string' || !path.trim()) {
-      return '未提供相对路径'
-    }
-
-    const workspacePath = activeWorkspace.value.workspacePath?.replace(/\/$/, '')
-    const normalizedPath = path.trim()
-
-    if (workspacePath && normalizedPath.startsWith(`${workspacePath}/`)) {
-      return normalizedPath.slice(workspacePath.length + 1)
-    }
-
-    return normalizedPath
   }
 
   function normalizeApproval(data: unknown, fallbackRunId: string): AgentApproval {
@@ -5267,9 +2703,10 @@ export const useChatStore = defineStore('chat', () => {
       tool: String(source.toolName ?? source.tool ?? 'bash'),
       subject: String(source.subject ?? source.command ?? source.description ?? '待审批命令'),
       args: isPlainRecord(source.args) ? source.args : undefined,
-      ...(source.approvalScope === 'once' ? { approvalScope: 'once' } : {}),
-      ...(typeof source.teamProjectId === 'string' ? { teamProjectId: source.teamProjectId } : {}),
-      provider: source.provider === 'mcp' ? 'mcp' : 'builtin',
+      provider:
+        source.provider === 'mcp' || String(source.toolName).startsWith('mcp__')
+          ? 'mcp'
+          : 'builtin',
       mcpServerId: typeof source.mcpServerId === 'string' ? source.mcpServerId : undefined,
       mcpServerName: typeof source.mcpServerName === 'string' ? source.mcpServerName : undefined,
       mcpOriginalToolName:
@@ -5281,188 +2718,53 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function createApprovalDecisionPayload(decision: ApprovalDecision): ApprovalDecisionPayload {
-    const payloads: Record<ApprovalDecision, ApprovalDecisionPayload> = {
-      allow_once: { decision: 'approved', decisionScope: 'once' },
-      allow_conversation: { decision: 'approved', decisionScope: 'conversation' },
-      allow_workspace: { decision: 'approved', decisionScope: 'workspace' },
-      deny: { decision: 'denied', decisionScope: null }
-    }
-
-    return payloads[decision]
+    return { decision: decision === 'deny' ? 'denied' : 'approved', decisionScope: 'once' }
   }
 
   function normalizeAgentRun(data: unknown): AgentRun {
     const source = isPlainRecord(data) ? data : {}
-    const loop = normalizeAgentLoop(source.loop)
-    const invalidLoop = source.loop != null && !loop
-    if (invalidLoop)
-      throw new ChatStreamError(
-        'agent_protocol_invalid',
-        agentLoopErrorMessage('agent_protocol_invalid')
-      )
-
     return {
-      id: String(source.id ?? source.runId ?? createId('run')),
-      conversationId: String(source.conversationId ?? activeConversationId.value),
-      ...(typeof source.triggerMessageId === 'string'
-        ? { triggerMessageId: source.triggerMessageId }
-        : {}),
-      ...(isUuid(source.parentRunId) ? { parentRunId: source.parentRunId } : {}),
-      ...teamRunMetadata(source),
-      ...(typeof source.turnStartMessageId === 'string'
-        ? { turnStartMessageId: source.turnStartMessageId }
-        : {}),
-      ...(typeof source.subtaskProfile === 'string'
-        ? { subtaskProfile: source.subtaskProfile }
-        : {}),
-      ...(source.subtaskWritable === true ? { subtaskWritable: true } : {}),
-      ...(isPlainRecord(source.turnEnd) &&
-      typeof source.turnEnd.messageId === 'string' &&
-      typeof source.turnEnd.ordinal === 'number' &&
-      Number.isSafeInteger(source.turnEnd.ordinal) &&
-      source.turnEnd.ordinal > 0
-        ? { turnEnd: { messageId: source.turnEnd.messageId, ordinal: source.turnEnd.ordinal } }
-        : {}),
-      status: normalizeAgentRunStatus(source.status),
-      error: typeof source.error === 'string' ? source.error : undefined,
+      id: String(source.id ?? source.runId ?? ''),
+      conversationId: String(source.conversationId ?? ''),
+      status: normalizeAgentRunStatus(String(source.status ?? '')),
       createdAt: numberOrUndefined(source.createdAt),
       updatedAt: numberOrUndefined(source.updatedAt),
-      loop,
-      finishedAt: source.finishedAt === null ? null : numberOrUndefined(source.finishedAt)
+      finishedAt: numberOrUndefined(source.finishedAt),
+      triggerMessageId:
+        typeof source.triggerMessageId === 'string' ? source.triggerMessageId : undefined,
+      goal: isPlainRecord(source.goal) ? normalizeNativeGoal(source.goal) : undefined,
+      steps: Array.isArray(source.steps) ? (source.steps as KernelStep[]) : undefined,
+      approvals: Array.isArray(source.approvals) ? source.approvals : undefined
     }
   }
 
-  function teamRunMetadata(source: Record<string, unknown>): Partial<AgentRun> {
+  function normalizeNativeGoal(data: Record<string, unknown>): KernelGoal {
     return {
-      ...(isUuid(source.teamSessionId) ? { teamSessionId: source.teamSessionId } : {}),
-      ...(typeof source.teamProjectId === 'string' ? { teamProjectId: source.teamProjectId } : {}),
-      ...(typeof source.teamProjectTitle === 'string'
-        ? { teamProjectTitle: source.teamProjectTitle }
-        : {}),
-      ...(source.inputEnabled === true ? { inputEnabled: true } : {})
-    }
-  }
-
-  function normalizeAgentOperation(data: unknown): AgentOperation {
-    const source = isPlainRecord(data) ? data : {}
-    return {
-      id: String(source.id ?? createId('operation')),
-      runId: String(source.runId ?? ''),
-      conversationId: String(source.conversationId ?? activeConversationId.value),
-      operationType: String(source.operationType ?? 'host_operation'),
-      executor: source.executor === 'ai_runtime' ? 'ai_runtime' : 'business_api',
-      status: normalizeAgentOperationStatus(source.status),
-      subjectType: typeof source.subjectType === 'string' ? source.subjectType : null,
-      subjectId: typeof source.subjectId === 'string' ? source.subjectId : null,
-      ...(Array.isArray(source.childRunIds) &&
-      source.childRunIds.length <= 4 &&
-      source.childRunIds.every(isUuid)
-        ? { childRunIds: source.childRunIds as string[] }
-        : {}),
-      approvalId: typeof source.approvalId === 'string' ? source.approvalId : null,
-      publicSummary: String(source.publicSummary ?? '正在执行宿主事务'),
-      errorCode: typeof source.errorCode === 'string' ? source.errorCode : null,
-      requiresUserAction: source.requiresUserAction === true,
-      createdAt: numberOrUndefined(source.createdAt) ?? Date.now(),
-      updatedAt: numberOrUndefined(source.updatedAt) ?? Date.now(),
-      finishedAt: source.finishedAt === null ? null : numberOrUndefined(source.finishedAt)
-    }
-  }
-
-  function normalizeCommandJob(data: unknown): CommandJob {
-    const source = isPlainRecord(data) ? data : {}
-
-    return {
-      id: String(source.id ?? source.jobId ?? createId('job')),
-      conversationId: String(source.conversationId ?? activeConversationId.value),
-      runId: typeof source.runId === 'string' ? source.runId : undefined,
-      command: String(source.command ?? source.subject ?? '后台命令'),
-      cwd: typeof source.cwd === 'string' ? source.cwd : undefined,
-      status: normalizeCommandJobStatus(source.status),
-      output: String(source.output ?? ''),
-      outputCursor: Number(source.outputCursor ?? source.cursor ?? 0) || 0,
-      outputTruncated: source.outputTruncated === true || source.truncated === true,
-      exitCode: source.exitCode === null ? null : numberOrUndefined(source.exitCode),
-      updatedAt: numberOrUndefined(source.updatedAt)
+      objective: String(data.objective ?? ''),
+      status: String(data.status ?? 'idle'),
+      continuations: typeof data.continuations === 'number' ? data.continuations : undefined,
+      stopCause: typeof data.stopCause === 'string' ? data.stopCause : undefined
     }
   }
 
   function upsertAgentRun(run: AgentRun): void {
     const previous = agentRuns.value[run.id]
-    if (previous && previous.conversationId !== run.conversationId) return
-    if (previous && run.triggerMessageId) previous.triggerMessageId = run.triggerMessageId
     if (
       previous &&
-      !previous.cancelRequested &&
-      !previous.error &&
-      !run.loop &&
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(previous.status) &&
-      ['running', 'waiting_host', 'waiting_approval'].includes(run.status)
+      (previous.conversationId !== run.conversationId ||
+        (run.updatedAt ?? 0) < (previous.updatedAt ?? 0))
     )
       return
-    if (run.loop) {
-      const relation = compareAgentLoop(previous?.loop, run.loop)
-      if (relation === 'stale') return
-      if (relation === 'conflict')
-        throw new ChatStreamError(
-          'agent_protocol_invalid',
-          agentLoopErrorMessage('agent_protocol_invalid')
-        )
-      if (relation === 'duplicate') {
-        if (previous && run.turnEnd) previous.turnEnd = run.turnEnd
-        if (previous && run.turnStartMessageId) previous.turnStartMessageId = run.turnStartMessageId
-        if (previous && run.parentRunId) previous.parentRunId = run.parentRunId
-        if (previous) Object.assign(previous, teamRunMetadata({ ...run }))
-        return
-      }
+    agentRuns.value[run.id] = { ...previous, ...run }
+    for (const approval of run.approvals ?? []) {
+      const normalized = normalizeApproval(approval, run.id)
+      approvals.value[normalized.id] = normalized
     }
-    const loop = run.loop ?? previous?.loop
-    const cancellationConfirmed =
-      previous?.cancelRequested &&
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status) &&
-      (!run.loop || run.loop.phase === 'terminal')
-    const cancelRequested = Boolean(previous?.cancelRequested && !cancellationConfirmed)
-    const status = cancelRequested
-      ? 'cancelled'
-      : cancellationConfirmed && !run.loop
-        ? run.status
-        : loop
-          ? agentLoopRunStatus(loop)
-          : run.status
-    agentRuns.value[run.id] = {
-      ...previous,
-      ...run,
-      ...(loop ? { loop } : {}),
-      status,
-      cancelRequested,
-      ...(['running', 'waiting_host', 'waiting_approval'].includes(status)
-        ? { finishedAt: null }
-        : {})
-    }
-    if (!previous && isGenerating.value && isUuid(run.id)) void refreshAgentRun(run.id)
-  }
-
-  function upsertCommandJob(job: CommandJob): void {
-    const existing = commandJobs.value[job.id]
-    const mergedJob = {
-      ...existing,
-      ...job,
-      output: job.output || existing?.output || '',
-      outputCursor: Math.max(job.outputCursor, existing?.outputCursor ?? 0),
-      outputTruncated: job.outputTruncated || existing?.outputTruncated
-    }
-    commandJobs.value[job.id] = mergedJob
-
-    const order = commandJobOrder.value[job.conversationId] ?? []
-    commandJobOrder.value[job.conversationId] = [job.id, ...order.filter((id) => id !== job.id)]
-
-    if (job.runId && !agentRuns.value[job.runId]) {
-      upsertAgentRun({
-        id: job.runId,
-        conversationId: job.conversationId,
-        status: 'running',
-        updatedAt: mergedJob.updatedAt
-      })
+    if (run.goal) {
+      const latest = Object.values(agentRuns.value)
+        .filter((entry) => entry.conversationId === run.conversationId && entry.goal)
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+      if (latest?.id === run.id) nativeGoals.value[run.conversationId] = run.goal
     }
   }
 
@@ -5479,7 +2781,7 @@ export const useChatStore = defineStore('chat', () => {
       'running',
       'waiting_host',
       'waiting_approval',
-      'waiting_confirmation',
+      'paused',
       'completed',
       'failed',
       'cancelled',
@@ -5487,41 +2789,6 @@ export const useChatStore = defineStore('chat', () => {
     ].includes(String(status))
       ? (status as AgentRunStatus)
       : 'failed'
-  }
-
-  function normalizeAgentOperationStatus(status: unknown): AgentOperationStatus {
-    return [
-      'requested',
-      'waiting_host',
-      'waiting_approval',
-      'running',
-      'succeeded',
-      'failed',
-      'cancelled',
-      'interrupted'
-    ].includes(String(status))
-      ? (status as AgentOperationStatus)
-      : 'requested'
-  }
-
-  function formatAgentOperationStatus(status: AgentOperationStatus): string {
-    const labels: Record<AgentOperationStatus, string> = {
-      requested: '已提交',
-      waiting_host: '等待宿主',
-      waiting_approval: '等待审批',
-      running: '执行中',
-      succeeded: '已完成',
-      failed: '失败',
-      cancelled: '已取消',
-      interrupted: '已中断'
-    }
-    return labels[status]
-  }
-
-  function normalizeCommandJobStatus(status: unknown): CommandJobStatus {
-    return ['running', 'succeeded', 'failed', 'killed', 'interrupted'].includes(String(status))
-      ? (status as CommandJobStatus)
-      : 'running'
   }
 
   function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -5654,7 +2921,6 @@ export const useChatStore = defineStore('chat', () => {
     if (error instanceof ApiRequestError) {
       if ([502, 503].includes(error.status) || (error.status === 404 && !error.code))
         return 'Agent 执行集成未就绪，请在服务恢复后刷新状态。'
-      return agentLoopErrorMessage(error.code) || getReadableErrorMessage(error, fallback)
     }
     return getReadableErrorMessage(error, fallback)
   }
@@ -5671,7 +2937,6 @@ export const useChatStore = defineStore('chat', () => {
       if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
       const translatedMessage = translateApiErrorCode(code)
       const message =
-        agentLoopErrorMessage(code) ||
         data.message ||
         String(detailRecord.message ?? '') ||
         translatedMessage ||
@@ -5689,30 +2954,6 @@ export const useChatStore = defineStore('chat', () => {
             : `${fallback}：请求失败（${response.status}）。`,
         code: ''
       }
-    }
-  }
-
-  async function readHttpError(response: Response): Promise<ChatStreamError> {
-    try {
-      const data = (await response.json()) as ChatStreamErrorPayload
-      const detail = isPlainRecord(data.detail) ? data.detail : {}
-      const code = data.code || String(detail.code ?? '')
-      if (isAiServiceErrorCode(code)) void servicesStore.refreshStatus()
-      const translatedMessage = translateApiErrorCode(code)
-      return new ChatStreamError(
-        code,
-        formatChatStreamError(
-          code,
-          response.status >= 500 ? '' : data.message || String(detail.message ?? ''),
-          translatedMessage,
-          response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
-        )
-      )
-    } catch {
-      return new ChatStreamError(
-        '',
-        response.status === 502 ? '服务请求失败，请稍后重试。' : '模型调用失败，请稍后重试。'
-      )
     }
   }
 
@@ -5784,8 +3025,6 @@ export const useChatStore = defineStore('chat', () => {
     if (!code) {
       return ''
     }
-    const loopMessage = agentLoopErrorMessage(code)
-    if (loopMessage) return loopMessage
 
     const messages: Record<string, string> = {
       workspace_required: '请先为当前会话选择工作区。',
@@ -5883,8 +3122,6 @@ export const useChatStore = defineStore('chat', () => {
     folders,
     conversations,
     messages,
-    plans,
-    agentOperations,
     activeConversationId,
     activePersistedConversationId,
     draft,
@@ -5906,23 +3143,13 @@ export const useChatStore = defineStore('chat', () => {
     isSelectingWorkspace,
     isCheckingWorkspaceAccess,
     isSavingToolSettings,
-    pendingDeleteConversationWithJobs,
     activeConversation,
     activeMessages,
     activeAgentRuns,
-    restorableTurns,
-    managedGoal,
-    managedConfirmation,
     cancellingRuns,
-    activeInputRuns,
-    inputReceiptsByMessage,
-    inputHistoryPending,
-    inputErrors,
-    isPostingRunInput,
     hasPendingAgentRun,
     isLoadingAgentRuns,
     agentRunsError,
-    resumingRunIds,
     activeContextLength,
     activeContextDividers,
     contextDividerSet,
@@ -5930,31 +3157,17 @@ export const useChatStore = defineStore('chat', () => {
     activeWorkspace,
     activeToolApprovalMode,
     activeRagEnabled,
-    activeCollaborationMode,
-    activeGoalText,
-    activeGoalStatus,
-    activePlan,
-    activeGoalState,
-    activeThinkingCommandId,
-    activeCommandJobs,
     activeApprovals,
-    activeFileToolActivities,
     createConversation,
     selectConversation,
     renameConversation,
     deleteConversation,
-    confirmDeleteConversationWithJobs,
-    cancelDeleteConversationWithJobs,
     addMessage,
     appendMessageContent,
     replaceMessageContent,
     deleteMessage,
     loadChatHistory,
-    loadActivePlanForConversation,
-    loadActiveGoalForConversation,
     branchConversationFromMessage,
-    openRestoredBranch,
-    finishTurnRewind,
     createFolder,
     renameFolder,
     deleteFolder,
@@ -5968,14 +3181,15 @@ export const useChatStore = defineStore('chat', () => {
     removeContextDivider,
     sendDraft,
     uploadComposerImage,
-    executePlan,
-    revisePlan,
-    dismissPlan,
-    clearGoal,
-    confirmGoalCompleted,
     resumeGoal,
-    renewGoalBudget,
-    canRenewGoal,
+    pauseGoal,
+    steerRun,
+    nativeGoal,
+    nativePlan,
+    nativeContextNotice,
+    nativeContextUsage,
+    isCompacting,
+    requestManualContextCompression,
     sendDraftOnce,
     selectContextFile,
     removeContextFile,
@@ -5984,22 +3198,10 @@ export const useChatStore = defineStore('chat', () => {
     retryLastAssistantMessage,
     resendEditedUserMessage,
     stopGeneration,
-    refreshCommandJob,
-    fetchCommandJobOutput,
-    killCommandJob,
     resolveApproval,
-    resumeAgentRun,
     cancelAgentRun,
-    refreshRunOptions,
-    revokeRunOptions,
-    setRunChoice,
     loadAgentRuns,
     refreshAgentRun,
-    setRunInputText,
-    submitRunInput,
-    followUpSent,
-    sendFollowUp,
-    continueAgentRunAfterFileDecision,
     setDraft,
     initializeChat
   }

@@ -9,9 +9,8 @@ import os
 import re
 import socket
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from pathlib import PurePath
-from typing import Any, Protocol, cast
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -61,28 +60,6 @@ HEADER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
 SHELL_META_PATTERN = re.compile(r"[|&;<>()$`\n\r\x00]")
 
 
-class McpAiClient(Protocol):
-    async def probe_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
-    ) -> McpProbeOut: ...
-
-    async def restart_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
-    ) -> McpProbeOut: ...
-
-    async def delete_mcp_connection(self, server_id: str) -> None: ...
-
-    async def list_mcp_capabilities(
-        self,
-        server_id: str,
-        payload: dict[str, Any],
-        *,
-        cursor: str | None,
-        limit: int,
-        capability_type: McpCapabilityType,
-    ) -> McpCapabilityPageOut: ...
-
-
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 
 
@@ -90,13 +67,14 @@ class McpService:
     def __init__(
         self,
         store: LocalStore,
-        ai_client: McpAiClient,
         secrets: McpSecretStore,
         *,
         resolver: Resolver | None = None,
     ) -> None:
         self._store = store
-        self._ai = ai_client
+        from app.services.mcp_inventory import McpInventory
+
+        self._inventory = McpInventory()
         self._secrets = secrets
         self._resolver = resolver or self._resolve_host
 
@@ -263,8 +241,6 @@ class McpService:
                 event_kind="server_updated",
             )
             await self._mark_runtime_unknown(server_id, record)
-        if not await self._close_connection_best_effort(server_id):
-            await self._mark_connection_error_if_current(record)
         return self._out(record, self._runtime_records().get(server_id))
 
     async def delete_server(self, server_id: str) -> None:
@@ -288,14 +264,6 @@ class McpService:
                 event_kind="server_deleted",
             )
             await self._mark_runtime_unknown(server_id, record, status="stopped")
-        if not await self._close_connection_best_effort(server_id):
-            await self._mark_runtime_unknown(
-                server_id,
-                record,
-                status="stopped",
-                error_code="mcp_runtime_unavailable",
-                orphan_cleanup=True,
-            )
 
     async def probe_server(
         self, server_id: str, context: McpRuntimeContextIn
@@ -303,19 +271,11 @@ class McpService:
         async with self._store.mcp_lock:
             async with self._store.transaction():
                 record = self._require_server(server_id)
-                runtime = self._runtime_records().get(server_id)
             workspace_id, workspace_path = await self._management_workspace(
                 record, context.workspace_id
             )
-            if (
-                runtime is not None
-                and runtime.get("lastProbeRevision") == record["configRevision"]
-                and runtime.get("runtimeStatus")
-                in {"starting", "connected", "degraded", "stopped"}
-            ):
-                return self._probe_from_runtime(server_id, runtime)
             try:
-                result = await self._ai.probe_mcp_server(
+                result = await self._inventory.probe(
                     server_id,
                     await self._management_payload(
                         record, workspace_id, workspace_path
@@ -340,7 +300,7 @@ class McpService:
                 record, context.workspace_id
             )
             try:
-                result = await self._ai.restart_mcp_server(
+                result = await self._inventory.probe(
                     server_id,
                     await self._management_payload(
                         record, workspace_id, workspace_path
@@ -367,8 +327,7 @@ class McpService:
                 record, workspace_id
             )
             try:
-                page = await self._ai.list_mcp_capabilities(
-                    server_id,
+                page = await self._inventory.capabilities(
                     await self._management_payload(
                         record, resolved_workspace_id, workspace_path
                     ),
@@ -683,13 +642,12 @@ class McpService:
         record: JsonObject,
         workspace_id: str | None,
         workspace_path: str | None,
-    ) -> dict[str, Any]:
-        wrapper = McpServerManagementInternalIn(
+    ) -> McpServerManagementInternalIn:
+        return McpServerManagementInternalIn(
             server=await self._runtime_model(record),
             workspaceId=workspace_id,
             workspacePath=workspace_path,
         )
-        return wrapper.model_dump(by_alias=True)
 
     async def _management_workspace(
         self,
@@ -887,34 +845,6 @@ class McpService:
         }
         async with self._store.transaction():
             self._write_runtime_record(runtime, "runtime_invalidated")
-
-    async def _mark_connection_error_if_current(self, record: JsonObject) -> None:
-        async with self._store.mcp_lock:
-            async with self._store.transaction():
-                current = next(
-                    (
-                        item
-                        for item in self._server_records()
-                        if item.get("id") == record.get("id")
-                    ),
-                    None,
-                )
-            if current is None or current.get("configRevision") != record.get(
-                "configRevision"
-            ):
-                return
-            await self._mark_runtime_unknown(
-                str(record["id"]),
-                record,
-                error_code="mcp_runtime_unavailable",
-            )
-
-    async def _close_connection_best_effort(self, server_id: str) -> bool:
-        try:
-            await self._ai.delete_mcp_connection(server_id)
-        except AiServiceError:
-            return False
-        return True
 
     def _write_runtime_record(self, record: JsonObject, kind: str) -> None:
         index = self._runtime_index()
@@ -1215,114 +1145,3 @@ class McpService:
             errorCode=runtime.get("lastErrorCode"),
             message=None,
         )
-
-
-class McpOrphanCleanupWorker:
-    """应用 ready 后有界清理 AI runtime 遗留连接。"""
-
-    def __init__(
-        self,
-        service: McpService,
-        *,
-        max_concurrency: int = 3,
-        item_timeout: float = 2.0,
-        overall_timeout: float = 6.0,
-    ) -> None:
-        self._service = service
-        self._max_concurrency = max(1, max_concurrency)
-        self._item_timeout = item_timeout
-        self._overall_timeout = overall_timeout
-        self._task: asyncio.Task[None] | None = None
-
-    @property
-    def running(self) -> bool:
-        return self._task is not None and not self._task.done()
-
-    def start(self) -> None:
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(
-                self._run_bounded(), name="mcp-orphan-cleanup"
-            )
-
-    async def wait(self) -> None:
-        task = self._task
-        if task is not None:
-            await task
-
-    async def stop(self) -> None:
-        task = self._task
-        self._task = None
-        if task is None:
-            return
-        if not task.done():
-            task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-
-    async def _run_bounded(self) -> None:
-        try:
-            async with asyncio.timeout(self._overall_timeout):
-                await self._run_batch()
-        except TimeoutError:
-            return
-        except Exception:
-            return
-
-    async def _run_batch(self) -> None:
-        candidates = await self._candidates()
-        semaphore = asyncio.Semaphore(self._max_concurrency)
-
-        async def cleanup(server_id: str, config_revision: int) -> None:
-            async with semaphore:
-                await self._cleanup_one(server_id, config_revision)
-
-        await asyncio.gather(
-            *(cleanup(server_id, revision) for server_id, revision in candidates)
-        )
-
-    async def _candidates(self) -> list[tuple[str, int]]:
-        store = self._service._store
-        async with store.mcp_lock:
-            async with store.transaction():
-                runtime = self._service._runtime_records()
-                return [
-                    (str(item["serverId"]), int(item["configRevision"]))
-                    for item in runtime.values()
-                    if item.get("orphanCleanup") is True
-                    and isinstance(item.get("serverId"), str)
-                    and isinstance(item.get("configRevision"), int)
-                ]
-
-    async def _cleanup_one(self, server_id: str, config_revision: int) -> None:
-        try:
-            async with asyncio.timeout(self._item_timeout):
-                await self._service._ai.delete_mcp_connection(server_id)
-        except (AiServiceError, TimeoutError):
-            return
-        store = self._service._store
-        async with store.mcp_lock:
-            async with store.transaction():
-                current = self._service._runtime_records().get(server_id)
-                server = next(
-                    (
-                        item
-                        for item in self._service._server_records()
-                        if item.get("id") == server_id
-                    ),
-                    None,
-                )
-                if (
-                    current is None
-                    or server is None
-                    or current.get("orphanCleanup") is not True
-                    or current.get("configRevision") != config_revision
-                    or server.get("configRevision") != config_revision
-                ):
-                    return
-                cleaned = {
-                    **current,
-                    "orphanCleanup": False,
-                    "lastErrorCode": None,
-                    "lastCheckedAt": now_ms(),
-                }
-                self._service._write_runtime_record(cleaned, "orphan_cleanup_completed")

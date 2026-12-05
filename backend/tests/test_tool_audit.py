@@ -1,21 +1,19 @@
 import json
 from pathlib import Path
-from typing import Literal, cast
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
 
 from app.errors import ApiError
 from app.schemas.agent_runtime import (
-    ApprovalDecisionIn,
     ToolPermissionRuleCreateIn,
     WorkspaceIn,
 )
 from app.schemas.conversations import ConversationCreateIn
-from app.services import agent_runtime as runtime_module
-from app.services.agent_runtime import AgentRuntimeService, ToolAuditLedger
+from app.services import workspace_settings as runtime_module
 from app.services.chat_history import ChatHistoryService
+from app.services.workspace_settings import ToolAuditLedger, WorkspaceSettingsService
 from app.store import LocalStore, StoreTransactionCommitError
 
 pytestmark = pytest.mark.anyio
@@ -25,11 +23,11 @@ async def create_conversation(
     store: LocalStore,
     conversation_id: str,
     workspace: Path | None = None,
-) -> AgentRuntimeService:
+) -> WorkspaceSettingsService:
     await ChatHistoryService(store).create_conversation(
         ConversationCreateIn(id=conversation_id, title=conversation_id)
     )
-    service = AgentRuntimeService(store)
+    service = WorkspaceSettingsService(store)
     if workspace is not None:
         workspace.mkdir(parents=True, exist_ok=True)
         await service.save_workspace(
@@ -76,28 +74,6 @@ async def append_facts(store: LocalStore, *facts: dict[str, object]) -> None:
         ledger = ToolAuditLedger(store)
         for fact in facts:
             ledger.append(fact)
-
-
-async def request_approval(
-    service: AgentRuntimeService,
-    conversation_id: str,
-    tool_name: str,
-    subject: str,
-) -> tuple[UUID, UUID]:
-    run_id = await service.create_agent_run_record(conversation_id, model="model")
-    approval_id = uuid4()
-    await service.apply_ai_sse_event(
-        "message",
-        {
-            "kind": "approval_requested",
-            "runId": str(run_id),
-            "conversationId": conversation_id,
-            "approvalId": str(approval_id),
-            "toolName": tool_name,
-            "subject": subject,
-        },
-    )
-    return run_id, approval_id
 
 
 async def test_rule_public_projection_and_duplicate_is_atomic(
@@ -204,54 +180,6 @@ async def test_conversation_rule_duplicate_without_workspace_returns_conflict(
     assert duplicate.status_code == 409
     assert duplicate.json()["code"] == "tool_permission_rule_exists"
     assert len(listed.json()["rules"]) == 1
-
-
-async def test_approval_scopes_write_safe_audit_and_only_persistent_rules(
-    local_store: LocalStore,
-    tmp_path: Path,
-) -> None:
-    service = await create_conversation(local_store, "conv", tmp_path / "workspace")
-    cases = [
-        ("approved", "once", "read_file", "src/once.txt"),
-        ("approved", "conversation", "write_file", "src/conversation.txt"),
-        ("approved", "workspace", "edit_file", "src/workspace.txt"),
-        ("denied", "once", "bash", "opaque"),
-    ]
-    for decision, scope, tool_name, subject in cases:
-        run_id, approval_id = await request_approval(
-            service, "conv", tool_name, subject
-        )
-        await service.resolve_approval(
-            run_id,
-            approval_id,
-            ApprovalDecisionIn(
-                decision=cast(Literal["approved", "denied"], decision),
-                decisionScope=cast(Literal["once", "conversation", "workspace"], scope),
-            ),
-        )
-
-    rules = local_store.read_items("agent/tool-permission-rules.json")
-    assert [item["scope"] for item in rules] == ["conversation", "workspace"]
-    assert all(item["created_from"] == "approval" for item in rules)
-    audit = local_store.read_jsonl("agent/tool-audit.jsonl")
-    approval_audit = [
-        item for item in audit if item.get("record_type") == "approval_decision"
-    ]
-    assert [item["decision_scope"] for item in approval_audit] == [
-        "once",
-        "conversation",
-        "workspace",
-        "once",
-    ]
-    assert [item["status"] for item in approval_audit] == [
-        "approved",
-        "approved",
-        "approved",
-        "denied",
-    ]
-    forbidden = {"subject", "reason", "command", "workspace_path"}
-    assert all(forbidden.isdisjoint(item) for item in approval_audit)
-    assert approval_audit[-1]["relative_path"] is None
 
 
 async def test_audit_http_filters_stable_cursor_and_errors(
@@ -377,7 +305,7 @@ async def test_index_rebuild_legacy_tail_repair_duplicate_and_restart(
 
     restarted = LocalStore(local_store.data_dir)
     await restarted.initialize()
-    service = AgentRuntimeService(restarted)
+    service = WorkspaceSettingsService(restarted)
     result = await service.list_tool_audit_events(
         conversation_id=None,
         tool_name=None,
@@ -418,7 +346,7 @@ async def test_archive_rotation_remains_queryable(
     restarted = LocalStore(local_store.data_dir)
     await restarted.initialize()
     restarted.delete("agent/tool-audit-index.json")
-    result = await AgentRuntimeService(restarted).list_tool_audit_events(
+    result = await WorkspaceSettingsService(restarted).list_tool_audit_events(
         conversation_id=None,
         tool_name=None,
         relative_path=None,
@@ -477,7 +405,7 @@ async def test_corrupt_archive_returns_stable_unavailable_error(
         local_store.write_text("agent/tool-audit-index.json", "invalid")
 
     with pytest.raises(ApiError) as raised:
-        await AgentRuntimeService(local_store).list_tool_audit_events(
+        await WorkspaceSettingsService(local_store).list_tool_audit_events(
             conversation_id=None,
             tool_name=None,
             relative_path=None,

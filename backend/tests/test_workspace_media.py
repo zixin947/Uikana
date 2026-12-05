@@ -17,9 +17,9 @@ from pypdf import PdfWriter
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services import workspace_preview as workspace_preview_module
-from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
 from app.services.workspace_files import WorkspaceFileService
+from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore
 
 pytestmark = pytest.mark.anyio
@@ -29,7 +29,7 @@ async def bind_workspace(store: LocalStore, workspace: Path) -> None:
     await ChatHistoryService(store).create_conversation(
         ConversationCreateIn(id="media-conv", title="媒体工作区")
     )
-    await AgentRuntimeService(store).save_workspace(
+    await WorkspaceSettingsService(store).save_workspace(
         "media-conv", WorkspaceIn(workspacePath=str(workspace))
     )
 

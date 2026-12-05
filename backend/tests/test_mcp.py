@@ -17,6 +17,7 @@ from app.schemas.mcp import (
     McpProbeOut,
     McpRuntimeContextIn,
     McpServerCreateIn,
+    McpServerManagementInternalIn,
     McpServerUpdateIn,
 )
 from app.services.ai_client import AiServiceError
@@ -29,7 +30,7 @@ from app.services.extensions import (
     MCP_SERVERS_INDEX,
 )
 from app.services.keychain import KeychainError, McpSecretStore
-from app.services.mcp import McpAiClient, McpService
+from app.services.mcp import McpService
 from app.services.skills import SkillService
 from app.store import LocalStore
 
@@ -59,7 +60,7 @@ class MemorySecrets(McpSecretStore):
         self.values.pop(account, None)
 
 
-class FakeMcpAi(McpAiClient):
+class FakeMcpInventory:
     def __init__(self) -> None:
         self.probe_calls: list[tuple[str, dict[str, Any]]] = []
         self.restart_calls: list[tuple[str, dict[str, Any]]] = []
@@ -67,12 +68,12 @@ class FakeMcpAi(McpAiClient):
         self.deleted: list[str] = []
         self.error: AiServiceError | None = None
 
-    async def probe_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
+    async def probe(
+        self, server_id: str, payload: McpServerManagementInternalIn
     ) -> McpProbeOut:
         if self.error:
             raise self.error
-        self.probe_calls.append((server_id, payload))
+        self.probe_calls.append((server_id, payload.model_dump(by_alias=True)))
         return McpProbeOut(
             serverId=server_id,
             runtimeStatus="connected",
@@ -82,23 +83,9 @@ class FakeMcpAi(McpAiClient):
             promptCount=1,
         )
 
-    async def restart_mcp_server(
-        self, server_id: str, payload: dict[str, Any]
-    ) -> McpProbeOut:
-        if self.error:
-            raise self.error
-        self.restart_calls.append((server_id, payload))
-        return McpProbeOut(serverId=server_id, runtimeStatus="starting")
-
-    async def delete_mcp_connection(self, server_id: str) -> None:
-        if self.error:
-            raise self.error
-        self.deleted.append(server_id)
-
-    async def list_mcp_capabilities(
+    async def capabilities(
         self,
-        server_id: str,
-        payload: dict[str, Any],
+        payload: McpServerManagementInternalIn,
         *,
         cursor: str | None,
         limit: int,
@@ -107,7 +94,9 @@ class FakeMcpAi(McpAiClient):
         _ = cursor, limit
         if self.error:
             raise self.error
-        self.capability_calls.append((server_id, payload))
+        self.capability_calls.append(
+            (payload.server.id, payload.model_dump(by_alias=True))
+        )
         return McpCapabilityPageOut(
             items=[
                 McpCapabilityItemOut(
@@ -130,15 +119,12 @@ async def public_resolver(host: str, _port: int) -> list[str]:
 def service(
     store: LocalStore,
     *,
-    ai: McpAiClient | None = None,
+    ai: FakeMcpInventory | None = None,
     secrets: MemorySecrets | None = None,
 ) -> McpService:
-    return McpService(
-        store,
-        ai or FakeMcpAi(),
-        secrets or MemorySecrets(),
-        resolver=public_resolver,
-    )
+    value = McpService(store, secrets or MemorySecrets(), resolver=public_resolver)
+    value._inventory = ai or FakeMcpInventory()  # type: ignore[assignment]
+    return value
 
 
 def stdio_payload(
@@ -197,7 +183,7 @@ async def test_global_mcp_crud_cursor_unique_and_safe_projection(
     api_client: AsyncClient,
     local_store: LocalStore,
 ) -> None:
-    ai = FakeMcpAi()
+    ai = FakeMcpInventory()
     secrets = MemorySecrets()
     mcp = service(local_store, ai=ai, secrets=secrets)
     app.dependency_overrides[get_mcp_service] = lambda: mcp
@@ -350,7 +336,7 @@ async def test_stdio_management_requires_runtime_workspace_and_validates_binding
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     workspace_id = await seed_workspace(local_store, workspace)
-    ai = FakeMcpAi()
+    ai = FakeMcpInventory()
     mcp = service(local_store, ai=ai)
     server = await mcp.create_server(
         McpServerCreateIn.model_validate(
@@ -379,7 +365,7 @@ async def test_stdio_management_requires_runtime_workspace_and_validates_binding
 async def test_http_management_uses_null_workspace_context(
     local_store: LocalStore,
 ) -> None:
-    ai = FakeMcpAi()
+    ai = FakeMcpInventory()
     mcp = service(local_store, ai=ai)
     server = await mcp.create_server(McpServerCreateIn.model_validate(http_payload()))
     await mcp.probe_server(server.id, McpRuntimeContextIn(workspaceId="ignored"))

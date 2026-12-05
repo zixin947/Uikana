@@ -32,13 +32,7 @@ const ui = useInterfaceStore()
 const preferences = useConversationPreferencesStore()
 const services = useServicesStore()
 
-const {
-  activeConversationId,
-  chatHistoryError,
-  conversations,
-  folders,
-  pendingDeleteConversationWithJobs
-} = storeToRefs(chatStore)
+const { activeConversationId, chatHistoryError, conversations, folders } = storeToRefs(chatStore)
 
 const editingConversationId = ref('')
 const editingTitle = ref('')
@@ -423,14 +417,6 @@ function confirmDeleteConversation(): void {
 
 function cancelDeleteConversation(): void {
   pendingDeleteConversation.value = null
-}
-
-function confirmTerminateJobsAndDeleteConversation(): void {
-  void chatStore.confirmDeleteConversationWithJobs()
-}
-
-function cancelTerminateJobsAndDeleteConversation(): void {
-  chatStore.cancelDeleteConversationWithJobs()
 }
 
 function requestDeleteFolder(folder: ConversationFolder): void {
@@ -961,16 +947,6 @@ function clearDragState(): void {
       </div>
     </section>
 
-    <section v-if="pendingDeleteConversationWithJobs" class="sidebar-confirm" role="dialog">
-      <h2>终止任务并删除会话？</h2>
-      <p>此会话仍有运行中的后台任务。确认后会先终止任务，再删除此会话及其消息记录。</p>
-      <div>
-        <button type="button" @click="cancelTerminateJobsAndDeleteConversation">取消</button>
-        <button type="button" class="danger" @click="confirmTerminateJobsAndDeleteConversation">
-          终止并删除
-        </button>
-      </div>
-    </section>
     <Teleport to="body">
       <div
         v-if="menuConversation"

@@ -220,7 +220,7 @@ start_project() {
       "$DESKTOP_DIR" \
       "$DESKTOP_PID_FILE" \
       "$DESKTOP_LOG" \
-      env -u VIRTUAL_ENV \
+      env -u VIRTUAL_ENV -u ELECTRON_RUN_AS_NODE \
         UIKANA_MANAGE_SERVICES=1 \
         UIKANA_DATA_DIR="$BACKEND_DIR/.data" \
         npm run dev || return 1
@@ -232,7 +232,7 @@ start_project() {
     return 1
   fi
 
-  if ! wait_for_url "AI Service" "http://127.0.0.1:8001/internal/v1/runtime/health" "$DESKTOP_PID_FILE" ||
+  if ! wait_for_url "AI Service" "http://127.0.0.1:8001/internal/v1/rag/health" "$DESKTOP_PID_FILE" ||
     ! wait_for_url "Business API" "http://127.0.0.1:8000/api/v1/system/health" "$DESKTOP_PID_FILE"; then
     (( started_desktop )) && stop_group "Electron 开发端" "$DESKTOP_PID_FILE"
     return 1
@@ -284,7 +284,7 @@ show_status() {
   ensure_state_dirs
   status_line "Electron Desktop" "$DESKTOP_PID_FILE" "desktop_healthy"
   service_status_line "Business API" "http://127.0.0.1:8000/api/v1/system/health"
-  service_status_line "AI Service" "http://127.0.0.1:8001/internal/v1/runtime/health"
+  service_status_line "AI Service" "http://127.0.0.1:8001/internal/v1/rag/health"
   if all_running; then
     info "整体状态：运行正常"
     return 0

@@ -1,30 +1,24 @@
 <script setup lang="ts">
-import { Check, Clock, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
+import { Check, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useInterfaceStore } from '../stores/interface'
 import { useChatStore } from '../stores/chat'
 import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
-import { useTerminalJobsStore } from '../stores/terminalJobs'
 import { useExtensionsStore } from '../stores/extensions'
-import { useContextCompressionStore } from '../stores/contextCompression'
 import type { AgentApproval, ApprovalDecision, FileToolName } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
-import CommandActivityCard from '../components/chat/CommandActivityCard.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
-import ContextCompressionEvent from '../components/chat/ContextCompressionEvent.vue'
 import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
 import ExecutionTimeline from '../components/chat/ExecutionTimeline.vue'
 import { useDialogFocus } from '../lib/useDialogFocus'
-import AgentLoopStatus from '../components/chat/AgentLoopStatus.vue'
 import RunInputComposer from '../components/chat/RunInputComposer.vue'
-import TurnRestoreDialog from '../components/chat/TurnRestoreDialog.vue'
 import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
 
 const ui = useInterfaceStore()
@@ -32,47 +26,18 @@ const workspaceLayoutRef = ref<HTMLElement | null>(null)
 let layoutObserver: ResizeObserver | null = null
 
 const chatStore = useChatStore()
-const restoringRun = ref('')
-const restoringStart = ref(false)
-const choosingRestore = ref(false)
-function closeTurnRestore(): void {
-  restoringRun.value = ''
-  choosingRestore.value = false
-}
-const rewindChoices = computed(() =>
-  chatStore.activeMessages
-    .flatMap((message) => {
-      const id = chatStore.restorableTurns.get(message.id)
-      return message.role === 'user' && id ? [{ id, text: message.content }] : []
-    })
-    .reverse()
-)
-function openTurnRestore(messageId: string): void {
-  choosingRestore.value = false
-  restoringStart.value = chatStore.activeMessages.some(
-    (message) => message.id === messageId && message.role === 'user'
-  )
-  restoringRun.value = chatStore.restorableTurns.get(messageId) ?? ''
-}
 const ragStore = useRagStore()
 const servicesStore = useServicesStore()
-const terminalJobsStore = useTerminalJobsStore()
 const extensionsStore = useExtensionsStore()
-const contextCompressionStore = useContextCompressionStore()
 const { businessReady, canUseAi } = storeToRefs(servicesStore)
 const { isSavingConversationSetting } = storeToRefs(ragStore)
 const { isSavingOverrides } = storeToRefs(extensionsStore)
-const { jobs: terminalJobs } = storeToRefs(terminalJobsStore)
-const { timelineEvents: contextCompressionEvents } = storeToRefs(contextCompressionStore)
 
 const {
   activeApprovals,
   activeConversationId,
   activePersistedConversationId,
   activeMessages,
-  activeInputRuns,
-  inputReceiptsByMessage,
-  activeThinkingCommandId,
   activeToolApprovalMode,
   activeWorkspace,
   chatHistoryError,
@@ -81,33 +46,6 @@ const {
   hasPendingAgentRun,
   runtimeError
 } = storeToRefs(chatStore)
-
-watch(
-  activeConversationId,
-  (conversationId) => {
-    closeTurnRestore()
-    try {
-      const saved = localStorage.getItem(`uikana.turn-restore.${conversationId}`)
-      const pending = saved ? JSON.parse(saved) : null
-      if (typeof pending?.targetRunId === 'string' && typeof pending.mode === 'string') {
-        restoringStart.value = pending.mode.startsWith('rewind')
-        restoringRun.value = pending.targetRunId
-      }
-    } catch {
-      // 会话仍可正常打开。
-    }
-  },
-  { immediate: true }
-)
-
-// 聊天区只展示本轮当前运行的命令；历史任务统一留在 Terminal 面板。
-const activeThinkingCommand = computed(() => {
-  if ((!isGenerating.value && !hasPendingAgentRun.value) || !activeThinkingCommandId.value)
-    return null
-
-  const job = terminalJobs.value.find((item) => item.id === activeThinkingCommandId.value)
-  return job ?? null
-})
 
 watch(
   [activePersistedConversationId, businessReady, () => servicesStore.snapshot?.generation],
@@ -126,18 +64,6 @@ function showFileDecisions(): void {
 }
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
-const contextEventsByMessageId = computed(() => {
-  const grouped = new Map<string, typeof contextCompressionEvents.value>()
-  for (const event of contextCompressionEvents.value) {
-    grouped.set(event.afterMessageId, [...(grouped.get(event.afterMessageId) ?? []), event])
-  }
-  return grouped
-})
-const orphanContextEvents = computed(() => {
-  const messageIds = new Set(activeMessages.value.map((message) => message.id))
-  return contextCompressionEvents.value.filter((event) => !messageIds.has(event.afterMessageId))
-})
-
 const messageListRef = ref<HTMLElement | null>(null)
 const followMessages = ref(true)
 watch(
@@ -165,9 +91,6 @@ const pendingApproval = computed(
   () => activeApprovals.value.find((approval) => approval.status === 'pending') ?? null
 )
 const approvalOpen = computed(() => Boolean(pendingApproval.value))
-const approvalInputRun = computed(() =>
-  activeInputRuns.value.find((run) => run.id === pendingApproval.value?.runId)
-)
 useDialogFocus(approvalDialogRef, approvalOpen, () => {
   // Escape 仅退出二次确认；不隐式同意或拒绝正在等待的审批。
   pendingMcpDecision.value = null
@@ -176,16 +99,16 @@ const approvalModeLabel = computed(() => {
   const labels = {
     ask: '询问模式',
     auto: '自动模式',
-    yolo: 'YOLO 模式'
+    yolo: '自动模式'
   }
 
   return labels[activeToolApprovalMode.value]
 })
 const approvalModeDescription = computed(() => {
   const descriptions = {
-    ask: '询问模式会逐次确认写入与编辑操作。即使切换到 YOLO，仍受 TCC、内置拒绝规则、工作区边界、系统沙箱和敏感文件二次确认约束。',
-    auto: '自动模式可放行工作区内普通文本操作，敏感文件仍需确认。YOLO 也不会绕过 TCC、内置拒绝规则、工作区边界、系统沙箱或敏感文件二次确认。',
-    yolo: 'YOLO 只放宽普通操作的审批，不会绕过 macOS TCC、内置拒绝规则、工作区边界、系统沙箱和敏感文件二次确认。'
+    ask: 'Kernel 按询问模式确认操作，并遵守工作区、沙箱和 macOS 权限。',
+    auto: 'Kernel 自动处理日常操作，敏感操作仍需确认。',
+    yolo: 'Kernel 自动处理日常操作，敏感操作仍需确认。'
   }
 
   return descriptions[activeToolApprovalMode.value]
@@ -202,6 +125,7 @@ const approvalTitle = computed(() => {
     edit_file: '允许 Agent 编辑文件？'
   }
 
+  if (pendingApproval.value?.tool === 'exit_plan_mode') return '确认 Kernel 计划并开始执行？'
   return pendingApproval.value?.provider === 'mcp'
     ? '允许调用外部 MCP 工具？'
     : pendingFileToolName.value
@@ -223,10 +147,8 @@ const approvalRiskDescription = computed(() => {
     : '命令可能读取或修改工作区内容，请确认命令、工作目录与影响范围。'
 })
 const isMcpApproval = computed(() => pendingApproval.value?.provider === 'mcp')
-const approvalWorkspaceLabel = computed(() =>
-  pendingApproval.value?.teamProjectId && pendingApproval.value.subject.startsWith('目标项目 ')
-    ? pendingApproval.value.subject
-    : activeWorkspace.value.workspaceName || activeWorkspace.value.workspaceId || '当前工作区'
+const approvalWorkspaceLabel = computed(
+  () => activeWorkspace.value.workspaceName || activeWorkspace.value.workspaceId || '当前工作区'
 )
 const approvalDisplayTool = computed(() => {
   if (!pendingApproval.value) return ''
@@ -278,7 +200,7 @@ async function scrollToBottom(): Promise<void> {
 
 // 监听消息列表变化；用户发送和助手回复时都会自动滚动到底部。
 watch(
-  [activeMessages, contextCompressionEvents],
+  activeMessages,
   () => {
     if (followMessages.value) void scrollToBottom()
   },
@@ -297,44 +219,15 @@ watch(
   { immediate: true, flush: 'sync' }
 )
 
-watch(
-  activePersistedConversationId,
-  (conversationId) => {
-    void contextCompressionStore.activateConversation(conversationId)
-  },
-  { immediate: true, flush: 'sync' }
-)
-
-function handleVisibilityChange(): void {
-  contextCompressionStore.setForeground(document.visibilityState !== 'hidden')
-}
-
 onMounted(() => {
   layoutObserver = new ResizeObserver((entries) => {
     ui.workbenchWidth = entries[0]?.contentRect.width ?? window.innerWidth
   })
   if (workspaceLayoutRef.value) layoutObserver.observe(workspaceLayoutRef.value)
-  handleVisibilityChange()
-  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
-
-watch(
-  [activePersistedConversationId, businessReady],
-  ([conversationId]) => {
-    if (!conversationId) {
-      terminalJobsStore.deactivate()
-      return
-    }
-    void terminalJobsStore.activateConversation(conversationId, true)
-  },
-  { immediate: true }
-)
 
 onBeforeUnmount(() => {
   layoutObserver?.disconnect()
-  document.removeEventListener('visibilitychange', handleVisibilityChange)
-  terminalJobsStore.deactivate()
-  void contextCompressionStore.activateConversation('', [], true)
 })
 
 // 删除单条消息，并由 Store 负责同步本地聊天记录。
@@ -367,21 +260,6 @@ function handleEditMessage(messageId: string, content: string): void {
   }
 
   chatStore.resendEditedUserMessage(messageId, content)
-}
-
-function handleExecutePlan(messageId: string): void {
-  if (isSavingConversationSetting.value || isSavingOverrides.value || isGenerating.value) {
-    return
-  }
-  void chatStore.executePlan(messageId)
-}
-
-function handleRevisePlan(messageId: string): void {
-  chatStore.revisePlan(messageId)
-}
-
-function handleDismissPlan(messageId: string): void {
-  chatStore.dismissPlan(messageId)
 }
 
 // 取消指定消息后的上下文分隔线，不删除历史消息。
@@ -469,7 +347,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
               {{ runtimeError }}
             </p>
 
-            <AgentLoopStatus @show-changes="showFileDecisions" />
             <ExecutionTimeline @changes="showFileDecisions" />
             <section
               v-if="!activeMessages.length && !chatStore.isLoadingChatHistory"
@@ -503,7 +380,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :data-message-id="message.id"
                 :message="message"
                 :conversation-id="activeConversationId"
-                :run-input="inputReceiptsByMessage.get(message.id)"
                 :can-retry="
                   !isGenerating &&
                   !hasPendingAgentRun &&
@@ -516,20 +392,14 @@ function getRelativePath(args?: Record<string, unknown>): string {
                   !hasPendingAgentRun &&
                   !isSavingConversationSetting &&
                   !isSavingOverrides &&
-                  !inputReceiptsByMessage.has(message.id) &&
                   message.role === 'user'
                 "
                 :can-delete="!isGenerating"
                 :can-branch="!isGenerating && !isBranchingConversation"
-                :can-restore="!isGenerating && chatStore.restorableTurns.has(message.id)"
                 @branch="handleBranchMessage"
                 @delete="handleDeleteMessage"
                 @edit="handleEditMessage"
-                @execute-plan="handleExecutePlan"
-                @revise-plan="handleRevisePlan"
-                @dismiss-plan="handleDismissPlan"
                 @retry="handleRetryMessage"
-                @restore="openTurnRestore"
               />
 
               <ContextDivider
@@ -537,37 +407,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :message-id="message.id"
                 @remove="handleRemoveContextDivider"
               />
-
-              <ContextCompressionEvent
-                v-for="event in contextEventsByMessageId.get(message.id) ?? []"
-                :key="event.compressionId"
-                :event="event"
-              />
             </template>
-
-            <ContextCompressionEvent
-              v-for="event in orphanContextEvents"
-              :key="event.compressionId"
-              :event="event"
-            />
-
-            <section
-              v-if="activeThinkingCommand"
-              class="command-activity-section"
-              aria-label="当前执行命令"
-            >
-              <CommandActivityCard
-                :key="activeThinkingCommand.id"
-                :job="activeThinkingCommand"
-                @open="terminalJobsStore.openJob"
-              />
-            </section>
           </main>
 
           <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
         </div>
 
-        <ChatComposer @rewind="choosingRestore = true" />
+        <ChatComposer @rewind="showFileDecisions" />
       </div>
 
       <WorkspacePreviewPanel />
@@ -575,18 +421,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
     </div>
 
     <TerminalDock />
-    <Teleport to="body">
-      <TurnRestoreDialog
-        v-if="restoringRun || choosingRestore"
-        :key="restoringRun || 'rewind-chooser'"
-        :run-id="restoringRun"
-        :conversation-id="activeConversationId"
-        :at-start="restoringStart || choosingRestore"
-        :choices="choosingRestore ? rewindChoices : undefined"
-        @close="closeTurnRestore"
-      />
-    </Teleport>
-
     <Teleport to="body">
       <div v-if="pendingApproval" class="approval-backdrop">
         <section
@@ -610,6 +444,10 @@ function getRelativePath(args?: Record<string, unknown>): string {
           </header>
 
           <dl class="approval-context">
+            <pre
+              v-if="pendingApproval.tool === 'exit_plan_mode' && pendingApproval.args?.plan"
+              class="approval-native-plan"
+              >{{ pendingApproval.args.plan }}</pre>
             <div>
               <dt>工具</dt>
               <dd>
@@ -641,8 +479,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
           </div>
 
           <p v-if="isMcpApproval" class="approval-risk">
-            <ShieldAlert :size="15" /> MCP 外部工具始终受权限规则约束；高风险操作即使在 YOLO
-            模式下也必须二次确认。
+            <ShieldAlert :size="15" /> 外部 MCP 工具按 Kernel 权限和已登记规则执行。
           </p>
 
           <div v-if="!pendingMcpDecision" class="approval-dialog-actions">
@@ -656,31 +493,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
               拒绝
             </button>
             <button
-              v-if="pendingApproval.approvalScope !== 'once'"
-              type="button"
-              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
-              @click="handleResolveApproval(pendingApproval, 'allow_conversation')"
-            >
-              <Clock :size="15" />
-              本会话允许
-            </button>
-            <button
-              v-if="pendingApproval.approvalScope !== 'once'"
-              type="button"
-              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
-              @click="handleResolveApproval(pendingApproval, 'allow_workspace')"
-            >
-              <ShieldCheck :size="15" />
-              工作区允许
-            </button>
-            <button
               type="button"
               class="primary"
               :disabled="!canUseAi || Boolean(resolvingApprovalId)"
               @click="handleResolveApproval(pendingApproval, 'allow_once')"
             >
               <Check :size="15" />
-              允许一次
+              {{ pendingApproval.tool === 'exit_plan_mode' ? '确认并执行' : '允许一次' }}
             </button>
           </div>
           <div v-else class="mcp-confirmation" role="alert">
@@ -697,9 +516,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
               </button>
             </div>
           </div>
-          <details v-if="approvalInputRun && !pendingMcpDecision" class="approval-input">
+          <details v-if="!pendingMcpDecision" class="approval-input">
             <summary tabindex="0">仅补充文字，保留待审批操作</summary>
-            <RunInputComposer :run="approvalInputRun" />
+            <RunInputComposer :run-id="pendingApproval.runId" />
           </details>
         </section>
       </div>
@@ -708,6 +527,12 @@ function getRelativePath(args?: Record<string, unknown>): string {
 </template>
 
 <style scoped>
+.approval-native-plan {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .chat-welcome {
   display: grid;
   justify-items: center;

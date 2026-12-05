@@ -11,8 +11,8 @@ from PIL import Image
 
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
-from app.services.agent_runtime import AgentRuntimeService
 from app.services.chat_history import ChatHistoryService
+from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore
 
 pytestmark = pytest.mark.anyio
@@ -100,7 +100,7 @@ async def test_git_workspace_lifecycle_and_fences(
     await ChatHistoryService(local_store).create_conversation(
         ConversationCreateIn(id="conv", title="临时 Git 仓库")
     )
-    await AgentRuntimeService(local_store).save_workspace(
+    await WorkspaceSettingsService(local_store).save_workspace(
         "conv", WorkspaceIn(workspacePath=str(root))
     )
     url = "/api/v1/conversations/conv/workspace/git"

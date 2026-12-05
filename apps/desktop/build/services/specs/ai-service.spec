@@ -1,6 +1,5 @@
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
 
 
 ROOT = Path(SPECPATH).resolve().parents[4]
@@ -12,13 +11,7 @@ analysis = Analysis(
     pathex=[str(AI_SERVICE)],
     binaries=[],
     datas=[],
-    hiddenimports=(
-        collect_submodules("graphs")
-        + collect_submodules("llm")
-        + collect_submodules("langchain_openai")
-        + collect_submodules("mcp")
-        + collect_submodules("openai")
-    ),
+    hiddenimports=["uvicorn.lifespan.on", "uvicorn.protocols.http.h11_impl"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

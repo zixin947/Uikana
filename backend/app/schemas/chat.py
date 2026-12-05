@@ -30,9 +30,5 @@ class ChatStreamIn(BaseModel):
         default="chat",
         alias="collaborationMode",
     )
-    goal_text: str | None = Field(default=None, alias="goalText", max_length=4000)
-    plan_id: str | None = Field(default=None, alias="planId")
-    goal_planning: bool = Field(default=False, alias="goalPlanning", strict=True)
-    goal_planner_model: str | None = Field(
-        default=None, alias="goalPlannerModel", min_length=1, max_length=160
-    )
+    reset_session: bool = Field(default=False, alias="resetSession")
+    resume_goal: bool = Field(default=False, alias="resumeGoal")

@@ -1,9 +1,8 @@
+// @ts-expect-error Node 直接执行 TypeScript 模块时需要扩展名。
+import { isUuid } from '../lib/uuid.ts'
 import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { TextFileAttachment, WorkspaceContextReference } from './chat'
-import { isUuid } from './agentHarness'
-import type { RunInputDraft } from './agentHarness'
-import type { RunChoice } from './runOptions'
 
 export interface ContextSnapshot {
   id: string
@@ -34,8 +33,6 @@ export interface ComposerDraft {
   tools: McpReference[]
   skillIds: string[]
   images: ImageDraft[]
-  runInputs: RunInputDraft[]
-  runChoice?: RunChoice & { triggerMessageId: string | null }
   updatedAt: number
 }
 const storageKey = 'uikana.composer-drafts.v1'
@@ -48,7 +45,6 @@ const emptyDraft = (): ComposerDraft => ({
   tools: [],
   skillIds: [],
   images: [],
-  runInputs: [],
   updatedAt: Date.now()
 })
 
@@ -140,46 +136,6 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
               .slice(0, 4)
               .map(({ id, name, size, mediaType }: ImageDraft) => ({ id, name, size, mediaType }))
           }
-          if (Array.isArray(value.runInputs)) {
-            for (const item of value.runInputs) {
-              if (
-                item &&
-                isUuid(item.runId) &&
-                (item.replyToCheckpointId === null || isUuid(item.replyToCheckpointId)) &&
-                (item.inputId === null || isUuid(item.inputId)) &&
-                typeof item.text === 'string'
-              )
-                draft.runInputs.push({
-                  runId: item.runId,
-                  replyToCheckpointId: item.replyToCheckpointId,
-                  inputId: item.inputId,
-                  text: item.text
-                })
-            }
-          }
-          const choice = value.runChoice
-          if (
-            choice &&
-            typeof choice.autoContinue === 'boolean' &&
-            typeof choice.projectChecks === 'boolean' &&
-            (choice.autoContinue ||
-              choice.projectChecks ||
-              choice.readOnlySubtasks === true ||
-              choice.teamMode === 'read' ||
-              choice.teamMode === 'write') &&
-            (choice.goalId === null || typeof choice.goalId === 'string') &&
-            (choice.triggerMessageId === null || typeof choice.triggerMessageId === 'string')
-          )
-            draft.runChoice = {
-              autoContinue: choice.autoContinue,
-              projectChecks: choice.projectChecks,
-              readOnlySubtasks: choice.readOnlySubtasks === true,
-              ...(choice.teamMode === 'read' || choice.teamMode === 'write'
-                ? { teamMode: choice.teamMode }
-                : {}),
-              goalId: choice.goalId,
-              triggerMessageId: choice.triggerMessageId
-            }
           drafts.value[id] = draft
         }
       }
@@ -193,7 +149,7 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
     return drafts.value[id]
   }
   function clear(id: string): void {
-    drafts.value[id] = { ...emptyDraft(), runInputs: get(id).runInputs }
+    drafts.value[id] = emptyDraft()
   }
   function remove(id: string): void {
     delete drafts.value[id]
@@ -210,10 +166,9 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
       !current.snapshots.length &&
       !current.tools.length &&
       !current.images.length &&
-      !current.skillIds.length &&
-      !current.runChoice
+      !current.skillIds.length
     )
-      drafts.value[id] = { ...draft, runInputs: current.runInputs }
+      drafts.value[id] = { ...draft }
   }
   watch(
     drafts,
@@ -229,9 +184,7 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
               item.snapshots.length ||
               item.tools.length ||
               item.skillIds.length ||
-              item.images.length ||
-              item.runInputs.length ||
-              item.runChoice
+              item.images.length
           )
           .slice(-32)
         const serialized = JSON.stringify(

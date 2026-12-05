@@ -14,7 +14,6 @@ import { useInterfaceStore } from './stores/interface'
 import IntegrationPage from './components/integrations/IntegrationPage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
-import { useTerminalJobsStore } from './stores/terminalJobs'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
 import IconRail from './components/layout/IconRail.vue'
 import BrowserWorkspace from './components/browser/BrowserWorkspace.vue'
@@ -23,7 +22,6 @@ import ArchivedConversations from './components/layout/ArchivedConversations.vue
 import { CircleCheck, AlertCircle, X } from '@lucide/vue'
 
 const ui = useInterfaceStore()
-const terminal = useTerminalJobsStore()
 const settingsStore = useSettingsStore()
 const chatStore = useChatStore()
 const servicesStore = useServicesStore()
@@ -55,7 +53,7 @@ function applyShortcut(key: string): boolean {
   } else if (key === 'b') {
     ui.toggleSidebar()
   } else if (key === 'j') {
-    terminal.togglePanel()
+    ui.commandActivityOpen = !ui.commandActivityOpen
   } else return false
   return true
 }

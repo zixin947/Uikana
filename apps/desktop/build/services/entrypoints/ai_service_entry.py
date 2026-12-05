@@ -1,16 +1,8 @@
 """Uikana AI Service 的 PyInstaller 入口。"""
 
-import sys
-
 
 def main() -> int:
-    if len(sys.argv) >= 3 and sys.argv[1] == "--mcp-spike":
-        from mcp_spike import cli
-
-        return cli(sys.argv[2:])
-
     import uvicorn
-
     from main import app
 
     uvicorn.run(

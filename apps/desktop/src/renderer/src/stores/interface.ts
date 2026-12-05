@@ -17,6 +17,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   const hasWindowInset = computed(() => platform.value === 'darwin' && !fullScreen.value)
   const sidebarOpen = ref(false)
   const explorerOpen = ref(false)
+  const commandActivityOpen = ref(false)
   const explorerTab = ref<'files' | 'changes' | 'git'>('files')
   const paletteOpen = ref(false)
   const toasts = ref<{ id: number; text: string; kind: 'info' | 'error' }[]>([])
@@ -172,6 +173,7 @@ export const useInterfaceStore = defineStore('interface', () => {
     sidebarVisible,
     explorerOpen,
     explorerTab,
+    commandActivityOpen,
     paletteOpen,
     messageTarget,
     toasts,

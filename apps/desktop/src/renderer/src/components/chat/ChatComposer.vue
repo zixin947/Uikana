@@ -15,7 +15,6 @@ import {
   LoaderCircle,
   Paperclip,
   Shield,
-  ShieldAlert,
   ShieldCheck,
   SearchX,
   Sparkles,
@@ -27,20 +26,16 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
-import type { ContextLength, ToolApprovalMode } from '../../stores/chat'
+import type { ToolApprovalMode } from '../../stores/chat'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
 import { useExtensionsStore } from '../../stores/extensions'
-import { useContextCompressionStore } from '../../stores/contextCompression'
-import type { ContextCompressionStrategy } from '../../stores/contextCompression'
 
 import { useInterfaceStore } from '../../stores/interface'
 import FloatingPanel from '../layout/FloatingPanel.vue'
 import ComposerInput from './ComposerInput.vue'
-import RunInputComposer from './RunInputComposer.vue'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
-import { useRunOptionsStore } from '../../stores/runOptions'
 
 const ui = useInterfaceStore()
 const emit = defineEmits<{ rewind: [] }>()
@@ -56,34 +51,12 @@ type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
 const chatStore = useChatStore()
 const composerDrafts = useComposerDraftsStore()
-const runOptions = useRunOptionsStore()
 const activeDraft = computed(() => composerDrafts.get(chatStore.activeConversationId))
-const teamProjects = computed(() => {
-  const available = new Map<string, (typeof chatStore.conversations)[number]>()
-  const current = chatStore.conversations.find((item) => item.id === chatStore.activeConversationId)
-  const selected = activeDraft.value.runChoice?.teamProjectIds ?? []
-  for (const item of chatStore.conversations) {
-    if (!item.workspaceId || !item.workspacePath || item.workspaceId === current?.workspaceId)
-      continue
-    if (!available.has(item.workspaceId) || selected.includes(item.id))
-      available.set(item.workspaceId, item)
-  }
-  return [...available.values()]
-})
-
-function toggleTeamProject(id: string, enabled: boolean): void {
-  const current = activeDraft.value.runChoice?.teamProjectIds ?? []
-  void chatStore.setRunChoice(
-    'teamProjectIds',
-    enabled ? [...current, id] : current.filter((item) => item !== id)
-  )
-}
 const isReadingAttachments = ref(false)
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
 const extensionsStore = useExtensionsStore()
-const contextCompressionStore = useContextCompressionStore()
 const {
   businessReady,
   canUseAi,
@@ -92,13 +65,8 @@ const {
 } = storeToRefs(servicesStore)
 
 const {
-  activeContextLength,
   activeConversationId,
   activePersistedConversationId,
-  activeGoalStatus,
-  activeGoalText,
-  activeGoalState,
-  activePlan,
   activeRagEnabled,
   activeToolApprovalMode,
   canClearContext,
@@ -107,8 +75,6 @@ const {
   generatedTokenCount,
   generationStartedAt,
   isGenerating,
-  activeInputRuns,
-  inputHistoryPending,
   hasPendingAgentRun,
   isSelectingContextFile,
   isPreparingAttachments,
@@ -136,57 +102,22 @@ const {
 } = storeToRefs(extensionsStore)
 const { availableModels, settings } = storeToRefs(settingsStore)
 const {
-  activeActivity: activeCompressionActivity,
-  autoEnabled: compressionAutoEnabled,
-  integrationUnavailable: compressionIntegrationUnavailable,
-  isLoading: isLoadingCompression,
-  isManualCompressing,
-  isSavingSettings: isSavingCompressionSettings,
-  loadError: compressionLoadError,
-  manualError: compressionManualError,
-  recoveryNotice: compressionRecoveryNotice,
-  memoryNotice: compressionMemoryNotice,
-  reconciliationError: compressionReconciliationError,
-  pollingStopped: compressionPollingStopped,
-  isReconciling: isReconcilingCompression,
-  settings: compressionSettings,
-  settingsError: compressionSettingsError,
-  strategy: compressionStrategy,
-  summarizerModel: compressionSummarizerModel
-} = storeToRefs(contextCompressionStore)
-
+  isCompacting: isManualCompressing,
+  nativeContextNotice,
+  nativeContextUsage,
+  nativeGoal,
+  nativePlan
+} = storeToRefs(chatStore)
 const isCollaborationMenuOpen = ref(false)
 const isContextMenuOpen = ref(false)
-const summaryFrom = ref('')
-const summaryThrough = ref('')
-const summaryBoundaries = computed(() =>
-  chatStore.activeMessages
-    .filter((message) => message.role === 'user' || message.role === 'assistant')
-    .map((message, index) => ({
-      id: message.id,
-      label: `${index + 1}. ${message.role === 'user' ? '你' : 'Uikana'} · ${message.content.replace(/\s+/g, ' ').slice(0, 36)}`
-    }))
-)
-watch(isContextMenuOpen, (open) => {
-  if (open) {
-    summaryFrom.value = ''
-    summaryThrough.value = ''
-  }
-})
+
 const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
-const goalPlannerModel = ref('')
 const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
 const isSkillMenuOpen = ref(false)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
-const contextLengthOptions: ContextLength[] = [0, 5, 10, 15, 20, 'infinite']
-const compressionStrategyOptions: ContextCompressionStrategy[] = [
-  'hierarchical',
-  'sliding_window',
-  'hybrid'
-]
 const collaborationButtonRef = ref<HTMLElement | null>(null)
 const collaborationPopoverRef = ref<HTMLElement | null>(null)
 const contextMenuRef = ref<HTMLElement | null>(null)
@@ -200,13 +131,6 @@ const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
-const compressionModelOptions = computed(() => [
-  ...new Set(
-    [compressionSummarizerModel.value, ...modelOptions.value].filter((model): model is string =>
-      Boolean(model)
-    )
-  )
-])
 const canSend = computed(
   () =>
     Boolean(
@@ -223,13 +147,11 @@ const canSend = computed(
     !isSelectingContextFile.value &&
     !isPreparingAttachments.value &&
     !hasPendingAgentRun.value &&
-    !inputHistoryPending.value &&
     !isSavingToolSettings.value &&
     !isSavingConversationSetting.value &&
     !isSavingOverrides.value &&
     !isManualCompressing.value
 )
-const contextLengthLabel = computed(() => formatContextLength(activeContextLength.value))
 const activeRagRetrieval = computed(() => {
   return Object.values(retrievalsByRequestId.value)
     .filter((item) => item.conversationId === activeConversationId.value)
@@ -350,7 +272,7 @@ function handleSend(): void {
     : isGoalModeEnabled.value
       ? 'goal'
       : 'chat'
-  chatStore.sendDraft({ collaborationMode, goalPlannerModel: goalPlannerModel.value || undefined })
+  void chatStore.sendDraft({ collaborationMode })
   if (collaborationMode === 'plan') {
     isPlanModeEnabled.value = false
   }
@@ -372,32 +294,6 @@ function toggleGoalMode(): void {
   if (isGoalModeEnabled.value) {
     isPlanModeEnabled.value = false
   }
-}
-
-function clearGoal(): void {
-  chatStore.clearGoal()
-}
-
-function confirmGoalCompleted(): void {
-  chatStore.confirmGoalCompleted()
-}
-
-function resumeGoal(): void {
-  chatStore.resumeGoal()
-}
-
-function goalStatusLabel(): string {
-  if (activeGoalStatus.value === 'waiting_confirmation') return '待确认'
-  if (activeGoalStatus.value === 'blocked') return '阻塞'
-  if (activeGoalStatus.value === 'completed') return '已完成'
-  return '进行中'
-}
-
-function evidenceKindLabel(kind: string): string {
-  if (kind === 'verification') return '验证'
-  if (kind === 'diff') return 'Diff'
-  if (kind === 'files') return '文件'
-  return '手动'
 }
 
 // 通过主进程打开系统文件选择器，并添加一个文本文件快照。
@@ -485,75 +381,11 @@ function toggleContextMenu(): void {
 }
 
 // 更新当前会话的上下文长度。
-function setContextLength(length: ContextLength): void {
-  chatStore.updateContextLength(length)
-}
-
-async function setCompressionStrategy(strategy: ContextCompressionStrategy): Promise<void> {
-  if (
-    !compressionSettings.value ||
-    strategy === compressionStrategy.value ||
-    isSavingCompressionSettings.value ||
-    isManualCompressing.value
-  ) {
-    return
-  }
-  await contextCompressionStore.saveSettings({
-    strategy,
-    autoEnabled: compressionAutoEnabled.value,
-    summarizerModel: compressionSummarizerModel.value
-  })
-}
-
-async function toggleCompressionAuto(): Promise<void> {
-  if (
-    !compressionSettings.value ||
-    isSavingCompressionSettings.value ||
-    isManualCompressing.value
-  ) {
-    return
-  }
-  await contextCompressionStore.saveSettings({
-    strategy: compressionStrategy.value,
-    autoEnabled: !compressionAutoEnabled.value,
-    summarizerModel: compressionSummarizerModel.value
-  })
-}
-
-async function setCompressionModel(event: Event): Promise<void> {
-  if (
-    !compressionSettings.value ||
-    isSavingCompressionSettings.value ||
-    isManualCompressing.value
-  ) {
-    return
-  }
-  const value = (event.target as HTMLSelectElement).value || null
-  if (value === compressionSummarizerModel.value) return
-  await contextCompressionStore.saveSettings({
-    strategy: compressionStrategy.value,
-    autoEnabled: compressionAutoEnabled.value,
-    summarizerModel: value
-  })
-}
 
 // 在当前最后一条消息后切换上下文分隔线。
 function handleClearContext(): void {
   chatStore.clearContextAfterLatestMessage()
   isContextMenuOpen.value = false
-}
-
-function formatContextLength(length: ContextLength): string {
-  return length === 'infinite' ? '全部' : `${length} 条`
-}
-
-function formatCompressionStrategy(strategy: ContextCompressionStrategy): string {
-  const labels: Record<ContextCompressionStrategy, string> = {
-    hierarchical: '分层摘要',
-    sliding_window: '滑动窗口',
-    hybrid: '混合策略'
-  }
-  return labels[strategy]
 }
 
 // 打开或关闭模型选择浮层。
@@ -720,112 +552,11 @@ function stopGenerationTimer(): void {
             </span>
             <span class="collaboration-copy">
               <strong>目标</strong>
-              <span>先输入目标，再点目标启动。</span>
+              <span>由 Kernel 持续推进当前目标。</span>
             </span>
             <span class="switch" :class="{ on: isGoalModeEnabled }" />
-          </button>
-          <fieldset
-            class="run-options"
-            :disabled="
-              isGenerating || runOptions.occupied || !chatStore.activeWorkspace.workspacePath
-            "
-          >
-            <legend>本次运行</legend>
-            <label>
-              <input
-                type="checkbox"
-                :checked="activeDraft.runChoice?.autoContinue"
-                @change="
-                  chatStore.setRunChoice(
-                    'autoContinue',
-                    ($event.target as HTMLInputElement).checked
-                  )
-                "
-              />
-              持续目标
-            </label>
-            <label v-if="activeDraft.runChoice?.autoContinue">
-              规划模型
-              <select v-model="goalPlannerModel">
-                <option value="">跟随当前模型</option>
-                <option v-for="model in modelOptions" :key="model" :value="model">
-                  {{ model }}
-                </option>
-              </select>
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                :checked="activeDraft.runChoice?.projectChecks"
-                @change="
-                  chatStore.setRunChoice(
-                    'projectChecks',
-                    ($event.target as HTMLInputElement).checked
-                  )
-                "
-              />
-              项目验收
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                :checked="activeDraft.runChoice?.readOnlySubtasks"
-                @change="
-                  chatStore.setRunChoice(
-                    'readOnlySubtasks',
-                    ($event.target as HTMLInputElement).checked
-                  )
-                "
-              />
-              允许只读子任务
-            </label>
-            <label>
-              并行子任务
-              <select
-                :value="activeDraft.runChoice?.teamMode ?? ''"
-                @change="
-                  chatStore.setRunChoice(
-                    'teamMode',
-                    ($event.target as HTMLSelectElement).value === 'write'
-                      ? 'write'
-                      : ($event.target as HTMLSelectElement).value === 'read'
-                        ? 'read'
-                        : undefined
-                  )
-                "
-              >
-                <option value="">关闭</option>
-                <option value="read">只读分析</option>
-                <option value="write">隔离编辑，合入时审批</option>
-              </select>
-            </label>
-            <fieldset
-              v-if="activeDraft.runChoice?.teamMode && teamProjects.length"
-              class="team-projects"
-            >
-              <legend>本轮可委派的其他项目</legend>
-              <label
-                v-for="project in teamProjects"
-                :key="project.id"
-                :title="project.workspacePath ?? ''"
-              >
-                <input
-                  type="checkbox"
-                  :checked="activeDraft.runChoice?.teamProjectIds?.includes(project.id)"
-                  :disabled="
-                    !activeDraft.runChoice?.teamProjectIds?.includes(project.id) &&
-                    (activeDraft.runChoice?.teamProjectIds?.length ?? 0) >= 4
-                  "
-                  @change="
-                    toggleTeamProject(project.id, ($event.target as HTMLInputElement).checked)
-                  "
-                />
-                {{ project.title }}
-              </label>
-            </fieldset>
-          </fieldset>
-        </div></FloatingPanel
-      >
+          </button></div
+      ></FloatingPanel>
 
       <div
         v-if="
@@ -837,17 +568,9 @@ function stopGenerationTimer(): void {
           ragConversationError ||
           isPlanModeEnabled ||
           isGoalModeEnabled ||
-          activeDraft.runChoice ||
-          runOptions.error ||
-          runOptions.occupied ||
-          activeGoalText ||
-          activeGoalState ||
-          activePlan ||
-          compressionManualError ||
-          compressionRecoveryNotice ||
-          compressionMemoryNotice ||
-          compressionReconciliationError ||
-          compressionPollingStopped ||
+          nativeGoal ||
+          nativePlan.length ||
+          nativeContextNotice ||
           isManualCompressing ||
           activeRagRetrieval
         "
@@ -893,144 +616,55 @@ function stopGenerationTimer(): void {
           </button>
         </div>
 
-        <div v-if="activeGoalText" class="context-file mode-chip" title="当前会话目标">
-          <span class="context-file-icon" aria-hidden="true">
-            <Target :size="17" />
-          </span>
-          <span class="context-file-copy">
-            <strong>目标 · {{ goalStatusLabel() }}</strong>
-            <small>{{ activeGoalText }}</small>
-          </span>
-          <button
-            type="button"
-            class="context-file-remove"
-            aria-label="结束目标"
-            @click="clearGoal"
+        <div v-if="nativeGoal?.objective" class="goal-state-panel" aria-label="Kernel 目标">
+          <strong
+            >目标 ·
+            {{
+              {
+                running: '运行中',
+                paused: '已暂停',
+                stopped: '已停止',
+                blocked: '阻塞',
+                completed: '已完成',
+                failed: '失败'
+              }[nativeGoal.stopCause === 'manual' ? 'paused' : nativeGoal.status] ??
+              nativeGoal.status
+            }}</strong
           >
-            <X :size="14" />
-          </button>
-        </div>
-        <div
-          v-if="
-            runOptions.occupied ||
-            activeDraft.runChoice ||
-            runOptions.error ||
-            runOptions.current?.canRenew
-          "
-          class="mode-actions harness-options-status"
-          aria-live="polite"
-        >
-          <span v-if="activeDraft.runChoice?.autoContinue">持续目标 · 描述目标或逐行输入命令</span>
-          <span v-if="activeDraft.runChoice?.projectChecks">项目验收</span>
-          <span v-if="activeDraft.runChoice?.readOnlySubtasks">只读子任务</span>
-          <span v-if="activeDraft.runChoice?.teamMode">
-            {{ activeDraft.runChoice.teamMode === 'write' ? '并行隔离编辑' : '并行只读任务' }}
-          </span>
-          <span v-if="activeDraft.runChoice?.teamProjectIds?.length">
-            跨项目 · {{ activeDraft.runChoice.teamProjectIds.length }} 个项目
-          </span>
-          <button
-            v-if="activeDraft.runChoice?.continueSubtaskId"
-            type="button"
-            aria-label="取消续接子会话"
-            @click="chatStore.setRunChoice('teamSession', undefined)"
-          >
-            续接子会话 <X :size="12" />
-          </button>
-          <span v-if="runOptions.current?.remaining && runOptions.occupied">
-            第 {{ runOptions.current.turnsUsed }} 轮 · 剩
-            {{ runOptions.current.remaining.modelCalls }} 次模型调用
-          </span>
-          <span v-if="runOptions.error" role="alert">{{ runOptions.error }}</span>
-          <span v-if="runOptions.current?.canRenew">
-            当前额度已用完 · 已验证 {{ runOptions.current.turnsUsed }} /
-            {{ runOptions.current.totalSteps }} 步
-          </span>
-          <button
-            v-if="runOptions.current?.canRenew || runOptions.current?.pendingRenewal"
-            type="button"
-            :disabled="!chatStore.canRenewGoal"
-            @click="chatStore.renewGoalBudget()"
-          >
-            {{ runOptions.current?.pendingRenewal ? '继续已登记目标' : '续额并继续目标' }}
-          </button>
-          <button
-            v-if="runOptions.current?.autoContinue && runOptions.occupied"
-            class="mode-action"
-            type="button"
-            @click="chatStore.revokeRunOptions()"
-          >
-            停止自动续轮
-          </button>
-          <button
-            v-if="runOptions.error || runOptions.occupied"
-            class="mode-action"
-            type="button"
-            @click="chatStore.refreshRunOptions()"
-          >
-            刷新运行状态
-          </button>
-        </div>
-        <div v-if="activeGoalStatus === 'waiting_confirmation'" class="mode-actions">
-          <button
-            type="button"
-            class="mode-action primary"
-            :disabled="chatStore.managedGoal && !chatStore.managedConfirmation"
-            @click="confirmGoalCompleted"
-          >
-            确认完成
-          </button>
-          <button
-            v-if="!chatStore.managedGoal"
-            type="button"
-            class="mode-action"
-            @click="resumeGoal"
-          >
-            继续推进
-          </button>
-        </div>
-
-        <div v-if="activeGoalState" class="goal-state-panel" aria-label="目标进度">
-          <div class="goal-state-header">
-            <strong>目标进度</strong>
-            <small>验证：{{ activeGoalState.verificationStatus }}</small>
+          <p>{{ nativeGoal.objective }}</p>
+          <div class="mode-actions">
+            <button
+              v-if="
+                nativeGoal.status === 'running' &&
+                chatStore.activeAgentRuns[0]?.status === 'running'
+              "
+              type="button"
+              @click="chatStore.pauseGoal(chatStore.activeAgentRuns[0].id)"
+            >
+              暂停目标
+            </button>
+            <button
+              v-if="['paused', 'stopped', 'blocked', 'cancelled'].includes(nativeGoal.status)"
+              type="button"
+              :disabled="isGenerating || hasPendingAgentRun"
+              @click="chatStore.resumeGoal()"
+            >
+              继续目标
+            </button>
           </div>
-          <p v-if="activeGoalState.summary">{{ activeGoalState.summary }}</p>
-          <ul v-if="activeGoalState.todos.length">
-            <li v-for="todo in activeGoalState.todos" :key="todo.id" :class="`todo-${todo.status}`">
-              <span>{{
-                todo.status === 'completed' ? '✓' : todo.status === 'blocked' ? '!' : '•'
-              }}</span>
-              <span>{{ todo.text }}</span>
-            </li>
+        </div>
+        <details v-if="nativePlan.length" class="goal-state-panel">
+          <summary>
+            计划 · {{ nativePlan.filter((step) => step.status === 'completed').length }} /
+            {{ nativePlan.length }}
+          </summary>
+          <ul>
+            <li v-for="(step, index) in nativePlan" :key="index">{{ step.content }}</li>
           </ul>
-          <details v-if="activeGoalState.evidenceDetails.length || activeGoalState.evidence.length">
-            <summary>
-              证据 · {{ activeGoalState.evidenceDetails.length || activeGoalState.evidence.length }}
-            </summary>
-            <ol v-if="activeGoalState.evidenceDetails.length" class="goal-evidence-list">
-              <li v-for="item in activeGoalState.evidenceDetails" :key="item.id">
-                <span class="goal-evidence-kind">{{ evidenceKindLabel(item.kind) }}</span>
-                <span>{{ item.summary }}</span>
-                <code v-if="item.command">{{ item.command }}</code>
-                <small v-if="item.paths.length">{{ item.paths.join(', ') }}</small>
-              </li>
-            </ol>
-            <ol v-else>
-              <li v-for="item in activeGoalState.evidence" :key="item">{{ item }}</li>
-            </ol>
-          </details>
-        </div>
-
-        <div v-if="activePlan" class="context-file mode-chip" title="当前待确认计划">
-          <span class="context-file-icon" aria-hidden="true">
-            <List :size="17" />
-          </span>
-          <span class="context-file-copy">
-            <strong>计划待确认</strong>
-            <small>刷新后已恢复，可回到计划消息下方开始执行或退出。</small>
-          </span>
-        </div>
+        </details>
+        <p v-if="nativeContextNotice" class="rag-retrieval-status" role="status">
+          {{ nativeContextNotice }}
+        </p>
 
         <div
           v-for="file in selectedContextFiles"
@@ -1117,39 +751,6 @@ function stopGenerationTimer(): void {
         </p>
 
         <p
-          v-if="compressionManualError || compressionRecoveryNotice"
-          class="context-file-error"
-          role="alert"
-        >
-          {{ compressionManualError || compressionRecoveryNotice }}
-        </p>
-
-        <p v-if="isManualCompressing" class="rag-retrieval-status" role="status">
-          正在压缩当前会话上下文…
-        </p>
-
-        <p v-if="compressionMemoryNotice" class="rag-retrieval-status degraded" role="status">
-          {{ compressionMemoryNotice }}
-        </p>
-        <p v-if="compressionReconciliationError" class="context-file-error" role="alert">
-          {{ compressionReconciliationError }}
-        </p>
-        <p v-if="compressionPollingStopped" class="rag-retrieval-status" role="status">
-          自动对账已达到两分钟上限，可手动刷新继续确认。
-        </p>
-        <button
-          v-if="
-            compressionPollingStopped || compressionReconciliationError || compressionMemoryNotice
-          "
-          class="compression-retry"
-          type="button"
-          :disabled="isLoadingCompression || isReconcilingCompression"
-          @click="contextCompressionStore.retryLoad"
-        >
-          刷新压缩与记忆状态
-        </button>
-
-        <p
           v-if="activeRagRetrieval?.status === 'retrieving'"
           class="rag-retrieval-status"
           role="status"
@@ -1179,7 +780,6 @@ function stopGenerationTimer(): void {
         </p>
       </div>
 
-      <RunInputComposer v-for="run in activeInputRuns" :key="run.id" :run="run" />
       <ComposerInput
         ref="composerInput"
         :disabled="!canUseAi"
@@ -1248,16 +848,16 @@ function stopGenerationTimer(): void {
           </button>
           <button
             class="tool-button current-approval"
-            :class="{ danger: activeToolApprovalMode === 'yolo' }"
-            :title="'当前审批模式 ' + activeToolApprovalMode"
-            :aria-label="'当前审批模式 ' + activeToolApprovalMode + '，打开选项'"
+            :title="'当前审批模式 · ' + (activeToolApprovalMode === 'ask' ? '询问' : '自动')"
+            :aria-label="
+              '当前审批模式 · ' +
+              (activeToolApprovalMode === 'ask' ? '询问' : '自动') +
+              '，打开选项'
+            "
             @pointerdown.stop
             @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
-            <ShieldAlert v-if="activeToolApprovalMode === 'yolo'" :size="15" /><ShieldCheck
-              v-else
-              :size="15"
-            />
+            <ShieldCheck :size="15" />
           </button>
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
@@ -1331,26 +931,12 @@ function stopGenerationTimer(): void {
                 @click="toggleContextMenu"
               >
                 <List class="tool-icon" :size="14" />
-                {{ contextLengthLabel }}
+                上下文
                 <ChevronsUpDown class="chevron" :size="12" />
               </button>
 
               <FloatingPanel :open="isContextMenuOpen" :anchor="contextMenuRef"
                 ><div class="context-popover" role="dialog" aria-label="上下文设置">
-                  <div class="context-title">上下文长度</div>
-
-                  <button
-                    v-for="length in contextLengthOptions"
-                    :key="length"
-                    class="context-item"
-                    type="button"
-                    :class="{ active: length === activeContextLength }"
-                    @click="setContextLength(length)"
-                  >
-                    <span>{{ formatContextLength(length) }}</span>
-                    <Check v-if="length === activeContextLength" :size="14" />
-                  </button>
-
                   <button
                     class="context-clear-button"
                     type="button"
@@ -1362,127 +948,19 @@ function stopGenerationTimer(): void {
 
                   <div class="context-section-divider" />
                   <div class="context-title compression-title">
-                    <span><Layers3 :size="14" />上下文压缩</span>
-                    <small v-if="isSavingCompressionSettings">保存中</small>
+                    <span><Layers3 :size="14" />Kernel 上下文</span>
                   </div>
-
-                  <div class="compression-strategies" role="listbox" aria-label="上下文压缩策略">
-                    <button
-                      v-for="option in compressionStrategyOptions"
-                      :key="option"
-                      class="compression-strategy"
-                      type="button"
-                      role="option"
-                      :aria-selected="compressionStrategy === option"
-                      :class="{ active: compressionStrategy === option }"
-                      :disabled="
-                        !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                      "
-                      @click="setCompressionStrategy(option)"
-                    >
-                      <span>{{ formatCompressionStrategy(option) }}</span>
-                      <Check v-if="compressionStrategy === option" :size="13" />
-                    </button>
-                  </div>
-
-                  <button
-                    class="compression-toggle"
-                    type="button"
-                    role="switch"
-                    :aria-checked="compressionAutoEnabled"
-                    :disabled="
-                      !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                    "
-                    @click="toggleCompressionAuto"
-                  >
-                    <span><strong>自动压缩</strong><small>达到安全阈值时自动执行</small></span>
-                    <span class="switch compact" :class="{ on: compressionAutoEnabled }" />
-                  </button>
-
-                  <label class="compression-model">
-                    <span>摘要模型</span>
-                    <select
-                      :value="compressionSummarizerModel ?? ''"
-                      :disabled="
-                        !compressionSettings || isSavingCompressionSettings || isManualCompressing
-                      "
-                      @change="setCompressionModel"
-                    >
-                      <option value="">跟随当前模型</option>
-                      <option v-for="model in compressionModelOptions" :key="model" :value="model">
-                        {{ model }}
-                      </option>
-                    </select>
-                  </label>
-
-                  <details v-if="summaryBoundaries.length > 1" class="compression-range">
-                    <summary>摘要指定范围</summary>
-                    <label class="compression-model">
-                      <span>起始消息</span>
-                      <select v-model="summaryFrom" :disabled="isManualCompressing">
-                        <option value="">上下文开头</option>
-                        <option v-for="item in summaryBoundaries" :key="item.id" :value="item.id">
-                          {{ item.label }}
-                        </option>
-                      </select>
-                    </label>
-                    <label class="compression-model">
-                      <span>结束消息</span>
-                      <select v-model="summaryThrough" :disabled="isManualCompressing">
-                        <option value="">上下文末尾</option>
-                        <option v-for="item in summaryBoundaries" :key="item.id" :value="item.id">
-                          {{ item.label }}
-                        </option>
-                      </select>
-                    </label>
-                    <button
-                      class="compression-retry"
-                      type="button"
-                      :disabled="
-                        isManualCompressing || isGenerating || (!summaryFrom && !summaryThrough)
-                      "
-                      @click="
-                        contextCompressionStore.requestManualCompression({
-                          fromMessageId: summaryFrom || undefined,
-                          throughMessageId: summaryThrough || undefined
-                        })
-                      "
-                    >
-                      生成范围摘要
-                    </button>
-                  </details>
-
-                  <p v-if="isLoadingCompression" class="compression-state" role="status">
-                    <LoaderCircle class="loading-icon" :size="13" />正在读取压缩设置
-                  </p>
-                  <p v-else-if="activeCompressionActivity" class="compression-state" role="status">
-                    <LoaderCircle class="loading-icon" :size="13" />正在压缩当前会话上下文
-                  </p>
-                  <p
-                    v-if="
-                      compressionLoadError ||
-                      compressionSettingsError ||
-                      compressionManualError ||
-                      compressionRecoveryNotice
-                    "
-                    class="compression-state error"
-                    role="alert"
-                  >
-                    {{
-                      compressionManualError ||
-                      compressionSettingsError ||
-                      compressionRecoveryNotice ||
-                      compressionLoadError
-                    }}
+                  <p v-if="nativeContextUsage" class="compression-state">
+                    {{ nativeContextUsage.used.toLocaleString() }} /
+                    {{ nativeContextUsage.size.toLocaleString() }} tokens
                   </p>
                   <button
-                    v-if="compressionIntegrationUnavailable || compressionLoadError"
-                    class="compression-retry"
+                    class="context-clear-button"
                     type="button"
-                    :disabled="isLoadingCompression"
-                    @click="contextCompressionStore.retryLoad"
+                    :disabled="isGenerating || hasPendingAgentRun || isManualCompressing"
+                    @click="chatStore.requestManualContextCompression()"
                   >
-                    重试加载
+                    {{ isManualCompressing ? '正在压缩…' : '立即压缩' }}
                   </button>
                 </div></FloatingPanel
               >
@@ -1559,22 +1037,12 @@ function stopGenerationTimer(): void {
             <button
               class="tool-button"
               type="button"
-              :class="{ active: activeToolApprovalMode === 'auto' }"
+              :class="{ active: activeToolApprovalMode !== 'ask' }"
               :disabled="!canUseAi || isGenerating || isSavingToolSettings"
               @click="setApprovalMode('auto')"
             >
               <ShieldCheck class="tool-icon" :size="14" />
               自动
-            </button>
-            <button
-              class="tool-button danger"
-              type="button"
-              :class="{ active: activeToolApprovalMode === 'yolo' }"
-              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-              @click="setApprovalMode('yolo')"
-            >
-              <ShieldAlert class="tool-icon" :size="14" />
-              YOLO
             </button>
             <button
               class="tool-button"

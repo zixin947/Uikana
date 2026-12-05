@@ -1,6 +1,3 @@
-// @ts-expect-error 零依赖 Node 测试直接加载此模块，需要显式扩展名。
-import { agentLoopErrorMessage } from './agentLoop.ts'
-
 export const contextBudgetErrorCode = 'context_protected_budget_exceeded'
 export const contextBudgetErrorMessage =
   '关键上下文超过模型容量，请减少附件或输入，或选择更大上下文模型后重试。'
@@ -26,8 +23,6 @@ export function formatChatStreamError(
 ): string {
   const normalizedCode = code.trim()
   if (normalizedCode === contextBudgetErrorCode) return contextBudgetErrorMessage
-  const loopMessage = agentLoopErrorMessage(normalizedCode)
-  if (loopMessage) return loopMessage
   const message = remoteMessage.trim() || translatedMessage.trim() || fallback
 
   return normalizedCode ? `${message}（错误码：${normalizedCode}）` : message

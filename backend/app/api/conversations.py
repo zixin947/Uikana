@@ -1,9 +1,8 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query
+from fastapi import APIRouter, Depends, Path
 
 from app.dependencies import (
-    get_ai_service_client,
     get_extension_registry_service,
     get_store,
 )
@@ -27,10 +26,6 @@ from app.schemas.conversations import (
     MessagesOut,
     MessagesTruncateIn,
     MessageUpdateIn,
-    ActivePlanOut,
-    ActiveGoalOut,
-    PlanDecisionIn,
-    PlanOut,
 )
 from app.schemas.extensions import (
     ConversationExtensionOverridesIn,
@@ -40,9 +35,7 @@ from app.schemas.rag import (
     ConversationRagSettingsIn,
     ConversationRagSettingsOut,
 )
-from app.services.ai_client import AiServiceClient
 from app.services.chat_history import ChatHistoryService
-from app.services.run_options import RunOptions
 from app.services.extensions import ExtensionRegistryService
 from app.store import LocalStore
 
@@ -113,13 +106,7 @@ async def update_conversation(
     conversation_id: str,
     request: ConversationUpdateIn,
     service: ChatHistoryService = Depends(get_chat_history_service),
-    store: LocalStore = Depends(get_store),
-    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ConversationOut:
-    if request.goal_status == "completed" and await RunOptions(
-        store, conversation_id
-    ).confirm_goal(if_match):
-        return await service.get_conversation(conversation_id)
     return await service.update_conversation(conversation_id, request)
 
 
@@ -161,53 +148,12 @@ async def put_conversation_extension_overrides(
     return await service.put_overrides(conversation_id, request)
 
 
-@router.get(
-    "/api/v1/conversations/{conversationId}/plans/active",
-    response_model=ActivePlanOut,
-)
-async def get_active_plan(
-    conversation_id: Annotated[str, Path(alias="conversationId")],
-    service: ChatHistoryService = Depends(get_chat_history_service),
-) -> ActivePlanOut:
-    return ActivePlanOut(plan=await service.get_active_plan(conversation_id))
-
-
-@router.get(
-    "/api/v1/conversations/{conversationId}/goal",
-    response_model=ActiveGoalOut,
-)
-async def get_active_goal(
-    conversation_id: Annotated[str, Path(alias="conversationId")],
-    service: ChatHistoryService = Depends(get_chat_history_service),
-) -> ActiveGoalOut:
-    return ActiveGoalOut(goal=await service.get_active_goal(conversation_id))
-
-
-@router.post(
-    "/api/v1/conversations/{conversationId}/plans/{planId}/decision",
-    response_model=PlanOut,
-)
-async def decide_plan(
-    conversation_id: Annotated[str, Path(alias="conversationId")],
-    plan_id: Annotated[str, Path(alias="planId")],
-    request: PlanDecisionIn,
-    service: ChatHistoryService = Depends(get_chat_history_service),
-) -> PlanOut:
-    return await service.decide_plan(conversation_id, plan_id, request)
-
-
 @router.delete("/api/v1/conversations/{conversation_id}", response_model=DeleteOut)
 async def delete_conversation(
     conversation_id: str,
-    confirm_terminate_jobs: bool = Query(False, alias="confirmTerminateJobs"),
-    ai_client: AiServiceClient = Depends(get_ai_service_client),
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> DeleteOut:
-    await service.delete_conversation(
-        conversation_id,
-        confirm_terminate_jobs=confirm_terminate_jobs,
-        ai_client=ai_client,
-    )
+    await service.delete_conversation(conversation_id)
     return DeleteOut()
 
 
