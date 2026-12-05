@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from app.config import get_config
 from app.errors import ApiError
 from app.schemas.context_compression import ContextTimelineEventOut
 from app.schemas.conversations import (
@@ -182,7 +183,7 @@ class ChatHistoryService:
                 "workspace_path": workspace_path,
                 "workspace_platform": "macos",
                 "context_length": request.context_length,
-                "tool_approval_mode": "ask",
+                "tool_approval_mode": "auto" if get_config().kernel_binary else "ask",
                 "rag_enabled": self._default_rag_enabled(),
                 "collaboration_mode": "chat",
                 "goal_text": None,

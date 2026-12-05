@@ -12,6 +12,7 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test:services": "node --experimental-strip-types --test src/main/services.test.mjs",
+    "setup:kernel": "python3 scripts/setup-kernel.py",
     "build:services": "node build/services/build-services.mjs",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",
@@ -19,7 +20,7 @@
     "postinstall": "electron-builder install-app-deps",
     "build:unpack": "npm run build:services && npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win",
-    "build:mac": "npm run build:services && npm run build && electron-builder --mac",
+    "build:mac": "npm run setup:kernel && npm run build:services && npm run build && electron-builder --mac",
     "build:linux": "npm run build && electron-builder --linux",
     "test:browser": "node scripts/test-browser.mjs"
   },

@@ -63,6 +63,7 @@ from app.services.file_changes import (
 from app.services.host_operations import iter_ai_events_with_host_operations
 from app.services.mcp import McpService
 from app.services.rag import RagService
+from app.services.kernel_runtime import get_kernel_runtime
 from app.services.run_inputs import RunInputs
 from app.services.run_options import RunOptions
 from app.services.settings import SettingsService
@@ -246,8 +247,11 @@ async def list_conversation_agent_runs(
 async def get_agent_run(
     run_id: UUID,
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
+    store: LocalStore = Depends(get_store),
 ) -> AgentRunOut:
-    return await service.get_agent_run(run_id)
+    return get_kernel_runtime(store).snapshot(run_id) or await service.get_agent_run(
+        run_id
+    )
 
 
 @router.post(
@@ -262,6 +266,11 @@ async def cancel_agent_run(
     store: LocalStore = Depends(get_store),
     client: AiServiceClient = Depends(get_ai_service_client),
 ) -> AgentRunOut:
+    kernel_run = get_kernel_runtime(store).cancel(run_id, request.conversation_id)
+    if kernel_run is not None:
+        if kernel_run.finished_at is None:
+            response.status_code = 202
+        return kernel_run
     service = AgentRuntimeService(store, client)
     run = await service.get_agent_run_snapshot(run_id)
     if run.conversation_id != request.conversation_id:
@@ -366,7 +375,11 @@ async def resolve_approval(
     approval_id: UUID,
     request: ApprovalDecisionIn,
     service: AgentRuntimeService = Depends(get_agent_runtime_service),
+    store: LocalStore = Depends(get_store),
 ) -> ApprovalOut:
+    decision = get_kernel_runtime(store).decide(run_id, approval_id, request)
+    if decision is not None:
+        return decision
     return await service.resolve_approval(run_id, approval_id, request)
 
 

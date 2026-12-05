@@ -685,6 +685,15 @@ export class ServiceSupervisor {
           '开发环境缺少仓库根目录或已锁定的 uv 可执行文件。'
         )
       }
+      if (id === 'business_api' && process.platform === 'darwin') {
+        const kernel = join(
+          repositoryRoot,
+          'apps/desktop/resources/kernel',
+          'darwin-' + this.options.arch,
+          'kernel'
+        )
+        environment['UIKANA_KERNEL_BINARY'] ||= kernel
+      }
       return id === 'ai_service'
         ? {
             executable,
@@ -710,6 +719,13 @@ export class ServiceSupervisor {
     }
 
     const serviceRoot = resolve(this.options.resourcesPath, 'services', this.options.arch)
+    if (id === 'business_api' && process.platform === 'darwin') {
+      environment['UIKANA_KERNEL_BINARY'] = join(
+        this.options.resourcesPath,
+        'kernel',
+        'kernel'
+      )
+    }
     const executable =
       id === 'business_api'
         ? join(serviceRoot, 'business_api', 'uikana-business-api')

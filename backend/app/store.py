@@ -10,9 +10,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
+
+if TYPE_CHECKING:
+    from app.services.kernel_runtime import KernelRuntime
 
 JsonObject = dict[str, Any]
 
@@ -72,6 +75,7 @@ class LocalStore:
         self._pending_writes: dict[str, bytes | None] | None = None
         self.active_agent_streams: set[str] = set()
         self.agent_stream_owners: dict[str, asyncio.Task[Any]] = {}
+        self.kernel_runtime: KernelRuntime | None = None
         self.agent_cancellations: dict[str, asyncio.Task[None]] = {}
         self.turn_restore_tasks: set[asyncio.Task[JsonObject]] = set()
         self._run_input_locks: WeakValueDictionary[str, asyncio.Lock] = (

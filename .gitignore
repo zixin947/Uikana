@@ -3,3 +3,4 @@
 backend/.data/
 ai_service/.idea/
 .uikana/
+apps/desktop/resources/kernel/darwin-*/

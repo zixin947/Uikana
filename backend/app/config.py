@@ -17,6 +17,7 @@ class AppConfig(BaseSettings):
     )
 
     ai_service_url: str = "http://127.0.0.1:8001"
+    kernel_binary: Path | None = None
     data_dir: Path = Field(default_factory=default_data_dir)
     keychain_service: str = "Uikana"
     keychain_account: str = "model-api-key"

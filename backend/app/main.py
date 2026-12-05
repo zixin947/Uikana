@@ -18,6 +18,7 @@ from app.api.health import router as health_router
 from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
 from app.api.rag import router as rag_router
+from app.api.kernel import router as kernel_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
 from app.api.workspace_files import router as workspace_files_router
@@ -148,3 +149,4 @@ app.include_router(workbench_router)
 app.include_router(attachments_router)
 app.include_router(images_router)
 app.include_router(chat_router)
+app.include_router(kernel_router)

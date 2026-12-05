@@ -6,9 +6,10 @@ from contextlib import aclosing
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
+from app.config import get_config
 from app.dependencies import (
     get_ai_service_client,
     get_mcp_service,
@@ -36,6 +37,7 @@ from app.services.images import MAX_IMAGES, REQUEST_IMAGE_LIMIT, ImageAttachment
 from app.services.keychain import KeychainError
 from app.services.mcp import McpService
 from app.services.rag import RagService
+from app.services.kernel_runtime import get_kernel_runtime
 from app.services.run_inputs import RunInputs, filter_chat_inputs
 from app.services.run_options import (
     OPTIONS,
@@ -87,12 +89,20 @@ async def check_chat_budget(
 @router.post("/stream", response_class=StreamingResponse)
 async def stream_chat(
     request: ChatStreamIn,
+    connection: Request,
     settings_service: SettingsService = Depends(get_settings_service),
     ai_client: AiServiceClient = Depends(get_ai_service_client),
     store: LocalStore = Depends(get_store),
     rag_service: RagService = Depends(get_rag_service),
     mcp_service: McpService = Depends(get_mcp_service),
 ) -> StreamingResponse:
+    binary = get_config().kernel_binary
+    if binary is not None:
+        response = await get_kernel_runtime(store).response(
+            request, settings_service, binary, connection.scope.get("server")
+        )
+        if response is not None:
+            return response
     return await make_chat_response(
         request, settings_service, ai_client, store, rag_service, mcp_service
     )

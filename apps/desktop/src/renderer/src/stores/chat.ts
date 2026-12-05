@@ -4081,6 +4081,7 @@ export const useChatStore = defineStore('chat', () => {
     )
       return
     const kind = String(payload.kind ?? '')
+    const isKernel = payload.runtimeOwner === 'kernel'
     const runId = typeof payload.runId === 'string' ? payload.runId : ''
     const fileChangesStore = useFileChangesStore()
 
@@ -4174,7 +4175,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    if (runId) {
+    if (runId && !isKernel) {
       void fileChangesStore.registerRun(runId, conversationId)
     }
 
@@ -4217,6 +4218,18 @@ export const useChatStore = defineStore('chat', () => {
         assistantMessageId,
         String(kind === 'agent_thinking' ? (payload.content ?? '') : (payload.delta ?? ''))
       )
+      return
+    }
+
+    if (kind === 'kernel_plan' && assistantMessageId && Array.isArray(payload.entries)) {
+      const steps = payload.entries
+        .filter(isPlainRecord)
+        .map((step) => {
+          const marker = step.status === 'completed' ? '[x]' : '[ ]'
+          return typeof step.content === 'string' ? '- ' + marker + ' ' + step.content : ''
+        })
+        .filter(Boolean)
+      if (steps.length) appendMessageThinking(assistantMessageId, '\n' + steps.join('\n') + '\n')
       return
     }
 
@@ -4275,6 +4288,15 @@ export const useChatStore = defineStore('chat', () => {
 
       if (isFileToolName(toolName)) {
         upsertFileToolActivity(payload, conversationId, runId, toolName, kind)
+      } else if (
+        isKernel &&
+        toolName === 'bash' &&
+        kind === 'tool_call_started' &&
+        assistantMessageId
+      ) {
+        const args = isPlainRecord(payload.args) ? payload.args : {}
+        if (typeof args.command === 'string')
+          appendMessageThinking(assistantMessageId, '\n' + args.command + '\n')
       }
 
       upsertAgentRun({
@@ -4330,6 +4352,7 @@ export const useChatStore = defineStore('chat', () => {
       upsertAgentRun(normalizeAgentRun({ ...payload, conversationId }))
       if (
         runId &&
+        !isKernel &&
         ['completed', 'failed', 'interrupted', 'cancelled'].includes(String(payload.status))
       ) {
         void fileChangesStore.loadRunChanges(runId, true)
@@ -4413,7 +4436,7 @@ export const useChatStore = defineStore('chat', () => {
       updatedAt: Date.now()
     }
 
-    if (failed) {
+    if (failed && payload.runtimeOwner !== 'kernel') {
       runtimeError.value = readableError
     }
   }
