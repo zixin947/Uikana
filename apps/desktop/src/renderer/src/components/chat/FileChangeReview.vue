@@ -28,7 +28,8 @@ import { lineDiff } from '../../lib/lineDiff'
 const chatStore = useChatStore()
 const fileChangesStore = useFileChangesStore()
 const terminalJobsStore = useTerminalJobsStore()
-const { activeApprovals, activeConversationId } = storeToRefs(chatStore)
+const { activeApprovals, activeConversationId, activePersistedConversationId } =
+  storeToRefs(chatStore)
 const { jobs: activeCommandJobs } = storeToRefs(terminalJobsStore)
 const {
   activeChanges,
@@ -88,7 +89,7 @@ const recoveryMessage = computed(
 )
 
 watch(
-  activeConversationId,
+  activePersistedConversationId,
   (conversationId) => {
     expandedIds.value = []
     void fileChangesStore.activateConversation(conversationId)

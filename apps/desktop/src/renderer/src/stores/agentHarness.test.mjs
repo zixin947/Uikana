@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
-import { nextTick } from 'vue'
+import { nextTick, watch } from 'vue'
 import ts from 'typescript'
 
 registerHooks({
@@ -209,13 +209,16 @@ function fixture(t) {
       return handlers.messages?.(r) ?? json({ messages: db.messages[cid] })
     }
     if (path.endsWith('/agent-runs')) {
-      return json({
-        conversationId: cid,
-        items: [...db.runs.values()]
-          .filter((x) => x.conversationId === cid)
-          .map((item) => ({ ...item, inputs: undefined })),
-        nextCursor: null
-      })
+      return (
+        handlers.runs?.(r) ??
+        json({
+          conversationId: cid,
+          items: [...db.runs.values()]
+            .filter((x) => x.conversationId === cid)
+            .map((item) => ({ ...item, inputs: undefined })),
+          nextCursor: null
+        })
+      )
     }
     if (path.endsWith('/inputs')) return handlers.input(r)
     if (path.endsWith('/resume/stream')) return handlers.resume(r)
@@ -285,6 +288,57 @@ function fixture(t) {
     accept
   }
 }
+
+test('新会话保存回执到达前保留草稿并延后 Agent 状态读取', async (t) => {
+  const f = fixture(t)
+  await f.chat.loadChatHistory()
+  const saved = deferred()
+  f.handlers.conversations = (request) => {
+    if (request.method === 'POST') return saved.promise
+  }
+  const stop = watch(
+    () => f.chat.activePersistedConversationId,
+    (id) => {
+      if (id) void f.chat.loadAgentRuns(id)
+    }
+  )
+  t.after(stop)
+  f.chat.createConversation()
+  const id = f.chat.activeConversationId
+  assert.ok(id)
+  f.chat.setDraft('保存期间输入的草稿')
+  await until(() => f.requests.some((request) => request.method === 'POST'))
+  const creation = f.requests.find((request) => request.method === 'POST')
+  assert.equal(creation.body.id, id)
+  assert.equal(f.chat.activePersistedConversationId, '')
+
+  f.chat.selectConversation('b')
+  f.chat.selectConversation(id)
+  await f.chat.loadAgentRuns()
+  await f.chat.sendDraft()
+  assert.equal(f.chat.draft, '保存期间输入的草稿')
+  assert.equal(f.calls('/chat/stream').length, 0)
+  const conversationPath = '/api/v1/conversations/' + id + '/'
+  assert.ok(f.requests.every((request) => !request.path.startsWith(conversationPath)))
+
+  saved.resolve(json(creation.body))
+  await until(() => f.requests.some((request) => request.path === conversationPath + 'agent-runs'))
+  assert.equal(f.chat.activePersistedConversationId, id)
+  assert.equal(f.chat.agentRunsError, '')
+  assert.equal(f.chat.draft, '保存期间输入的草稿')
+})
+
+test('已选会话不存在时展示资源错误，服务不可用时提示恢复', async (t) => {
+  const f = fixture(t)
+  await f.chat.loadChatHistory()
+  f.handlers.runs = () => json({ code: 'conversation_not_found', message: '会话不存在。' }, 404)
+  await f.chat.loadAgentRuns()
+  assert.equal(f.chat.agentRunsError, '会话不存在。')
+
+  f.handlers.runs = () => json({}, 503)
+  await f.chat.loadAgentRuns()
+  assert.match(f.chat.agentRunsError, /Agent 执行集成未就绪/)
+})
 
 for (const text of ['  什么是 RAG？\n', '请介绍一下你自己']) {
   test('正常 Composer 请求保留原问答文字与附件身份 ' + text.trim(), async (t) => {

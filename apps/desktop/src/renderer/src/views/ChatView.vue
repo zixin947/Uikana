@@ -68,6 +68,7 @@ const { timelineEvents: contextCompressionEvents } = storeToRefs(contextCompress
 const {
   activeApprovals,
   activeConversationId,
+  activePersistedConversationId,
   activeMessages,
   activeInputRuns,
   inputReceiptsByMessage,
@@ -109,7 +110,7 @@ const activeThinkingCommand = computed(() => {
 })
 
 watch(
-  [activeConversationId, businessReady, () => servicesStore.snapshot?.generation],
+  [activePersistedConversationId, businessReady, () => servicesStore.snapshot?.generation],
   ([conversationId, ready]) => {
     if (conversationId && ready) void chatStore.loadAgentRuns(conversationId)
   },
@@ -289,9 +290,16 @@ watch(
 
 watch(
   activeConversationId,
-  (conversationId) => {
+  () => {
     followMessages.value = true
     void scrollToBottom()
+  },
+  { immediate: true, flush: 'sync' }
+)
+
+watch(
+  activePersistedConversationId,
+  (conversationId) => {
     void contextCompressionStore.activateConversation(conversationId)
   },
   { immediate: true, flush: 'sync' }
@@ -311,14 +319,10 @@ onMounted(() => {
 })
 
 watch(
-  [activeConversationId, businessReady],
-  ([conversationId, ready]) => {
+  [activePersistedConversationId, businessReady],
+  ([conversationId]) => {
     if (!conversationId) {
       terminalJobsStore.deactivate()
-      return
-    }
-    if (!ready) {
-      void terminalJobsStore.activateConversation(conversationId, true)
       return
     }
     void terminalJobsStore.activateConversation(conversationId, true)

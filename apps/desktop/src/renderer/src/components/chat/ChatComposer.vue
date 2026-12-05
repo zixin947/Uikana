@@ -94,6 +94,7 @@ const {
 const {
   activeContextLength,
   activeConversationId,
+  activePersistedConversationId,
   activeGoalStatus,
   activeGoalText,
   activeGoalState,
@@ -216,6 +217,7 @@ const canSend = computed(
       activeDraft.value.images.length ||
       activeDraft.value.tools.length
     ) &&
+    Boolean(activePersistedConversationId.value) &&
     canUseAi.value &&
     !isReadingAttachments.value &&
     !isSelectingContextFile.value &&
@@ -298,7 +300,7 @@ watch(
 )
 
 watch(
-  [activeConversationId, businessReady],
+  [activePersistedConversationId, businessReady],
   ([conversationId, ready]) => {
     if (ready) void extensionsStore.activateConversationOverrides(conversationId, true)
   },

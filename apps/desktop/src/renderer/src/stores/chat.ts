@@ -486,6 +486,11 @@ export const useChatStore = defineStore('chat', () => {
 
   // 当前正在聊天面板中展示的会话 ID。
   const activeConversationId = ref<string>('')
+  const unsavedConversationIds = ref(new Set<string>())
+  // 新会话可以立即编辑，依赖会话记录的请求要等业务 API 确认创建。
+  const activePersistedConversationId = computed(() =>
+    unsavedConversationIds.value.has(activeConversationId.value) ? '' : activeConversationId.value
+  )
   let agentRuntimeGeneration = 0
   let replyRevision = 0
   const runtimeReadControllers = new Set<AbortController>()
@@ -855,6 +860,7 @@ export const useChatStore = defineStore('chat', () => {
       folderId
     }
 
+    unsavedConversationIds.value.add(conversation.id)
     conversations.value.unshift(conversation)
     messages.value[conversation.id] = []
     contextDividers.value[conversation.id] = []
@@ -862,8 +868,10 @@ export const useChatStore = defineStore('chat', () => {
     pendingWorkspaceReferences.value = []
 
     queueChatHistoryMutation(async () => {
-      const savedConversation = await createConversationRemote(conversation)
-      upsertConversation(normalizeConversation(savedConversation))
+      const savedConversation = normalizeConversation(await createConversationRemote(conversation))
+      if (savedConversation.id !== conversation.id) throw new Error('会话创建回执无效。')
+      upsertConversation(savedConversation)
+      unsavedConversationIds.value.delete(conversation.id)
       await saveDesktopStateRemote(conversation.id)
     }, '创建会话失败')
   }
@@ -874,6 +882,7 @@ export const useChatStore = defineStore('chat', () => {
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
+    if (unsavedConversationIds.value.has(conversationId)) return
     void loadMessagesForConversation(conversationId, true)
     void loadRuntimeStateForConversation(conversationId)
     void loadActivePlanForConversation(conversationId)
@@ -975,6 +984,7 @@ export const useChatStore = defineStore('chat', () => {
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
     }
+    unsavedConversationIds.value.delete(conversationId)
   }
 
   // 向当前会话添加一条用户、助手或系统消息，并返回这条消息，方便后续继续更新。
@@ -1160,6 +1170,7 @@ export const useChatStore = defineStore('chat', () => {
       const nextMessages: Record<string, ChatMessage[]> = {}
       const nextContextDividers: Record<string, string[]> = {}
       for (const conversation of loadedConversations) {
+        unsavedConversationIds.value.delete(conversation.id)
         nextMessages[conversation.id] = messages.value[conversation.id] ?? []
         nextContextDividers[conversation.id] = contextDividers.value[conversation.id] ?? []
       }
@@ -1307,7 +1318,7 @@ export const useChatStore = defineStore('chat', () => {
   async function loadAgentRuns(conversationId = activeConversationId.value): Promise<void> {
     if (
       !conversationId ||
-      conversationId !== activeConversationId.value ||
+      conversationId !== activePersistedConversationId.value ||
       !servicesStore.canLoadBusinessData
     )
       return
@@ -2847,7 +2858,8 @@ export const useChatStore = defineStore('chat', () => {
 
   // 发送当前输入框草稿，并调用真实大模型流式生成助手回复。
   async function sendDraft(options: SendDraftOptions = {}): Promise<void> {
-    const conversationId = activeConversationId.value
+    const conversationId = activePersistedConversationId.value
+    if (!conversationId) return
     const originalDraft = composerDrafts.capture(conversationId)
     if (isCompactCommand(draft.value.trim())) {
       draft.value = ''
@@ -5640,7 +5652,7 @@ export const useChatStore = defineStore('chat', () => {
 
   function getAgentRuntimeError(error: unknown, fallback: string): string {
     if (error instanceof ApiRequestError) {
-      if ([404, 502, 503].includes(error.status))
+      if ([502, 503].includes(error.status) || (error.status === 404 && !error.code))
         return 'Agent 执行集成未就绪，请在服务恢复后刷新状态。'
       return agentLoopErrorMessage(error.code) || getReadableErrorMessage(error, fallback)
     }
@@ -5874,6 +5886,7 @@ export const useChatStore = defineStore('chat', () => {
     plans,
     agentOperations,
     activeConversationId,
+    activePersistedConversationId,
     draft,
     selectedContextFile,
     selectedContextFiles,

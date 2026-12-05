@@ -64,7 +64,8 @@ interface McpDraft {
 const chatStore = useChatStore()
 const extensionsStore = useExtensionsStore()
 const servicesStore = useServicesStore()
-const { activeConversationId, activeWorkspace } = storeToRefs(chatStore)
+const { activePersistedConversationId: activeConversationId, activeWorkspace } =
+  storeToRefs(chatStore)
 const {
   businessReady,
   canUseAi,

@@ -40,7 +40,8 @@ import type {
 
 const chatStore = useChatStore()
 const workspaceFilesStore = useWorkspaceFilesStore()
-const { activeConversationId, activeWorkspace } = storeToRefs(chatStore)
+const { activeConversationId, activePersistedConversationId, activeWorkspace } =
+  storeToRefs(chatStore)
 const {
   includeHidden,
   isSearching,
@@ -176,7 +177,7 @@ const selectedParentPath = computed(() => {
 const isSearchMode = computed(() => Boolean(searchQuery.value.trim()))
 
 watch(
-  [activeConversationId, () => activeWorkspace.value.workspacePath, accessStatus],
+  [activePersistedConversationId, () => activeWorkspace.value.workspacePath, accessStatus],
   ([conversationId, workspacePath, status], previous) => {
     const [previousConversationId, previousWorkspacePath] = previous ?? []
     workspaceFilesStore.activateConversation(
