@@ -136,7 +136,10 @@ async def test_budget_endpoint_uses_real_schema_without_gateway() -> None:
         assert "/private/" not in response.text
 
 
-async def test_plain_chat_budget_blocks_before_gateway() -> None:
+@pytest.mark.parametrize(("window", "length"), [(None, 200000), (128, 240)])
+async def test_plain_chat_budget_blocks_before_gateway(
+    window: int | None, length: int
+) -> None:
     from graphs.chat import ChatGraph
 
     class NoGateway:
@@ -151,7 +154,10 @@ async def test_plain_chat_budget_blocks_before_gateway() -> None:
     gateway = NoGateway()
     with pytest.raises(ContextBudgetError):
         async for _ in ChatGraph(cast(OpenAICompatibleGateway, gateway)).stream_events(
-            chat(messages=[{"role": "user", "content": "x" * 200000}])
+            chat(
+                contextWindowTokens=window,
+                messages=[{"role": "user", "content": "x" * length}],
+            )
         ):
             pass
     assert gateway.calls == 0

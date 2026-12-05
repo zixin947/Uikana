@@ -16,7 +16,10 @@ from pydantic import (
 )
 
 from agent_loop import RunReadinessResolveInternalIn as RunReadinessResolveInternalIn
-from context_compression.models import ContextCompressionRuntimeInternalIn
+from context_compression.models import (
+    ContextCompressionRuntimeInternalIn,
+    ContextWindowTokens,
+)
 from embedding_runtime import EmbeddingRuntimeInternalIn as EmbeddingRuntimeInternalIn
 from harness.project_checks import InheritedProjectChecks
 from harness.protocol import (
@@ -413,6 +416,11 @@ class ChatStreamInternalIn(BaseModel):
     api_key: SecretStr = Field(alias="apiKey")
     base_url: str = Field(alias="baseUrl")
     model: str
+    context_window_tokens: ContextWindowTokens | None = Field(
+        default=None,
+        alias="contextWindowTokens",
+        exclude_if=lambda value: value is None,
+    )
     temperature: float = Field(ge=0, le=2)
     messages: list[ChatMessageInternalIn] = Field(min_length=1)
     conversation_id: str | None = Field(default=None, alias="conversationId")

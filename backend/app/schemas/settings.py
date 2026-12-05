@@ -1,4 +1,9 @@
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+ContextWindowTokens = Annotated[int, Field(strict=True, ge=1, le=2**53 - 1)]
+ModelId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class SettingsIn(BaseModel):
@@ -9,6 +14,9 @@ class SettingsIn(BaseModel):
     model: str | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
     available_models: list[str] | None = Field(default=None, alias="availableModels")
+    model_context_windows: dict[ModelId, ContextWindowTokens | None] | None = Field(
+        default=None, alias="modelContextWindows"
+    )
     clear_api_key: bool = Field(default=False, alias="clearApiKey")
 
 
@@ -20,3 +28,8 @@ class SettingsOut(BaseModel):
     model: str
     temperature: float
     available_models: list[str] = Field(alias="availableModels")
+    model_context_windows: dict[ModelId, ContextWindowTokens] = Field(
+        default_factory=dict,
+        alias="modelContextWindows",
+        exclude_if=lambda value: not value,
+    )

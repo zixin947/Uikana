@@ -489,6 +489,64 @@ async def strict_context_requests(
     return responses
 
 
+async def test_saved_context_window_controls_strict_chat_budget(
+    api_client: AsyncClient,
+    local_store: LocalStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked_windows: list[int] = []
+    chat_calls: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        (result,) = await strict_context_requests(
+            [{"path": path, "payload": json.loads(request.content)}], tmp_path
+        )
+        assert result["status"] == 200
+        body = base64.b64decode(result["body"])
+        if path.endswith("/budget"):
+            checked_windows.append(json.loads(body)["estimate"]["contextWindowTokens"])
+            assert result["modelCalls"] == 0
+        else:
+            assert path.endswith("/chat/stream")
+            chat_calls.append(result["modelCalls"])
+        return httpx.Response(200, content=body)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    install_compression_dependencies(local_store, CompressionAi())
+    app.dependency_overrides[get_ai_service_client] = lambda: AiServiceClient(
+        "http://strict-consumer.test"
+    )
+    chat = {"messages": [{"role": "user", "content": "请解释这个概念。" * 300}]}
+    async with api_client as client:
+        settings = await client.put(
+            "/api/v1/settings",
+            json={"modelContextWindows": {"test-model": 512}},
+        )
+        assert settings.json()["modelContextWindows"] == {"test-model": 512}
+        rejected = await client.post("/api/v1/chat/stream", json=chat)
+        assert "context_protected_budget_exceeded" in rejected.text
+        assert "event: done" not in rejected.text
+        assert not chat_calls
+
+        settings = await client.put(
+            "/api/v1/settings", json={"modelContextWindows": {"test-model": None}}
+        )
+        assert "modelContextWindows" not in settings.json()
+        allowed = await client.post("/api/v1/chat/stream", json=chat)
+        assert "event: done" in allowed.text
+        assert "event: error" not in allowed.text
+
+    assert checked_windows == [512, 32768]
+    assert chat_calls == [1]
+
+
 def summary_payload() -> dict[str, list[dict[str, object]]]:
     return {
         "userGoal": [],

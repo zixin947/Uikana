@@ -85,6 +85,7 @@ def estimate_messages(
         ContextEstimateInternalIn(
             conversationId=request.conversation_id or "preflight",
             model=request.model,
+            contextWindowTokens=request.context_window_tokens,
             segments=segments,
             toolSchemaBytes=0,
             extensionSchemaBytes=0,
