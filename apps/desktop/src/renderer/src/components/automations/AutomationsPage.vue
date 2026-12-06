@@ -502,9 +502,11 @@ onBeforeUnmount(() => {
                     ? selected.nextRunAt
                       ? `下次运行：${formatDateTime(selected.nextRunAt)}`
                       : '已启用'
-                    : form.title.trim() && form.prompt.trim()
-                      ? '开启后按运行频率自动执行'
-                      : '补全任务名称和任务描述后方可启用'
+                    : selected.maxRuns && selected.runCount >= selected.maxRuns
+                      ? `已运行 ${selected.runCount} 次，达到上限；提高上限后可再次启用`
+                      : form.title.trim() && form.prompt.trim()
+                        ? '开启后按运行频率自动执行'
+                        : '补全任务名称和任务描述后方可启用'
                 }}</small>
               </div>
               <button
