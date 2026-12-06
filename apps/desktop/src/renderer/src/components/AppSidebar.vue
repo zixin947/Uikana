@@ -9,7 +9,9 @@ import {
   Search,
   Archive,
   Pin,
-  ShieldAlert
+  ShieldAlert,
+  ChevronsDownUp,
+  ChevronsUpDown
 } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import type { Conversation, ConversationFolder } from '../stores/chat'
@@ -57,6 +59,7 @@ const menuConversation = computed(() =>
 const visibleConversations = computed(() =>
   conversations.value.filter((item) => !preferences.has('archived', item.id))
 )
+const archivedCount = computed(() => conversations.value.length - visibleConversations.value.length)
 const activity = ref<Record<string, { running: boolean; approvals: number }>>({})
 let activityTimer: ReturnType<typeof setInterval> | undefined
 let activityRead: AbortController | undefined
@@ -326,6 +329,18 @@ function handleUngroupedSelect(): void {
     ui.showPage('chat')
     chatStore.createConversation(null)
   }
+}
+
+const allFoldersCollapsed = computed(
+  () =>
+    folderGroups.value.length > 0 &&
+    folderGroups.value.every((group) => collapsedFolderIds.value.has(group.folder.id))
+)
+
+function toggleAllFolders(): void {
+  collapsedFolderIds.value = allFoldersCollapsed.value
+    ? new Set()
+    : new Set(folderGroups.value.map((group) => group.folder.id))
 }
 
 function toggleFolder(folderId: string): void {
@@ -640,7 +655,8 @@ function clearDragState(): void {
   <aside class="app-sidebar">
     <div class="project-actions">
       <button class="new-task-button" @click="handleCreateConversation">
-        <Plus :size="15" /><span>新建任务</span><kbd>⌘ N</kbd></button
+        <Plus :size="15" /><span>新建任务</span
+        ><span class="shortcut" aria-hidden="true"><kbd>⌘</kbd>+<kbd>N</kbd></span></button
       ><button
         class="project-search"
         aria-label="搜索任务"
@@ -656,6 +672,16 @@ function clearDragState(): void {
       <div class="project-heading">
         <span>项目</span>
         <div class="project-actions-inline">
+          <button
+            type="button"
+            :title="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
+            :aria-label="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
+            :disabled="!folderGroups.length"
+            @click="toggleAllFolders"
+          >
+            <ChevronsUpDown v-if="allFoldersCollapsed" :size="15" />
+            <ChevronsDownUp v-else :size="15" />
+          </button>
           <button
             type="button"
             title="打开本地项目"
@@ -876,6 +902,7 @@ function clearDragState(): void {
                 <Trash2 :size="14" />
               </button>
             </div>
+            <div v-if="!group.conversations.length" class="folder-empty">暂无会话</div>
           </div>
         </article>
 
@@ -1040,7 +1067,9 @@ function clearDragState(): void {
       </div>
     </Teleport>
     <footer class="project-footer">
-      <button @click="ui.showPage('archived')"><Archive :size="15" />已归档</button>
+      <button @click="ui.showPage('archived')">
+        <Archive :size="15" />已归档<small v-if="archivedCount">{{ archivedCount }}</small>
+      </button>
       <span
         class="connection-status"
         :class="{ online: services.canUseAi }"
@@ -1615,5 +1644,116 @@ function clearDragState(): void {
   color: var(--ui-muted);
   font-size: 12px;
   padding: 8px;
+}
+/* 参考应用 对齐：无填充项目行、40px 新建任务按钮、弱化分区标题。 */
+.app-sidebar {
+  gap: 12px;
+}
+.project-actions {
+  grid-template-columns: minmax(0, 1fr) 40px;
+  gap: 8px;
+}
+.new-task-button,
+.project-search {
+  height: 40px;
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.08);
+  background: rgba(var(--ui-text-rgb), 0.04);
+  font-size: 14px;
+  font-weight: 500;
+}
+.new-task-button {
+  gap: 10px;
+  padding: 0 12px;
+}
+.new-task-button .shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  color: rgba(var(--ui-text-rgb), 0.35);
+  font-size: 10px;
+}
+.new-task-button kbd {
+  display: inline-grid;
+  min-width: 18px;
+  height: 18px;
+  place-items: center;
+  margin: 0;
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.1);
+  border-radius: 4px;
+  color: rgba(var(--ui-text-rgb), 0.5);
+  font: inherit;
+}
+.project-heading {
+  padding: 8px 6px 4px;
+  font-size: 13px;
+}
+.folder-block,
+.ungrouped-block {
+  gap: 0;
+}
+.folder-row,
+.folder-row.active,
+.folder-row.selected,
+.folder-row.missing {
+  min-height: 32px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-text);
+}
+.folder-row {
+  padding: 0 4px 0 6px;
+}
+.folder-row:hover {
+  background: rgba(var(--ui-text-rgb), 0.04);
+}
+.folder-row.drop-target {
+  background: rgba(var(--ui-accent-rgb), 0.16);
+}
+.folder-title-button,
+.folder-toggle {
+  height: 32px;
+}
+.folder-title {
+  font-size: 14px;
+  font-weight: 400;
+}
+.folder-title-button small {
+  color: rgba(var(--ui-text-rgb), 0.55);
+  background: rgba(var(--ui-text-rgb), 0.06);
+  font-size: 10px;
+}
+.folder-conversations {
+  gap: 0;
+  padding-left: 22px;
+}
+.conversation-item {
+  min-height: 30px;
+  border: 0;
+  border-radius: 4px;
+  color: rgba(var(--ui-text-rgb), 0.6);
+}
+.conversation-item.active {
+  border: 0;
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-text);
+}
+.conversation-title {
+  font-size: 13px;
+}
+.folder-empty {
+  padding: 2px 4px 6px;
+  color: var(--ui-muted);
+  opacity: 0.75;
+  font-size: 12px;
+  line-height: 18px;
+}
+.project-footer button {
+  font-size: 13px;
+}
+.project-footer button small {
+  color: var(--ui-subtle);
+  font-size: 12px;
 }
 </style>

@@ -1,18 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { ChevronRight, FileDiff, RefreshCw, Terminal } from '@lucide/vue'
-import { useChatStore, type AgentRunStatus } from '../../stores/chat'
+import { ref, watch } from 'vue'
+import { FileDiff, Terminal } from '@lucide/vue'
+import type { AgentRun, AgentRunStatus } from '../../stores/chat'
 import RunInputComposer from './RunInputComposer.vue'
 
+const props = defineProps<{ run: AgentRun }>()
 const emit = defineEmits<{ changes: [] }>()
-const chat = useChatStore()
-const rows = computed(() =>
-  chat.activeAgentRuns
-    .filter(
-      (run) => run.steps?.length || run.status === 'running' || run.status === 'waiting_approval'
-    )
-    .slice(0, 20)
-)
+
 const labels: Record<AgentRunStatus, string> = {
   running: '正在执行',
   waiting_approval: '等待审批',
@@ -36,6 +30,16 @@ const toolLabels: Record<string, string> = {
 }
 const steps = { running: '执行中', completed: '已完成', failed: '失败', interrupted: '中断' }
 
+const live = (run: AgentRun): boolean =>
+  run.status === 'running' || run.status === 'waiting_approval'
+const open = ref(live(props.run))
+watch(
+  () => live(props.run),
+  (value) => {
+    if (value) open.value = true
+  }
+)
+
 function toolLabel(toolName: string, capability: unknown): string {
   if (capability === 'task:subagent') return '并行委派'
   if (typeof capability === 'string' && capability.startsWith('mcp-tool:'))
@@ -43,34 +47,27 @@ function toolLabel(toolName: string, capability: unknown): string {
   return toolLabels[toolName] ?? toolName
 }
 
-function duration(start?: number, end?: number | null): string {
-  return start && end ? ` · ${Math.max(1, Math.round((end - start) / 1000))} 秒` : ''
+function elapsed(start?: number, end?: number | null): string {
+  if (!start || !end) return ''
+  const total = Math.max(1, Math.round((end - start) / 1000))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return minutes
+    ? `，用时 ${minutes} 分 ${String(seconds).padStart(2, '0')} 秒`
+    : `，用时 ${seconds} 秒`
 }
 </script>
 
 <template>
-  <section
-    v-if="rows.length || chat.agentRunsError"
-    class="native-timeline"
-    aria-label="本轮执行状态"
-  >
-    <p v-if="chat.agentRunsError" role="alert">
-      {{ chat.agentRunsError }}
-      <button type="button" aria-label="刷新回合" @click="chat.loadAgentRuns()">
-        <RefreshCw :size="14" />
-      </button>
-    </p>
-    <details
-      v-for="run in rows"
-      :key="run.id"
-      :open="run.status === 'running' || run.status === 'waiting_approval'"
-    >
-      <summary>
-        <ChevronRight :size="14" />
-        {{ labels[run.status] }}{{ duration(run.createdAt, run.finishedAt) }} ·
-        {{ run.steps?.length ?? 0 }} 步
-      </summary>
-      <ol>
+  <section class="run-summary" :class="`status-${run.status}`" aria-label="本轮执行状态">
+    <button type="button" class="run-summary-head" :aria-expanded="open" @click="open = !open">
+      <span class="run-summary-label"
+        >{{ labels[run.status] }}{{ elapsed(run.createdAt, run.finishedAt) }}</span
+      >
+      <span class="run-summary-steps">· {{ run.steps?.length ?? 0 }} 步</span>
+    </button>
+    <div v-if="open" class="run-summary-body">
+      <ol v-if="run.steps?.length">
         <li v-for="step in run.steps" :key="step.toolCallId">
           <Terminal v-if="step.toolName === 'bash'" :size="14" />
           <FileDiff v-else-if="typeof step.args.path === 'string'" :size="14" />
@@ -84,49 +81,64 @@ function duration(start?: number, end?: number | null): string {
       <button
         v-if="run.steps?.some((step) => ['write_file', 'edit_file'].includes(step.toolName))"
         type="button"
+        class="run-summary-changes"
         @click="emit('changes')"
       >
         查看文件改动
       </button>
       <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
-    </details>
+    </div>
   </section>
 </template>
 
 <style scoped>
-.native-timeline {
+.run-summary {
   align-self: center;
-  width: min(100%, 860px);
-  color: var(--text-secondary);
-  font-size: 12px;
+  width: min(100%, 900px);
+  padding: 10px 4px 0;
+  color: rgba(var(--ui-text-rgb), 0.6);
+  font-size: 15px;
+  line-height: 22px;
 }
-details {
-  margin-block: 6px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
+.run-summary-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 0 0 8px;
+  border: 0;
+  border-bottom: 1px solid var(--ui-border);
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
-summary,
+.run-summary-head:hover .run-summary-label {
+  color: rgba(var(--ui-text-rgb), 0.85);
+}
+.run-summary-steps {
+  color: rgba(var(--ui-text-rgb), 0.4);
+}
+.status-failed .run-summary-label {
+  color: var(--ui-danger);
+}
+.run-summary-body {
+  padding: 8px 0 2px;
+  font-size: 13px;
+}
+ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-summary {
-  cursor: pointer;
-  list-style: none;
-}
-details[open] summary svg {
-  transform: rotate(90deg);
-}
-ol {
-  margin: 6px 0;
-  padding: 0 6px;
-  list-style: none;
-}
-li {
-  flex-wrap: wrap;
   padding-block: 4px;
 }
 code {
@@ -136,12 +148,14 @@ code {
 small {
   margin-left: auto;
 }
-button {
-  border: 1px solid var(--border);
+.run-summary-changes {
+  margin-top: 6px;
+  border: 1px solid var(--ui-border);
   border-radius: 6px;
   background: transparent;
   color: inherit;
   padding: 4px 8px;
+  font-size: 12px;
   cursor: pointer;
 }
 </style>

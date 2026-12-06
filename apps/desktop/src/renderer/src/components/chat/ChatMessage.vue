@@ -139,6 +139,12 @@ function formatFileSize(size: number): string {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
 }
 
+function formatMessageTime(value: number): string {
+  const date = new Date(value)
+  const pad = (part: number): string => String(part).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 function getRoleLabel(role: ChatMessage['role']): string {
   if (role === 'assistant') {
     return 'Uikana'
@@ -298,6 +304,12 @@ function getRoleLabel(role: ChatMessage['role']): string {
       </button>
     </div>
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
+      <time
+        v-if="message.role === 'user' && message.createdAt"
+        class="message-time"
+        :datetime="new Date(message.createdAt).toISOString()"
+        >{{ formatMessageTime(message.createdAt) }}</time
+      >
       <CopyButton :content="copyText" />
 
       <button
@@ -1012,5 +1024,43 @@ function getRoleLabel(role: ChatMessage['role']): string {
   color: var(--ui-muted);
   margin-top: 7px;
   opacity: 0.7;
+}
+
+/* 参考应用 对齐：助手正文不显示角色名，用户消息下方保留时间与复制，其余操作悬停显示。 */
+.message.assistant > .message-role {
+  display: none;
+}
+.message.assistant :deep(.markdown-body) {
+  font-size: 15px;
+  line-height: 25px;
+  color: rgba(var(--ui-text-rgb), 0.9);
+}
+.message.user :deep(.markdown-body) {
+  padding: 10px 16px;
+  font-size: 15px;
+  line-height: 24px;
+}
+.message.user .message-actions {
+  gap: 10px;
+  margin-top: 8px;
+  opacity: 1;
+  color: rgba(var(--ui-text-rgb), 0.45);
+}
+.message-time {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(var(--ui-text-rgb), 0.45);
+}
+.message.user .message-action {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.message.user:hover .message-action,
+.message.user:focus-within .message-action {
+  opacity: 1;
+}
+.message-thinking summary {
+  font-size: 13px;
+  color: rgba(var(--ui-text-rgb), 0.45);
 }
 </style>

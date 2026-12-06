@@ -287,6 +287,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  background: var(--ui-sidebar);
 }
 .sidebar-container {
   display: flex;

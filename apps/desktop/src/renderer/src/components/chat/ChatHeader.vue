@@ -5,8 +5,6 @@ import {
   LoaderCircle,
   RefreshCcw,
   ShieldAlert,
-  ShieldCheck,
-  Settings,
   Terminal
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -14,11 +12,9 @@ import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import type { WorkspaceAccessStatus } from '../../stores/chat'
-import { useSettingsStore } from '../../stores/settings'
 
 const ui = useInterfaceStore()
 const chatStore = useChatStore()
-const settingsStore = useSettingsStore()
 
 const {
   activeConversation,
@@ -117,11 +113,6 @@ function handleWorkspaceEscape(event: KeyboardEvent): void {
   workspaceTrigger.value?.focus()
 }
 
-function handleOpenSettings(): void {
-  closeWorkspaceMenu()
-  settingsStore.openSettings()
-}
-
 const runningCommandCount = computed(
   () =>
     chatStore.activeAgentRuns
@@ -138,18 +129,14 @@ function handleToggleTerminal(): void {
   <div class="chat-header-wrap">
     <header class="chat-header" data-window-drag>
       <div class="title-group">
-        <h2 :title="activeConversation?.title ?? '新会话'">
-          {{ activeConversation?.title ?? '新会话' }}
-        </h2>
         <span
-          v-if="activeWorkspace.workspacePath"
+          v-if="activeWorkspace.workspacePath && accessStatus !== 'ok'"
           class="access-status"
           :class="`status-${accessStatus}`"
           :title="`${activeWorkspace.workspacePath} · ${accessStatusLabel}`"
           :aria-label="accessStatusLabel"
         >
-          <ShieldCheck v-if="accessStatus === 'ok'" :size="13" />
-          <ShieldAlert v-else :size="13" />
+          <ShieldAlert :size="13" />
           <span v-if="['missing', 'denied', 'partial'].includes(accessStatus)">{{
             accessStatusLabel
           }}</span>
@@ -220,15 +207,6 @@ function handleToggleTerminal(): void {
             </button>
           </div>
         </div>
-        <button
-          class="settings-button"
-          type="button"
-          title="模型设置"
-          aria-label="打开模型设置"
-          @click="handleOpenSettings"
-        >
-          <Settings :size="15" />
-        </button>
       </div>
     </header>
     <p v-if="workspaceError" class="workspace-error" role="alert">{{ workspaceError }}</p>
@@ -249,8 +227,7 @@ function handleToggleTerminal(): void {
   min-width: 0;
   height: var(--ui-header-height);
   padding: 0 12px 0 calc(14px + var(--window-content-leading-inset, 0px));
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-bg);
+  background: transparent;
 }
 .title-group {
   display: flex;
@@ -321,10 +298,10 @@ h2 {
   gap: 5px;
   width: auto;
   max-width: 200px;
-  padding: 0 7px;
-  background: var(--ui-surface);
-  border: 1px solid var(--ui-border);
-  font-size: 11px;
+  padding: 0 8px;
+  background: transparent;
+  border: 0;
+  font-size: 13px;
 }
 .workspace-button svg,
 .workspace-options svg {

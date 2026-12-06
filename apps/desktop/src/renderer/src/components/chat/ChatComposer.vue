@@ -682,7 +682,7 @@ function stopGenerationTimer(): void {
           canUseAi
             ? hasPendingAgentRun
               ? '下一轮草稿…'
-              : '给 Uikana 发消息…（@ 文件 · / Skill · # MCP）'
+              : '输入消息…（@ 引用文件，/ 调用 Skill，# 使用 MCP；Enter 发送）'
             : servicesStore.aiUnavailableMessage
         "
         @send="handleSend"
@@ -2142,5 +2142,19 @@ function stopGenerationTimer(): void {
 .toolbar-options .tool-popover-anchor {
   min-width: 0;
   width: auto;
+}
+/* 参考应用 对齐：三行高输入区、6px 圆角、与正文同宽。 */
+.composer-panel {
+  max-width: 948px;
+  border-radius: 6px;
+  border-color: rgba(var(--ui-text-rgb), 0.08);
+  background: var(--ui-surface);
+}
+.composer-panel :deep(textarea) {
+  min-height: calc(3 * 22px + 2 * var(--composer-input-padding));
+  padding-top: 12px;
+}
+.composer-panel :deep(textarea::placeholder) {
+  color: rgba(var(--ui-text-rgb), 0.35);
 }
 </style>

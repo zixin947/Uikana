@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, FileText, Plug, ShieldAlert, Terminal, X } from '@lucide/vue'
+import { Check, FileText, Plug, RefreshCw, ShieldAlert, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useInterfaceStore } from '../stores/interface'
@@ -7,7 +7,7 @@ import { useChatStore } from '../stores/chat'
 import { useRagStore } from '../stores/rag'
 import { useServicesStore } from '../stores/services'
 import { useExtensionsStore } from '../stores/extensions'
-import type { AgentApproval, ApprovalDecision, FileToolName } from '../stores/chat'
+import type { AgentApproval, AgentRun, ApprovalDecision, FileToolName } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
@@ -34,6 +34,7 @@ const { isSavingConversationSetting } = storeToRefs(ragStore)
 const { isSavingOverrides } = storeToRefs(extensionsStore)
 
 const {
+  activeAgentRuns,
   activeApprovals,
   activeConversationId,
   activePersistedConversationId,
@@ -54,6 +55,30 @@ watch(
   },
   { immediate: true }
 )
+
+// 回合摘要跟随触发它的用户消息显示，位于对应回复之前；找不到触发消息的回合排在末尾。
+const visibleRuns = computed(() =>
+  activeAgentRuns.value
+    .filter(
+      (run) => run.steps?.length || run.status === 'running' || run.status === 'waiting_approval'
+    )
+    .slice()
+    .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
+)
+const runPlacement = computed(() => {
+  const messageIds = new Set(activeMessages.value.map((message) => message.id))
+  const byMessage = new Map<string, AgentRun[]>()
+  const orphans: AgentRun[] = []
+  for (const run of visibleRuns.value) {
+    const trigger = run.triggerMessageId
+    if (trigger && messageIds.has(trigger)) {
+      byMessage.set(trigger, [...(byMessage.get(trigger) ?? []), run])
+    } else {
+      orphans.push(run)
+    }
+  }
+  return { byMessage, orphans }
+})
 
 function showFileDecisions(): void {
   ui.explorerOpen = true
@@ -312,7 +337,12 @@ function getRelativePath(args?: Record<string, unknown>): string {
               {{ runtimeError }}
             </p>
 
-            <ExecutionTimeline @changes="showFileDecisions" />
+            <p v-if="chatStore.agentRunsError" class="history-error" role="alert">
+              {{ chatStore.agentRunsError }}
+              <button type="button" aria-label="刷新回合" @click="chatStore.loadAgentRuns()">
+                <RefreshCw :size="14" />
+              </button>
+            </p>
             <section
               v-if="!activeMessages.length && !chatStore.isLoadingChatHistory"
               class="chat-welcome"
@@ -367,12 +397,26 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 @retry="handleRetryMessage"
               />
 
+              <ExecutionTimeline
+                v-for="run in runPlacement.byMessage.get(message.id) ?? []"
+                :key="run.id"
+                :run="run"
+                @changes="showFileDecisions"
+              />
+
               <ContextDivider
                 v-if="contextDividerSet.has(message.id)"
                 :message-id="message.id"
                 @remove="handleRemoveContextDivider"
               />
             </template>
+
+            <ExecutionTimeline
+              v-for="run in runPlacement.orphans"
+              :key="run.id"
+              :run="run"
+              @changes="showFileDecisions"
+            />
           </main>
 
           <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
