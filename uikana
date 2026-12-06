@@ -215,6 +215,9 @@ start_project() {
     require_free_port 5173 || return 1
     require_free_port 8000 || return 1
     require_free_port 8001 || return 1
+
+    # 首次下载 Go 模块和编译可能超过桌面端的就绪等待时间。
+    (cd "$DESKTOP_DIR" && npm run build:kernel) || return 1
     start_group \
       "Electron 开发端" \
       "$DESKTOP_DIR" \

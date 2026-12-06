@@ -179,7 +179,7 @@ flowchart LR
 | 附件 | Electron 返回文件选择信息。Business API 存储文本和图片，ACP 使用原生 embedded resource 与 image 块 |
 | 扩展和知识库 | Uikana 注册已启用的 MCP 与 Skill。Kernel 执行 MCP 与 Skill。Python 检索服务通过会话范围内的本地 MCP 返回资料 |
 | 文件检查点 | 空闲会话通过原生控制端查看 Git Diff 和文件检查点。用户确认后应用回退 |
-| 桌面发布 | macOS 安装包携带固定版本 Kernel 可执行文件及许可证 |
+| 桌面发布 | macOS 打包从 `third_party/kernel/` 构建固定版本 CLI，缺少 Go 时使用校验过的官方发行包，应用资源附带许可证 |
 
 025 移除旧 Python Agent Loop、模型框架及其运行路线。旧会话仍通过业务历史读取。已有工作区、全局扩展设置和知识索引继续使用原存储。旧运行记录与审批数据留在原位置，运行逻辑已切换到新内核。
 

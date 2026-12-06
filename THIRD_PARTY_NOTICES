@@ -3,5 +3,7 @@ MIT License
 Copyright (c) 2026 Reasonix Contributors
 
 https://github.com/esengine/DeepSeek-Reasonix/releases/tag/studio-v2.61.0
+Upstream commit: cd20bb50be3b1eac5fad0648373a158c35767ae4
 
-macOS 资源中附带未经改写的官方 Reasonix CLI 和完整 MIT LICENSE。
+CLI 源码与完整 MIT LICENSE 位于 third_party/reasonix/。
+macOS 资源附带从该源码编译的 CLI（缺少 Go 时使用校验过的官方发行包）和完整许可证。

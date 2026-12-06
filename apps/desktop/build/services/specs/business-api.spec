@@ -1,6 +1,10 @@
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_submodules,
+    is_module_or_submodule,
+)
 
 
 ROOT = Path(SPECPATH).resolve().parents[4]
@@ -19,7 +23,10 @@ analysis = Analysis(
         + collect_submodules("openpyxl")
         + collect_submodules("pptx")
         + collect_submodules("pypdf")
-        + collect_submodules("mcp")
+        # 业务 API 使用 MCP 的库接口。独立命令行入口依赖可选的 typer。
+        + collect_submodules(
+            "mcp", filter=lambda name: not is_module_or_submodule(name, "mcp.cli")
+        )
     ),
     hookspath=[],
     hooksconfig={},

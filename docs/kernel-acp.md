@@ -1,6 +1,6 @@
 # Uikana 025 · Kernel 内核
 
-macOS 从固定的 Kernel `studio-v2.61.0` 安装。安装脚本校验 arm64 与 x64 压缩包的 SHA-256，包内附 MIT 许可证和第三方声明。开发环境在 `apps/desktop` 运行 `npm run setup:kernel`。Electron 启动业务 API 时设置 `UIKANA_KERNEL_BINARY`。 [官方发行](https://github.com/uikana/kernel/releases/tag/studio-v2.61.0)
+macOS 开发启动和打包会按需构建仓库内的 Kernel `studio-v2.61.0` 源码。开发环境也可以在 `apps/desktop` 运行 `npm run build:kernel`。缺少 Go 时，启动链调用原发行包安装逻辑并校验 SHA-256。应用包附带 MIT 许可证和第三方声明。Electron 启动业务 API 时通过 `UIKANA_KERNEL_BINARY` 传入可执行文件路径。 [构建与依赖说明](../third_party/kernel/README.md)
 
 ## 会话和事件
 

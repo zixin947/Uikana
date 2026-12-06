@@ -32,7 +32,7 @@ mac:
       to: services/${arch}
     - from: resources/kernel/darwin-${arch}/kernel
       to: kernel/kernel
-    - from: resources/kernel/LICENSE
+    - from: ../../third_party/kernel/LICENSE
       to: kernel/LICENSE
     - from: ../../THIRD_PARTY_NOTICES
       to: kernel/THIRD_PARTY_NOTICES
