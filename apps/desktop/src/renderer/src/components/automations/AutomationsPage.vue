@@ -91,7 +91,8 @@ const form = reactive({
   title: '',
   prompt: '',
   schedule: null as AutomationSchedule | null,
-  maxRuns: '' as string,
+  // type="number" 的 v-model 会把输入转成数字，清空时仍为空字符串。
+  maxRuns: '' as string | number,
   folderId: null as string | null
 })
 
@@ -255,7 +256,7 @@ const onceValue = computed({
 })
 
 function saveMaxRuns(): void {
-  const value = form.maxRuns.trim()
+  const value = String(form.maxRuns).trim()
   const parsed = value ? Math.max(1, Math.floor(Number(value))) : null
   if (value && !Number.isFinite(parsed)) return
   form.maxRuns = parsed ? String(parsed) : ''
@@ -501,7 +502,9 @@ onBeforeUnmount(() => {
                     ? selected.nextRunAt
                       ? `下次运行：${formatDateTime(selected.nextRunAt)}`
                       : '已启用'
-                    : '补全任务名称和任务描述后方可启用'
+                    : form.title.trim() && form.prompt.trim()
+                      ? '开启后按运行频率自动执行'
+                      : '补全任务名称和任务描述后方可启用'
                 }}</small>
               </div>
               <button
