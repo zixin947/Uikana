@@ -637,11 +637,23 @@ function toggleConversationMenu(conversationId: string, event: MouseEvent): void
   const x = event.type === 'contextmenu' ? event.clientX : rect.left
   const y = event.type === 'contextmenu' ? event.clientY : rect.bottom + 4
   menuPosition.value = {
-    x: Math.max(6, Math.min(x, window.innerWidth - 228)),
-    y: Math.max(6, Math.min(y, window.innerHeight - 320))
+    x: Math.max(6, Math.min(x, window.innerWidth - 212)),
+    y: Math.max(6, y)
   }
   openConversationMenuId.value = conversationId
-  void nextTick(() => conversationMenu.value?.querySelector<HTMLButtonElement>('button')?.focus())
+  void nextTick(() => {
+    const menu = conversationMenu.value
+    if (!menu) return
+    // 按菜单实际高度收进窗口内，项目多时菜单自身滚动。
+    const bottom = window.innerHeight - 6
+    if (menuPosition.value.y + menu.offsetHeight > bottom) {
+      menuPosition.value = {
+        ...menuPosition.value,
+        y: Math.max(6, bottom - menu.offsetHeight)
+      }
+    }
+    menu.querySelector<HTMLButtonElement>('button')?.focus()
+  })
 }
 
 function toggleConversationPreference(type: 'pinned' | 'archived', item: Conversation): void {
@@ -1671,7 +1683,7 @@ function clearDragState(): void {
   position: fixed;
   z-index: 360;
   width: 200px;
-  max-height: min(360px, calc(100vh - 12px));
+  max-height: calc(100vh - 12px);
   overflow: auto;
 }
 .row-menu button {
