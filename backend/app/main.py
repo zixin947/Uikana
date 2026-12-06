@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
@@ -7,6 +8,8 @@ from starlette.responses import Response
 
 from app.api.agent_runtime import router as agent_runtime_router
 from app.api.attachments import router as attachments_router
+from app.api.automations import router as automations_router
+from app.api.calendar import router as calendar_router
 from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
@@ -26,6 +29,7 @@ from app.config import get_config
 from app.dependencies import get_store
 from app.errors import register_error_handlers
 from app.services.ai_client import AiServiceClient
+from app.services.automations import run_scheduler
 from app.services.extensions import ExtensionRegistryService
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
 from app.services.mcp import McpService
@@ -53,9 +57,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await McpService(store, mcp_secrets).initialize()
     await rag_service.initialize()
     async with knowledge.session_manager.run():
+        scheduler = asyncio.create_task(run_scheduler(store))
         try:
             yield
         finally:
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
             if store.kernel_runtime is not None:
                 await store.kernel_runtime.control.close()
 
@@ -98,6 +105,8 @@ app.include_router(models_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)
+app.include_router(calendar_router)
+app.include_router(automations_router)
 app.include_router(skills_router)
 app.include_router(mcp_router)
 app.include_router(workspace_files_router)

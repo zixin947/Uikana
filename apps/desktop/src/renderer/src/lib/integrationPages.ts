@@ -77,39 +77,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: `尚无${title}连接记录`
   })),
   {
-    id: 'automations',
-    title: '自动化',
-    group: '工作空间',
-    description: '为重复工作设置触发时间、任务内容与工作区。',
-    tabs: ['任务', '运行记录'],
-    fields: [
-      { key: 'name', label: '任务名称' },
-      { key: 'schedule', label: '触发方式', type: 'select', options: ['每天', '每周', '指定时间'] },
-      { key: 'time', label: '执行时间', placeholder: '09:00' },
-      { key: 'prompt', label: '任务内容', type: 'textarea' },
-      { key: 'workspace', label: '工作区' }
-    ],
-    empty: '尚无已启用的自动化任务'
-  },
-  {
-    id: 'calendar',
-    title: '日历与计划',
-    group: '工作空间',
-    description: '在时间视图中组织计划与提醒。',
-    tabs: ['日历', '任务列表', '同步设置'],
-    fields: [
-      { key: 'title', label: '事件名称' },
-      { key: 'start', label: '开始时间', placeholder: 'YYYY-MM-DD HH:mm' },
-      {
-        key: 'reminder',
-        label: '提醒',
-        type: 'select',
-        options: ['开始时', '提前 10 分钟', '提前 1 小时']
-      }
-    ],
-    empty: '尚无已同步的计划'
-  },
-  {
     id: 'git',
     title: '版本控制',
     group: '工作空间',

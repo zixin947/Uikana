@@ -17,6 +17,8 @@ class AppConfig(BaseSettings):
     )
 
     ai_service_url: str = "http://127.0.0.1:8001"
+    # Business API 自身监听端口；定时任务在后台发起回合时用作本地回环地址。
+    business_port: int = 8000
     kernel_binary: Path | None = None
     vault_host_token: str = Field(default="", repr=False)
     data_dir: Path = Field(default_factory=default_data_dir)

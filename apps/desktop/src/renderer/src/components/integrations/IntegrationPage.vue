@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
-import { ArrowLeft, Search, Plus, Inbox, Info, Plug, CalendarDays } from '@lucide/vue'
+import { ArrowLeft, Search, Plus, Inbox, Info, Plug } from '@lucide/vue'
 import { integrationPage } from '../../lib/integrationPages'
 import { useIntegrationDraftsStore } from '../../stores/integrationDrafts'
 import { useSettingsStore } from '../../stores/settings'
@@ -55,19 +55,6 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
           <Plug :size="21" /><strong>{{ name }}</strong
           ><span>配置连接</span>
         </button>
-      </div>
-      <div v-if="pageId === 'calendar' && state.tab === 0" class="calendar-shell">
-        <header><CalendarDays :size="18" />日历预览<span>待同步</span></header>
-        <div class="weekdays">
-          <span v-for="day in ['一', '二', '三', '四', '五', '六', '日']" :key="day">{{
-            day
-          }}</span>
-        </div>
-        <div class="calendar-grid">
-          <div v-for="day in 35" :key="day">
-            <span v-if="day <= 31">{{ day }}</span>
-          </div>
-        </div>
       </div>
       <div class="section-toolbar">
         <h2>{{ definition.tabs[state.tab] }}</h2>
@@ -251,16 +238,14 @@ h2 {
   border-color: transparent;
 }
 .list-card,
-.config-card,
-.calendar-shell {
+.config-card {
   border: 1px solid var(--ui-border);
   border-radius: 10px;
   background: var(--ui-surface);
   overflow: hidden;
   margin-bottom: 20px;
 }
-.list-card header,
-.calendar-shell header {
+.list-card header {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -359,26 +344,6 @@ textarea {
 }
 .platform-grid span {
   color: var(--ui-muted);
-  font-size: 11px;
-}
-.calendar-shell header span {
-  margin-left: auto;
-}
-.weekdays,
-.calendar-grid {
-  display: grid;
-  grid-template-columns: repeat(7, 1fr);
-}
-.weekdays span {
-  text-align: center;
-  color: var(--ui-muted);
-  font-size: 11px;
-  padding: 8px;
-}
-.calendar-grid div {
-  border: 1px solid var(--ui-border);
-  min-height: 55px;
-  padding: 7px;
   font-size: 11px;
 }
 @media (max-width: 620px) {

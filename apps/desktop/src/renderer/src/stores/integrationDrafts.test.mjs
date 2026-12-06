@@ -34,7 +34,14 @@ const { useIntegrationDraftsStore } = await import('./integrationDrafts.ts')
 const { integrationPages } = await import('../lib/integrationPages.ts')
 test('全部待接入页面有独立身份、分类、表单及空态', () => {
   assert.equal(new Set(integrationPages.map((page) => page.id)).size, integrationPages.length)
-  assert.ok(integrationPages.length >= 20)
+  assert.ok(integrationPages.length >= 18)
+  // 日程与定时任务已接入 Business API，不再作为页面草稿。
+  for (const id of ['calendar', 'automations']) {
+    assert.equal(
+      integrationPages.some((page) => page.id === id),
+      false
+    )
+  }
   for (const page of integrationPages) {
     assert.ok(page.tabs.length >= 2 && page.title && page.empty && page.description)
     assert.equal(new Set(page.fields.map((field) => field.key)).size, page.fields.length)

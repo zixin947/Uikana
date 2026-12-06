@@ -12,6 +12,8 @@ import { useSettingsStore } from './stores/settings'
 import { useRagStore } from './stores/rag'
 import { useInterfaceStore } from './stores/interface'
 import IntegrationPage from './components/integrations/IntegrationPage.vue'
+import CalendarPage from './components/calendar/CalendarPage.vue'
+import AutomationsPage from './components/automations/AutomationsPage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
@@ -47,6 +49,10 @@ function applyShortcut(key: string): boolean {
     if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
     ui.paletteOpen = !ui.paletteOpen
   } else if (key === 'n') {
+    if (ui.activePage === 'calendar') {
+      window.dispatchEvent(new CustomEvent('uikana:calendar-new'))
+      return true
+    }
     ui.showPage('chat')
     chatStore.createConversation()
   } else if (key === ',') {
@@ -177,8 +183,14 @@ onBeforeUnmount(() => {
         />
         <ArchivedConversations v-if="ui.activePage === 'archived'" />
         <VaultWorkspace v-if="ui.activePage === 'vault'" />
+        <CalendarPage v-if="ui.activePage === 'calendar'" />
+        <AutomationsPage v-if="ui.activePage === 'automations'" />
         <IntegrationPage
-          v-if="!['chat', 'browser', 'archived', 'vault'].includes(ui.activePage)"
+          v-if="
+            !['chat', 'browser', 'archived', 'vault', 'calendar', 'automations'].includes(
+              ui.activePage
+            )
+          "
           :page-id="ui.activePage"
         />
       </div>
