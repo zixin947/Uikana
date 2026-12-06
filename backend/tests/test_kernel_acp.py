@@ -323,6 +323,13 @@ def test_real_kernel_rounds(
         ]
         assert any("agent.md" in text and "abc.md" in text for text in tool_results)
         assert samples[-1]["temperature"] == 0.7
+        # 原生 ask 会打断回合向用户提问，Uikana 不向模型提供该工具。
+        offered = {
+            tool.get("function", {}).get("name")
+            for sample in samples
+            for tool in sample.get("tools", [])
+        }
+        assert "bash" in offered and "ask" not in offered
 
         events = _run(client, conversation_id, "在上一级新建 outside.md")
         assert not (tmp_path / "outside.md").exists()

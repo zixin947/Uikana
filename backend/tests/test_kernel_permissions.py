@@ -1,3 +1,5 @@
+import tomllib
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -8,8 +10,10 @@ from app.services.kernel_acp import AcpError
 from app.services.kernel_runtime import (
     KernelTurn,
     _can_grant_for_session,
+    _config_text,
     get_kernel_runtime,
 )
+from app.services.settings import SettingsFile
 from app.services.workspace_settings import (
     CONVERSATIONS_INDEX,
     WorkspaceSettingsService,
@@ -118,3 +122,20 @@ def test_session_grants_respect_protected_decisions_and_powershell() -> None:
     assert _can_grant_for_session(
         "bash", {"commandSchemaVersion": 1, "argv": ["printf", "hello"]}
     )
+
+
+@pytest.mark.parametrize("bound_workspace", [True, False])
+def test_native_ask_tool_disabled(tmp_path: Path, bound_workspace: bool) -> None:
+    text = _config_text(
+        SettingsFile(),
+        "http://127.0.0.1:8000",
+        tmp_path,
+        tmp_path / "skills",
+        [],
+        [],
+        bound_workspace=bound_workspace,
+        vision=False,
+    )
+    tools = tomllib.loads(text)["tools"]
+    assert tools["disabled"] == ["ask"]
+    assert "ask" not in tools["enabled"]

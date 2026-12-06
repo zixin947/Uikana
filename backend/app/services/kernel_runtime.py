@@ -69,6 +69,7 @@ _CHAT_TOOLS = (
     "spawn_agents",
 )
 _BUILTINS = (*_FILE_TOOLS, "bash", *_CHAT_TOOLS)
+_DISABLED_TOOLS = ("ask",)
 
 
 def _object(value: Any) -> JsonObject:
@@ -288,6 +289,8 @@ def _config_text(
         f"ask = {quoted(ask)}",
         "[tools]",
         f"enabled = {quoted(_BUILTINS if bound_workspace or vault else _CHAT_TOOLS)}",
+        # 原生 ask 不受执行档约束，会中断回合向用户提问；Uikana 不启用。
+        f"disabled = {quoted(list(_DISABLED_TOOLS))}",
         "browser_tools = false",
         "setting_tool = false",
         "present_files = false",
