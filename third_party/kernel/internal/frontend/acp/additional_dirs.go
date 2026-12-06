@@ -2,6 +2,7 @@ package acp
 
 import (
 	"errors"
+	"path/filepath"
 	"slices"
 
 	"kernel/internal/contract/config"
@@ -35,7 +36,7 @@ type AdditionalDirsData struct {
 // refusal for the whole request: a folder dropped silently would leave the client
 // believing the agent can write where it cannot. The result is this session's
 // alone; nothing is written to the user's grants.
-func vetAdditionalDirs(cwd string, dirs []string) ([]string, *RPCError) {
+func (s *service) vetAdditionalDirs(cwd string, dirs []string) ([]string, *RPCError) {
 	if len(dirs) == 0 {
 		return nil, nil
 	}
@@ -47,11 +48,22 @@ func vetAdditionalDirs(cwd string, dirs []string) ([]string, *RPCError) {
 		return nil, &RPCError{Code: ErrInternal, Message: err.Error()}
 	}
 	var out []string
+	scoped, _ := s.factory.(interface{ ScopedWorkspaceAttachments() bool })
 	for _, dir := range dirs {
 		if len(dir) > maxAdditionalDirLength {
 			return nil, additionalDirsError("additional directory path is too long", AdditionalDirsData{Code: string(config.RootNotDirectory)})
 		}
-		real, err := cfg.VetExtraRoot(cwd, dir, out)
+		var real string
+		var err error
+		if scoped != nil && scoped.ScopedWorkspaceAttachments() {
+			// 受控宿主已确认目录。校验所有权和保护目录，允许与项目目录重叠。
+			real, err = cfg.VetWorkspaceAttachment(cwd, dir)
+			if err == nil && real != filepath.Clean(dir) {
+				err = &config.WorkspaceRootError{Code: config.RootProtected, Path: dir}
+			}
+		} else {
+			real, err = cfg.VetExtraRoot(cwd, dir, out)
+		}
 		if err != nil {
 			var refusal *config.WorkspaceRootError
 			if errors.As(err, &refusal) {

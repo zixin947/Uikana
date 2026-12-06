@@ -171,6 +171,7 @@ type Options struct {
 	SandboxNetworkOverride *bool
 	SandboxBashOverride    string
 	WorkspaceOnly          bool
+	ScopeWorkspaceReads    bool
 	// WorkspaceRepo is the git identity the session opened with; a rebuild of
 	// the same workspace passes it on rather than resolving it again.
 	WorkspaceRepo gitcmd.Repo

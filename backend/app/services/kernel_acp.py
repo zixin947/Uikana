@@ -35,7 +35,9 @@ class AcpClient:
         self._write_lock = asyncio.Lock()
 
     @classmethod
-    async def start(cls, binary: Path, home: Path, mode: str) -> "AcpClient":
+    async def start(
+        cls, binary: Path, home: Path, mode: str, *, workspace_attachments: bool = False
+    ) -> "AcpClient":
         env = {
             name: os.environ[name]
             for name in ("HOME", "LANG", "LC_ALL", "TMPDIR", "USER")
@@ -54,6 +56,7 @@ class AcpClient:
             "--permission-mode",
             mode,
             "--workspace-only",
+            *(("--workspace-attachments",) if workspace_attachments else ()),
             "--sandbox-network",
             "off",
             "--sandbox-bash",

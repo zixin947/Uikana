@@ -44,8 +44,13 @@ func acpCommand(args []string, version string) int {
 	bashFlag := fs.String("sandbox-bash", "auto", "bash sandbox policy: auto | enforce")
 	permissionFlag := fs.String("permission-mode", "", "tool approval posture the session starts in and clients cannot raise: read-only | dontAsk | manual | ask | auto | acceptEdits | bypassPermissions (default: unset, clients choose)")
 	workspaceOnly := fs.Bool("workspace-only", false, "ignore configured extra write roots and confine writes to the session cwd")
+	workspaceAttachments := fs.Bool("workspace-attachments", false, "with --workspace-only, include only the directories explicitly approved by the ACP host")
 	if code, ok := parseCommandFlags(fs, args); !ok {
 		return code
+	}
+	if *workspaceAttachments && !*workspaceOnly {
+		fmt.Fprintln(os.Stderr, i18n.M.ErrorPrefix, "--workspace-attachments requires --workspace-only")
+		return 2
 	}
 	plannerMode := strings.ToLower(strings.TrimSpace(*plannerFlag))
 	if plannerMode != "auto" && plannerMode != "off" {
@@ -96,7 +101,7 @@ func acpCommand(args []string, version string) int {
 		postureCeiling: posture.approval, permissionAllow: posture.allow,
 		model: *model, profile: profile, plannerOff: plannerMode == "off",
 		networkOverride: networkOverride, workspaceOnly: *workspaceOnly,
-		bashOverride: bashMode, requireSandbox: bashMode == "enforce",
+		bashOverride: bashMode, requireSandbox: bashMode == "enforce", workspaceAttachments: *workspaceAttachments,
 	}
 	info := acp.AgentInfo{Name: "kernel", Version: version}
 	if err := acp.Serve(ctx, os.Stdin, os.Stdout, factory, info); err != nil {
@@ -111,17 +116,20 @@ func acpCommand(args []string, version string) int {
 // desktop, and serve assembly while still adding the host-supplied MCP servers
 // for this session only.
 type acpFactory struct {
-	postureCeiling   string
-	permissionAllow  []string
-	model            string
-	profile          string
-	plannerOff       bool
-	networkOverride  *bool
-	bashOverride     string
-	workspaceOnly    bool
-	requireSandbox   bool
-	sandboxAvailable func() bool
+	postureCeiling       string
+	permissionAllow      []string
+	model                string
+	profile              string
+	plannerOff           bool
+	networkOverride      *bool
+	bashOverride         string
+	workspaceOnly        bool
+	workspaceAttachments bool
+	requireSandbox       bool
+	sandboxAvailable     func() bool
 }
+
+func (f *acpFactory) ScopedWorkspaceAttachments() bool { return f.workspaceAttachments }
 
 // PostureCeiling implements acp.PostureCeiling.
 func (f *acpFactory) PostureCeiling() string { return f.postureCeiling }
@@ -181,7 +189,7 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 	if root != "" && !filepath.IsAbs(root) {
 		return boot.Options{}, fmt.Errorf("session cwd must be an absolute path: %s", root)
 	}
-	if f.workspaceOnly && len(p.AdditionalDirs) > 0 {
+	if f.workspaceOnly && !f.workspaceAttachments && len(p.AdditionalDirs) > 0 {
 		return boot.Options{}, acp.ErrAdditionalDirectoriesDisabled
 	}
 	bashOverride := ""
@@ -209,6 +217,7 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 		SandboxNetworkOverride:   f.networkOverride,
 		SandboxBashOverride:      bashOverride,
 		WorkspaceOnly:            f.workspaceOnly,
+		ScopeWorkspaceReads:      f.workspaceAttachments,
 		NewConversation:          p.NewConversation,
 		PermissionAllow:          f.permissionAllow,
 	}, nil
@@ -223,7 +232,8 @@ func (f *acpFactory) SessionRuntimeState(_ context.Context, p acp.SessionRuntime
 	writeRoots := cfg.WriteRootsForRoot(p.Cwd)
 	if f.workspaceOnly {
 		writeRoots = []string{p.Cwd}
-	} else {
+	}
+	if !f.workspaceOnly || f.workspaceAttachments {
 		for _, dir := range p.AdditionalDirs {
 			if !slices.Contains(writeRoots, dir) {
 				writeRoots = append(writeRoots, dir)

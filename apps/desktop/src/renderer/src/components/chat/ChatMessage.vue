@@ -18,6 +18,9 @@ import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
+import type { VaultAttribution } from '../../lib/vault'
+import { useInterfaceStore } from '../../stores/interface'
+import { useVaultStore } from '../../stores/vault'
 
 const props = defineProps<{
   message: ChatMessage
@@ -27,6 +30,16 @@ const props = defineProps<{
   canDelete: boolean
   canBranch: boolean
 }>()
+
+const vault = useVaultStore()
+const ui = useInterfaceStore()
+
+function openVaultSource(source: VaultAttribution): void {
+  if (!vault.summary?.enabled || vault.summary.vaultId !== source.vaultId) return
+  ui.explorerTab = 'vault'
+  ui.explorerOpen = true
+  void vault.openNote('chat:' + props.conversationId, source.path)
+}
 
 const emit = defineEmits<{
   delete: [messageId: string]
@@ -268,6 +281,22 @@ function getRoleLabel(role: ChatMessage['role']): string {
       </div>
     </details>
 
+    <div
+      v-if="!isEditing && message.vaultAttributions?.length"
+      class="vault-sources"
+      aria-label="笔记引用"
+    >
+      <button
+        v-for="entry in message.vaultAttributions"
+        :key="entry.vaultId + ':' + entry.path"
+        type="button"
+        :title="entry.displayName + ' · ' + entry.path"
+        :disabled="!vault.summary?.enabled || vault.summary.vaultId !== entry.vaultId"
+        @click="openVaultSource(entry)"
+      >
+        <BookOpen :size="13" />{{ entry.path }}
+      </button>
+    </div>
     <div v-if="!isEditing" class="message-actions" aria-label="消息操作">
       <CopyButton :content="copyText" />
 
@@ -610,6 +639,30 @@ function getRoleLabel(role: ChatMessage['role']): string {
   flex: 0 0 auto;
 }
 
+.vault-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.vault-sources button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  max-width: 100%;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.vault-sources button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .message-citations {
   max-width: 100%;
   margin-top: 10px;

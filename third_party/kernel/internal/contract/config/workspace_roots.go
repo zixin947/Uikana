@@ -211,7 +211,7 @@ func resolveThroughExisting(p string) string {
 // FolderGrantRefusal or the forbid list rules out. The resolved path is stored.
 func (c *Config) VetExtraRoot(primary, dir string, existing []string) (string, error) {
 	dir = strings.TrimSpace(dir)
-	real, key, err := c.vetRoot(primary, dir, true)
+	real, key, err := c.vetRoot(primary, dir, true, false)
 	if err != nil {
 		return "", err
 	}
@@ -243,14 +243,20 @@ func (c *Config) VetExtraRoot(primary, dir string, existing []string) (string, e
 // out what only matters to writes, so a grant that overlaps a write root still
 // reads. It returns the resolved path.
 func (c *Config) VetReadableRoot(primary, dir string) (string, error) {
-	real, _, err := c.vetRoot(primary, strings.TrimSpace(dir), false)
+	real, _, err := c.vetRoot(primary, strings.TrimSpace(dir), false, false)
+	return real, err
+}
+
+// 已由宿主确认的附加目录仍受其内部的禁止路径约束。
+func (c *Config) VetWorkspaceAttachment(primary, dir string) (string, error) {
+	real, _, err := c.vetRoot(primary, strings.TrimSpace(dir), false, true)
 	return real, err
 }
 
 // vetRoot runs the checks both uses share, in the order a refusal is reported;
 // forWrite adds the one that only a writer needs, that the folder is not already
 // inside the primary.
-func (c *Config) vetRoot(primary, dir string, forWrite bool) (real, key string, err error) {
+func (c *Config) vetRoot(primary, dir string, forWrite, protectedChildren bool) (real, key string, err error) {
 	refuse := func(code WorkspaceRootRefusal) (string, string, error) {
 		return "", "", &WorkspaceRootError{Code: code, Path: dir}
 	}
@@ -280,7 +286,7 @@ func (c *Config) vetRoot(primary, dir string, forWrite bool) (real, key string, 
 	}
 	for _, p := range c.ForbiddenRootsForRoot(primary) {
 		pk := rootKey(p)
-		if keyWithin(key, pk) || keyWithin(pk, key) {
+		if keyWithin(key, pk) || (!protectedChildren && keyWithin(pk, key)) {
 			return refuse(RootProtected)
 		}
 	}

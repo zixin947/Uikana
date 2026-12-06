@@ -17,6 +17,8 @@ from app.api.rag import router as rag_router
 from app.api.kernel import router as kernel_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
+from app.api.vault import internal as vault_internal_router
+from app.api.vault import router as vault_router
 from app.api.workbench import router as workbench_router
 from app.api.workspace_files import router as workspace_files_router
 from app.api.workspace_git import router as workspace_git_router
@@ -105,5 +107,7 @@ app.include_router(attachments_router)
 app.include_router(images_router)
 app.include_router(chat_router)
 app.include_router(kernel_router)
+app.include_router(vault_router)
+app.include_router(vault_internal_router)
 
 app.mount(KNOWLEDGE_MCP_PATH, knowledge_app)

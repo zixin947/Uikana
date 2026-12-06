@@ -34,6 +34,7 @@ from app.schemas.agent_runtime import (
 from app.schemas.chat import ChatStreamIn
 from app.schemas.conversations import ConversationCreateIn
 from app.schemas.skills import AgentExtensionsSnapshotInternalIn
+from app.schemas.vault import VaultAttribution
 from app.services.chat_history import ChatHistoryService
 from app.services.extension_snapshot import ExtensionSnapshotService
 from app.services.model_catalog import provider_base_url
@@ -48,7 +49,9 @@ from app.services.kernel_extensions import (
     with_history,
     workspace_root,
 )
+from app.services.kernel_vault import VaultPathFilter, focus_resource, vault_source
 from app.services.settings import SettingsFile, SettingsService
+from app.services.vault import VaultBinding, VaultService, vault_attributions_path
 from app.services.workspace_settings import ToolAuditLedger, WorkspaceSettingsService
 from app.sse import encode_sse
 from app.store import JsonObject, LocalStore, now_ms
@@ -104,6 +107,7 @@ class ProviderLease:
     model: str
     temperature: float
     rag: JsonObject | None = field(default=None, repr=False)
+    vault: VaultBinding | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -127,6 +131,10 @@ class KernelTurn:
     collaboration_mode: str = "chat"
     mode_ready: bool = False
     workspace_id: str | None = None
+    vault: VaultBinding | None = None
+    vault_filter: VaultPathFilter | None = None
+    vault_reads: dict[str, VaultAttribution] = field(default_factory=dict)
+    vault_attributions: dict[str, VaultAttribution] = field(default_factory=dict)
 
     def set_mode(self, mode: str) -> None:
         self.collaboration_mode = mode
@@ -254,6 +262,7 @@ def _config_text(
     *,
     bound_workspace: bool,
     vision: bool,
+    vault: VaultBinding | None = None,
 ) -> str:
     window = settings.context_windows_for(settings.base_url).get(settings.model)
     protected = (
@@ -264,6 +273,8 @@ def _config_text(
             for name in ("store", "rag", "kernel", "settings.json")
         ]
     )
+    if vault is not None:
+        protected.extend(str(vault.root / name) for name in (".obsidian", ".trash"))
 
     def quoted(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False)
@@ -276,7 +287,7 @@ def _config_text(
         f"deny = {quoted(deny)}",
         f"ask = {quoted(ask)}",
         "[tools]",
-        f"enabled = {quoted(_BUILTINS if bound_workspace else _CHAT_TOOLS)}",
+        f"enabled = {quoted(_BUILTINS if bound_workspace or vault else _CHAT_TOOLS)}",
         "browser_tools = false",
         "setting_tool = false",
         "present_files = false",
@@ -336,6 +347,11 @@ class KernelRuntime:
         self.active: dict[UUID, KernelTurn] = {}
         self._mode_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.control = KernelControl(self)
+
+    def revoke_vault(self, vault_id: UUID) -> None:
+        for turn in self.active.values():
+            if turn.vault is not None and turn.vault.summary.vault_id == vault_id:
+                turn.cancelled.set()
 
     def _mode_lock(self, conversation_id: str) -> asyncio.Lock:
         return self._mode_locks.setdefault(conversation_id, asyncio.Lock())
@@ -565,6 +581,8 @@ class KernelRuntime:
         server: tuple[str, int] | None,
         extensions: ExtensionSnapshotService,
         rag_service: RagService,
+        *,
+        allow_vault: bool = False,
     ) -> StreamingResponse:
         conversation_id = request.conversation_id
         snapshot = await extensions.build_snapshot(
@@ -602,6 +620,22 @@ class KernelRuntime:
         )
         folder_id = hashlib.sha256(conversation_id.encode()).hexdigest()
         root = workspace_root(workspace.workspace_path, self.store.data_dir, folder_id)
+        vault = VaultService(self.store).configured() if allow_vault else None
+        if vault and not vault.summary.enabled:
+            vault = None
+        if vault:
+            try:
+                await asyncio.to_thread(vault.files().check_root)
+            except ApiError:
+                vault = None
+                snapshot.degraded_reasons.append(
+                    {
+                        "code": "vault_unavailable",
+                        "message": "笔记库目录不可用，请在设置中重新选择。",
+                    }
+                )
+        if vault and (focus := vault.focus(request.vault_focus)):
+            blocks.append(focus_resource(focus))
         try:
             rag = await rag_service.conversation_chat_rag(
                 conversation_id,
@@ -624,6 +658,7 @@ class KernelRuntime:
             settings.model,
             settings.temperature,
             rag,
+            vault=vault,
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
@@ -649,7 +684,11 @@ class KernelRuntime:
                 for rule in rules
             ):
                 lease = ProviderLease(
-                    lease.api_key, lease.endpoint, lease.model, lease.temperature
+                    lease.api_key,
+                    lease.endpoint,
+                    lease.model,
+                    lease.temperature,
+                    vault=vault,
                 )
         trigger = next(m.id for m in reversed(request.messages) if m.role == "user")
         started = now_ms()
@@ -671,6 +710,8 @@ class KernelRuntime:
                 finishedAt=None,
             ),
             workspace_id=workspace.workspace_id or None,
+            vault=vault,
+            vault_filter=VaultPathFilter(vault.root) if vault else None,
         )
         host = f"[{server[0]}]" if ":" in server[0] else server[0]
         origin = f"http://{host}:{server[1]}"
@@ -799,6 +840,8 @@ class KernelRuntime:
         async with self.store.transaction():
             saved = _object(self.store.read_json(mapping))
         params: JsonObject = {"cwd": str(root), "mcpServers": server_specs}
+        if turn.vault is not None:
+            params["additionalDirectories"] = [str(turn.vault.root)]
         resume = (
             not request.reset_session
             and saved.get("cwd") == str(root)
@@ -913,6 +956,9 @@ class KernelRuntime:
                 raise AcpError(
                     "工作文件夹已变更，请重新发送消息。", code="workspace_changed"
                 )
+            if turn.vault:
+                vault = VaultService(self.store).require(turn.vault.summary.vault_id)
+                await asyncio.to_thread(vault.files().check_root)
             yield turn.message("assistant_start")
             if turn.cancelled.is_set():
                 raise TurnCancelled
@@ -934,6 +980,7 @@ class KernelRuntime:
                     bound_workspace=is_bound,
                     vision=any(b["type"] == "image" for b in blocks)
                     or self._known_vision_model(settings.model),
+                    vault=turn.vault,
                 ),
             )
             relay_file = home / ".env"
@@ -945,9 +992,16 @@ class KernelRuntime:
             if lease.rag is not None:
                 server_specs.append(knowledge_server_spec(origin, relay_token))
             # 显式询问规则仍可触发原生确认，普通绑定会话使用最宽松执行档。
-            posture = ("auto" if ask else "yolo") if is_bound else "read-only"
+            posture = (
+                ("auto" if ask else "yolo") if is_bound or turn.vault else "read-only"
+            )
             with CancelScope(shield=True):
-                client = await AcpClient.start(binary, home, posture)
+                if turn.vault:
+                    client = await AcpClient.start(
+                        binary, home, posture, workspace_attachments=True
+                    )
+                else:
+                    client = await AcpClient.start(binary, home, posture)
             assert client is not None
             turn.client = client
             resumed = await self._open_session(
@@ -1002,6 +1056,11 @@ class KernelRuntime:
                     elif method and "id" in packet:
                         await client.reject(packet)
             result = await turn.until_cancelled(prompt_task)
+            if turn.vault_filter:
+                if delta := turn.vault_filter.finish("agent_message_chunk"):
+                    yield encode_sse("delta", {"delta": delta})
+                if delta := turn.vault_filter.finish("agent_thought_chunk"):
+                    yield turn.message("thinking_delta", delta=delta)
             native_reason = _text(result.get("stopReason"))
             vendor = _object(_object(result.get("_meta")).get("kernel.io"))
             transcript = _text(vendor.get("transcriptPath"))
@@ -1079,6 +1138,22 @@ class KernelRuntime:
                             step["status"] = "interrupted"
                     async with self.store.transaction():
                         self._record_tool_audit(turn)
+                        if (
+                            turn.run.status in {"completed", "paused"}
+                            and request.assistant_message_id
+                            and turn.vault_attributions
+                        ):
+                            self.store.write_json(
+                                vault_attributions_path(
+                                    self.store,
+                                    turn.run.conversation_id,
+                                    request.assistant_message_id,
+                                ),
+                                [
+                                    entry.model_dump(mode="json", by_alias=True)
+                                    for entry in turn.vault_attributions.values()
+                                ],
+                            )
                         self.store.write_json(
                             f"kernel/runs/{turn.run.id}.json",
                             turn.run.model_dump(mode="json", by_alias=True),
@@ -1102,6 +1177,14 @@ class KernelRuntime:
             },
         )
         if turn.run.status in {"completed", "paused"}:
+            if turn.vault_attributions:
+                yield turn.message(
+                    "vault_attribution",
+                    items=[
+                        entry.model_dump(mode="json", by_alias=True)
+                        for entry in turn.vault_attributions.values()
+                    ],
+                )
             yield encode_sse(
                 "done",
                 {
@@ -1198,6 +1281,8 @@ class KernelRuntime:
         if kind in {"agent_message_chunk", "agent_thought_chunk"}:
             content = _object(update.get("content"))
             delta = _text(content.get("text")) if content.get("type") == "text" else ""
+            if turn.vault_filter:
+                delta = turn.vault_filter.feed(kind, delta)
             if delta:
                 if kind == "agent_message_chunk":
                     return encode_sse("delta", {"delta": delta})
@@ -1205,10 +1290,21 @@ class KernelRuntime:
         tool_id = _text(update.get("toolCallId"))
         if kind == "tool_call" and tool_id:
             tool_name = _text(update.get("name") or update.get("title"))
+            raw = _object(update.get("rawInput"))
+            args = _tool_args(raw, root, secret)
+            if turn.vault and (
+                source := vault_source(turn.vault, root, tool_name, raw)
+            ):
+                turn.vault_reads[tool_id] = source
+                args["path"] = f"Vault/{source.path}"
+            if turn.vault_filter:
+                args = {
+                    key: turn.vault_filter.redact(value) for key, value in args.items()
+                }
             turn.tools[tool_id] = {
                 "toolName": tool_name,
                 "toolCallId": f"{turn.run.id}:{tool_id}",
-                "args": _tool_args(_object(update.get("rawInput")), root, secret),
+                "args": args,
             }
             if len(turn.run.steps) < 200:
                 turn.run.steps.append(
@@ -1222,6 +1318,13 @@ class KernelRuntime:
         if kind == "tool_call_update" and tool_id in turn.tools:
             status = update.get("status")
             if status in {"failed", "completed"}:
+                source = turn.vault_reads.pop(tool_id, None)
+                if (
+                    status == "completed"
+                    and source
+                    and len(turn.vault_attributions) < 32
+                ):
+                    turn.vault_attributions[source.path] = source
                 for step in reversed(turn.run.steps):
                     if step["toolCallId"] == turn.tools[tool_id]["toolCallId"]:
                         step["status"] = status
@@ -1253,6 +1356,8 @@ class KernelRuntime:
         tool_name = _text(tool.get("name") or tool.get("title")) or "kernel"
         meta = _object(_object(tool.get("_meta")).get("kernel.io"))
         args = _tool_args(_object(tool.get("rawInput")), root, secret)
+        if turn.vault_filter:
+            args = {key: turn.vault_filter.redact(value) for key, value in args.items()}
         candidates = params.get("options")
         if not isinstance(candidates, list):
             raise AcpError("Malformed ACP permissions")
@@ -1278,7 +1383,11 @@ class KernelRuntime:
             toolName=tool_name,
             subject=args.get("path")
             or args.get("command")
-            or _text(tool.get("title"))[:1024],
+            or (
+                turn.vault_filter.redact(_text(tool.get("title")))
+                if turn.vault_filter
+                else _text(tool.get("title"))
+            )[:1024],
             args=args,
             status="pending",
             decisionScope=None,

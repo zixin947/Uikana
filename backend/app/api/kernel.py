@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from app.dependencies import get_store
 from app.errors import ApiError
 from app.services.kernel_runtime import _PROVIDER_PATH, get_kernel_runtime
+from app.services.kernel_vault import add_vault_workflow
 from app.store import LocalStore
 
 router = APIRouter(include_in_schema=False)
@@ -49,6 +50,8 @@ async def forward_model(
     if not isinstance(payload, dict) or payload.get("model") != lease.model:
         raise ApiError(400, "kernel_provider_model_invalid", "模型与本轮设定不符。")
     payload["temperature"] = lease.temperature
+    if lease.vault is not None:
+        add_vault_workflow(payload, lease.vault)
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(120, connect=15), follow_redirects=False
     )

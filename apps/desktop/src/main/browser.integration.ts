@@ -94,6 +94,9 @@ void app
           temperature: 0.7,
           availableModels: []
         }
+      } else if (parsed.pathname === '/api/v1/vault/config') {
+        assert.equal(request.headers.get('authorization'), 'Bearer fixture-vault')
+        body = null
       } else if (parsed.pathname === '/api/v1/rag/settings') {
         body = {
           enabled: false,
@@ -135,6 +138,10 @@ void app
       businessApi: service('business_api'),
       aiService: service('ai_service'),
       updatedAt: 1
+    }))
+    ipcMain.handle('vault:get-access', () => ({
+      token: 'fixture-vault',
+      expiresAt: Date.now() + 600000
     }))
     ipcMain.handle('updater:get-status', () => ({
       phase: 'idle',

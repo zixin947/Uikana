@@ -15,6 +15,10 @@ import type { RagCitation } from './rag'
 import { createToolSettingsRequestRegistry } from './toolSettingsRequests'
 import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 import { ChatStreamError, formatChatStreamError } from './chatErrors'
+import { vaultAttributions, vaultAuthorization } from '../lib/vault'
+import type { VaultAttribution, VaultFocus } from '../lib/vault'
+import { useInterfaceStore } from './interface'
+import { useVaultStore } from './vault'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
@@ -76,6 +80,7 @@ export interface ChatMessage {
   imageAttachmentIds?: string[]
   workspaceReferences?: WorkspaceContextReference[]
   ragCitations?: RagCitation[]
+  vaultAttributions?: VaultAttribution[]
   planStatus?: PlanStatus
   completedRunId?: string
 }
@@ -1704,6 +1709,7 @@ export const useChatStore = defineStore('chat', () => {
       const done = await streamAssistantReply(
         {
           conversationId,
+          assistantMessageId: assistant.id,
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {}),
           ...createSkillIdsRequest(skillIds),
@@ -1983,15 +1989,32 @@ export const useChatStore = defineStore('chat', () => {
       collaborationMode?: CollaborationMode
       resumeGoal?: boolean
       resetSession?: boolean
+      assistantMessageId?: string
+      vaultFocus?: VaultFocus
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
     onMessage: (data: unknown) => void
   ): Promise<ChatStreamDonePayload> {
     servicesStore.assertAiReady()
+    const vault = useVaultStore()
+    const ui = useInterfaceStore()
+    const authorization = vault.summary?.enabled ? await vaultAuthorization().catch(() => '') : ''
+    if (
+      authorization &&
+      ui.activePage === 'chat' &&
+      ui.explorerOpen &&
+      ui.explorerTab === 'vault'
+    ) {
+      request.vaultFocus = vault.focusFor(request.conversationId)
+    }
     const response = await fetch(`${businessApiBaseUrl}/api/v1/chat/stream`, {
       method: 'POST',
-      headers: { ...jsonHeaders(), Accept: 'text/event-stream' },
+      headers: {
+        ...jsonHeaders(),
+        Accept: 'text/event-stream',
+        ...(authorization ? { Authorization: authorization } : {})
+      },
       body: JSON.stringify(request),
       signal
     })
@@ -2174,6 +2197,13 @@ export const useChatStore = defineStore('chat', () => {
     }
     if (kind === 'thinking_delta' && assistantMessageId) {
       appendMessageThinking(assistantMessageId, String(data.delta ?? ''))
+      return
+    }
+    if (kind === 'vault_attribution' && assistantMessageId) {
+      const assistant = messages.value[conversationId]?.find(
+        (item) => item.id === assistantMessageId
+      )
+      if (assistant) assistant.vaultAttributions = vaultAttributions(data.items)
       return
     }
     if (kind === 'kernel_plan' && Array.isArray(data.entries)) {
@@ -2925,6 +2955,7 @@ export const useChatStore = defineStore('chat', () => {
 
   function normalizeMessage(message: ChatMessage): ChatMessage {
     const ragCitations = ragStore.restoreMessageCitations(message.id, message.ragCitations)
+    const sources = vaultAttributions(message.vaultAttributions)
     return {
       id: message.id,
       role: isMessageRole(message.role) ? message.role : 'assistant',
@@ -2939,7 +2970,8 @@ export const useChatStore = defineStore('chat', () => {
       ...(Array.isArray(message.imageAttachmentIds) && message.imageAttachmentIds.length
         ? { imageAttachmentIds: message.imageAttachmentIds.filter(isUuid).slice(0, 4) }
         : {}),
-      ...(ragCitations.length ? { ragCitations } : {})
+      ...(ragCitations.length ? { ragCitations } : {}),
+      ...(sources.length ? { vaultAttributions: sources } : {})
     }
   }
 

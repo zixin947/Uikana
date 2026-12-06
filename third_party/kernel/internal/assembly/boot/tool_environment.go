@@ -60,7 +60,10 @@ func resolveToolEnvironment(opts Options, cfg *config.Config, roots config.Roots
 	}
 	env.writeRoots = appendUniquePaths(cfg.WriteRootsForRoot(root), additionalDirs...)
 	if opts.WorkspaceOnly {
-		env.writeRoots = []string{root}
+		env.writeRoots = appendUniquePaths([]string{root}, additionalDirs...)
+	}
+	if opts.ScopeWorkspaceReads {
+		env.readRoots = env.writeRoots
 	}
 	if opts.Observe != nil {
 		env.readRoots = []string{root}
@@ -72,6 +75,9 @@ func resolveToolEnvironment(opts Options, cfg *config.Config, roots config.Roots
 	// Config repair outside the workspace goes through the approval-gated file
 	// tools, never raw shell writes, so the bash write roots stay unwidened.
 	env.managedConfig = builtin.NewManagedConfigPaths(config.KernelManagedConfigPaths())
+	if opts.ScopeWorkspaceReads {
+		env.managedConfig = builtin.ManagedConfigPaths{}
+	}
 	env.bash = sandbox.Spec{Mode: bashMode, WriteRoots: env.writeRoots, Pins: sandbox.PinWriteRoots(env.writeRoots), ForbidReadRoots: env.forbidReadRoots, Network: env.network,
 		HostAuthorities: sandbox.ParseAuthorities(cfg.Sandbox.HostAuthorities), AllowDevices: cfg.Sandbox.AllowDevices, Shell: shell, ShellEnv: cfg.Tools.Shell.Env}
 	// On Windows an enforcing spec is prepared here: its roots granted to the

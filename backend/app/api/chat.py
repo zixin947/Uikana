@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
+from app.api.vault import has_vault_access
 from app.config import get_config
 from app.dependencies import (
     get_mcp_service,
@@ -35,4 +36,5 @@ async def stream_chat(
         connection.scope.get("server"),
         ExtensionSnapshotService(store, mcp),
         rag,
+        allow_vault=has_vault_access(connection),
     )

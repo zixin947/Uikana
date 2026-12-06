@@ -1,4 +1,5 @@
 import type { BrowserAPI } from './browserTypes'
+import type { VaultAPI } from './vaultTypes'
 import type { WindowChromeAPI } from './windowChromeTypes'
 
 export interface SelectedTextFile {
@@ -114,6 +115,7 @@ export interface UikanaUpdaterActionOut {
 
 export interface UikanaAPI {
   browser: BrowserAPI
+  vault: VaultAPI
   windowChrome: WindowChromeAPI
   fileContext: {
     selectTextFile: () => Promise<SelectedTextFile | null>

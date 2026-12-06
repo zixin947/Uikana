@@ -51,6 +51,13 @@ const browser: BrowserAPI = {
 const api = {
   browser,
   windowChrome,
+  vault: {
+    discover: () => ipcRenderer.invoke('vault:discover'),
+    selectCandidate: (candidateId: string) =>
+      ipcRenderer.invoke('vault:select-candidate', candidateId),
+    selectDirectory: () => ipcRenderer.invoke('vault:select-directory'),
+    getAccess: () => ipcRenderer.invoke('vault:get-access')
+  },
   fileContext: {
     // 通过系统文件选择器选择单个文本文件，只返回路径、名称和大小。
     selectTextFile: () => ipcRenderer.invoke('file-context:select'),

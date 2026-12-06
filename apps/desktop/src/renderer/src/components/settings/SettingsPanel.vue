@@ -9,7 +9,8 @@ import {
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
-  Globe
+  Globe,
+  BookOpen
 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
@@ -23,6 +24,7 @@ import AppearancePanel from './AppearancePanel.vue'
 import ShortcutPanel from './ShortcutPanel.vue'
 import BrowserSettings from '../browser/BrowserSettings.vue'
 import IntegrationPage from '../integrations/IntegrationPage.vue'
+import VaultSettingsPanel from '../vault/VaultSettingsPanel.vue'
 import { integrationPages } from '../../lib/integrationPages'
 import { useInterfaceStore } from '../../stores/interface'
 import { useDialogFocus } from '../../lib/useDialogFocus'
@@ -34,6 +36,7 @@ const settingsNavigation = [
   { id: 'extensions', title: 'Skills 与 MCP', group: 'AI 与工具', icon: Puzzle },
   { id: 'permissions', title: '权限与审计', group: 'AI 与工具', icon: ShieldCheck },
   { id: 'rag', title: '知识库', group: '工作空间', icon: Database },
+  { id: 'vault', title: '笔记空间', group: '工作空间', icon: BookOpen },
   { id: 'browser', title: '浏览器', group: '工作空间', icon: Globe },
   { id: 'appearance', title: '外观', group: '界面与交互', icon: Palette },
   { id: 'shortcuts', title: '快捷键', group: '界面与交互', icon: Keyboard },
@@ -104,6 +107,7 @@ const activeTab = computed({
             <AppearancePanel v-else-if="activeTab === 'appearance'" />
             <ShortcutPanel v-else-if="activeTab === 'shortcuts'" />
             <BrowserSettings v-else-if="activeTab === 'browser'" />
+            <VaultSettingsPanel v-else-if="activeTab === 'vault'" />
             <IntegrationPage v-else :page-id="activeTab" embedded />
           </div>
         </div>

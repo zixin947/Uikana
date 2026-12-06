@@ -172,6 +172,9 @@ func (b *builder) build(ctx context.Context, opts Options) (*BuildResult, error)
 // The executor and every sub-agent it spawns read it, so a write in one is
 // observed the same way whoever made it.
 func (b *builder) workspaceExtraRoots() []string {
+	if b.opts.WorkspaceOnly {
+		return b.additionalDirs
+	}
 	return appendUniquePaths(b.cfg.ExtraRoots(), b.additionalDirs...)
 }
 

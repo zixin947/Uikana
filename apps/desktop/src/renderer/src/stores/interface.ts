@@ -18,7 +18,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   const sidebarOpen = ref(false)
   const explorerOpen = ref(false)
   const commandActivityOpen = ref(false)
-  const explorerTab = ref<'files' | 'changes' | 'git'>('files')
+  const explorerTab = ref<'files' | 'changes' | 'git' | 'vault'>('files')
   const paletteOpen = ref(false)
   const toasts = ref<{ id: number; text: string; kind: 'info' | 'error' }[]>([])
   const messageTarget = ref<{ conversationId: string; messageId: string } | null>(null)

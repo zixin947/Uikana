@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.agent_runtime import WorkspaceAccessStatus
 from app.schemas.rag import RagCitationOut
+from app.schemas.vault import VaultAttribution
 
 
 class DeleteOut(BaseModel):
@@ -188,6 +189,11 @@ class MessageOut(BaseModel):
     rag_citations: list[RagCitationOut] = Field(
         default_factory=list,
         alias="ragCitations",
+    )
+    vault_attributions: list[VaultAttribution] = Field(
+        default_factory=list,
+        alias="vaultAttributions",
+        exclude_if=lambda value: not value,
     )
 
 

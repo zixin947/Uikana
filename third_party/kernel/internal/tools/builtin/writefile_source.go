@@ -45,6 +45,9 @@ func (w writeFile) sourceForWrite(ctx context.Context, path string) (editSource,
 		return editSource{}, false, err
 	}
 	if !exists {
+		if len(w.readRoots) > 0 && confineRead(w.forbidRoots, path) {
+			return editSource{}, false, checkOverwriteReadAccess(w.readRoots, w.forbidRoots, path)
+		}
 		return editSource{enc: fileenc.UTF8}, false, nil
 	}
 	if err := checkOverwriteReadAccess(w.readRoots, w.forbidRoots, path); err != nil {

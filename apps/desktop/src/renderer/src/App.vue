@@ -19,6 +19,8 @@ import IconRail from './components/layout/IconRail.vue'
 import BrowserWorkspace from './components/browser/BrowserWorkspace.vue'
 import { useBrowserStore } from './stores/browser'
 import ArchivedConversations from './components/layout/ArchivedConversations.vue'
+import VaultWorkspace from './components/vault/VaultWorkspace.vue'
+import { useVaultStore } from './stores/vault'
 import { CircleCheck, AlertCircle, X } from '@lucide/vue'
 
 const ui = useInterfaceStore()
@@ -27,6 +29,7 @@ const chatStore = useChatStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
 const browser = useBrowserStore()
+const vault = useVaultStore()
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
 
 function applyShortcut(key: string): boolean {
@@ -68,7 +71,8 @@ const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (r
   await Promise.all([
     chatStore.loadChatHistory(),
     settingsStore.loadSettings(),
-    ragStore.loadControlPlane()
+    ragStore.loadControlPlane(),
+    vault.loadConfig()
   ])
   if (chatStore.chatHistoryError || settingsStore.settingsError) {
     throw new Error('只读业务数据加载失败')
@@ -172,8 +176,9 @@ onBeforeUnmount(() => {
           :active="ui.activePage === 'browser'"
         />
         <ArchivedConversations v-if="ui.activePage === 'archived'" />
+        <VaultWorkspace v-if="ui.activePage === 'vault'" />
         <IntegrationPage
-          v-if="!['chat', 'browser', 'archived'].includes(ui.activePage)"
+          v-if="!['chat', 'browser', 'archived', 'vault'].includes(ui.activePage)"
           :page-id="ui.activePage"
         />
       </div>

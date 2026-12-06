@@ -8,6 +8,8 @@
 
 Uikana 在 ACP 恢复时把当前转录上的会话授权加载到新的控制器，改动位于 [service.go](internal/frontend/acp/service.go)。使用缺少此补丁的官方备用二进制时，跨进程恢复可能会再次询问这类授权。
 
+Uikana 用 --workspace-only 与 --workspace-attachments 的组合向 ACP 提供用户已选择的 Obsidian Vault。写根仅合并本轮目录，禁止通过项目配置追加根目录。该模式也约束原生文件读取与搜索。未启用 Vault 的回合继续使用原有启动参数。
+
 ## macOS 构建
 
 安装 Go 1.26 或更高版本和项目所需的 Python 环境。首次构建在模块缓存为空时需要访问 Go 模块代理及校验服务，依赖版本和校验值来自上游模块文件。模块缓存齐备后可以离线编译。

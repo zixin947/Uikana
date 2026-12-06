@@ -33,8 +33,10 @@ from app.schemas.rag import (
     ConversationRagSettingsOut,
     RagCitationOut,
 )
+from app.schemas.vault import VaultAttribution
 from app.services.images import ImageAttachments
 from app.services.rag import RAG_SETTINGS
+from app.services.vault import vault_attributions_path
 from app.services.workspace_settings import (
     canonical_workspace_path,
     find_workspace_folder,
@@ -854,7 +856,7 @@ class ChatHistoryService:
     def _messages_out(self, conversation_id: str) -> MessagesOut:
         return MessagesOut(
             messages=[
-                self._message_out(item)
+                self._message_out(item, conversation_id)
                 for item in self._current_messages(conversation_id)
             ],
             contextDividers=[
@@ -893,12 +895,21 @@ class ChatHistoryService:
             updatedAt=cast(int, record["updated_at"]),
         )
 
-    def _message_out(self, record: JsonObject) -> MessageOut:
+    def _message_out(
+        self, record: JsonObject, conversation_id: str | None = None
+    ) -> MessageOut:
         attachments = record.get("attachments")
         parsed_attachments = (
             [AttachmentOut.model_validate(item) for item in attachments]
             if isinstance(attachments, list) and attachments
             else None
+        )
+        attributions = (
+            self._store.read_json(
+                vault_attributions_path(self._store, conversation_id, record["id"]), []
+            )
+            if conversation_id and record["role"] == "assistant"
+            else []
         )
         return MessageOut(
             id=cast(str, record["id"]),
@@ -914,6 +925,9 @@ class ChatHistoryService:
                 RagCitationOut.model_validate(item)
                 for item in record.get("rag_citations", [])
                 if isinstance(item, dict)
+            ],
+            vaultAttributions=[
+                VaultAttribution.model_validate(item) for item in attributions
             ],
         )
 

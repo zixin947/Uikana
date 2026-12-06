@@ -26,6 +26,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import KernelFiles from '../chat/KernelFiles.vue'
 import GitWorkspacePanel from './GitWorkspacePanel.vue'
+import VaultWorkspace from '../vault/VaultWorkspace.vue'
 import ResizeHandle from '../layout/ResizeHandle.vue'
 import { useInterfaceStore } from '../../stores/interface'
 import { workspaceReferenceType } from '../../lib/workspaceDrag'
@@ -405,8 +406,12 @@ function parentPath(path: string): string {
           <button :class="{ active: ui.explorerTab === 'git' }" @click="ui.explorerTab = 'git'">
             <GitBranch :size="14" />Git
           </button>
+          <button :class="{ active: ui.explorerTab === 'vault' }" @click="ui.explorerTab = 'vault'">
+            Vault
+          </button>
         </nav>
         <button
+          v-if="ui.explorerTab === 'files'"
           title="新建文件"
           aria-label="新建文件"
           :disabled="!canEditWorkspace"
@@ -823,6 +828,11 @@ function parentPath(path: string): string {
       :key="`${activeConversationId}:${activeWorkspace.workspacePath ?? ''}`"
       :conversation-id="activeConversationId"
       :workspace="hasWorkspace"
+    />
+    <VaultWorkspace
+      v-if="isOpen && ui.explorerTab === 'vault'"
+      :view-key="'chat:' + activeConversationId"
+      compact
     />
   </aside>
 </template>

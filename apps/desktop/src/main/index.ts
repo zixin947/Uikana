@@ -1,12 +1,14 @@
 import { app, shell, BrowserWindow, ipcMain, nativeTheme } from 'electron'
 import { join } from 'path'
 import { pathToFileURL } from 'node:url'
+import { randomBytes } from 'node:crypto'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerFileContextIpc } from './fileContext'
 import { registerKnowledgeIpc } from './knowledge'
 import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './services'
 import { AppUpdaterController, updaterStatusChannel } from './updater'
 import { registerWorkspaceIpc } from './workspace'
+import { registerVaultIpc } from './vault'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
@@ -17,6 +19,7 @@ import {
 } from './windowChrome'
 
 const APP_ID = 'com.uikana.desktop'
+const vaultHostToken = randomBytes(32).toString('hex')
 
 // 开发环境下使用临时目录绕过 macOS TCC 保护
 if (!app.isPackaged) {
@@ -138,6 +141,12 @@ if (hasSingleInstanceLock) {
     registerKnowledgeIpc()
     registerWorkspaceIpc()
     registerBrowserIpc(ipcMain, browserHosts)
+    registerVaultIpc(
+      ipcMain,
+      app.getPath('appData'),
+      vaultHostToken,
+      (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false
+    )
     registerWindowChromeIpc(ipcMain, windowChromeControllers)
     const updater = new AppUpdaterController({
       isPackaged: app.isPackaged,
@@ -163,6 +172,7 @@ if (hasSingleInstanceLock) {
       userDataPath: app.getPath('userData'),
       logsPath: app.getPath('logs'),
       arch: process.arch,
+      environment: { ...process.env, UIKANA_VAULT_HOST_TOKEN: vaultHostToken },
       broadcast: (snapshot) => {
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) {

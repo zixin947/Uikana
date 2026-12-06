@@ -42,6 +42,7 @@ const sectionIndex = [
   { id: 'extensions', title: 'Skills 与 MCP', keywords: '技能 扩展 工具' },
   { id: 'permissions', title: '权限与审计', keywords: '允许 规则 审批' },
   { id: 'rag', title: '知识库', keywords: 'RAG 嵌入 检索' },
+  { id: 'vault', title: '笔记空间', keywords: 'Obsidian Vault 笔记 收件箱' },
   { id: 'browser', title: '浏览器设置', keywords: '书签 网页 浏览' },
   { id: 'appearance', title: '外观', keywords: '主题 浅色 深色 系统' },
   { id: 'shortcuts', title: '快捷键', keywords: '键盘 命令' },

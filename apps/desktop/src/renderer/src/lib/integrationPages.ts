@@ -110,19 +110,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: '尚无已同步的计划'
   },
   {
-    id: 'vault',
-    title: '笔记空间',
-    group: '工作空间',
-    description: '浏览笔记库、组织文档并建立关联。',
-    tabs: ['笔记库', '同步与索引'],
-    fields: [
-      { key: 'name', label: '笔记库名称' },
-      { key: 'path', label: '本地目录', placeholder: '笔记库的绝对路径' },
-      { key: 'format', label: '文件格式', type: 'select', options: ['Markdown', 'Obsidian Vault'] }
-    ],
-    empty: '尚未接入笔记库'
-  },
-  {
     id: 'git',
     title: '版本控制',
     group: '工作空间',

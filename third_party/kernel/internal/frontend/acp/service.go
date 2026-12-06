@@ -497,7 +497,7 @@ func (s *service) openExistingSession(ctx context.Context, method, id, cwdParam 
 	if err != nil {
 		return SessionConfigState{}, &RPCError{Code: ErrInvalidParams, Message: method + ": " + err.Error()}
 	}
-	additionalDirs, rpcErr := vetAdditionalDirs(cwd, additional)
+	additionalDirs, rpcErr := s.vetAdditionalDirs(cwd, additional)
 	if rpcErr != nil {
 		rpcErr.Message = method + ": " + rpcErr.Message
 		return SessionConfigState{}, rpcErr

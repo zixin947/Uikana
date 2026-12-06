@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.vault import VaultFocus
+
 
 class ChatMessageIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
@@ -32,3 +34,7 @@ class ChatStreamIn(BaseModel):
     )
     reset_session: bool = Field(default=False, alias="resetSession")
     resume_goal: bool = Field(default=False, alias="resumeGoal")
+    vault_focus: VaultFocus | None = Field(default=None, alias="vaultFocus")
+    assistant_message_id: str | None = Field(
+        default=None, alias="assistantMessageId", max_length=160
+    )

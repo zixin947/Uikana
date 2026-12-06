@@ -103,7 +103,7 @@ func (s *service) sessionNew(ctx context.Context, raw json.RawMessage) (any, err
 	if err != nil {
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/new: " + err.Error()}
 	}
-	additionalDirs, rpcErr := vetAdditionalDirs(cwd, p.AdditionalDirectories)
+	additionalDirs, rpcErr := s.vetAdditionalDirs(cwd, p.AdditionalDirectories)
 	if rpcErr != nil {
 		rpcErr.Message = "session/new: " + rpcErr.Message
 		return nil, rpcErr
