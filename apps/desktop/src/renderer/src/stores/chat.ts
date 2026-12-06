@@ -24,6 +24,7 @@ export type CollaborationMode = 'chat' | 'plan' | 'goal'
 export type PlanStatus = 'pending' | 'accepted' | 'dismissed'
 
 export type WorkspaceAccessStatus = 'unknown' | 'ok' | 'missing' | 'denied' | 'partial'
+export type WorkspaceBindingMode = 'project' | 'explicit' | 'isolated'
 export type FileToolName = 'read_file' | 'write_file' | 'edit_file'
 export type ApprovalStatus = 'pending' | 'resolved' | 'expired' | 'interrupted'
 export type ApprovalDecision = 'allow_once' | 'deny'
@@ -105,6 +106,7 @@ export interface ConversationFolder {
   workspaceId?: string | null
   workspacePath?: string | null
   missing?: boolean
+  accessStatus?: WorkspaceAccessStatus
 }
 
 type SseEventType = 'message' | 'delta' | 'done' | 'error' | 'abort'
@@ -188,6 +190,7 @@ export interface WorkspaceOut {
   workspacePath: string | null
   workspacePlatform?: string | null
   folderId?: string | null
+  bindingMode?: WorkspaceBindingMode
   missing?: boolean
   accessStatus?: WorkspaceAccessStatus
   runtimeOwner?: string | null
@@ -429,7 +432,9 @@ export const useChatStore = defineStore('chat', () => {
   const toolSettingsError = ref('')
   const runtimeError = ref('')
   const isSelectingWorkspace = ref(false)
+  const isChangingFolderWorkspace = ref(false)
   const isCheckingWorkspaceAccess = ref(false)
+  const workspaceReads = new Map<string, symbol>()
   const savingToolSettingsByConversation = ref<Record<string, boolean>>({})
   const toolSettingsRequestRegistry = createToolSettingsRequestRegistry()
   const isSavingToolSettings = computed(() =>
@@ -441,6 +446,7 @@ export const useChatStore = defineStore('chat', () => {
   watch(
     activeConversationId,
     (conversationId) => {
+      workspaceError.value = ''
       toolSettingsError.value = ''
       const cancelled = toolSettingsRequestRegistry.cancelExcept(conversationId)
       if (!cancelled.length) return
@@ -509,7 +515,7 @@ export const useChatStore = defineStore('chat', () => {
   const canClearContext = computed(
     () => activeMessages.value.length > 0 && !isGenerating.value && !hasPendingAgentRun.value
   )
-  const activeWorkspace = computed(() => {
+  const activeWorkspace = computed<WorkspaceOut>(() => {
     return activeConversationId.value
       ? (workspaces.value[activeConversationId.value] ?? {
           workspaceId: activeConversation.value?.workspaceId ?? null,
@@ -572,7 +578,7 @@ export const useChatStore = defineStore('chat', () => {
 
   // 创建一个新会话，并立即切换到这个新会话。
   function createConversation(
-    folderId: string | null = null,
+    folderId: string | null = activeConversation.value?.folderId ?? null,
     title = defaultConversationTitle
   ): void {
     const now = Date.now()
@@ -598,6 +604,9 @@ export const useChatStore = defineStore('chat', () => {
       upsertConversation(savedConversation)
       unsavedConversationIds.value.delete(conversation.id)
       await saveDesktopStateRemote(conversation.id)
+      if (savedConversation.folderId && activeConversationId.value === conversation.id) {
+        void loadWorkspace(conversation.id)
+      }
     }, '创建会话失败')
   }
 
@@ -668,6 +677,7 @@ export const useChatStore = defineStore('chat', () => {
     delete messages.value[conversationId]
     delete contextDividers.value[conversationId]
     delete workspaces.value[conversationId]
+    workspaceReads.delete(conversationId)
     delete toolSettings.value[conversationId]
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
@@ -1026,100 +1036,101 @@ export const useChatStore = defineStore('chat', () => {
   // 只合并缺失的受理消息，不能用全量历史覆盖正在增长的助手正文和 Thinking。
 
   async function loadWorkspace(conversationId: string): Promise<void> {
+    const read = Symbol()
+    workspaceReads.set(conversationId, read)
     try {
       const workspace = await requestJson<WorkspaceOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace`,
         undefined,
-        '读取工作区失败'
+        '读取工作文件夹失败'
       )
-      workspaces.value[conversationId] = normalizeWorkspace(workspace)
-      mergeWorkspaceFolderFromWorkspace(conversationId, workspace)
-      workspaceError.value = ''
+      if (workspaceReads.get(conversationId) !== read) return
+      applyWorkspace(conversationId, workspace)
+      if (activeConversationId.value === conversationId) workspaceError.value = ''
     } catch (error) {
-      workspaceError.value = getReadableErrorMessage(error, '读取工作区失败')
+      if (
+        workspaceReads.get(conversationId) === read &&
+        activeConversationId.value === conversationId
+      ) {
+        workspaceError.value = getReadableErrorMessage(error, '读取工作文件夹失败')
+      }
+    } finally {
+      if (workspaceReads.get(conversationId) === read) workspaceReads.delete(conversationId)
     }
   }
 
-  async function selectWorkspace(): Promise<void> {
-    const conversationId = activeConversationId.value
+  async function chooseWorkspaceDirectory(): Promise<WorkspaceSelection | null> {
+    if (!window.api?.workspace?.selectDirectory) throw new Error('请选择桌面端的本地文件夹。')
+    return window.api.workspace.selectDirectory()
+  }
 
-    if (!conversationId || isSelectingWorkspace.value) {
+  async function selectWorkspace(bindingMode: 'explicit' | 'project' = 'explicit'): Promise<void> {
+    const conversationId = activeConversationId.value
+    if (
+      !conversationId ||
+      isSelectingWorkspace.value ||
+      isChangingFolderWorkspace.value ||
+      isGenerating.value ||
+      hasPendingAgentRun.value
+    )
       return
-    }
 
     isSelectingWorkspace.value = true
     workspaceError.value = ''
 
     try {
-      const api = window.api as typeof window.api & {
-        workspace?: { selectDirectory: () => Promise<WorkspaceSelection | null> }
-      }
-
-      if (!api.workspace?.selectDirectory) {
-        throw new Error('工作区选择器尚未接入，请等待 Electron shell 同步 window.api。')
-      }
-
-      const selection = await api.workspace?.selectDirectory()
-
-      if (!selection?.path) {
-        return
-      }
-
-      const workspace = await putWorkspaceRemote(conversationId, selection.path)
-      const nextWorkspace = {
-        ...workspace,
-        workspacePath: workspace.workspacePath ?? selection.path
-      }
-      workspaces.value[conversationId] = normalizeWorkspace(nextWorkspace)
-      mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
-      await checkWorkspaceAccess(conversationId)
+      const selection = bindingMode === 'explicit' ? await chooseWorkspaceDirectory() : null
+      if (bindingMode === 'explicit' && !selection) return
+      if (unsavedConversationIds.value.has(conversationId)) await chatHistoryMutationQueue
+      if (activeConversationId.value !== conversationId) return
+      const workspace = await putWorkspaceRemote(conversationId, bindingMode, selection?.path)
+      workspaceReads.delete(conversationId)
+      applyWorkspace(conversationId, workspace)
     } catch (error) {
-      workspaceError.value = getReadableErrorMessage(error, '设置工作区失败')
+      if (activeConversationId.value === conversationId) {
+        workspaceError.value = getReadableErrorMessage(error, '设置工作文件夹失败')
+      }
     } finally {
       isSelectingWorkspace.value = false
     }
   }
 
   async function checkWorkspaceAccess(conversationId = activeConversationId.value): Promise<void> {
-    if (!conversationId || isCheckingWorkspaceAccess.value) {
-      return
-    }
+    if (!conversationId || isCheckingWorkspaceAccess.value) return
 
     const currentWorkspace = workspaces.value[conversationId]
-
-    if (!currentWorkspace?.workspacePath) {
-      workspaceError.value = '请先为当前会话选择工作区，再检测 Agent 文件访问权限。'
-      return
-    }
+    if (!currentWorkspace?.workspacePath) return
 
     isCheckingWorkspaceAccess.value = true
     workspaceError.value = ''
-
     try {
       const access = await requestJson<WorkspaceAccessOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace/check-access`,
         { method: 'POST' },
-        '检测工作区访问权限失败'
+        '检测文件夹访问权限失败'
       )
-      const nextWorkspace = normalizeWorkspace({
-        ...currentWorkspace,
-        workspaceId: access.workspaceId ?? currentWorkspace.workspaceId,
-        workspacePath: access.workspacePath ?? currentWorkspace.workspacePath,
+      const latest = workspaces.value[conversationId]
+      if (
+        latest?.workspacePath !== access.workspacePath ||
+        latest?.workspaceId !== access.workspaceId
+      ) {
+        return
+      }
+      workspaceReads.delete(conversationId)
+      applyWorkspace(conversationId, {
+        ...latest,
         accessStatus: access.accessStatus,
         runtimeOwner: access.runtimeOwner,
         accessCheckedAt: access.checkedAt,
         accessErrorCode: access.errorCode,
         missing: access.accessStatus === 'missing'
       })
-      workspaces.value[conversationId] = nextWorkspace
-      mergeWorkspaceFolderFromWorkspace(conversationId, nextWorkspace)
-
-      if (access.accessStatus !== 'ok' && access.accessStatus !== 'unknown') {
-        workspaceError.value =
-          translateApiErrorCode(access.errorCode ?? undefined) || access.message || ''
-      }
     } catch (error) {
-      workspaceError.value = getReadableErrorMessage(error, '检测工作区访问权限失败')
+      if (
+        activeConversationId.value === conversationId &&
+        workspaces.value[conversationId]?.workspacePath === currentWorkspace.workspacePath
+      )
+        workspaceError.value = getReadableErrorMessage(error, '检测文件夹访问权限失败')
     } finally {
       isCheckingWorkspaceAccess.value = false
     }
@@ -1321,20 +1332,81 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  async function createFolder(name: string): Promise<void> {
+  async function createFolder(
+    name: string,
+    workspacePath?: string
+  ): Promise<ConversationFolder | undefined> {
     const normalizedName = name.trim()
-
     if (!normalizedName) {
-      chatHistoryError.value = '文件夹名称不能为空'
+      chatHistoryError.value = '请输入项目名称'
       return
     }
 
     try {
-      const folder = await createFolderRemote(normalizedName)
-      upsertFolder(normalizeFolder(folder))
+      const folder = normalizeFolder(await createFolderRemote(normalizedName, workspacePath))
+      upsertFolder(folder)
       chatHistoryError.value = ''
+      return folder
     } catch (error) {
-      chatHistoryError.value = getReadableErrorMessage(error, '创建文件夹失败')
+      chatHistoryError.value = getReadableErrorMessage(error, '创建项目失败')
+      return undefined
+    }
+  }
+
+  async function importWorkspaceFolder(): Promise<ConversationFolder | undefined> {
+    chatHistoryError.value = ''
+    try {
+      const selection = await chooseWorkspaceDirectory()
+      if (!selection) return
+      return await createFolder(
+        selection.name || selection.path.split('/').at(-1) || selection.path,
+        selection.path
+      )
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '打开本地项目失败')
+      return undefined
+    }
+  }
+
+  async function changeFolderWorkspace(folderId: string): Promise<void> {
+    if (isChangingFolderWorkspace.value || isSelectingWorkspace.value) return
+    isChangingFolderWorkspace.value = true
+    chatHistoryError.value = ''
+    try {
+      const selection = await chooseWorkspaceDirectory()
+      if (!selection) return
+      const folder = await requestJson<ConversationFolder>(
+        `/api/v1/conversation-folders/${encodeURIComponent(folderId)}/workspace`,
+        {
+          method: 'PUT',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ workspacePath: selection.path })
+        },
+        '更换项目目录失败'
+      )
+      upsertFolder(normalizeFolder(folder))
+
+      // 只同步目录字段，保留正在编辑的标题、草稿和活跃会话。
+      const data = await requestJson<ConversationsOut>(
+        '/api/v1/conversations',
+        undefined,
+        '读取项目目录失败'
+      )
+      for (const current of data.conversations) {
+        if (current.folderId !== folderId) continue
+        const previous = conversations.value.find((item) => item.id === current.id)
+        if (previous?.folderId !== folderId || previous.workspacePath === current.workspacePath)
+          continue
+        workspaceReads.delete(current.id)
+        delete workspaces.value[current.id]
+        updateConversationWorkspace(current.id, current)
+      }
+      const active = activeConversation.value
+      if (active?.folderId === folderId) await loadWorkspace(active.id)
+    } catch (error) {
+      chatHistoryError.value = getReadableErrorMessage(error, '更换项目目录失败')
+    } finally {
+      isChangingFolderWorkspace.value = false
     }
   }
 
@@ -2252,14 +2324,19 @@ export const useChatStore = defineStore('chat', () => {
 
   async function putWorkspaceRemote(
     conversationId: string,
-    workspacePath: string
+    bindingMode: 'explicit' | 'project',
+    workspacePath?: string
   ): Promise<WorkspaceOut> {
     return requestJson<WorkspaceOut>(
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace`,
       {
         method: 'PUT',
         headers: jsonHeaders(),
-        body: JSON.stringify({ workspacePath, workspacePlatform: getWorkspacePlatform() })
+        body: JSON.stringify({
+          bindingMode,
+          workspacePath,
+          workspacePlatform: getWorkspacePlatform()
+        })
       },
       '保存工作区失败'
     )
@@ -2282,15 +2359,18 @@ export const useChatStore = defineStore('chat', () => {
     )
   }
 
-  async function createFolderRemote(name: string): Promise<ConversationFolder> {
+  async function createFolderRemote(
+    name: string,
+    workspacePath?: string
+  ): Promise<ConversationFolder> {
     return requestJson<ConversationFolder>(
       '/api/v1/conversation-folders',
       {
         method: 'POST',
         headers: jsonHeaders(),
-        body: JSON.stringify({ name })
+        body: JSON.stringify({ name, workspacePath })
       },
-      '创建文件夹失败'
+      '创建项目失败'
     )
   }
 
@@ -2629,7 +2709,8 @@ export const useChatStore = defineStore('chat', () => {
       workspacePath: typeof workspace.workspacePath === 'string' ? workspace.workspacePath : null,
       workspacePlatform:
         typeof workspace.workspacePlatform === 'string' ? workspace.workspacePlatform : null,
-      folderId: typeof workspace.folderId === 'string' ? workspace.folderId : null,
+      folderId: workspace.folderId || null,
+      bindingMode: workspace.bindingMode ?? (workspace.workspacePath ? 'explicit' : 'isolated'),
       missing: workspace.missing === true || workspace.accessStatus === 'missing',
       accessStatus: normalizeWorkspaceAccessStatus(workspace.accessStatus),
       runtimeOwner: typeof workspace.runtimeOwner === 'string' ? workspace.runtimeOwner : null,
@@ -2642,39 +2723,31 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function mergeWorkspaceFolderFromWorkspace(
-    conversationId: string,
-    workspace: WorkspaceOut
-  ): void {
-    const normalizedWorkspace = normalizeWorkspace(workspace)
-
-    if (normalizedWorkspace.folderId) {
-      upsertFolder(
-        normalizeFolder({
-          id: normalizedWorkspace.folderId,
-          name: normalizedWorkspace.workspaceName || '工作区',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          kind: 'workspace',
-          workspaceId: normalizedWorkspace.workspaceId,
-          workspacePath: normalizedWorkspace.workspacePath,
-          missing: normalizedWorkspace.missing
-        })
-      )
-    }
-
-    conversations.value = conversations.value.map((conversation) =>
-      conversation.id === conversationId
-        ? {
-            ...conversation,
-            folderId: normalizedWorkspace.folderId ?? conversation.folderId,
-            workspaceId: normalizedWorkspace.workspaceId ?? conversation.workspaceId ?? null,
-            workspacePath: normalizedWorkspace.workspacePath,
-            workspacePlatform:
-              normalizedWorkspace.workspacePlatform ?? conversation.workspacePlatform ?? null
-          }
-        : conversation
+  function applyWorkspace(conversationId: string, workspace: WorkspaceOut): void {
+    const next = normalizeWorkspace(workspace)
+    updateConversationWorkspace(conversationId, next)
+    workspaces.value[conversationId] = next
+    const folder = folders.value.find(
+      (item) => item.workspaceId && item.workspaceId === next.workspaceId
     )
+    if (folder && folder.workspacePath === next.workspacePath) {
+      folder.accessStatus = next.accessStatus
+      folder.missing = next.missing
+    }
+  }
+
+  function updateConversationWorkspace(
+    conversationId: string,
+    workspace: Pick<Conversation, 'workspaceId' | 'workspacePath' | 'workspacePlatform'>
+  ): void {
+    const conversation = conversations.value.find((item) => item.id === conversationId)
+    if (!conversation) return
+    if ((conversation.workspacePath ?? null) !== (workspace.workspacePath ?? null)) {
+      composerDrafts.get(conversationId).references = []
+    }
+    conversation.workspaceId = workspace.workspaceId || null
+    conversation.workspacePath = workspace.workspacePath ?? null
+    conversation.workspacePlatform = workspace.workspacePlatform ?? conversation.workspacePlatform
   }
 
   function normalizeToolSettings(settings: ToolSettingsOut): ToolSettingsOut {
@@ -2809,7 +2882,8 @@ export const useChatStore = defineStore('chat', () => {
       kind: folder.kind === 'workspace' ? 'workspace' : 'manual',
       workspaceId: typeof folder.workspaceId === 'string' ? folder.workspaceId : null,
       workspacePath: typeof folder.workspacePath === 'string' ? folder.workspacePath : null,
-      missing: folder.missing === true
+      missing: folder.missing === true || folder.accessStatus === 'missing',
+      accessStatus: normalizeWorkspaceAccessStatus(folder.accessStatus)
     }
   }
 
@@ -3141,6 +3215,7 @@ export const useChatStore = defineStore('chat', () => {
     toolSettingsError,
     runtimeError,
     isSelectingWorkspace,
+    isChangingFolderWorkspace,
     isCheckingWorkspaceAccess,
     isSavingToolSettings,
     activeConversation,
@@ -3169,6 +3244,8 @@ export const useChatStore = defineStore('chat', () => {
     loadChatHistory,
     branchConversationFromMessage,
     createFolder,
+    importWorkspaceFolder,
+    changeFolderWorkspace,
     renameFolder,
     deleteFolder,
     moveConversation,

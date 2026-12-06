@@ -3,6 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.agent_runtime import WorkspaceAccessStatus
 from app.schemas.rag import RagCitationOut
 
 
@@ -40,9 +41,16 @@ def context_length_from_db(value: str | None) -> ContextLength:
 
 
 class FolderCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     name: str
+    workspace_path: str | None = Field(default=None, alias="workspacePath")
+
+
+class FolderWorkspaceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    workspace_path: str = Field(alias="workspacePath")
 
 
 class FolderUpdateIn(BaseModel):
@@ -59,6 +67,9 @@ class FolderOut(BaseModel):
     kind: Literal["manual", "workspace"] = "manual"
     workspace_id: str | None = Field(default=None, alias="workspaceId")
     workspace_path: str | None = Field(default=None, alias="workspacePath")
+    access_status: WorkspaceAccessStatus = Field(
+        default="unknown", alias="accessStatus"
+    )
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
 

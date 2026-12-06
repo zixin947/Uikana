@@ -8,6 +8,7 @@ from httpx import AsyncClient
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services.chat_history import ChatHistoryService
+from app.services.kernel_runtime import get_kernel_runtime
 from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import LocalStore, StoreTransactionCommitError
 
@@ -263,3 +264,228 @@ async def test_concurrent_workspace_bindings_reuse_indexes(
     assert len(workspaces) == 1
     assert len(folders) == 1
     assert {item["folder_id"] for item in conversations} == {folders[0]["id"]}
+
+
+async def test_explicit_session_directory_preserves_project_membership(
+    api_client: AsyncClient, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    override = tmp_path / "private-session"
+    root.mkdir()
+    override.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    projects = "/api/v1/conversation-folders"
+    conversation = "/api/v1/conversations/one"
+    project = (
+        (
+            await api_client.post(
+                projects, json={"name": "项目", "workspacePath": str(root)}
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    duplicate = (
+        (
+            await api_client.post(
+                projects, json={"name": "不同的名称", "workspacePath": str(alias)}
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert duplicate == project
+    assert project["accessStatus"] == "ok"
+    folder_id = project["id"]
+    for item in ("one", "two"):
+        (
+            await api_client.post(
+                "/api/v1/conversations",
+                json={"id": item, "title": item, "folderId": folder_id},
+            )
+        ).raise_for_status()
+
+    bound = (
+        (
+            await api_client.put(
+                f"{conversation}/workspace",
+                json={"bindingMode": "explicit", "workspacePath": str(override)},
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert bound["folderId"] == folder_id
+    assert bound["workspacePath"] == str(override.resolve())
+    assert bound["bindingMode"] == "explicit"
+    index = (await api_client.get("/api/v1/conversations")).raise_for_status().json()
+    assert len(index["folders"]) == 1
+    assert index["folders"][0]["workspacePath"] == str(root.resolve())
+    sibling = (await api_client.get("/api/v1/conversations/two/workspace")).json()
+    assert sibling["workspacePath"] == str(root.resolve())
+    assert sibling["bindingMode"] == "project"
+
+    restored = (
+        (
+            await api_client.put(
+                f"{conversation}/workspace", json={"bindingMode": "project"}
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert restored["workspacePath"] == str(root.resolve())
+    assert restored["bindingMode"] == "project"
+    (await api_client.patch(conversation, json={"folderId": None})).raise_for_status()
+    ungrouped = (
+        (await api_client.get(f"{conversation}/workspace")).raise_for_status().json()
+    )
+    assert ungrouped["folderId"] == ""
+    assert ungrouped["workspacePath"] == str(root.resolve())
+    assert ungrouped["bindingMode"] == "explicit"
+    assert (
+        await api_client.put(
+            f"{conversation}/workspace", json={"bindingMode": "project"}
+        )
+    ).status_code == 409
+    assert (
+        await api_client.put(
+            f"{conversation}/workspace",
+            json={"bindingMode": "project", "workspacePath": str(override)},
+        )
+    ).status_code == 422
+
+
+async def test_relink_project_updates_only_inherited_conversations(
+    api_client: AsyncClient, local_store: LocalStore, tmp_path: Path
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    projects = "/api/v1/conversation-folders"
+    project = (
+        (await api_client.post(projects, json={"name": "项目"}))
+        .raise_for_status()
+        .json()
+    )
+    folder_id = project["id"]
+    for item in ("inherited", "explicit", "moved"):
+        (
+            await api_client.post(
+                "/api/v1/conversations",
+                json={"id": item, "title": item, "folderId": folder_id},
+            )
+        ).raise_for_status()
+    isolated = (
+        await api_client.get("/api/v1/conversations/inherited/workspace")
+    ).json()
+    assert isolated["workspacePath"] is None
+    assert isolated["bindingMode"] == "project"
+    project_route = f"{projects}/{folder_id}/workspace"
+    attached = (
+        (await api_client.put(project_route, json={"workspacePath": str(first)}))
+        .raise_for_status()
+        .json()
+    )
+    assert attached["id"] == folder_id
+    assert attached["name"] == project["name"]
+    (
+        await api_client.put(
+            "/api/v1/conversations/explicit/workspace",
+            json={"bindingMode": "explicit", "workspacePath": str(first)},
+        )
+    ).raise_for_status()
+    (
+        await api_client.patch("/api/v1/conversations/moved", json={"folderId": None})
+    ).raise_for_status()
+    await create_conversation(api_client, "legacy")
+    (
+        await api_client.put(
+            "/api/v1/conversations/legacy/workspace", json={"workspacePath": str(first)}
+        )
+    ).raise_for_status()
+    async with local_store.transaction():
+        records = local_store.read_items("conversations/index.json")
+        next(item for item in records if item["id"] == "legacy").pop(
+            "workspace_binding_mode"
+        )
+        local_store.write_items("conversations/index.json", records)
+
+    runtime = get_kernel_runtime(local_store)
+    async with runtime.control.hold("inherited"):
+        busy_switch = await api_client.put(
+            project_route, json={"workspacePath": str(second)}
+        )
+        assert busy_switch.status_code == 409
+        assert busy_switch.json()["code"] == "kernel_turn_busy"
+        unchanged = (
+            await api_client.get("/api/v1/conversations/inherited/workspace")
+        ).json()
+        assert unchanged["workspacePath"] == str(first.resolve())
+    relinked = (
+        (await api_client.put(project_route, json={"workspacePath": str(second)}))
+        .raise_for_status()
+        .json()
+    )
+    assert relinked["id"] == folder_id
+    for item, path in (
+        ("inherited", second),
+        ("explicit", first),
+        ("moved", first),
+        ("legacy", first),
+    ):
+        current = (
+            (await api_client.get(f"/api/v1/conversations/{item}/workspace"))
+            .raise_for_status()
+            .json()
+        )
+        assert current["workspacePath"] == str(path.resolve())
+
+    reimported = (
+        (
+            await api_client.post(
+                projects, json={"name": "原目录的新项目", "workspacePath": str(first)}
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert reimported["id"] != folder_id
+    assert (
+        await api_client.put(project_route, json={"workspacePath": str(first)})
+    ).status_code == 409
+    inherited = (
+        await api_client.get("/api/v1/conversations/inherited/workspace")
+    ).json()
+    assert inherited["workspacePath"] == str(second.resolve())
+
+
+async def test_project_status_refreshes_after_directory_moves(
+    api_client: AsyncClient, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    project = (
+        (
+            await api_client.post(
+                "/api/v1/conversation-folders",
+                json={"name": "项目", "workspacePath": str(workspace)},
+            )
+        )
+        .raise_for_status()
+        .json()
+    )
+    folder_id = project["id"]
+    workspace.rmdir()
+    index = (await api_client.get("/api/v1/conversations")).raise_for_status().json()
+    assert index["folders"][0]["accessStatus"] == "missing"
+    invalid = await api_client.put(
+        f"/api/v1/conversation-folders/{folder_id}/workspace",
+        json={"workspacePath": str(workspace)},
+    )
+    assert invalid.status_code == 400
+    workspace.mkdir()
+    index = (await api_client.get("/api/v1/conversations")).raise_for_status().json()
+    assert index["folders"][0]["accessStatus"] == "ok"
+    assert index["folders"][0]["id"] == folder_id

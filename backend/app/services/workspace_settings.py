@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from app.schemas.agent_runtime import (
     ToolSettingsOut,
     WorkspaceAccessOut,
     WorkspaceAccessStatus,
+    WorkspaceBindingMode,
     WorkspaceIn,
     WorkspaceOut,
 )
@@ -38,6 +40,81 @@ TOOL_AUDIT_INDEX = "agent/tool-audit-index.json"
 TOOL_AUDIT_ARCHIVE = "agent/tool-audit-archive"
 TOOL_AUDIT_ARCHIVE_BYTES = 25 * 1024 * 1024
 TOOL_AUDIT_ARCHIVE_LINES = 50_000
+
+
+def workspace_access_status(path: Path) -> WorkspaceAccessStatus:
+    try:
+        if not stat.S_ISDIR(path.stat().st_mode):
+            return "missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "denied"
+    if not os.access(path, os.R_OK | os.X_OK):
+        return "denied"
+    return "ok" if os.access(path, os.W_OK) else "partial"
+
+
+_WORKSPACE_ACCESS_ERRORS = {
+    "missing": ("workspace_missing", "工作文件夹不存在。"),
+    "denied": ("workspace_permission_denied", "工作文件夹不可读取。"),
+    "partial": ("workspace_read_only", "工作文件夹当前为只读。"),
+}
+
+
+def canonical_workspace_path(value: str) -> str:
+    raw = value.strip()
+    if not raw or "\x00" in raw:
+        raise ApiError(400, "invalid_workspace_path", "请选择可读取的现有目录。")
+    path = os.path.realpath(os.path.expanduser(raw))
+    if workspace_access_status(Path(path)) not in {"ok", "partial"}:
+        raise ApiError(400, "invalid_workspace_path", "请选择可读取的现有目录。")
+    return path
+
+
+def workspace_key(path: str) -> str:
+    return "ws_" + hashlib.sha256(path.encode()).hexdigest()[:16]
+
+
+def find_workspace_folder(
+    folders: list[JsonObject], workspace_id: str
+) -> JsonObject | None:
+    return next(
+        (
+            folder
+            for folder in folders
+            if folder.get("workspace_id") == workspace_id
+            and folder.get("deleted_at") is None
+        ),
+        None,
+    )
+
+
+def register_workspace(store: LocalStore, path: str, timestamp: int) -> JsonObject:
+    workspaces = store.read_items(WORKSPACES_INDEX)
+    workspace_id = workspace_key(path)
+    workspace = next((item for item in workspaces if item["id"] == workspace_id), None)
+    if workspace is None:
+        workspace = {
+            "id": workspace_id,
+            "access_status": "unknown",
+            "access_error_code": None,
+            "access_checked_at": None,
+            "runtime_owner": None,
+            "created_at": timestamp,
+        }
+        workspaces.append(workspace)
+    workspace.update(
+        path=path, name=Path(path).name or path, missing=False, updated_at=timestamp
+    )
+    store.write_items(WORKSPACES_INDEX, workspaces)
+    return workspace
+
+
+def require_idle_workspace(store: LocalStore, conversation_id: str) -> None:
+    runtime = store.kernel_runtime
+    if runtime is not None and runtime.conversation_busy(conversation_id):
+        raise ApiError(409, "kernel_turn_busy", "请在本轮结束后更换工作文件夹。")
 
 
 def _audit_relative_path(value: str | None) -> str | None:
@@ -237,23 +314,8 @@ class WorkspaceSettingsService:
         workspace = await self.get_workspace(conversation_id)
         if not workspace.workspace_path:
             raise ApiError(400, "workspace_required", "请先为会话绑定工作区。")
-        path = Path(workspace.workspace_path)
-        status: WorkspaceAccessStatus = "ok"
-        code = message = None
-        if not path.is_dir():
-            status, code, message = "missing", "workspace_missing", "工作区目录不存在。"
-        elif not os.access(path, os.R_OK | os.X_OK):
-            status, code, message = (
-                "denied",
-                "workspace_permission_denied",
-                "工作区不可读取。",
-            )
-        elif not os.access(path, os.W_OK):
-            status, code, message = (
-                "partial",
-                "workspace_read_only",
-                "工作区当前为只读。",
-            )
+        status = workspace.access_status
+        code, message = _WORKSPACE_ACCESS_ERRORS.get(status, (None, None))
         return await self._save_workspace_access(
             conversation_id,
             workspace.workspace_id,
@@ -268,108 +330,85 @@ class WorkspaceSettingsService:
         async with self._store.transaction():
             conversation = self._require_conversation(conversation_id)
             workspace = self._workspace_record(conversation)
-            if workspace is not None:
-                workspace_path = cast(str, workspace["path"])
-                missing = not Path(workspace_path).is_dir()
-                if workspace.get("missing") != missing:
-                    timestamp = now_ms()
-                    workspace["missing"] = missing
-                    workspace["access_status"] = "missing" if missing else "unknown"
-                    workspace["access_error_code"] = (
-                        "workspace_missing" if missing else None
-                    )
-                    workspace["access_checked_at"] = timestamp
-                    workspace["updated_at"] = timestamp
-                    workspaces = self._store.read_items(WORKSPACES_INDEX)
-                    current = self._find(workspaces, cast(str, workspace["id"]))
-                    if current is not None:
-                        current.update(workspace)
-                        self._store.write_items(WORKSPACES_INDEX, workspaces)
-            return self._workspace_out(conversation, workspace)
+            result = self._workspace_out(conversation, workspace)
+            if workspace is not None and workspace.get("missing") != result.missing:
+                timestamp = now_ms()
+                workspace.update(
+                    missing=result.missing,
+                    access_status=result.access_status,
+                    access_error_code=result.access_error_code,
+                    access_checked_at=timestamp,
+                    updated_at=timestamp,
+                )
+                workspaces = self._store.read_items(WORKSPACES_INDEX)
+                current = self._find(workspaces, cast(str, workspace["id"]))
+                if current is not None:
+                    current.update(workspace)
+                    self._store.write_items(WORKSPACES_INDEX, workspaces)
+                result.access_checked_at = timestamp
+            return result
 
     async def save_workspace(
         self, conversation_id: str, request: WorkspaceIn
     ) -> WorkspaceOut:
         if request.workspace_platform != "macos":
             raise ApiError(400, "unsupported_workspace_platform", "暂只支持 macOS。")
-        canonical_path = self._canonical_workspace_path(request.workspace_path)
-        workspace_id = "ws_" + hashlib.sha256(canonical_path.encode()).hexdigest()[:16]
-        folder_id = f"folder_ws_{workspace_id}"
         async with self._store.transaction():
             timestamp = now_ms()
             conversations = self._store.read_items(CONVERSATIONS_INDEX)
             conversation = self._require_conversation(conversation_id, conversations)
-            conversation["workspace_id"] = workspace_id
-            conversation["workspace_path"] = canonical_path
-            conversation["workspace_platform"] = "macos"
-            conversation["folder_id"] = folder_id
-            conversation["updated_at"] = timestamp
-
-            workspaces = self._store.read_items(WORKSPACES_INDEX)
-            workspace = self._find(workspaces, workspace_id)
-            if workspace is None:
-                workspace = {
-                    "id": workspace_id,
-                    "path": canonical_path,
-                    "name": Path(canonical_path).name,
-                    "missing": False,
-                    "access_status": "unknown",
-                    "access_error_code": None,
-                    "access_checked_at": None,
-                    "runtime_owner": None,
-                    "created_at": timestamp,
-                    "updated_at": timestamp,
-                }
-                workspaces.append(workspace)
+            require_idle_workspace(self._store, conversation_id)
+            workspace: JsonObject | None = None
+            if request.binding_mode == "project":
+                folders = self._store.read_items(FOLDERS_INDEX)
+                folder_id = cast(str | None, conversation.get("folder_id"))
+                folder = self._find(folders, folder_id) if folder_id else None
+                if folder is None or folder.get("deleted_at") is not None:
+                    raise ApiError(409, "project_required", "请先将会话移入项目。")
+                path = cast(str | None, folder.get("workspace_path"))
+                if path is not None:
+                    if canonical_workspace_path(path) != path:
+                        raise ApiError(409, "workspace_changed", "请重新关联项目目录。")
+                    workspace = register_workspace(self._store, path, timestamp)
             else:
-                workspace.update(
-                    {
-                        "path": canonical_path,
-                        "name": Path(canonical_path).name,
-                        "missing": False,
-                        "updated_at": timestamp,
-                    }
-                )
+                path = canonical_workspace_path(cast(str, request.workspace_path))
+                workspace = register_workspace(self._store, path, timestamp)
+                if request.binding_mode is None:
+                    conversation["folder_id"] = self._legacy_workspace_folder(
+                        workspace, timestamp
+                    )
 
-            folders = self._store.read_items(FOLDERS_INDEX)
-            folder = self._find(folders, folder_id)
-            if folder is None:
-                folder = {
-                    "id": folder_id,
-                    "name": Path(canonical_path).name,
-                    "kind": "workspace",
-                    "workspace_id": workspace_id,
-                    "workspace_path": canonical_path,
-                    "created_at": timestamp,
-                    "updated_at": timestamp,
-                    "deleted_at": None,
-                }
-                folders.append(folder)
-            elif folder.get("deleted_at") is not None:
-                folder.update(
-                    {
-                        "name": Path(canonical_path).name,
-                        "kind": "workspace",
-                        "workspace_id": workspace_id,
-                        "workspace_path": canonical_path,
-                        "updated_at": timestamp,
-                        "deleted_at": None,
-                    }
-                )
-            else:
-                folder.update(
-                    {
-                        "kind": "workspace",
-                        "workspace_id": workspace_id,
-                        "workspace_path": canonical_path,
-                        "updated_at": timestamp,
-                    }
-                )
-
+            conversation.update(
+                workspace_id=workspace["id"] if workspace else None,
+                workspace_path=path,
+                workspace_platform="macos",
+                workspace_binding_mode=request.binding_mode or "explicit",
+                updated_at=timestamp,
+            )
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            self._store.write_items(WORKSPACES_INDEX, workspaces)
-            self._store.write_items(FOLDERS_INDEX, folders)
             return self._workspace_out(conversation, workspace)
+
+    def _legacy_workspace_folder(self, workspace: JsonObject, timestamp: int) -> str:
+        folders = self._store.read_items(FOLDERS_INDEX)
+        workspace_id = cast(str, workspace["id"])
+        folder = find_workspace_folder(folders, workspace_id)
+        if folder is None:
+            folder_id = f"folder_ws_{workspace_id}"
+            folder = self._find(folders, folder_id)
+            if folder is None or folder.get("workspace_id") != workspace_id:
+                if folder is not None:
+                    folder_id = f"folder_{uuid4().hex}"
+                folder = {"id": folder_id, "created_at": timestamp}
+                folders.append(folder)
+            folder.update(name=workspace["name"], deleted_at=None)
+        folder.update(
+            kind="workspace",
+            workspace_id=workspace_id,
+            workspace_path=workspace["path"],
+            updated_at=timestamp,
+        )
+        self._store.write_items(FOLDERS_INDEX, folders)
+        return cast(str, folder["id"])
 
     async def get_tool_settings(self, conversation_id: str) -> ToolSettingsOut:
         async with self._store.transaction():
@@ -607,42 +646,33 @@ class WorkspaceSettingsService:
     ) -> WorkspaceOut:
         workspace_path = cast(str | None, conversation.get("workspace_path"))
         workspace_id = cast(str | None, conversation.get("workspace_id"))
-        if workspace_path and workspace_id:
-            name = cast(
-                str,
-                (
-                    workspace.get("name", Path(workspace_path).name)
-                    if workspace is not None
-                    else Path(workspace_path).name
-                ),
-            )
-            folder_id = cast(str, conversation["folder_id"])
-            missing = (
-                bool(workspace.get("missing", False))
-                if workspace is not None
-                else not Path(workspace_path).is_dir()
-            )
+        folder_id = cast(str | None, conversation.get("folder_id"))
+        status = (
+            workspace_access_status(Path(workspace_path))
+            if workspace_path
+            else "unknown"
+        )
+        error_code, _ = _WORKSPACE_ACCESS_ERRORS.get(status, (None, None))
+        binding_mode: WorkspaceBindingMode
+        if conversation.get("workspace_binding_mode") == "project":
+            binding_mode = "project"
         else:
-            workspace_id, name, folder_id, missing = "", "", "", False
+            binding_mode = "explicit" if workspace_path else "isolated"
         return WorkspaceOut(
             conversationId=cast(str, conversation["id"]),
-            workspaceId=workspace_id,
-            workspaceName=name,
-            folderId=folder_id,
+            workspaceId=workspace_id or "",
+            workspaceName=(
+                (Path(workspace_path).name or workspace_path) if workspace_path else ""
+            ),
+            folderId=(folder_id or "") if workspace_path else "",
             workspacePath=workspace_path,
             workspacePlatform="macos",
-            missing=missing,
-            accessStatus=cast(
-                WorkspaceAccessStatus,
-                (
-                    workspace.get("access_status", "unknown")
-                    if workspace is not None
-                    else "unknown"
-                ),
-            ),
+            bindingMode=binding_mode,
+            missing=status == "missing",
+            accessStatus=status,
             runtimeOwner=(workspace.get("runtime_owner") if workspace else None),
             accessCheckedAt=(workspace.get("access_checked_at") if workspace else None),
-            accessErrorCode=(workspace.get("access_error_code") if workspace else None),
+            accessErrorCode=error_code,
         )
 
     async def _save_workspace_access(
@@ -693,20 +723,6 @@ class WorkspaceSettingsService:
                 errorCode=error_code,
                 message=message,
             )
-
-    def _canonical_workspace_path(self, value: str) -> str:
-        canonical = os.path.realpath(os.path.expanduser(value.strip()))
-        path = Path(canonical)
-        if (
-            not value.strip()
-            or not path.exists()
-            or not path.is_dir()
-            or not os.access(path, os.R_OK)
-        ):
-            raise ApiError(
-                400, "invalid_workspace_path", "工作区路径必须是可读取的现有目录。"
-            )
-        return canonical
 
     def _require_conversation(
         self, conversation_id: str, records: list[JsonObject] | None = None

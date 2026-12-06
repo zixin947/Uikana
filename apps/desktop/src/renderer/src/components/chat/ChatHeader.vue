@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  ChevronDown,
   FolderOpen,
   LoaderCircle,
   RefreshCcw,
@@ -8,7 +9,7 @@ import {
   Settings,
   Terminal
 } from '@lucide/vue'
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
@@ -22,7 +23,11 @@ const settingsStore = useSettingsStore()
 const {
   activeConversation,
   activeWorkspace,
+  folders,
   isCheckingWorkspaceAccess,
+  isChangingFolderWorkspace,
+  isGenerating,
+  hasPendingAgentRun,
   isSelectingWorkspace,
   workspaceError
 } = storeToRefs(chatStore)
@@ -34,52 +39,87 @@ const accessStatusLabel = computed(() => {
   const labels: Record<WorkspaceAccessStatus, string> = {
     unknown: '未检测',
     ok: '可访问',
-    missing: '工作区缺失',
-    denied: '访问被拒绝',
-    partial: '部分可访问'
+    missing: '目录缺失',
+    denied: '无访问权限',
+    partial: '只读'
   }
-
   return labels[accessStatus.value]
 })
-const accessRecoveryHint = computed(() => {
-  const owner = activeWorkspace.value.runtimeOwner || 'Uikana、Terminal、Python 或 Electron'
-
-  if (!activeWorkspace.value.workspacePath) {
-    return '选择工作区后可检测 Agent 的实际文件读写权限。'
-  }
-
-  if (accessStatus.value === 'missing') {
-    return '目录不存在或已移动，请重新选择工作区。历史消息仍可查看。'
-  }
-
-  if (accessStatus.value === 'denied') {
-    return `请重新选择工作区，或在“系统设置 > 隐私与安全性”中为 ${owner} 授权，然后重新检测。`
-  }
-
-  if (accessStatus.value === 'partial') {
-    return `文件工具或命令子进程只有部分权限。请为 ${owner} 授权后重新检测；直接文件工具与 Bash 的权限可能不同。`
-  }
-
-  if (accessStatus.value === 'unknown') {
-    return '尚未确认 Agent 运行进程的读写与命令访问权限。'
-  }
-
-  return activeWorkspace.value.runtimeOwner
-    ? `Agent 运行主体：${activeWorkspace.value.runtimeOwner}`
-    : 'Agent 已通过工作区访问检测。'
+const project = computed(() =>
+  folders.value.find((folder) => folder.id === activeConversation.value?.folderId)
+)
+const workspaceLabel = computed(() => {
+  const path = activeWorkspace.value.workspacePath
+  return activeWorkspace.value.workspaceName || path?.split('/').at(-1) || path || '选择工作文件夹'
 })
+const workspaceScope = computed(() => {
+  if (!activeWorkspace.value.workspacePath) return '隔离目录 · 只读'
+  return activeWorkspace.value.bindingMode === 'project' ? '跟随项目目录' : '仅此会话'
+})
+const workspaceBusy = computed(
+  () =>
+    isChangingFolderWorkspace.value ||
+    isSelectingWorkspace.value ||
+    isGenerating.value ||
+    hasPendingAgentRun.value
+)
+const canUseProject = computed(
+  () =>
+    project.value &&
+    activeWorkspace.value.bindingMode !== 'project' &&
+    (project.value.accessStatus === 'ok' ||
+      project.value.accessStatus === 'partial' ||
+      !project.value.workspacePath)
+)
+const workspaceControl = ref<HTMLElement | null>(null)
+const workspaceTrigger = ref<HTMLButtonElement | null>(null)
+const workspaceMenuOpen = ref(false)
 
-// 打开模型设置面板。
-function handleOpenSettings(): void {
-  settingsStore.openSettings()
+function closeWorkspaceMenu(): void {
+  workspaceMenuOpen.value = false
 }
 
-function handleSelectWorkspace(): void {
-  void chatStore.selectWorkspace()
+function onWorkspacePointerDown(event: PointerEvent): void {
+  if (event.target instanceof Node && !workspaceControl.value?.contains(event.target)) {
+    closeWorkspaceMenu()
+  }
 }
 
-function handleCheckWorkspaceAccess(): void {
+watch(() => activeConversation.value?.id, closeWorkspaceMenu)
+onMounted(() => document.addEventListener('pointerdown', onWorkspacePointerDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onWorkspacePointerDown))
+
+function toggleWorkspace(): void {
+  if (!activeWorkspace.value.workspacePath && !project.value?.workspacePath) {
+    void chatStore.selectWorkspace()
+  } else {
+    workspaceMenuOpen.value = !workspaceMenuOpen.value
+  }
+}
+
+function selectWorkspace(mode: 'explicit' | 'project'): void {
+  closeWorkspaceMenu()
+  workspaceTrigger.value?.focus()
+  void chatStore.selectWorkspace(mode)
+}
+
+function checkWorkspaceAccess(): void {
+  closeWorkspaceMenu()
+  workspaceTrigger.value?.focus()
   void chatStore.checkWorkspaceAccess()
+}
+
+function handleWorkspaceEscape(event: KeyboardEvent): void {
+  if (!workspaceMenuOpen.value) return
+  event.stopPropagation()
+  event.preventDefault()
+  closeWorkspaceMenu()
+  workspaceTrigger.value?.focus()
+}
+
+function handleOpenSettings(): void {
+  closeWorkspaceMenu()
+  settingsStore.openSettings()
 }
 
 const runningCommandCount = computed(
@@ -105,8 +145,8 @@ function handleToggleTerminal(): void {
           v-if="activeWorkspace.workspacePath"
           class="access-status"
           :class="`status-${accessStatus}`"
-          :title="`${activeWorkspace.workspacePath} · ${accessStatusLabel} · ${accessRecoveryHint}`"
-          :aria-label="`${accessStatusLabel}：${accessRecoveryHint}`"
+          :title="`${activeWorkspace.workspacePath} · ${accessStatusLabel}`"
+          :aria-label="accessStatusLabel"
         >
           <ShieldCheck v-if="accessStatus === 'ok'" :size="13" />
           <ShieldAlert v-else :size="13" />
@@ -129,35 +169,57 @@ function handleToggleTerminal(): void {
             runningCommandCount > 99 ? '99+' : runningCommandCount
           }}</span>
         </button>
-        <button
-          class="workspace-check-button"
-          type="button"
-          title="重新检测工作区访问权限"
-          aria-label="重新检测工作区访问权限"
-          :disabled="
-            !activeWorkspace.workspacePath || isSelectingWorkspace || isCheckingWorkspaceAccess
-          "
-          @click="handleCheckWorkspaceAccess"
+        <div
+          v-if="activeConversation"
+          ref="workspaceControl"
+          class="workspace-control"
+          data-window-no-drag
+          @keydown.esc="handleWorkspaceEscape"
         >
-          <LoaderCircle
-            v-if="isCheckingWorkspaceAccess"
-            class="loading-icon"
-            :size="16"
-          /><RefreshCcw v-else :size="16" />
-        </button>
-        <button
-          class="workspace-button"
-          type="button"
-          title="选择工作区"
-          aria-label="选择工作区"
-          :disabled="isSelectingWorkspace"
-          @click="handleSelectWorkspace"
-        >
-          <LoaderCircle v-if="isSelectingWorkspace" class="loading-icon" :size="16" /><FolderOpen
-            v-else
-            :size="16"
-          />
-        </button>
+          <button
+            ref="workspaceTrigger"
+            class="workspace-button"
+            type="button"
+            :title="activeWorkspace.workspacePath || '选择工作文件夹'"
+            :aria-label="activeWorkspace.workspacePath ? '当前工作文件夹' : '选择工作文件夹'"
+            :aria-expanded="workspaceMenuOpen"
+            :aria-controls="workspaceMenuOpen ? 'workspace-options' : undefined"
+            :disabled="workspaceBusy"
+            @click="toggleWorkspace"
+          >
+            <LoaderCircle v-if="isSelectingWorkspace" class="loading-icon" :size="15" />
+            <FolderOpen v-else :size="15" />
+            <span class="workspace-label">{{ workspaceLabel }}</span>
+            <ChevronDown
+              v-if="activeWorkspace.workspacePath || project?.workspacePath"
+              :size="12"
+            />
+          </button>
+          <div v-if="workspaceMenuOpen" id="workspace-options" class="workspace-options">
+            <div class="workspace-location">
+              <strong>{{ workspaceScope }}</strong>
+              <span v-if="activeWorkspace.workspacePath" :title="activeWorkspace.workspacePath">
+                {{ activeWorkspace.workspacePath }}
+              </span>
+            </div>
+            <button type="button" @click="selectWorkspace('explicit')">
+              <FolderOpen :size="14" />
+              {{ activeWorkspace.workspacePath ? '更换工作文件夹' : '选择本地文件夹' }}
+            </button>
+            <button v-if="canUseProject" type="button" @click="selectWorkspace('project')">
+              <FolderOpen :size="14" />
+              {{ project?.workspacePath ? '使用项目目录' : '使用隔离目录' }}
+            </button>
+            <button
+              v-if="activeWorkspace.workspacePath"
+              type="button"
+              :disabled="isCheckingWorkspaceAccess"
+              @click="checkWorkspaceAccess"
+            >
+              <RefreshCcw :size="14" />重新检测访问权限
+            </button>
+          </div>
+        </div>
         <button
           class="settings-button"
           type="button"
@@ -176,6 +238,7 @@ function handleToggleTerminal(): void {
 <style scoped>
 .chat-header-wrap {
   min-width: 0;
+  container-type: inline-size;
 }
 .chat-header {
   display: flex;
@@ -251,6 +314,65 @@ h2 {
   opacity: 0.38;
   cursor: default;
 }
+.workspace-control {
+  position: relative;
+}
+.header-actions .workspace-button {
+  display: flex;
+  gap: 5px;
+  width: auto;
+  max-width: 200px;
+  padding: 0 7px;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  font-size: 11px;
+}
+.workspace-button svg,
+.workspace-options svg {
+  flex-shrink: 0;
+}
+.workspace-label,
+.workspace-location span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-options {
+  position: absolute;
+  z-index: 14;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  width: min(258px, 76vw);
+  padding: 5px;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+}
+.workspace-location {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  padding: 6px 8px 8px;
+  color: var(--ui-subtle);
+  font-size: 11px;
+}
+.workspace-location strong {
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.header-actions .workspace-options button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px;
+  color: var(--ui-text);
+  font-size: 12px;
+}
 .running-count {
   position: absolute;
   top: -2px;
@@ -290,6 +412,14 @@ h2 {
   }
   .header-actions {
     gap: 1px;
+  }
+  .access-status span {
+    display: none;
+  }
+}
+@container (max-width: 400px) {
+  .workspace-button .workspace-label {
+    display: none;
   }
   .access-status span {
     display: none;

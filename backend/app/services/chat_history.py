@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -22,6 +23,7 @@ from app.schemas.conversations import (
     FolderCreateIn,
     FolderOut,
     FolderUpdateIn,
+    FolderWorkspaceIn,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
@@ -33,6 +35,14 @@ from app.schemas.rag import (
 )
 from app.services.images import ImageAttachments
 from app.services.rag import RAG_SETTINGS
+from app.services.workspace_settings import (
+    canonical_workspace_path,
+    find_workspace_folder,
+    register_workspace,
+    require_idle_workspace,
+    workspace_access_status,
+    workspace_key,
+)
 from app.store import JsonObject, LocalStore, now_ms
 
 CONVERSATIONS_INDEX = "conversations/index.json"
@@ -83,22 +93,75 @@ class ChatHistoryService:
             )
 
     async def create_folder(self, request: FolderCreateIn) -> FolderOut:
+        name = normalize_folder_name(request.name)
         async with self._store.transaction():
             now = now_ms()
+            folders = self._folder_records()
+            path = None
+            workspace_id = None
+            if request.workspace_path is not None:
+                path = canonical_workspace_path(request.workspace_path)
+                workspace_id = workspace_key(path)
+                existing = find_workspace_folder(folders, workspace_id)
+                if existing is not None:
+                    return self._folder_out(existing)
+                register_workspace(self._store, path, now)
             record: JsonObject = {
                 "id": f"folder_{uuid4().hex}",
-                "name": normalize_folder_name(request.name),
-                "kind": "manual",
-                "workspace_id": None,
-                "workspace_path": None,
+                "name": name,
+                "kind": "workspace" if path else "manual",
+                "workspace_id": workspace_id,
+                "workspace_path": path,
                 "created_at": now,
                 "updated_at": now,
                 "deleted_at": None,
             }
-            folders = self._folder_records()
             folders.append(record)
             self._store.write_items(FOLDERS_INDEX, folders)
             return self._folder_out(record)
+
+    async def update_folder_workspace(
+        self, folder_id: str, request: FolderWorkspaceIn
+    ) -> FolderOut:
+        async with self._store.transaction():
+            folders = self._folder_records()
+            folder = self._find_active(
+                folders, folder_id, "folder_not_found", "项目不存在。"
+            )
+            path = canonical_workspace_path(request.workspace_path)
+            if path == folder.get("workspace_path"):
+                return self._folder_out(folder)
+            workspace_id = workspace_key(path)
+            if find_workspace_folder(folders, workspace_id) is not None:
+                raise ApiError(
+                    409, "workspace_project_exists", "该目录已关联其他项目。"
+                )
+
+            conversations = self._conversation_records()
+            inheriting = [
+                item
+                for item in conversations
+                if item.get("folder_id") == folder_id
+                and item.get("deleted_at") is None
+                and item.get("workspace_binding_mode") == "project"
+            ]
+            for item in inheriting:
+                require_idle_workspace(self._store, cast(str, item["id"]))
+
+            timestamp = now_ms()
+            register_workspace(self._store, path, timestamp)
+            folder.update(
+                kind="workspace",
+                workspace_id=workspace_id,
+                workspace_path=path,
+                updated_at=timestamp,
+            )
+            for item in inheriting:
+                item.update(workspace_id=workspace_id, workspace_path=path)
+            self._store.write_items(FOLDERS_INDEX, folders)
+            if inheriting:
+                self._store.write_items(CONVERSATIONS_INDEX, conversations)
+            return self._folder_out(folder)
 
     async def update_folder(self, folder_id: str, request: FolderUpdateIn) -> FolderOut:
         async with self._store.transaction():
@@ -125,6 +188,7 @@ class ChatHistoryService:
                     and conversation.get("deleted_at") is None
                 ):
                     conversation["folder_id"] = None
+                    conversation.pop("workspace_binding_mode", None)
             record["deleted_at"] = now
             record["updated_at"] = now
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
@@ -170,6 +234,8 @@ class ChatHistoryService:
                 "updated_at": request.updated_at or created_at,
                 "deleted_at": None,
             }
+            if folder is not None:
+                record["workspace_binding_mode"] = "project"
             conversations = self._conversation_records()
             if any(item.get("id") == record["id"] for item in conversations):
                 raise ApiError(409, "conversation_exists", "会话已存在。")
@@ -272,6 +338,8 @@ class ChatHistoryService:
             "updated_at": now,
             "deleted_at": None,
         }
+        if source.get("workspace_binding_mode") == "project":
+            branch["workspace_binding_mode"] = "project"
         conversations.append(branch)
 
         id_map: dict[str, str] = {}
@@ -335,6 +403,8 @@ class ChatHistoryService:
                     self._require_folder_record(request.folder_id)
                 old_folder = cast(str | None, record.get("folder_id"))
                 record["folder_id"] = request.folder_id
+                if old_folder != request.folder_id:
+                    record.pop("workspace_binding_mode", None)
                 if old_folder is not None:
                     self._touch_folder(old_folder)
                 if request.folder_id is not None:
@@ -811,12 +881,14 @@ class ChatHistoryService:
         )
 
     def _folder_out(self, record: JsonObject) -> FolderOut:
+        path = cast(str | None, record.get("workspace_path"))
         return FolderOut(
             id=cast(str, record["id"]),
             name=cast(str, record["name"]),
             kind=cast(Any, record.get("kind", "manual")),
             workspaceId=cast(str | None, record.get("workspace_id")),
-            workspacePath=cast(str | None, record.get("workspace_path")),
+            workspacePath=path,
+            accessStatus=workspace_access_status(Path(path)) if path else "unknown",
             createdAt=cast(int, record["created_at"]),
             updatedAt=cast(int, record["updated_at"]),
         )

@@ -1,11 +1,12 @@
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ToolApprovalMode = Literal["ask", "auto", "yolo"]
 WorkspacePlatform = Literal["macos"]
 WorkspaceAccessStatus = Literal["unknown", "ok", "missing", "denied", "partial"]
+WorkspaceBindingMode = Literal["project", "explicit", "isolated"]
 RuleScope = Literal["conversation", "workspace"]
 RuleMatchType = Literal["literal", "glob"]
 RuleDecision = Literal["allow", "ask", "deny"]
@@ -31,11 +32,23 @@ ToolAuditStatus = Literal[
 class WorkspaceIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    workspace_path: str = Field(alias="workspacePath")
+    workspace_path: str | None = Field(default=None, alias="workspacePath")
+    binding_mode: Literal["project", "explicit"] | None = Field(
+        default=None, alias="bindingMode"
+    )
     workspace_platform: WorkspacePlatform = Field(
         default="macos",
         alias="workspacePlatform",
     )
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> "WorkspaceIn":
+        if self.binding_mode == "project":
+            if self.workspace_path is not None:
+                raise ValueError("使用项目目录时请勿指定目录路径。")
+        elif self.workspace_path is None:
+            raise ValueError("请选择工作文件夹。")
+        return self
 
 
 class WorkspaceOut(BaseModel):
@@ -47,6 +60,7 @@ class WorkspaceOut(BaseModel):
     folder_id: str = Field(alias="folderId")
     workspace_path: str | None = Field(alias="workspacePath")
     workspace_platform: WorkspacePlatform = Field(alias="workspacePlatform")
+    binding_mode: WorkspaceBindingMode = Field(alias="bindingMode")
     missing: bool = False
     access_status: WorkspaceAccessStatus = Field(
         default="unknown",

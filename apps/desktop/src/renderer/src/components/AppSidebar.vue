@@ -39,11 +39,11 @@ const editingTitle = ref('')
 const editingFolderId = ref('')
 const editingFolderName = ref('')
 const isCreatingFolder = ref(false)
+const isOpeningProject = ref(false)
 const newFolderName = ref('')
 const openConversationMenuId = ref('')
 const openFolderMenuId = ref('')
 const isNamingComposing = ref(false)
-const selectedFolderId = ref<string | null>(null)
 const draggingConversationId = ref('')
 const dragOverFolderId = ref<string | null | undefined>(undefined)
 const pendingDeleteConversation = ref<Conversation | null>(null)
@@ -62,8 +62,10 @@ let activityTimer: ReturnType<typeof setInterval> | undefined
 let activityRead: AbortController | undefined
 
 const activeFolderId = computed(() => {
-  return conversations.value.find((conversation) => conversation.id === activeConversationId.value)
-    ?.folderId
+  return (
+    conversations.value.find((conversation) => conversation.id === activeConversationId.value)
+      ?.folderId ?? null
+  )
 })
 
 const folderGroups = computed<FolderGroup[]>(() => {
@@ -94,14 +96,6 @@ const ungroupedConversations = computed(() => {
 })
 
 watch(
-  activeFolderId,
-  (folderId) => {
-    selectedFolderId.value = folderId ?? null
-  },
-  { immediate: true }
-)
-
-watch(
   collapsedFolderIds,
   (ids) => {
     try {
@@ -111,19 +105,6 @@ watch(
     }
   },
   { deep: true }
-)
-
-watch(
-  folders,
-  (currentFolders) => {
-    if (
-      selectedFolderId.value &&
-      !currentFolders.some((folder) => folder.id === selectedFolderId.value)
-    ) {
-      selectedFolderId.value = null
-    }
-  },
-  { immediate: true }
 )
 
 onMounted(() => {
@@ -210,11 +191,11 @@ function sortByTimeThenId(first: FolderGroup, second: FolderGroup): number {
 }
 
 function getFolderMeta(group: FolderGroup): string {
-  if (group.folder.kind !== 'workspace') {
-    return String(group.conversations.length)
-  }
-
-  return group.folder.missing ? '目录缺失' : '本地项目'
+  if (!group.folder.workspacePath) return '空白项目'
+  if (group.folder.missing) return '目录缺失'
+  if (group.folder.accessStatus === 'denied') return '无访问权限'
+  if (group.folder.accessStatus === 'partial') return '只读'
+  return '本地项目'
 }
 
 function createInFolder(id: string): void {
@@ -225,7 +206,7 @@ function createInFolder(id: string): void {
 function handleCreateConversation(): void {
   closeMenus()
   ui.showPage('chat')
-  chatStore.createConversation(selectedFolderId.value)
+  chatStore.createConversation()
 }
 
 function startCreateFolder(): void {
@@ -239,16 +220,35 @@ function startCreateFolder(): void {
 }
 
 async function commitCreateFolder(): Promise<void> {
-  const name = newFolderName.value.trim()
-
-  if (!name) {
-    await chatStore.createFolder(name)
-    return
+  if (isOpeningProject.value) return
+  isOpeningProject.value = true
+  try {
+    const folder = await chatStore.createFolder(newFolderName.value)
+    if (!folder) return
+    cancelCreateFolder()
+    openProject(folder.id)
+  } finally {
+    isOpeningProject.value = false
   }
+}
 
-  await chatStore.createFolder(name)
-  isCreatingFolder.value = false
-  newFolderName.value = ''
+async function importProject(): Promise<void> {
+  if (isOpeningProject.value) return
+  closeMenus()
+  isOpeningProject.value = true
+  try {
+    const folder = await chatStore.importWorkspaceFolder()
+    if (!folder) return
+    cancelCreateFolder()
+    openProject(folder.id)
+  } finally {
+    isOpeningProject.value = false
+  }
+}
+
+function changeProjectDirectory(folderId: string): void {
+  closeMenus()
+  void chatStore.changeFolderWorkspace(folderId)
 }
 
 function cancelCreateFolder(): void {
@@ -298,21 +298,34 @@ function handleRenameConversationKeydown(event: KeyboardEvent): void {
 }
 
 function handleSelectConversation(conversationId: string): void {
-  const conversation = conversations.value.find((item) => item.id === conversationId)
-
-  selectedFolderId.value = conversation?.folderId ?? null
   closeMenus()
   ui.showPage('chat')
   chatStore.selectConversation(conversationId)
 }
 
-function handleFolderHeaderClick(folderId: string): void {
-  selectedFolderId.value = folderId
-  toggleFolder(folderId)
+function openProject(folderId: string): void {
+  const group = folderGroups.value.find((entry) => entry.folder.id === folderId)
+  if (!group) return
+  if (group.isCollapsed) toggleFolder(folderId)
+  const recent = group.conversations.reduce<Conversation | undefined>(
+    (latest, conversation) =>
+      !latest || latest.updatedAt < conversation.updatedAt ? conversation : latest,
+    undefined
+  )
+  const current = group.conversations.find((entry) => entry.id === activeConversationId.value)
+  const target = current ?? recent
+  if (target) handleSelectConversation(target.id)
+  else createInFolder(folderId)
 }
 
 function handleUngroupedSelect(): void {
-  selectedFolderId.value = null
+  if (!activeFolderId.value) return
+  const conversation = ungroupedConversations.value[0]
+  if (conversation) handleSelectConversation(conversation.id)
+  else {
+    ui.showPage('chat')
+    chatStore.createConversation(null)
+  }
 }
 
 function toggleFolder(folderId: string): void {
@@ -532,7 +545,6 @@ function closeMenus(): void {
 
 function handleMoveConversation(conversation: Conversation, folderId: string | null): void {
   closeMenus()
-  selectedFolderId.value = folderId
   void chatStore.moveConversation(conversation.id, folderId)
 }
 
@@ -614,7 +626,6 @@ function handleDropConversation(folderId: string | null, event: DragEvent): void
   }
 
   closeMenus()
-  selectedFolderId.value = folderId
   void chatStore.moveConversation(conversationId, folderId)
   clearDragState()
 }
@@ -643,22 +654,42 @@ function clearDragState(): void {
 
     <section class="conversation-section">
       <div class="project-heading">
-        <span>项目</span
-        ><button title="新建文件夹" aria-label="新建文件夹" @click="startCreateFolder">
-          <Plus :size="15" />
-        </button>
+        <span>项目</span>
+        <div class="project-actions-inline">
+          <button
+            type="button"
+            title="打开本地项目"
+            aria-label="打开本地项目"
+            :disabled="isOpeningProject"
+            @click="importProject"
+          >
+            <FolderOpen :size="15" />
+          </button>
+          <button
+            type="button"
+            title="新建空白项目"
+            aria-label="新建空白项目"
+            :disabled="isOpeningProject"
+            :aria-expanded="isCreatingFolder"
+            @click="isCreatingFolder ? cancelCreateFolder() : startCreateFolder()"
+          >
+            <Plus :size="15" />
+          </button>
+        </div>
       </div>
 
-      <div v-if="isCreatingFolder" class="folder-create">
+      <form v-if="isCreatingFolder" class="folder-create" @submit.prevent="commitCreateFolder">
         <input
           v-model="newFolderName"
           data-new-folder-input="true"
-          placeholder="文件夹名称"
+          aria-label="项目名称"
+          placeholder="项目名称"
           @compositionstart="startNamingComposition"
           @compositionend="endNamingComposition"
           @keydown="handleCreateFolderKeydown"
         />
-      </div>
+        <button type="submit" :disabled="!newFolderName.trim() || isOpeningProject">创建</button>
+      </form>
 
       <div class="sidebar-scroll">
         <article v-for="group in folderGroups" :key="group.folder.id" class="folder-block">
@@ -666,7 +697,6 @@ function clearDragState(): void {
             class="folder-row"
             :class="{
               active: group.folder.id === activeFolderId,
-              selected: group.folder.id === selectedFolderId,
               missing: group.folder.missing,
               'drop-target': draggingConversationId && dragOverFolderId === group.folder.id
             }"
@@ -677,10 +707,10 @@ function clearDragState(): void {
             <button
               class="folder-toggle"
               type="button"
-              :aria-label="group.isCollapsed ? '展开文件夹' : '折叠文件夹'"
+              :aria-label="group.isCollapsed ? '展开项目' : '折叠项目'"
               :aria-expanded="!group.isCollapsed"
-              :title="group.isCollapsed ? '展开文件夹' : '折叠文件夹'"
-              @click="handleFolderHeaderClick(group.folder.id)"
+              :title="group.isCollapsed ? '展开项目' : '折叠项目'"
+              @click="toggleFolder(group.folder.id)"
             >
               <Folder v-if="group.isCollapsed" :size="15" aria-hidden="true" />
               <FolderOpen v-else :size="15" aria-hidden="true" />
@@ -701,11 +731,16 @@ function clearDragState(): void {
               v-else
               class="folder-title-button"
               type="button"
-              @dblclick="startRenameFolder(group.folder)"
-              @click="handleFolderHeaderClick(group.folder.id)"
+              :title="group.folder.workspacePath || group.folder.name"
+              :aria-current="group.folder.id === activeFolderId ? 'true' : undefined"
+              @click="openProject(group.folder.id)"
             >
               <span class="folder-title">{{ group.folder.name }}</span>
-              <small :class="{ missing: group.folder.missing }">{{ getFolderMeta(group) }}</small>
+              <small
+                :class="{ missing: group.folder.missing || group.folder.accessStatus === 'denied' }"
+              >
+                {{ getFolderMeta(group) }}
+              </small>
             </button>
 
             <button
@@ -723,8 +758,8 @@ function clearDragState(): void {
               :data-sidebar-menu-id="group.folder.id"
               aria-haspopup="menu"
               :aria-expanded="openFolderMenuId === group.folder.id"
-              aria-label="文件夹更多操作"
-              title="文件夹更多操作"
+              aria-label="项目更多操作"
+              title="项目更多操作"
               @click.stop="toggleFolderMenu(group.folder.id)"
             >
               <MoreHorizontal :size="15" />
@@ -742,12 +777,22 @@ function clearDragState(): void {
               </button>
               <button
                 type="button"
+                role="menuitem"
+                :disabled="chatStore.isChangingFolderWorkspace || chatStore.isSelectingWorkspace"
+                title="跟随项目目录的会话会一并切换"
+                @click="changeProjectDirectory(group.folder.id)"
+              >
+                <FolderOpen :size="13" />
+                {{ group.folder.workspacePath ? '更换项目目录' : '关联项目目录' }}
+              </button>
+              <button
+                type="button"
                 class="danger"
                 role="menuitem"
                 @click="requestDeleteFolder(group.folder)"
               >
                 <Trash2 :size="13" />
-                解散文件夹
+                解散项目
               </button>
             </div>
           </div>
@@ -837,7 +882,7 @@ function clearDragState(): void {
         <section
           class="ungrouped-block"
           :class="{
-            selected: selectedFolderId === null,
+            selected: activeFolderId === null,
             'drop-target': draggingConversationId && dragOverFolderId === null
           }"
           @click.self="handleUngroupedSelect"
@@ -845,7 +890,7 @@ function clearDragState(): void {
           @dragleave="handleDropZoneLeave(null, $event)"
           @drop="handleDropConversation(null, $event)"
         >
-          <div class="section-title" @click="handleUngroupedSelect">未分组</div>
+          <button type="button" class="section-title" @click="handleUngroupedSelect">未分组</button>
 
           <div
             v-for="conversation in ungroupedConversations"
@@ -1114,6 +1159,11 @@ function clearDragState(): void {
   text-overflow: ellipsis;
   text-transform: uppercase;
   white-space: nowrap;
+  padding: 3px 5px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
 }
 
 .folder-create input,
@@ -1460,13 +1510,57 @@ function clearDragState(): void {
   background: transparent;
   color: var(--ui-muted);
   padding: 3px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.project-actions-inline {
+  display: flex;
+  gap: 3px;
+}
+.project-heading button:hover:enabled,
+.project-add-task:hover:enabled {
+  color: var(--ui-text);
+  background: var(--ui-hover);
+}
+.project-heading button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.folder-create {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px;
+  padding: 0 4px;
+}
+.folder-create input {
+  background: var(--ui-surface);
+  border-color: var(--ui-border);
+}
+.folder-create input:focus {
+  border-color: var(--ui-accent);
+}
+.folder-create button {
+  padding: 0 7px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  color: var(--ui-text);
+  background: var(--ui-hover);
+  font-size: 11px;
+  cursor: pointer;
+}
+.folder-create button:disabled {
+  color: var(--ui-subtle);
+  cursor: default;
 }
 .folder-row {
   grid-template-columns: 20px minmax(0, 1fr) 20px 20px;
   gap: 3px;
   min-height: 34px;
   padding: 0 3px;
-  background: transparent !important;
+}
+.folder-row.active {
+  background: var(--ui-hover);
+  border-color: var(--ui-border);
 }
 .folder-title-button {
   gap: 6px;

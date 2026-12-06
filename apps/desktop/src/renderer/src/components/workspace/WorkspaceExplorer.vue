@@ -106,7 +106,7 @@ function runMenu(
   if (action === 'reference') handleInsertReference(entry)
   else if (action === 'file' || action === 'directory') openCreateForm(action)
   else if (action === 'rename') openRenameForm()
-  else if (action === 'refresh') void workspaceFilesStore.refreshTree()
+  else if (action === 'refresh') void refreshWorkspaceFiles()
   else requestDelete(entry)
 }
 function closeMenu(): void {
@@ -162,6 +162,18 @@ let searchTimer: number | null = null
 
 const hasWorkspace = computed(() => Boolean(activeWorkspace.value.workspacePath))
 const accessStatus = computed(() => activeWorkspace.value.accessStatus ?? 'unknown')
+const isWorkspaceUnavailable = computed(() => ['missing', 'denied'].includes(accessStatus.value))
+const canEditWorkspace = computed(
+  () => hasWorkspace.value && !isWorkspaceUnavailable.value && accessStatus.value !== 'partial'
+)
+const canChooseWorkspace = computed(
+  () =>
+    activeConversationId.value &&
+    !chatStore.isSelectingWorkspace &&
+    !chatStore.isChangingFolderWorkspace &&
+    !chatStore.isGenerating &&
+    !chatStore.hasPendingAgentRun
+)
 const selectedParentPath = computed(() => {
   if (!selectedEntry.value) {
     return ''
@@ -175,12 +187,16 @@ const isSearchMode = computed(() => Boolean(searchQuery.value.trim()))
 watch(
   [activePersistedConversationId, () => activeWorkspace.value.workspacePath, accessStatus],
   ([conversationId, workspacePath, status], previous) => {
-    const [previousConversationId, previousWorkspacePath] = previous ?? []
-    workspaceFilesStore.activateConversation(
-      conversationId,
+    const [previousConversationId, previousWorkspacePath, previousStatus] = previous ?? []
+    const scopeChanged =
       conversationId !== previousConversationId || workspacePath !== previousWorkspacePath
-    )
+    const accessLost = status !== previousStatus && isWorkspaceUnavailable.value
+    workspaceFilesStore.activateConversation(conversationId, scopeChanged || accessLost)
     closeForms()
+    if (scopeChanged || accessLost) {
+      closeMenu()
+      diffPath.value = ''
+    }
 
     if (conversationId && workspacePath && status !== 'missing' && status !== 'denied') {
       void workspaceFilesStore.loadTree('', true)
@@ -188,6 +204,14 @@ watch(
   },
   { immediate: true }
 )
+
+async function refreshWorkspaceFiles(): Promise<void> {
+  const conversationId = activePersistedConversationId.value
+  await chatStore.checkWorkspaceAccess(conversationId)
+  if (conversationId === activePersistedConversationId.value && !isWorkspaceUnavailable.value) {
+    await workspaceFilesStore.refreshTree()
+  }
+}
 
 watch([searchQuery, searchKind], () => {
   if (searchTimer !== null) {
@@ -230,6 +254,7 @@ function handleInsertReference(entry: WorkspaceEntry): void {
 }
 
 function openCreateForm(kind: WorkspaceEntryKind): void {
+  if (!canEditWorkspace.value) return
   createKind.value = kind
   newEntryName.value = ''
   isRenameFormOpen.value = false
@@ -252,6 +277,7 @@ async function submitCreate(): Promise<void> {
 }
 
 function openRenameForm(): void {
+  if (!canEditWorkspace.value) return
   if (!selectedEntry.value) {
     return
   }
@@ -295,6 +321,7 @@ function closeForms(): void {
 }
 
 function requestDelete(entry: WorkspaceEntry): void {
+  if (!canEditWorkspace.value) return
   pendingDeleteEntry.value = entry
 }
 
@@ -376,7 +403,7 @@ function parentPath(path: string): string {
         <button
           title="新建文件"
           aria-label="新建文件"
-          :disabled="!hasWorkspace"
+          :disabled="!canEditWorkspace"
           @click="openCreateForm('file')"
         >
           <Plus :size="15" />
@@ -391,27 +418,67 @@ function parentPath(path: string): string {
         </button>
       </header>
       <template v-if="ui.explorerTab === 'files'">
-        <div v-if="!hasWorkspace" class="explorer-state">
+        <nav class="file-scope-tabs" aria-label="文件范围">
+          <button :class="{ active: fileScope === 'project' }" @click="fileScope = 'project'">
+            {{
+              activeWorkspace.bindingMode === 'project' && hasWorkspace ? '项目文件' : '工作文件夹'
+            }}
+          </button>
+          <button :class="{ active: fileScope === 'session' }" @click="fileScope = 'session'">
+            会话文件
+          </button>
+        </nav>
+        <section v-if="fileScope === 'session'" class="session-attachments">
+          <p v-if="!sessionAttachments.length">当前会话没有附件</p>
+          <div v-for="attachment in sessionAttachments" :key="attachment.id || attachment.name">
+            <File :size="14" /><span>{{ attachment.name }}</span
+            ><small>{{ attachment.size }} B</small>
+          </div>
+          <p v-if="sessionAttachments.length">附件正文预览待后端接口接入。</p>
+        </section>
+        <div v-else-if="!hasWorkspace" class="explorer-state">
           <FolderOpen :size="28" />
-          <strong>尚未选择工作区</strong>
-          <p>请先在聊天顶部选择工作区。</p>
+          <strong>尚未选择工作文件夹</strong>
+          <p>当前会话使用隔离的只读目录。</p>
+          <button
+            type="button"
+            :disabled="!canChooseWorkspace"
+            @click="chatStore.selectWorkspace()"
+          >
+            选择工作文件夹
+          </button>
         </div>
 
-        <div v-else-if="accessStatus === 'missing'" class="explorer-state danger">
+        <div v-else-if="isWorkspaceUnavailable" class="explorer-state danger">
           <AlertTriangle :size="28" />
-          <strong>工作区不存在</strong>
-          <p>目录可能已移动或删除，请重新选择工作区。历史消息不受影响。</p>
-        </div>
-
-        <div v-else-if="accessStatus === 'denied'" class="explorer-state danger">
-          <AlertTriangle :size="28" />
-          <strong>没有文件访问权限</strong>
-          <p>请完成 macOS 隐私授权并在聊天顶部重新检测。</p>
+          <strong>{{
+            accessStatus === 'missing' ? '工作文件夹不存在' : '没有文件访问权限'
+          }}</strong>
+          <p :title="activeWorkspace.workspacePath || undefined" class="unavailable-path">
+            {{ activeWorkspace.workspacePath }}
+          </p>
+          <p v-if="accessStatus === 'denied'">请在 macOS「隐私与安全性」中授权后重新检测。</p>
+          <div class="recovery-actions">
+            <button
+              type="button"
+              :disabled="!canChooseWorkspace"
+              @click="chatStore.selectWorkspace()"
+            >
+              重新选择
+            </button>
+            <button
+              type="button"
+              :disabled="chatStore.isCheckingWorkspaceAccess"
+              @click="chatStore.checkWorkspaceAccess()"
+            >
+              重新检测
+            </button>
+          </div>
         </div>
 
         <template v-else>
           <p v-if="accessStatus === 'partial'" class="access-warning" role="status">
-            工作区只能部分访问，部分文件或命令可能失败。
+            工作文件夹当前为只读。
           </p>
 
           <div class="explorer-toolbar">
@@ -420,7 +487,7 @@ function parentPath(path: string): string {
               title="刷新文件树"
               aria-label="刷新文件树"
               :disabled="isTreeLoading"
-              @click="workspaceFilesStore.refreshTree"
+              @click="refreshWorkspaceFiles"
             >
               <LoaderCircle v-if="isTreeLoading" class="spin" :size="15" />
               <RefreshCcw v-else :size="15" />
@@ -439,6 +506,7 @@ function parentPath(path: string): string {
               type="button"
               title="新建文件"
               aria-label="新建文件"
+              :disabled="!canEditWorkspace"
               @click="openCreateForm('file')"
             >
               <FilePlus2 :size="15" />
@@ -447,6 +515,7 @@ function parentPath(path: string): string {
               type="button"
               title="新建目录"
               aria-label="新建目录"
+              :disabled="!canEditWorkspace"
               @click="openCreateForm('directory')"
             >
               <FolderPlus :size="15" />
@@ -471,24 +540,7 @@ function parentPath(path: string): string {
             </select>
           </div>
 
-          <nav class="file-scope-tabs" aria-label="文件范围">
-            <button :class="{ active: fileScope === 'project' }" @click="fileScope = 'project'">
-              项目文件</button
-            ><button :class="{ active: fileScope === 'session' }" @click="fileScope = 'session'">
-              会话文件
-            </button>
-          </nav>
-          <p v-if="fileScope === 'project'" class="reference-hint">
-            拖动文件或文件夹到输入框以添加引用
-          </p>
-          <section v-else class="session-attachments">
-            <p v-if="!sessionAttachments.length">当前会话没有附件</p>
-            <div v-for="attachment in sessionAttachments" :key="attachment.id || attachment.name">
-              <File :size="14" /><span>{{ attachment.name }}</span
-              ><small>{{ attachment.size }} B</small>
-            </div>
-            <p v-if="sessionAttachments.length">附件正文预览待后端接口接入。</p>
-          </section>
+          <p class="reference-hint">拖动文件或文件夹到输入框以添加引用</p>
           <form v-if="isCreateFormOpen" class="inline-form" @submit.prevent="submitCreate">
             <Plus :size="14" />
             <input
@@ -530,11 +582,7 @@ function parentPath(path: string): string {
             {{ treeError || searchError || mutationError }}
           </p>
 
-          <section
-            v-show="fileScope === 'project'"
-            class="browser-panel"
-            aria-label="工作区文件列表"
-          >
+          <section class="browser-panel" aria-label="工作区文件列表">
             <div v-if="isSearching" class="explorer-state compact">
               <LoaderCircle class="spin" :size="22" />
               <p>正在搜索...</p>
@@ -623,7 +671,7 @@ function parentPath(path: string): string {
             </template>
           </section>
 
-          <footer v-if="selectedEntry && fileScope === 'project'" class="selection-actions">
+          <footer v-if="selectedEntry" class="selection-actions">
             <span :title="selectedEntry.path">{{ selectedEntry.name }}</span>
             <button
               type="button"
@@ -633,7 +681,13 @@ function parentPath(path: string): string {
             >
               <AtSign :size="14" />
             </button>
-            <button type="button" title="重命名" aria-label="重命名" @click="openRenameForm">
+            <button
+              type="button"
+              title="重命名"
+              aria-label="重命名"
+              :disabled="!canEditWorkspace"
+              @click="openRenameForm"
+            >
               <Pencil :size="14" />
             </button>
             <button
@@ -641,6 +695,7 @@ function parentPath(path: string): string {
               class="danger"
               title="删除"
               aria-label="删除"
+              :disabled="!canEditWorkspace"
               @click="requestDelete(selectedEntry)"
             >
               <Trash2 :size="14" />
@@ -682,19 +737,40 @@ function parentPath(path: string): string {
             <FileDiff :size="14" />查看文件改动
           </button>
           <hr />
-          <button type="button" role="menuitem" @click="runMenu('file')">
+          <button
+            type="button"
+            role="menuitem"
+            :disabled="!canEditWorkspace"
+            @click="runMenu('file')"
+          >
             <FilePlus2 :size="14" />新建文件
           </button>
-          <button type="button" role="menuitem" @click="runMenu('directory')">
+          <button
+            type="button"
+            role="menuitem"
+            :disabled="!canEditWorkspace"
+            @click="runMenu('directory')"
+          >
             <FolderPlus :size="14" />新建文件夹
           </button>
-          <button type="button" role="menuitem" @click="runMenu('rename')">
+          <button
+            type="button"
+            role="menuitem"
+            :disabled="!canEditWorkspace"
+            @click="runMenu('rename')"
+          >
             <Pencil :size="14" />重命名
           </button>
           <button type="button" role="menuitem" @click="runMenu('refresh')">
             <RefreshCcw :size="14" />刷新文件树
           </button>
-          <button class="danger" type="button" role="menuitem" @click="runMenu('delete')">
+          <button
+            class="danger"
+            type="button"
+            role="menuitem"
+            :disabled="!canEditWorkspace"
+            @click="runMenu('delete')"
+          >
             <Trash2 :size="14" />删除…
           </button>
         </div>
@@ -1027,6 +1103,34 @@ button {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
+}
+.explorer-state .unavailable-path {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ui-subtle);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.explorer-state button {
+  padding: 5px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  color: var(--ui-text);
+  background: var(--ui-surface);
+  cursor: pointer;
+}
+.explorer-state button:hover:enabled {
+  background: var(--ui-hover);
+}
+.explorer-state button:disabled {
+  color: var(--ui-subtle);
+  cursor: default;
 }
 .access-warning,
 .explorer-error,

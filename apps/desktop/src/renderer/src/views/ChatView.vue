@@ -358,8 +358,8 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <p>
                 {{
                   activeWorkspace.workspacePath
-                    ? `当前工作区 · ${activeWorkspace.workspaceName || activeWorkspace.workspacePath.split('/').at(-1)}`
-                    : '打开一个工作区，或直接开始对话。'
+                    ? `工作文件夹 · ${activeWorkspace.workspaceName || activeWorkspace.workspacePath.split('/').at(-1) || activeWorkspace.workspacePath}`
+                    : '当前会话使用隔离的只读目录。'
                 }}
               </p>
               <div>

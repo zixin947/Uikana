@@ -21,6 +21,7 @@ from app.schemas.conversations import (
     FolderCreateIn,
     FolderOut,
     FolderUpdateIn,
+    FolderWorkspaceIn,
     MessageCreateIn,
     MessageOut,
     MessagesOut,
@@ -70,6 +71,17 @@ async def update_folder(
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> FolderOut:
     return await service.update_folder(folder_id, request)
+
+
+@router.put(
+    "/api/v1/conversation-folders/{folder_id}/workspace", response_model=FolderOut
+)
+async def update_folder_workspace(
+    folder_id: str,
+    request: FolderWorkspaceIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> FolderOut:
+    return await service.update_folder_workspace(folder_id, request)
 
 
 @router.delete("/api/v1/conversation-folders/{folder_id}", response_model=DeleteOut)

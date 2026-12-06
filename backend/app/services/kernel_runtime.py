@@ -758,6 +758,16 @@ class KernelRuntime:
         native_reason = ""
         native_outcome = ""
         try:
+            workspace = await WorkspaceSettingsService(self.store).get_workspace(
+                turn.run.conversation_id
+            )
+            if (
+                workspace.workspace_id != (turn.workspace_id or "")
+                or (workspace.workspace_path or "") != turn.run.workspace_path
+            ):
+                raise AcpError(
+                    "工作文件夹已变更，请重新发送消息。", code="workspace_changed"
+                )
             yield turn.message("assistant_start")
             if turn.cancelled.is_set():
                 raise TurnCancelled
