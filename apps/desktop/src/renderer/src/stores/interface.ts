@@ -25,6 +25,8 @@ export const useInterfaceStore = defineStore('interface', () => {
   let toastSequence = 0
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
+  // 侧栏顶部的 Agent / Chat 模式；Chat 目前是占位页。
+  const appMode = ref<'agent' | 'chat'>('agent')
   const workbenchWidth = ref(1024)
   const explorerDocked = computed(() => workbenchWidth.value >= 820)
   const previewDocked = computed(
@@ -151,6 +153,12 @@ export const useInterfaceStore = defineStore('interface', () => {
   function showPage(page: string): void {
     activePage.value = page
     sidebarOpen.value = false
+    if (page === 'chat') appMode.value = 'agent'
+    else if (page === 'chat-mode') appMode.value = 'chat'
+  }
+
+  function setAppMode(mode: 'agent' | 'chat'): void {
+    showPage(mode === 'chat' ? 'chat-mode' : 'chat')
   }
 
   function dismissToast(id: number): void {
@@ -191,6 +199,8 @@ export const useInterfaceStore = defineStore('interface', () => {
     notify,
     dismissToast,
     activePage,
+    appMode,
+    setAppMode,
     settingsPage,
     initialize,
     dispose,

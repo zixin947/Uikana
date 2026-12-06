@@ -14,6 +14,7 @@ import { useInterfaceStore } from './stores/interface'
 import IntegrationPage from './components/integrations/IntegrationPage.vue'
 import CalendarPage from './components/calendar/CalendarPage.vue'
 import AutomationsPage from './components/automations/AutomationsPage.vue'
+import ChatModePage from './components/ChatModePage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
@@ -185,11 +186,18 @@ onBeforeUnmount(() => {
         <VaultWorkspace v-if="ui.activePage === 'vault'" />
         <CalendarPage v-if="ui.activePage === 'calendar'" />
         <AutomationsPage v-if="ui.activePage === 'automations'" />
+        <ChatModePage v-if="ui.activePage === 'chat-mode'" />
         <IntegrationPage
           v-if="
-            !['chat', 'browser', 'archived', 'vault', 'calendar', 'automations'].includes(
-              ui.activePage
-            )
+            ![
+              'chat',
+              'browser',
+              'archived',
+              'vault',
+              'calendar',
+              'automations',
+              'chat-mode'
+            ].includes(ui.activePage)
           "
           :page-id="ui.activePage"
         />

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
+  Bot,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -10,6 +11,7 @@ import {
   FolderInput,
   FolderOpen,
   Inbox,
+  MessageCircle,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -354,12 +356,6 @@ function createInFolder(id: string | null): void {
   closeMenus()
   ui.showPage('chat')
   chatStore.createConversation(id)
-}
-
-function handleCreateConversation(): void {
-  closeMenus()
-  ui.showPage('chat')
-  chatStore.createConversation()
 }
 
 function startCreateFolder(): void {
@@ -841,10 +837,33 @@ function clearDragState(): void {
 <template>
   <aside class="app-sidebar">
     <div class="project-actions">
-      <button class="new-task-button" @click="handleCreateConversation">
-        <Plus :size="15" /><span>新建任务</span
-        ><span class="shortcut" aria-hidden="true"><kbd>⌘</kbd>+<kbd>N</kbd></span></button
-      ><button
+      <div
+        class="mode-switcher-track"
+        :class="`mode-${ui.appMode}`"
+        role="radiogroup"
+        aria-label="工作模式"
+      >
+        <span class="mode-slider" aria-hidden="true" />
+        <button
+          type="button"
+          role="radio"
+          :aria-checked="ui.appMode === 'agent'"
+          title="Agent：读写项目、调用工具完成任务（⌘N 新建任务）"
+          @click="ui.setAppMode('agent')"
+        >
+          <Bot :size="15" />Agent
+        </button>
+        <button
+          type="button"
+          role="radio"
+          :aria-checked="ui.appMode === 'chat'"
+          title="Chat：轻量对话，即将推出"
+          @click="ui.setAppMode('chat')"
+        >
+          <MessageCircle :size="15" />Chat
+        </button>
+      </div>
+      <button
         class="project-search"
         aria-label="搜索任务"
         title="搜索任务"
@@ -855,7 +874,13 @@ function clearDragState(): void {
     </div>
     <p v-if="chatHistoryError" class="sidebar-error" role="alert">{{ chatHistoryError }}</p>
 
-    <section class="conversation-section">
+    <section v-if="ui.appMode === 'chat'" class="chat-mode-placeholder" aria-live="polite">
+      <MessageCircle :size="18" aria-hidden="true" />
+      <strong>Chat 模式即将推出</strong>
+      <p>对话记录会显示在这里。当前请切换到 Agent 使用。</p>
+    </section>
+
+    <section v-else class="conversation-section">
       <div class="project-heading">
         <span>项目</span>
         <div class="project-actions-inline">
@@ -1256,44 +1281,102 @@ function clearDragState(): void {
   grid-template-columns: minmax(0, 1fr) 40px;
   gap: 8px;
 }
-.new-task-button,
 .project-search {
   display: flex;
   min-width: 0;
   height: 40px;
   align-items: center;
   justify-content: center;
-  gap: 9px;
   border: 0.5px solid rgba(var(--ui-text-rgb), 0.08);
   border-radius: 6px;
   background: rgba(var(--ui-text-rgb), 0.04);
   color: var(--ui-text);
+  cursor: pointer;
+}
+.project-search:hover {
+  background: rgba(var(--ui-text-rgb), 0.07);
+}
+
+/* Agent / Chat 模式切换：滑块随选中项平移。 */
+.mode-switcher-track {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  height: 40px;
+  grid-template-columns: 1fr 1fr;
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.08);
+  border-radius: 8px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  padding: 3px;
+}
+.mode-slider {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.1);
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: transform 180ms ease;
+}
+.mode-chat .mode-slider {
+  transform: translateX(100%);
+}
+.mode-switcher-track button {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.5);
+  cursor: pointer;
   font-size: 14px;
   font-weight: 500;
+  transition: color 150ms ease;
 }
-.new-task-button {
-  justify-content: flex-start;
-  gap: 10px;
-  padding: 0 12px;
+.mode-switcher-track button:hover,
+.mode-switcher-track button[aria-checked='true'] {
+  color: var(--ui-text);
 }
-.new-task-button .shortcut {
-  display: inline-flex;
+.mode-switcher-track button:focus-visible {
+  outline: 1px solid rgba(var(--ui-accent-rgb), 0.6);
+  outline-offset: -1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mode-slider {
+    transition: none;
+  }
+}
+
+/* Chat 模式占位 */
+.chat-mode-placeholder {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
   align-items: center;
-  gap: 3px;
-  margin-left: auto;
-  color: rgba(var(--ui-text-rgb), 0.35);
-  font-size: 10px;
+  justify-content: center;
+  gap: 8px;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  padding: 0 16px 48px;
+  text-align: center;
 }
-.new-task-button kbd {
-  display: inline-grid;
-  min-width: 18px;
-  height: 18px;
-  place-items: center;
+.chat-mode-placeholder strong {
+  color: rgba(var(--ui-text-rgb), 0.75);
+  font-size: 13px;
+  font-weight: 500;
+}
+.chat-mode-placeholder p {
   margin: 0;
-  border: 0.5px solid rgba(var(--ui-text-rgb), 0.1);
-  border-radius: 4px;
-  color: rgba(var(--ui-text-rgb), 0.5);
-  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 /* 项目区标题 */
