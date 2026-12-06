@@ -3,7 +3,7 @@ import {
   PanelLeft,
   ListTodo,
   CalendarDays,
-  FileText,
+  Clock,
   Bookmark,
   BookOpen,
   History,
@@ -22,7 +22,7 @@ const services = useServicesStore()
 const tools = [
   { id: 'chat', label: '任务', icon: ListTodo },
   { id: 'calendar', label: '日程', icon: CalendarDays },
-  { id: 'automations', label: '自动化', icon: FileText },
+  { id: 'automations', label: '定时任务', icon: Clock },
   { id: 'vault', label: '笔记与文档', icon: Bookmark },
   { id: 'rag', label: '知识库', icon: BookOpen, settings: true },
   { id: 'history', label: '历史搜索', icon: History },
