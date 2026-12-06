@@ -1,8 +1,11 @@
 .DS_Store
-.kernel/attachments/
+.kernel/
 backend/.data/
 ai_service/.idea/
 .uikana/
 apps/desktop/resources/kernel/darwin-*/
 /third_party/kernel/kernel
 /third_party/kernel/kernel.exe
+.codegraph/
+*.tsbuildinfo
+*.egg-info/

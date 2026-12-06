@@ -47,7 +47,7 @@ must_pass = [
 checks = [
   "前端业务请求走 HTTP/SSE 到 Python(非 Electron IPC,迁移未完成的通道除外)",
   "前端与 Electron 只走胶水通道(window.api),未出现 ipcRenderer / fs / path 直用",
-  "AI 编排层未对前端直接暴露(路由、CORS、端口检查)",
+  "Kernel 与检索服务未对前端直接暴露(路由、CORS、端口检查)",
   "AI 层未直接读写业务 store",
   "SSE 事件命名符合 message / delta / done / error / abort",
   "Electron 主进程未新增业务逻辑(迁移期只允许保留旧通道,不允许新增)",

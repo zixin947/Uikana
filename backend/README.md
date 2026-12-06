@@ -23,7 +23,7 @@ cp .env.example .env
 
 ## 本地运行
 
-开发桌面端模型列表和聊天时，需要同时启动业务 API(8000)和 AI 编排服务(8001)。推荐在 `backend/` 目录使用：
+开发桌面端模型列表和聊天时，需要同时启动业务 API(8000)和本地知识检索服务(8001)。Agent 回合由业务 API 经 ACP 启动 Kernel 子进程，不需要单独起服务。推荐在 `backend/` 目录使用：
 
 ```bash
 uv sync
@@ -33,7 +33,7 @@ uv run uikana-dev-services
 服务启动后可访问：
 
 - 业务 API：`http://127.0.0.1:8000`
-- AI 编排服务：`http://127.0.0.1:8001`
+- 本地知识检索服务：`http://127.0.0.1:8001`（健康检查 `GET /internal/v1/rag/health`）
 也可以分别启动两个服务：
 
 ```bash
