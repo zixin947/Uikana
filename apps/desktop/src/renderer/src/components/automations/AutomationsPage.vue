@@ -95,13 +95,18 @@ const form = reactive({
   folderId: null as string | null
 })
 
+// 任务对象来自 Vue 响应式代理，structuredClone 无法复制代理，按纯 JSON 深拷贝。
+function cloneSchedule(schedule: AutomationSchedule): AutomationSchedule {
+  return JSON.parse(JSON.stringify(schedule)) as AutomationSchedule
+}
+
 function syncForm(task: Automation | null): void {
   formError.value = ''
   confirmingDelete.value = false
   if (!task) return
   form.title = task.title
   form.prompt = task.prompt
-  form.schedule = structuredClone(task.schedule)
+  form.schedule = cloneSchedule(task.schedule)
   form.maxRuns = task.maxRuns ? String(task.maxRuns) : ''
   form.folderId = task.folderId
 }
@@ -170,7 +175,7 @@ async function save(patch: AutomationPatch): Promise<void> {
     formError.value = (error as Error).message
     // 失败时回到服务端状态，例如启用条件不满足。
     const fresh = tasks.value.find((item) => item.id === task.id)
-    if (fresh && 'schedule' in patch) form.schedule = structuredClone(fresh.schedule)
+    if (fresh && 'schedule' in patch) form.schedule = cloneSchedule(fresh.schedule)
   }
 }
 
@@ -192,7 +197,7 @@ function flushText(): void {
 }
 
 function saveSchedule(): void {
-  if (form.schedule) void save({ schedule: structuredClone(form.schedule) })
+  if (form.schedule) void save({ schedule: cloneSchedule(form.schedule) })
 }
 
 function setKind(kind: ScheduleKind): void {
