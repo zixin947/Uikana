@@ -237,6 +237,8 @@ function handleToggleTerminal(): void {
 
 <style scoped>
 .chat-header-wrap {
+  position: relative;
+  z-index: 10;
   min-width: 0;
   container-type: inline-size;
 }
@@ -314,9 +316,6 @@ h2 {
   opacity: 0.38;
   cursor: default;
 }
-.workspace-control {
-  position: relative;
-}
 .header-actions .workspace-button {
   display: flex;
   gap: 5px;
@@ -340,11 +339,10 @@ h2 {
 }
 .workspace-options {
   position: absolute;
-  z-index: 14;
-  top: calc(100% + 6px);
-  right: 0;
+  top: calc(var(--ui-header-height) + 4px);
+  right: 8px;
   display: grid;
-  width: min(258px, 76vw);
+  width: min(258px, calc(100% - 16px));
   padding: 5px;
   overflow: hidden;
   border: 1px solid var(--ui-border);

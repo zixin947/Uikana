@@ -81,6 +81,12 @@ const isOpen = computed({
     ui.explorerOpen = value
   }
 })
+const maxDockedWidth = computed(() => Math.min(640, ui.workbenchWidth - 360))
+const explorerWidth = computed(() => {
+  if (!isOpen.value) return 44
+  const savedWidth = ui.preferences.explorerWidth
+  return ui.explorerDocked ? Math.min(savedWidth, maxDockedWidth.value) : savedWidth
+})
 const menu = ref<{ x: number; y: number; entry: WorkspaceEntry } | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
 const menuNotice = ref('')
@@ -361,7 +367,7 @@ function parentPath(path: string): string {
   <aside
     class="workspace-explorer"
     :class="{ collapsed: !isOpen, floating: isOpen && !ui.explorerDocked }"
-    :style="{ width: isOpen ? `${ui.preferences.explorerWidth}px` : '44px' }"
+    :style="{ width: `${explorerWidth}px` }"
     aria-label="工作区文件"
   >
     <ResizeHandle
@@ -369,7 +375,7 @@ function parentPath(path: string): string {
       v-model="ui.preferences.explorerWidth"
       class="explorer-resizer"
       :min="220"
-      :max="Math.min(640, ui.workbenchWidth - 360)"
+      :max="maxDockedWidth"
       :default-value="440"
       label="调整文件列表宽度"
       reverse
@@ -1223,6 +1229,7 @@ button {
   }
 }
 .workspace-explorer {
+  container-type: inline-size;
   position: relative;
   flex-shrink: 0;
   background: var(--ui-surface);
@@ -1283,6 +1290,15 @@ button {
 .file-view-tabs button.active {
   color: var(--ui-text);
   background: var(--ui-bg);
+}
+@container (max-width: 280px) {
+  .file-view-tabs button {
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+  .file-view-tabs button svg {
+    display: none;
+  }
 }
 .explorer-header > button {
   display: grid;

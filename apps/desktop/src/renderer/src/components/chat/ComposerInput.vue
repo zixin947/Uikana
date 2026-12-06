@@ -176,24 +176,11 @@ watch(
   }
 )
 
-function resize(): void {
-  if (!input.value) return
-  input.value.style.height = '0px'
-  input.value.style.height = `${Math.min(220, Math.max(58, input.value.scrollHeight))}px`
-}
-watch(
-  () => current.value.text,
-  () => {
-    void nextTick(resize)
-  },
-  { immediate: true }
-)
 watch(
   () => chat.activeConversationId,
   () => {
     dismissed.value = true
     caret.value = current.value.text.length
-    void nextTick(resize)
   }
 )
 function compositionEnd(): void {
@@ -521,6 +508,7 @@ onBeforeUnmount(() => {
     <textarea
       ref="input"
       v-model="current.text"
+      rows="1"
       :disabled="disabled"
       :placeholder="placeholder"
       aria-label="输入消息"
@@ -587,11 +575,16 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .composer-input {
+  --composer-input-padding: 9px;
+  --composer-input-min-height: calc(1lh + 2 * var(--composer-input-padding));
   position: relative;
   display: flex;
   min-width: 0;
+  min-height: var(--composer-input-min-height);
   flex-direction: column;
   border-radius: var(--ui-radius);
+  font-size: 14px;
+  line-height: 22px;
 }
 .composer-input.dragging {
   outline: 1px solid var(--ui-accent);
@@ -599,21 +592,23 @@ onBeforeUnmount(() => {
 }
 textarea {
   display: block;
-  box-sizing: border-box;
   width: 100%;
-  min-height: var(--composer-editor-min-height, 58px);
-  max-height: clamp(58px, 27dvh, 220px);
+  min-height: var(--composer-input-min-height);
+  max-height: min(27dvh, 220px);
+  field-sizing: content;
   flex: 0 1 auto;
   overflow-y: auto;
+  overscroll-behavior: contain;
   resize: none;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--ui-text);
   font: inherit;
-  font-size: 14px;
-  line-height: 1.65;
-  padding: 12px var(--composer-gutter, 12px) 8px;
+  padding: var(--composer-input-padding) var(--composer-gutter, 12px);
+}
+textarea:placeholder-shown {
+  white-space: nowrap;
 }
 textarea::placeholder {
   color: var(--ui-muted);
@@ -625,6 +620,7 @@ textarea:disabled {
 .draft-items {
   display: flex;
   min-height: 0;
+  max-height: var(--composer-attachments-max-height);
   flex: 0 1 auto;
   flex-wrap: wrap;
   align-content: flex-start;

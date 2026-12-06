@@ -1150,17 +1150,19 @@ function stopGenerationTimer(): void {
 }
 
 .composer {
+  --composer-padding-start: 8px;
+  --composer-padding-end: 16px;
   position: relative;
   z-index: 8;
   display: flex;
-  max-height: 58dvh;
-  flex: 0 0 auto;
-  padding: 8px clamp(10px, 3cqw, 18px) 16px;
+  align-self: end;
+  align-items: flex-end;
+  padding: var(--composer-padding-start) clamp(10px, 3cqw, 18px) var(--composer-padding-end);
 }
 
 .composer-panel {
   --composer-gutter: 12px;
-  --composer-editor-min-height: 88px;
+  --composer-attachments-max-height: min(96px, 18dvh);
   --composer-chip-border: color-mix(in srgb, var(--ui-border) 89%, var(--ui-text));
   --composer-chip-bg: rgba(var(--ui-text-rgb), 0.035);
   container-type: inline-size;
@@ -1169,6 +1171,7 @@ function stopGenerationTimer(): void {
   min-width: 0;
   max-width: 960px;
   min-height: 0;
+  max-height: calc(58dvh - var(--composer-padding-start) - var(--composer-padding-end));
   flex-direction: column;
   margin-inline: auto;
   border: 1px solid var(--composer-chip-border);
@@ -1181,7 +1184,6 @@ function stopGenerationTimer(): void {
 }
 
 .composer-editor {
-  min-height: var(--composer-editor-min-height);
   flex: 0 1 auto;
 }
 
@@ -1304,7 +1306,8 @@ function stopGenerationTimer(): void {
 
 /* 大量引用可单独滚动，编辑区和底部操作仍有空间。 */
 .context-file-area {
-  min-height: 30px;
+  min-height: 0;
+  max-height: var(--composer-attachments-max-height);
   flex: 0 1 auto;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2282,11 +2285,8 @@ function stopGenerationTimer(): void {
 
 @media (max-height: 639px) {
   .composer {
-    padding-block: 6px 10px;
-  }
-
-  .composer-panel {
-    --composer-editor-min-height: 58px;
+    --composer-padding-start: 6px;
+    --composer-padding-end: 10px;
   }
 }
 

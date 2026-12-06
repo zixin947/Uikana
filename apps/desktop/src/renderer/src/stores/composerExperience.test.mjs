@@ -36,6 +36,7 @@ const { useComposerDraftsStore } = await import('./composerDrafts.ts')
 const { useChatStore } = await import('./chat.ts')
 const { useServicesStore } = await import('./services.ts')
 const { useSettingsStore } = await import('./settings.ts')
+const { useInterfaceStore } = await import('./interface.ts')
 const { composerTrigger, removeComposerTrigger, contextMessage, parseMessageContext } =
   await import('../lib/composerContext.ts')
 const { lineDiff } = await import('../lib/lineDiff.ts')
@@ -308,4 +309,29 @@ test('/compact 在有附件和图片草稿时仍压缩当前会话，不把命�
     f.dispose()
   }
 })
+test('窄窗口切换侧栏和文件面板时只保留当前抽屉', async () => {
+  const pinia = createPinia()
+  try {
+    const ui = useInterfaceStore(pinia)
+    ui.viewportWidth = 620
+    ui.explorerOpen = true
+    await nextTick()
+    ui.toggleSidebar()
+    assert.equal(ui.sidebarOpen, true)
+    assert.equal(ui.explorerOpen, false)
+
+    ui.explorerOpen = true
+    await nextTick()
+    assert.equal(ui.sidebarOpen, false)
+    assert.equal(ui.explorerOpen, true)
+
+    ui.viewportWidth = 1280
+    ui.toggleSidebar()
+    assert.equal(ui.preferences.sidebarCollapsed, true)
+    assert.equal(ui.explorerOpen, true)
+  } finally {
+    disposePinia(pinia)
+  }
+})
+
 hook.deregister()

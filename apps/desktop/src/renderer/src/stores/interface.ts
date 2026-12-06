@@ -36,6 +36,13 @@ export const useInterfaceStore = defineStore('interface', () => {
   )
   const settingsPage = ref('model')
   const compact = computed(() => viewportWidth.value < 860)
+  watch(
+    [compact, explorerOpen],
+    ([isCompact, filesOpen]) => {
+      if (isCompact && filesOpen) sidebarOpen.value = false
+    },
+    { flush: 'sync' }
+  )
   const effectiveTheme = computed(() =>
     preferences.value.theme === 'system'
       ? systemDark.value
@@ -133,8 +140,12 @@ export const useInterfaceStore = defineStore('interface', () => {
   }
 
   function toggleSidebar(): void {
-    if (compact.value) sidebarOpen.value = !sidebarOpen.value
-    else preferences.value.sidebarCollapsed = !preferences.value.sidebarCollapsed
+    if (!compact.value) {
+      preferences.value.sidebarCollapsed = !preferences.value.sidebarCollapsed
+      return
+    }
+    sidebarOpen.value = !sidebarOpen.value
+    if (sidebarOpen.value) explorerOpen.value = false
   }
 
   function showPage(page: string): void {

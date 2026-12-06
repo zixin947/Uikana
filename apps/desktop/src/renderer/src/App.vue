@@ -299,7 +299,7 @@ onBeforeUnmount(() => {
   left: 52px;
   top: 0;
   bottom: 0;
-  max-width: calc(100vw - 48px);
+  max-width: calc(100vw - 52px);
   z-index: 110;
   box-shadow: var(--ui-shadow);
 }
