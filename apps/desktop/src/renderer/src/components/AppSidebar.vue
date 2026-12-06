@@ -877,7 +877,7 @@ function clearDragState(): void {
     <section v-if="ui.appMode === 'chat'" class="chat-mode-placeholder" aria-live="polite">
       <MessageCircle :size="18" aria-hidden="true" />
       <strong>Chat 模式即将推出</strong>
-      <p>对话记录会显示在这里。当前请切换到 Agent 使用。</p>
+      <p>对话记录会显示在这里<br />当前请使用 Agent</p>
     </section>
 
     <section v-else class="conversation-section">
