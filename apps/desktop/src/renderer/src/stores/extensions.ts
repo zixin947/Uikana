@@ -258,10 +258,6 @@ export function createSkillIdsRequest(skillIds: string[]): { skillIds: string[] 
   return { skillIds: [...new Set(skillIds.filter(Boolean))] }
 }
 
-export function requiresMcpApprovalConfirmation(provider: unknown, mode: unknown): boolean {
-  return provider === 'mcp' && mode === 'yolo'
-}
-
 export function createMcpUpdatePayload(
   candidate: McpServerCreateIn,
   dirtyFields: McpEditField[],

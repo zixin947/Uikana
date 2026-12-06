@@ -13,20 +13,19 @@ import {
   List,
   Layers3,
   LoaderCircle,
+  Map as MapIcon,
   Paperclip,
-  Shield,
-  ShieldCheck,
   SearchX,
   Sparkles,
-  SlidersHorizontal,
   Square,
   Target,
-  X
+  X,
+  Zap
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
-import type { ToolApprovalMode } from '../../stores/chat'
+import { permissionModes } from '../../lib/agentPermissionMode'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
@@ -108,24 +107,28 @@ const {
   nativeGoal,
   nativePlan
 } = storeToRefs(chatStore)
-const isCollaborationMenuOpen = ref(false)
 const isContextMenuOpen = ref(false)
 
-const isPlanModeEnabled = ref(false)
 const isGoalModeEnabled = ref(false)
 const isModelMenuOpen = ref(false)
 const isEffortMenuOpen = ref(false)
 const isSkillMenuOpen = ref(false)
 const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
-const collaborationButtonRef = ref<HTMLElement | null>(null)
-const collaborationPopoverRef = ref<HTMLElement | null>(null)
 const contextMenuRef = ref<HTMLElement | null>(null)
 const modelMenuRef = ref<HTMLElement | null>(null)
 const effortMenuRef = ref<HTMLElement | null>(null)
 const skillMenuRef = ref<HTMLElement | null>(null)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
+
+const permissionMode = computed(() => permissionModes[activeToolApprovalMode.value])
+watch(activeConversationId, () => {
+  isGoalModeEnabled.value = false
+})
+watch(activeToolApprovalMode, (mode) => {
+  if (mode === 'plan') isGoalModeEnabled.value = false
+})
 
 const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
 const modelOptions = computed(() => {
@@ -205,7 +208,6 @@ watch(
 
 watch(canUseAi, (ready) => {
   if (!ready) {
-    isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
@@ -267,33 +269,13 @@ function handleSend(): void {
     return
   }
 
-  const collaborationMode = isPlanModeEnabled.value
-    ? 'plan'
-    : isGoalModeEnabled.value
-      ? 'goal'
-      : 'chat'
+  const collaborationMode = isGoalModeEnabled.value ? 'goal' : 'chat'
   void chatStore.sendDraft({ collaborationMode })
-  if (collaborationMode === 'plan') {
-    isPlanModeEnabled.value = false
-  }
-  if (collaborationMode === 'goal') {
-    isGoalModeEnabled.value = false
-  }
-}
-
-// Plan 与 Goal 属于同一协作方式轴，切换时保持互斥。
-function togglePlanMode(): void {
-  isPlanModeEnabled.value = !isPlanModeEnabled.value
-  if (isPlanModeEnabled.value) {
-    isGoalModeEnabled.value = false
-  }
+  isGoalModeEnabled.value = false
 }
 
 function toggleGoalMode(): void {
   isGoalModeEnabled.value = !isGoalModeEnabled.value
-  if (isGoalModeEnabled.value) {
-    isPlanModeEnabled.value = false
-  }
 }
 
 // 通过主进程打开系统文件选择器，并添加一个文本文件快照。
@@ -342,30 +324,9 @@ function handleStopGeneration(): void {
   chatStore.stopGeneration()
 }
 
-// 切换询问 / 自动 / Yolo 模式的选中态。
-async function setApprovalMode(mode: ToolApprovalMode): Promise<void> {
-  if (
-    !canUseAi.value ||
-    mode === activeToolApprovalMode.value ||
-    isSavingToolSettings.value ||
-    isGenerating.value
-  ) {
-    return
-  }
-
-  await chatStore.updateToolApprovalMode(mode)
-}
-
-// 打开或关闭协作方式浮层。
-function toggleCollaborationMenu(): void {
-  isCollaborationMenuOpen.value = !isCollaborationMenuOpen.value
-
-  if (isCollaborationMenuOpen.value) {
-    isContextMenuOpen.value = false
-    isModelMenuOpen.value = false
-    isEffortMenuOpen.value = false
-    isSkillMenuOpen.value = false
-  }
+function cyclePermissionMode(): void {
+  const next = activeToolApprovalMode.value === 'plan' ? 'auto' : 'plan'
+  void chatStore.updateToolApprovalMode(next)
 }
 
 // 打开或关闭上下文设置浮层。
@@ -373,7 +334,6 @@ function toggleContextMenu(): void {
   isContextMenuOpen.value = !isContextMenuOpen.value
 
   if (isContextMenuOpen.value) {
-    isCollaborationMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
     isSkillMenuOpen.value = false
@@ -393,7 +353,6 @@ function toggleModelMenu(): void {
   isModelMenuOpen.value = !isModelMenuOpen.value
 
   if (isModelMenuOpen.value) {
-    isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isEffortMenuOpen.value = false
     isSkillMenuOpen.value = false
@@ -413,7 +372,6 @@ function toggleEffortMenu(): void {
   isEffortMenuOpen.value = !isEffortMenuOpen.value
 
   if (isEffortMenuOpen.value) {
-    isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isSkillMenuOpen.value = false
@@ -424,7 +382,6 @@ function toggleSkillMenu(): void {
   isSkillMenuOpen.value = !isSkillMenuOpen.value
 
   if (isSkillMenuOpen.value) {
-    isCollaborationMenuOpen.value = false
     isContextMenuOpen.value = false
     isModelMenuOpen.value = false
     isEffortMenuOpen.value = false
@@ -454,17 +411,10 @@ function handleDocumentPointerDown(event: PointerEvent): void {
     return
   }
 
-  const isInsideCollaborationMenu =
-    collaborationButtonRef.value?.contains(target) ||
-    collaborationPopoverRef.value?.contains(target)
   const isInsideContextMenu = contextMenuRef.value?.contains(target)
   const isInsideEffortMenu = effortMenuRef.value?.contains(target)
   const isInsideModelMenu = modelMenuRef.value?.contains(target)
   const isInsideSkillMenu = skillMenuRef.value?.contains(target)
-
-  if (!isInsideCollaborationMenu) {
-    isCollaborationMenuOpen.value = false
-  }
 
   if (!isInsideContextMenu) {
     isContextMenuOpen.value = false
@@ -490,7 +440,6 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
   }
 
   isToolbarMenuOpen.value = false
-  isCollaborationMenuOpen.value = false
   isContextMenuOpen.value = false
   isModelMenuOpen.value = false
   isEffortMenuOpen.value = false
@@ -520,33 +469,6 @@ function stopGenerationTimer(): void {
         </span>
       </div>
 
-      <FloatingPanel :open="isCollaborationMenuOpen" :anchor="collaborationButtonRef"
-        ><div ref="collaborationPopoverRef" class="collaboration-popover">
-          <div class="popover-title">协作方式</div>
-
-          <button class="collaboration-item" type="button" @click="togglePlanMode">
-            <span class="collaboration-icon" aria-hidden="true">
-              <List :size="20" />
-            </span>
-            <span class="collaboration-copy">
-              <strong>计划</strong>
-              <span>先只读产出计划，确认后再写。</span>
-            </span>
-            <span class="switch" :class="{ on: isPlanModeEnabled }" />
-          </button>
-
-          <button class="collaboration-item" type="button" @click="toggleGoalMode">
-            <span class="collaboration-icon" aria-hidden="true">
-              <Target :size="20" />
-            </span>
-            <span class="collaboration-copy">
-              <strong>目标</strong>
-              <span>由 Kernel 持续推进当前目标。</span>
-            </span>
-            <span class="switch" :class="{ on: isGoalModeEnabled }" />
-          </button></div
-      ></FloatingPanel>
-
       <div
         v-if="
           selectedContextFiles.length ||
@@ -555,7 +477,6 @@ function stopGenerationTimer(): void {
           contextFileError ||
           toolSettingsError ||
           ragConversationError ||
-          isPlanModeEnabled ||
           isGoalModeEnabled ||
           nativeGoal ||
           nativePlan.length ||
@@ -565,24 +486,6 @@ function stopGenerationTimer(): void {
         "
         class="context-file-area"
       >
-        <div v-if="isPlanModeEnabled" class="context-file mode-chip" title="下一轮只读产出计划">
-          <span class="context-file-icon" aria-hidden="true">
-            <List :size="17" />
-          </span>
-          <span class="context-file-copy">
-            <strong>计划模式</strong>
-            <small>只读分析，确认后再执行</small>
-          </span>
-          <button
-            type="button"
-            class="context-file-remove"
-            aria-label="关闭计划模式"
-            @click="isPlanModeEnabled = false"
-          >
-            <X :size="14" />
-          </button>
-        </div>
-
         <div
           v-if="isGoalModeEnabled"
           class="context-file mode-chip"
@@ -789,17 +692,16 @@ function stopGenerationTimer(): void {
       <div class="toolbar">
         <div class="toolbar-left">
           <button
-            ref="collaborationButtonRef"
             class="tool-button icon-only"
             type="button"
-            aria-label="协作方式"
-            :aria-expanded="isCollaborationMenuOpen"
-            title="协作方式"
-            :class="{ active: isCollaborationMenuOpen || isPlanModeEnabled || isGoalModeEnabled }"
-            :disabled="!canUseAi"
-            @click="toggleCollaborationMenu"
+            aria-label="目标推进"
+            :aria-pressed="isGoalModeEnabled"
+            title="目标推进"
+            :class="{ active: isGoalModeEnabled }"
+            :disabled="!canUseAi || activeToolApprovalMode === 'plan'"
+            @click="toggleGoalMode"
           >
-            <SlidersHorizontal :size="16" />
+            <Target :size="16" />
           </button>
           <button
             class="tool-button icon-only"
@@ -837,7 +739,7 @@ function stopGenerationTimer(): void {
             :class="{ active: isToolbarMenuOpen }"
             :aria-expanded="isToolbarMenuOpen"
             aria-label="更多对话选项"
-            title="上下文、Skills、审批与知识检索"
+            title="上下文、Skills 与知识检索"
             @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
             <MoreHorizontal :size="16" />
@@ -845,17 +747,15 @@ function stopGenerationTimer(): void {
           <button
             class="tool-button icon-only"
             type="button"
-            :aria-expanded="isToolbarMenuOpen"
-            :title="'当前审批模式 · ' + (activeToolApprovalMode === 'ask' ? '询问' : '自动')"
-            :aria-label="
-              '当前审批模式 · ' +
-              (activeToolApprovalMode === 'ask' ? '询问' : '自动') +
-              '，打开选项'
-            "
-            @pointerdown.stop
-            @click="isToolbarMenuOpen = !isToolbarMenuOpen"
+            :aria-label="`权限模式：${permissionMode.label}，点击切换`"
+            :aria-pressed="activeToolApprovalMode === 'plan'"
+            :title="`${permissionMode.label} · ${permissionMode.description}`"
+            :class="{ active: activeToolApprovalMode === 'plan' }"
+            :disabled="!businessReady || !activePersistedConversationId || isSavingToolSettings"
+            @click="cyclePermissionMode"
           >
-            <ShieldCheck :size="16" />
+            <MapIcon v-if="activeToolApprovalMode === 'plan'" :size="16" />
+            <Zap v-else :size="16" />
           </button>
         </div>
 
@@ -1032,26 +932,6 @@ function stopGenerationTimer(): void {
             <button
               class="tool-button"
               type="button"
-              :class="{ active: activeToolApprovalMode === 'ask' }"
-              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-              @click="setApprovalMode('ask')"
-            >
-              <Shield class="tool-icon" :size="14" />
-              {{ isSavingToolSettings && activeToolApprovalMode === 'ask' ? '保存中' : '询问' }}
-            </button>
-            <button
-              class="tool-button"
-              type="button"
-              :class="{ active: activeToolApprovalMode !== 'ask' }"
-              :disabled="!canUseAi || isGenerating || isSavingToolSettings"
-              @click="setApprovalMode('auto')"
-            >
-              <ShieldCheck class="tool-icon" :size="14" />
-              自动
-            </button>
-            <button
-              class="tool-button"
-              type="button"
               :class="{ active: activeRagEnabled }"
               :disabled="
                 !canUseAi ||
@@ -1187,76 +1067,10 @@ function stopGenerationTimer(): void {
   flex: 0 1 auto;
 }
 
-.collaboration-popover {
-  position: absolute;
-  bottom: 64px;
-  left: 14px;
-  z-index: 20;
-  box-sizing: border-box;
-  display: grid;
-  width: min(360px, calc(100% - 28px));
-  gap: 12px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
-  border-radius: 16px;
-  background:
-    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.08), transparent 120px), var(--ui-bg);
-  box-shadow: 0 20px 58px rgba(0, 0, 0, 0.34);
-  padding: 16px;
-}
-
 .popover-title {
   color: var(--ui-muted);
   font-size: 13px;
   font-weight: 800;
-}
-
-.collaboration-item {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 50px;
-  gap: 12px;
-  align-items: center;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--ui-text);
-  cursor: pointer;
-  padding: 4px;
-  text-align: left;
-}
-
-.collaboration-item:hover {
-  background: rgba(var(--ui-accent-rgb), 0.08);
-}
-
-.collaboration-icon {
-  display: grid;
-  width: 34px;
-  height: 34px;
-  place-items: center;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
-  border-radius: 10px;
-  background: rgba(var(--ui-accent-rgb), 0.1);
-  color: var(--ui-accent);
-}
-
-.collaboration-copy {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.collaboration-copy strong {
-  color: var(--ui-text);
-  font-size: 15px;
-}
-
-.collaboration-copy span {
-  overflow: hidden;
-  color: var(--ui-subtle);
-  font-size: 13px;
-  line-height: 1.45;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .switch {
@@ -2270,16 +2084,6 @@ function stopGenerationTimer(): void {
 @keyframes spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@media (max-width: 520px) {
-  .collaboration-item {
-    grid-template-columns: 28px minmax(0, 1fr) 46px;
-  }
-
-  .collaboration-copy span {
-    white-space: normal;
   }
 }
 

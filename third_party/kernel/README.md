@@ -6,6 +6,8 @@
 
 目录包含 `cmd/kernel`、`internal` 下由 CLI 依赖的 Go 源码和运行时资源，以及原始 `go.mod`、`go.sum`。通过 `go list -deps` 得到上游 CLI 发布目标的编译输入。CLI 的内置帮助依赖上游 `docs/embed.go` 引用的 Markdown 语料，这些文件放在 `internal/tools/productdocs/content`，`productdocs` 的导入路径随之调整。
 
+Uikana 在 ACP 恢复时把当前转录上的会话授权加载到新的控制器，改动位于 [service.go](internal/frontend/acp/service.go)。使用缺少此补丁的官方备用二进制时，跨进程恢复可能会再次询问这类授权。
+
 ## macOS 构建
 
 安装 Go 1.26 或更高版本和项目所需的 Python 环境。首次构建在模块缓存为空时需要访问 Go 模块代理及校验服务，依赖版本和校验值来自上游模块文件。模块缓存齐备后可以离线编译。

@@ -352,9 +352,26 @@ def test_real_kernel_rounds(
         )
         assert not (workspace / "blocked.md").exists()
 
-        client.put(
-            f"{base}/tool-settings", json={"toolApprovalMode": "ask"}
-        ).raise_for_status()
+        legacy_settings = (
+            client.put(f"{base}/tool-settings", json={"toolApprovalMode": "ask"})
+            .raise_for_status()
+            .json()
+        )
+        assert legacy_settings["toolApprovalMode"] == "auto"
+        ask_rule = (
+            client.post(
+                f"{base}/tool-permission-rules",
+                json={
+                    "scope": "conversation",
+                    "toolName": "write_file",
+                    "subject": "blocked.md",
+                    "matchType": "literal",
+                    "decision": "ask",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
         with client.stream(
             "POST",
             "/api/v1/chat/stream",
@@ -375,6 +392,9 @@ def test_real_kernel_rounds(
         assert denied and not (workspace / "blocked.md").exists()
         _assert_completed(events)
 
+        client.delete(
+            f"/api/v1/tool-permission-rules/{ask_rule['id']}"
+        ).raise_for_status()
         client.put(
             f"{base}/tool-settings", json={"toolApprovalMode": "auto"}
         ).raise_for_status()
@@ -457,6 +477,76 @@ def test_real_kernel_rounds(
     assert not list((tmp_path / "data/kernel").rglob(".env"))
     for path in (tmp_path / "data/kernel").rglob("*.toml"):
         assert FIXTURE_KEY not in path.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Kernel 桌面构建仅提供 macOS")
+def test_first_turn_remembers_session_grant(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run build:kernel")
+    address, _ = model_endpoint
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with _api(tmp_path, address, binary) as (client, _):
+        conversation = (
+            client.post("/api/v1/conversations", json={"title": "首轮会话授权"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        base = f"/api/v1/conversations/{conversation}"
+        client.put(
+            f"{base}/workspace", json={"workspacePath": str(workspace)}
+        ).raise_for_status()
+        client.post(
+            f"{base}/tool-permission-rules",
+            json={
+                "scope": "conversation",
+                "toolName": "write_file",
+                "subject": "blocked.md",
+                "matchType": "literal",
+                "decision": "ask",
+            },
+        ).raise_for_status()
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json=_request(conversation, "创建 blocked.md"),
+        ) as stream:
+            events = []
+            for event, payload in _events(stream):
+                events.append((event, payload))
+                if payload.get("kind") == "approval_requested":
+                    assert payload["allowAlways"]
+                    approved = (
+                        client.post(
+                            f"/api/v1/agent-runs/{payload['runId']}/approvals/{payload['id']}",
+                            json={
+                                "decision": "approved",
+                                "decisionScope": "conversation",
+                            },
+                        )
+                        .raise_for_status()
+                        .json()
+                    )
+                    assert approved["decisionScope"] == "conversation"
+        _assert_completed(events)
+        assert any(p.get("kind") == "approval_requested" for _, p in events)
+        (workspace / "blocked.md").unlink()
+
+        # 每轮分别启动 ACP 子进程，第二轮必须从原生会话恢复首轮授权。
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json=_request(conversation, "再次创建 blocked.md"),
+        ) as stream:
+            repeated = []
+            for event, payload in _events(stream):
+                assert payload.get("kind") != "approval_requested", payload
+                repeated.append((event, payload))
+        _assert_completed(repeated)
+        assert (workspace / "blocked.md").is_file()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")
@@ -629,6 +719,16 @@ def test_native_contents_steer_parallel_and_rewind(
         _assert_completed(plan_events)
         assert approvals
         assert (workspace / "plan-approved.md").read_text() == "PLAN-APPROVED"
+        assert any(
+            tool.get("function", {}).get("name") == "complete_step"
+            for request_body in samples
+            if any(
+                message.get("role") == "user"
+                and "Plan approved" in str(message.get("content"))
+                for message in request_body["messages"]
+            )
+            for tool in request_body.get("tools", [])
+        )
         ModelFixture.plan_approved_fixture = False
 
         team = conversation("原生并行委派")

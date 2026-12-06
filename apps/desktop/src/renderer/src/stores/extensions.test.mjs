@@ -98,13 +98,8 @@ function mcpServer(id) {
 
 setActivePinia(createPinia())
 const { useServicesStore } = await import('./services.ts')
-const {
-  createSkillIdsRequest,
-  createMcpUpdatePayload,
-  requiresMcpApprovalConfirmation,
-  sanitizeExtensionText,
-  useExtensionsStore
-} = await import('./extensions.ts')
+const { createSkillIdsRequest, createMcpUpdatePayload, sanitizeExtensionText, useExtensionsStore } =
+  await import('./extensions.ts')
 
 const projectedStdioCandidate = {
   name: '已改名',
@@ -783,9 +778,6 @@ assert(!safeActivityState.includes('raw-result-secret'), 'MCP 活动不得保存
 assert(!safeActivityState.includes('/Users/alice'), 'MCP 活动不得显示绝对路径')
 assert(!safeActivityState.includes('token=secret'), 'MCP 活动不得显示 URL query')
 
-assert(requiresMcpApprovalConfirmation('mcp', 'yolo'), 'YOLO 下的 MCP 审批必须进入二次确认')
-assert(!requiresMcpApprovalConfirmation('mcp', 'ask'), '询问模式已有正常审批，不得误加第二层确认')
-assert(!requiresMcpApprovalConfirmation('builtin', 'yolo'), '内置工具不得误进 MCP 二次确认')
 assert(
   !sanitizeExtensionText('path=/Volumes/Data/private.txt token=secret', 'MCP').includes('/Volumes'),
   'MCP 安全摘要必须清理绝对路径'

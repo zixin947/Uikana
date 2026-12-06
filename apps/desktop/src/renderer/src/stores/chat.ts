@@ -18,7 +18,7 @@ import { ChatStreamError, formatChatStreamError } from './chatErrors'
 
 export type MessageRole = 'system' | 'user' | 'assistant'
 export type ContextLength = 0 | 5 | 10 | 15 | 20 | 'infinite'
-export type ToolApprovalMode = 'ask' | 'auto' | 'yolo'
+export type ToolApprovalMode = 'auto' | 'plan'
 export type CollaborationMode = 'chat' | 'plan' | 'goal'
 
 export type PlanStatus = 'pending' | 'accepted' | 'dismissed'
@@ -27,9 +27,9 @@ export type WorkspaceAccessStatus = 'unknown' | 'ok' | 'missing' | 'denied' | 'p
 export type WorkspaceBindingMode = 'project' | 'explicit' | 'isolated'
 export type FileToolName = 'read_file' | 'write_file' | 'edit_file'
 export type ApprovalStatus = 'pending' | 'resolved' | 'expired' | 'interrupted'
-export type ApprovalDecision = 'allow_once' | 'deny'
+export type ApprovalDecision = 'allow_once' | 'allow_conversation' | 'deny'
 type ApprovalApiDecision = 'approved' | 'denied'
-type ApprovalDecisionScope = 'once'
+type ApprovalDecisionScope = 'once' | 'conversation'
 export type AgentRunStatus =
   | 'running'
   | 'waiting_host'
@@ -219,6 +219,7 @@ export interface AgentApproval {
   tool: string
   subject: string
   args?: Record<string, unknown>
+  allowAlways?: boolean
   provider?: 'builtin' | 'mcp'
   mcpServerId?: string
   mcpServerName?: string
@@ -437,6 +438,7 @@ export const useChatStore = defineStore('chat', () => {
   const workspaceReads = new Map<string, symbol>()
   const savingToolSettingsByConversation = ref<Record<string, boolean>>({})
   const toolSettingsRequestRegistry = createToolSettingsRequestRegistry()
+  const toolSettingsReads = new Map<string, symbol>()
   const isSavingToolSettings = computed(() =>
     activeConversationId.value
       ? Boolean(savingToolSettingsByConversation.value[activeConversationId.value])
@@ -445,14 +447,9 @@ export const useChatStore = defineStore('chat', () => {
 
   watch(
     activeConversationId,
-    (conversationId) => {
+    () => {
       workspaceError.value = ''
       toolSettingsError.value = ''
-      const cancelled = toolSettingsRequestRegistry.cancelExcept(conversationId)
-      if (!cancelled.length) return
-      const next = { ...savingToolSettingsByConversation.value }
-      for (const owner of cancelled) delete next[owner.conversationId]
-      savingToolSettingsByConversation.value = next
     },
     { flush: 'sync' }
   )
@@ -543,7 +540,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const activeToolApprovalMode = computed<ToolApprovalMode>(() => {
     if (!activeConversationId.value) {
-      return 'ask'
+      return 'auto'
     }
 
     return (
@@ -679,6 +676,9 @@ export const useChatStore = defineStore('chat', () => {
     delete workspaces.value[conversationId]
     workspaceReads.delete(conversationId)
     delete toolSettings.value[conversationId]
+    toolSettingsReads.delete(conversationId)
+    toolSettingsRequestRegistry.cancel(conversationId)
+    delete savingToolSettingsByConversation.value[conversationId]
     if (activeConversationId.value === conversationId) {
       activeConversationId.value = conversations.value[0]?.id ?? ''
     }
@@ -1137,16 +1137,27 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function loadToolSettings(conversationId: string): Promise<void> {
+    if (toolSettingsRequestRegistry.isSaving(conversationId)) return
+    const read = Symbol()
+    toolSettingsReads.set(conversationId, read)
     try {
       const settings = await requestJson<ToolSettingsOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/tool-settings`,
         undefined,
         '读取工具设置失败'
       )
+      if (toolSettingsReads.get(conversationId) !== read) return
       toolSettings.value[conversationId] = normalizeToolSettings(settings)
-      toolSettingsError.value = ''
+      if (activeConversationId.value === conversationId) toolSettingsError.value = ''
     } catch (error) {
-      toolSettingsError.value = getReadableErrorMessage(error, '读取工具设置失败')
+      if (
+        toolSettingsReads.get(conversationId) === read &&
+        activeConversationId.value === conversationId
+      ) {
+        toolSettingsError.value = getReadableErrorMessage(error, '读取权限模式失败')
+      }
+    } finally {
+      if (toolSettingsReads.get(conversationId) === read) toolSettingsReads.delete(conversationId)
     }
   }
 
@@ -1162,6 +1173,9 @@ export const useChatStore = defineStore('chat', () => {
     const owner = toolSettingsRequestRegistry.begin(conversationId)
     if (!owner) return
 
+    const previous = activeToolApprovalMode.value
+    toolSettingsReads.delete(conversationId)
+    toolSettings.value[conversationId] = { toolApprovalMode: mode }
     savingToolSettingsByConversation.value = {
       ...savingToolSettingsByConversation.value,
       [conversationId]: true
@@ -1172,12 +1186,7 @@ export const useChatStore = defineStore('chat', () => {
       const settings = normalizeToolSettings(
         await putToolSettingsRemote(conversationId, mode, owner.controller.signal)
       )
-      if (
-        !toolSettingsRequestRegistry.owns(owner) ||
-        activeConversationId.value !== conversationId
-      ) {
-        return
-      }
+      if (!toolSettingsRequestRegistry.owns(owner)) return
       toolSettings.value[conversationId] = settings
       conversations.value = conversations.value.map((conversation) =>
         conversation.id === conversationId
@@ -1185,12 +1194,11 @@ export const useChatStore = defineStore('chat', () => {
           : conversation
       )
     } catch (error) {
-      if (
-        toolSettingsRequestRegistry.owns(owner) &&
-        activeConversationId.value === conversationId &&
-        !isAbortError(error)
-      ) {
-        toolSettingsError.value = getReadableErrorMessage(error, '保存工具设置失败')
+      if (toolSettingsRequestRegistry.owns(owner)) {
+        toolSettings.value[conversationId] = { toolApprovalMode: previous }
+        if (activeConversationId.value === conversationId && !isAbortError(error)) {
+          toolSettingsError.value = getReadableErrorMessage(error, '切换权限模式失败')
+        }
       }
     } finally {
       if (toolSettingsRequestRegistry.finish(owner)) {
@@ -2215,6 +2223,13 @@ export const useChatStore = defineStore('chat', () => {
       approvals.value[approval.id] = approval
       const run = agentRuns.value[runId]
       if (run) run.status = kind === 'approval_requested' ? 'waiting_approval' : 'running'
+      if (
+        kind === 'approval_resolved' &&
+        data.status === 'approved' &&
+        approval.tool === 'exit_plan_mode'
+      ) {
+        void loadToolSettings(conversationId)
+      }
       return
     }
     if (kind === 'run_status')
@@ -2355,7 +2370,7 @@ export const useChatStore = defineStore('chat', () => {
         body: JSON.stringify({ toolApprovalMode }),
         signal
       },
-      '保存工具设置失败'
+      '切换权限模式失败'
     )
   }
 
@@ -2757,7 +2772,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function normalizeToolApprovalMode(value: unknown): ToolApprovalMode {
-    return value === 'auto' || value === 'yolo' || value === 'ask' ? value : 'ask'
+    return value === 'plan' ? 'plan' : 'auto'
   }
 
   function normalizeWorkspaceAccessStatus(value: unknown): WorkspaceAccessStatus {
@@ -2776,6 +2791,7 @@ export const useChatStore = defineStore('chat', () => {
       tool: String(source.toolName ?? source.tool ?? 'bash'),
       subject: String(source.subject ?? source.command ?? source.description ?? '待审批命令'),
       args: isPlainRecord(source.args) ? source.args : undefined,
+      allowAlways: source.allowAlways === true,
       provider:
         source.provider === 'mcp' || String(source.toolName).startsWith('mcp__')
           ? 'mcp'
@@ -2791,7 +2807,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function createApprovalDecisionPayload(decision: ApprovalDecision): ApprovalDecisionPayload {
-    return { decision: decision === 'deny' ? 'denied' : 'approved', decisionScope: 'once' }
+    return {
+      decision: decision === 'deny' ? 'denied' : 'approved',
+      decisionScope: decision === 'allow_conversation' ? 'conversation' : 'once'
+    }
   }
 
   function normalizeAgentRun(data: unknown): AgentRun {

@@ -15,6 +15,12 @@ macOS 开发启动和打包会按需构建仓库内的 Kernel `studio-v2.61.0` �
 | `POST /api/v1/conversations/{id}/kernel/rewind/{preview,decision}` | 在空闲原生会话预览代码回退，确认后提交同一份计划。未确认预览 90 秒过期。 |
 | `POST /api/v1/conversations/{id}/kernel/compact` | 向空闲原生会话请求压缩。自动压缩由 Kernel 执行。 |
 
+### 会话权限
+
+`GET/PUT /api/v1/conversations/{id}/tool-settings` 沿用 `toolApprovalMode`。读回值为 `auto`（完全自动）或 `plan`（计划模式）。旧客户端提交的 `ask` 和 `yolo` 均按 `auto` 保存。已有存量值在读取时归一，无需迁移。运行中切换由业务 API 对当前 Kernel 会话调用 `session/set_mode`，成功后保存。确认计划后切回完全自动。
+
+完全自动采用 Kernel 的最高执行档，显式询问规则沿用原生规则确认。未绑定工作区时依然使用原生只读执行档。当前会话授权使用 ACP 的 `allow_always`，并遵守禁止规则和沙箱。审批对象新增 `allowAlways`，为真时可提交 `decisionScope: "conversation"`。计划、原生单次敏感确认和 PowerShell 采用单次审批。旧的单次批准和拒绝请求继续可用。
+
 SSE 外层继续使用 `message`、`delta`、`done`、`error` 和 `abort`。工具、审批和终态以 Kernel 的事件为准。`kernel_plan` 提供原生计划，`kernel_goal` 提供目标状态，`kernel_usage` 提供上下文用量或回合 Token。`done.status` 可为 `completed` 或 `paused`。 [ACP 文档](https://github.com/uikana/kernel/blob/studio-v2.61.0/docs/ACP.md)
 
 ## 025 契约变更

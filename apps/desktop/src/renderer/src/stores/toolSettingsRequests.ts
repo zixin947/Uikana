@@ -8,7 +8,7 @@ export function createToolSettingsRequestRegistry(): {
   begin: (conversationId: string) => ToolSettingsRequestOwner | null
   owns: (owner: ToolSettingsRequestOwner) => boolean
   finish: (owner: ToolSettingsRequestOwner) => boolean
-  cancelExcept: (conversationId: string) => ToolSettingsRequestOwner[]
+  cancel: (conversationId: string) => void
   isSaving: (conversationId: string) => boolean
 } {
   const owners = new Map<string, ToolSettingsRequestOwner>()
@@ -35,20 +35,16 @@ export function createToolSettingsRequestRegistry(): {
     return true
   }
 
-  function cancelExcept(conversationId: string): ToolSettingsRequestOwner[] {
-    const cancelled: ToolSettingsRequestOwner[] = []
-    for (const [id, owner] of owners) {
-      if (id === conversationId) continue
-      owners.delete(id)
-      owner.controller.abort()
-      cancelled.push(owner)
-    }
-    return cancelled
+  function cancel(conversationId: string): void {
+    const owner = owners.get(conversationId)
+    if (!owner) return
+    owners.delete(conversationId)
+    owner.controller.abort()
   }
 
   function isSaving(conversationId: string): boolean {
     return owners.has(conversationId)
   }
 
-  return { begin, owns, finish, cancelExcept, isSaving }
+  return { begin, owns, finish, cancel, isSaving }
 }

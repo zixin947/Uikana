@@ -23,6 +23,7 @@ from app.schemas.agent_runtime import (
     WorkspaceAccessOut,
     WorkspaceIn,
     WorkspaceOut,
+    session_permission_mode,
 )
 from app.schemas.conversations import DeleteOut
 from app.services.kernel_runtime import get_kernel_runtime
@@ -91,9 +92,11 @@ async def get_tool_settings(
 async def save_tool_settings(
     conversation_id: str,
     request: ToolSettingsIn,
-    service: WorkspaceSettingsService = Depends(get_workspace_settings),
+    store: LocalStore = Depends(get_store),
 ) -> ToolSettingsOut:
-    return await service.save_tool_settings(conversation_id, request)
+    return await get_kernel_runtime(store).set_tool_settings(
+        conversation_id, session_permission_mode(request.tool_approval_mode)
+    )
 
 
 @router.get(
@@ -218,7 +221,7 @@ async def resolve_approval(
     request: ApprovalDecisionIn,
     store: LocalStore = Depends(get_store),
 ) -> ApprovalOut:
-    result = get_kernel_runtime(store).decide(run_id, approval_id, request)
+    result = await get_kernel_runtime(store).decide(run_id, approval_id, request)
     if result is None:
         raise ApiError(404, "approval_not_found", "审批不存在。")
     return result

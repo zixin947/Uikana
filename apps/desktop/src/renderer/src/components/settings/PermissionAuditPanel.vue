@@ -11,14 +11,15 @@ import {
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { useChatStore } from '../../stores/chat'
+import { useChatStore, type ToolApprovalMode } from '../../stores/chat'
+import { permissionModes } from '../../lib/agentPermissionMode'
 import {
   usePermissionAuditStore,
   type CreatePermissionRuleInput,
   type PermissionRuleDecision,
   type PermissionRuleMatchType,
   type PermissionRuleScope,
-  type ToolApprovalMode,
+  type ToolApprovalMode as ToolAuditMode,
   type ToolAuditEvent,
   type ToolAuditFilters,
   type ToolAuditStatus,
@@ -57,15 +58,11 @@ const {
   workspaceRules
 } = storeToRefs(permissionAuditStore)
 
-const modeDescriptions: Record<ToolApprovalMode, string> = {
-  ask: '只读工具可按内置策略直接执行；写文件、Bash 等未命中显式规则的操作需要询问。',
-  auto: '普通工作区文本写入可自动执行；Bash 和敏感操作仍按内置询问或显式规则处理。',
-  yolo: '放宽未命中规则的普通操作审批，但仍受内置拒绝、敏感二次确认、用户拒绝、macOS TCC/SIP、sandbox、工作区边界和路径校验约束。'
-}
-const modeLabels: Record<ToolApprovalMode, string> = {
-  ask: '询问',
-  auto: '自动',
-  yolo: 'YOLO'
+const auditModeLabels: Record<ToolAuditMode, string> = {
+  ask: '旧版询问',
+  yolo: '旧版 YOLO',
+  auto: permissionModes.auto.label,
+  plan: permissionModes.plan.label
 }
 
 const ruleDraft = reactive<CreatePermissionRuleInput>({
@@ -80,7 +77,7 @@ const auditDraft = reactive({
   toolName: '',
   relativePath: '',
   status: '' as '' | ToolAuditStatus,
-  mode: '' as '' | ToolApprovalMode,
+  mode: '' as '' | ToolAuditMode,
   createdFrom: '',
   createdTo: ''
 })
@@ -277,13 +274,13 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
     <section class="settings-section">
       <div class="section-heading">
         <div>
-          <h3>当前模式</h3>
-          <p>模式只提供默认行为，规则与安全边界仍按优先级执行。</p>
+          <h3>当前会话权限</h3>
+          <p>此设置随当前会话保存。</p>
         </div>
       </div>
-      <div class="mode-control" role="radiogroup" aria-label="工具审批模式">
+      <div class="mode-control" role="radiogroup" aria-label="会话权限模式">
         <button
-          v-for="mode in ['ask', 'auto', 'yolo'] as ToolApprovalMode[]"
+          v-for="(option, mode) in permissionModes"
           :key="mode"
           type="button"
           role="radio"
@@ -292,13 +289,11 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
           :disabled="isSavingToolSettings"
           @click="setMode(mode)"
         >
-          {{ modeLabels[mode] }}
+          {{ option.label }}
         </button>
       </div>
-      <p class="mode-description">{{ modeDescriptions[activeToolApprovalMode] }}</p>
-      <p class="priority-copy">
-        优先级：内置拒绝与安全边界 → 用户拒绝 → 内置询问与敏感确认 → 用户询问/允许 → 模式默认值。
-      </p>
+      <p class="mode-description">{{ permissionModes[activeToolApprovalMode].description }}</p>
+      <p class="priority-copy">禁止规则和工作区边界始终生效，敏感操作保留确认。</p>
       <p v-if="toolSettingsError" class="inline-error" role="alert">
         {{ toolSettingsError }}
       </p>
@@ -479,9 +474,8 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
           <span>模式</span>
           <select v-model="auditDraft.mode">
             <option value="">全部模式</option>
-            <option value="ask">询问</option>
-            <option value="auto">自动</option>
-            <option value="yolo">YOLO</option>
+            <option value="auto">完全自动</option>
+            <option value="plan">计划模式</option>
           </select>
         </label>
         <label>
@@ -519,7 +513,7 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
           <strong>{{ event.toolName }}</strong>
           <span class="audit-path">{{ event.relativePath || '无相对路径' }}</span>
           <span class="audit-summary">
-            <span>{{ modeLabels[event.mode] }} · {{ auditStatusLabel(event.status) }}</span>
+            <span>{{ auditModeLabels[event.mode] }} · {{ auditStatusLabel(event.status) }}</span>
             <span v-if="event.recordType === 'approval_decision'">
               授权范围：{{ decisionScopeLabel(event.decisionScope) }}
             </span>
@@ -576,7 +570,7 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
       </div>
       <div>
         <dt>模式</dt>
-        <dd>{{ modeLabels[selectedAuditEvent.mode] }}</dd>
+        <dd>{{ auditModeLabels[selectedAuditEvent.mode] }}</dd>
       </div>
       <div>
         <dt>决策</dt>

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+from weakref import WeakValueDictionary
 
 from anyio import CancelScope
 from fastapi.responses import StreamingResponse
@@ -26,7 +27,9 @@ from app.schemas.agent_runtime import (
     ApprovalDecisionIn,
     ApprovalOut,
     RunStatus,
+    SessionPermissionMode,
     ToolApprovalMode,
+    ToolSettingsOut,
 )
 from app.schemas.chat import ChatStreamIn
 from app.schemas.conversations import ConversationCreateIn
@@ -57,6 +60,7 @@ _MUTATIONS = ("write_file", "edit_file", "bash")
 _CHAT_TOOLS = (
     "todo_write",
     "exit_plan_mode",
+    "complete_step",
     "run_skill",
     "read_subagent_result",
     "spawn_agents",
@@ -107,6 +111,7 @@ class PendingApproval:
     item: ApprovalOut
     options: dict[str, str]
     decision: asyncio.Future[str]
+    mode: ToolApprovalMode
 
 
 @dataclass
@@ -120,7 +125,12 @@ class KernelTurn:
     steer_method: str | None = None
     supports_goal_pause: bool = False
     collaboration_mode: str = "chat"
+    mode_ready: bool = False
     workspace_id: str | None = None
+
+    def set_mode(self, mode: str) -> None:
+        self.collaboration_mode = mode
+        self.run.tool_approval_mode = "plan" if mode == "plan" else "auto"
 
     def set_status(self, status: RunStatus, failure: str | None = None) -> None:
         self.run.status = status
@@ -158,13 +168,11 @@ class KernelTurn:
         )
 
 
-def _native_rules(
-    rules: list[JsonObject], mode: ToolApprovalMode
-) -> tuple[list[str], list[str]]:
+def _native_rules(rules: list[JsonObject]) -> tuple[list[str], list[str]]:
     # 第一阶段保护优先。两套规则的通配符和路径解析不同，拒绝规则按类别收紧，
     # 包括可能经 shell 执行等效操作的路径；不把旧 allow 规则变成新内核豁免。
     deny: set[str] = set()
-    ask = set((*_FILE_TOOLS, "bash")) if mode == "ask" else set()
+    ask: set[str] = set()
     for rule in rules:
         tool = rule.get("toolName")
         decision = rule.get("decision")
@@ -187,10 +195,34 @@ def _native_rules(
             target.add("bash")
         elif tool == "*":
             target.update(_BUILTINS)
-        elif tool not in _BUILTINS and decision == "deny":
+        elif tool in _BUILTINS:
+            target.add(tool)
+        elif decision == "deny":
             # 暂未接入的工具没有调用入口。遇到无法识别的规则，保留安全边界。
             target.update(_BUILTINS)
     return sorted(deny), sorted(ask - deny)
+
+
+def _can_grant_for_session(tool_name: str, meta: JsonObject) -> bool:
+    powershell = {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+    if meta.get("fresh") is True or tool_name.lower() in powershell | {
+        "exit_plan_mode"
+    }:
+        return False
+    if tool_name != "bash":
+        return True
+    # 命令级授权只接受 Kernel 证明为静态的 argv，PowerShell 始终单次确认。
+    argv = meta.get("argv")
+    return (
+        meta.get("commandSchemaVersion") == 1
+        and isinstance(argv, list)
+        and bool(argv)
+        and all(
+            isinstance(arg, str)
+            and Path(arg.replace("\\", "/")).name.lower() not in powershell
+            for arg in argv
+        )
+    )
 
 
 def _provider_endpoint(value: str) -> str:
@@ -302,7 +334,81 @@ class KernelRuntime:
         self.store = store
         self.leases: dict[str, ProviderLease] = {}
         self.active: dict[UUID, KernelTurn] = {}
+        self._mode_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.control = KernelControl(self)
+
+    def _mode_lock(self, conversation_id: str) -> asyncio.Lock:
+        return self._mode_locks.setdefault(conversation_id, asyncio.Lock())
+
+    @staticmethod
+    async def _set_native_mode(turn: KernelTurn, mode: str) -> None:
+        assert turn.client is not None and turn.session_id is not None
+        await turn.client.call(
+            "session/set_mode",
+            {
+                "sessionId": turn.session_id,
+                "modeId": "normal" if mode == "chat" else mode,
+            },
+        )
+
+    async def set_tool_settings(
+        self, conversation_id: str, mode: SessionPermissionMode
+    ) -> ToolSettingsOut:
+        service = WorkspaceSettingsService(self.store)
+        with CancelScope(shield=True):
+            async with self._mode_lock(conversation_id):
+                turn = next(
+                    (
+                        item
+                        for item in self.active.values()
+                        if item.run.conversation_id == conversation_id
+                        and item.mode_ready
+                        and not item.cancelled.is_set()
+                    ),
+                    None,
+                )
+                if turn is None:
+                    return await service.save_tool_settings(conversation_id, mode)
+                previous = turn.collaboration_mode
+                next_mode = (
+                    "plan"
+                    if mode == "plan"
+                    else ("goal" if previous == "goal" else "chat")
+                )
+                if previous == next_mode:
+                    return await service.save_tool_settings(conversation_id, mode)
+                try:
+                    await self._set_native_mode(turn, next_mode)
+                except (AcpError, TimeoutError) as error:
+                    if isinstance(error, TimeoutError):
+                        # 确认超时后无法判定实际执行档，停止本轮。
+                        turn.cancelled.set()
+                    raise ApiError(
+                        409,
+                        "kernel_mode_switch_failed",
+                        "Kernel 未能切换权限模式。",
+                    ) from error
+                try:
+                    settings = await service.save_tool_settings(conversation_id, mode)
+                except (ApiError, OSError, RuntimeError):
+                    try:
+                        await self._set_native_mode(turn, previous)
+                    except (AcpError, TimeoutError):
+                        turn.cancelled.set()
+                    raise
+                turn.set_mode(next_mode)
+                if next_mode == "plan":
+                    for approval in turn.approvals.values():
+                        if (
+                            approval.item.tool_name != "exit_plan_mode"
+                            and not approval.decision.done()
+                        ):
+                            approval.item.status = "interrupted"
+                            approval.item.resolved_at = now_ms()
+                            approval.decision.set_result(
+                                approval.options["reject_once"]
+                            )
+        return settings
 
     def conversation_busy(self, conversation_id: str) -> bool:
         return conversation_id in self.control.busy or any(
@@ -361,7 +467,7 @@ class KernelRuntime:
             turn.cancelled.set()
         return run
 
-    def decide(
+    async def decide(
         self, run_id: UUID, approval_id: UUID, request: ApprovalDecisionIn
     ) -> ApprovalOut | None:
         turn = self.active.get(run_id)
@@ -372,19 +478,38 @@ class KernelRuntime:
         approval = turn.approvals.get(approval_id)
         if approval is None:
             raise ApiError(404, "approval_not_found", "审批不存在。")
-        if request.decision_scope not in (None, "once"):
-            raise ApiError(409, "approval_scope_unsupported", "当前仅支持本次审批。")
-        if approval.decision.done() or turn.cancelled.is_set():
-            raise ApiError(409, "approval_expired", "该审批已处理或过期。")
-        kind = "allow_once" if request.decision == "approved" else "reject_once"
-        option = approval.options.get(kind)
-        if not option:
-            raise ApiError(409, "approval_option_unavailable", "该审批选项不可用。")
-        approval.item.status = request.decision
-        approval.item.resolved_at = now_ms()
-        approval.item.decision_scope = "once"
-        approval.decision.set_result(option)
-        return approval.item.model_copy()
+        scope = request.decision_scope or "once"
+        approved = request.decision == "approved"
+        if scope == "workspace" or (scope == "conversation" and not approved):
+            raise ApiError(409, "approval_scope_unsupported", "该审批选项不可用。")
+        async with self._mode_lock(turn.run.conversation_id):
+            if approval.decision.done() or turn.cancelled.is_set():
+                raise ApiError(409, "approval_expired", "该审批已处理或过期。")
+            kind = (
+                "allow_always"
+                if scope == "conversation"
+                else ("allow_once" if approved else "reject_once")
+            )
+            option = approval.options.get(kind)
+            if not option:
+                raise ApiError(409, "approval_option_unavailable", "该审批选项不可用。")
+            if (
+                approved
+                and approval.item.tool_name == "exit_plan_mode"
+                and turn.collaboration_mode == "plan"
+            ):
+                # 放行计划由原生审批完成，切换持久模式以衔接后续执行与会话恢复。
+                await WorkspaceSettingsService(self.store).save_tool_settings(
+                    turn.run.conversation_id, "auto"
+                )
+                turn.set_mode("chat")
+            if approval.decision.done():
+                raise ApiError(409, "approval_expired", "该审批已处理或过期。")
+            approval.item.status = request.decision
+            approval.item.resolved_at = now_ms()
+            approval.item.decision_scope = scope
+            approval.decision.set_result(option)
+            return approval.item.model_copy()
 
     async def steer(self, run_id: UUID, text: str) -> JsonObject:
         turn = self.active.get(run_id)
@@ -471,9 +596,8 @@ class KernelRuntime:
                 )
             ).id
         service = WorkspaceSettingsService(self.store)
-        workspace, tool_settings, rules = await asyncio.gather(
+        workspace, rules = await asyncio.gather(
             service.get_workspace(conversation_id),
-            service.get_tool_settings(conversation_id),
             service.runtime_permission_rules(conversation_id),
         )
         folder_id = hashlib.sha256(conversation_id.encode()).hexdigest()
@@ -501,10 +625,7 @@ class KernelRuntime:
             settings.temperature,
             rag,
         )
-        mode: ToolApprovalMode = (
-            "ask" if tool_settings.tool_approval_mode == "ask" else "auto"
-        )
-        deny, ask = _native_rules(rules, mode)
+        deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
         # 保留同会话登记的规则与底层 Kernel 权限，不把未映射规则当成放行。
         legacy_mcp_rule = any(
@@ -540,7 +661,7 @@ class KernelRuntime:
                 status="running",
                 workspacePath=workspace.workspace_path or "",
                 workspacePlatform="macos",
-                toolApprovalMode=mode,
+                toolApprovalMode="auto",
                 model=settings.model,
                 failureReason=None,
                 interruptedReason=None,
@@ -549,7 +670,6 @@ class KernelRuntime:
                 startedAt=started,
                 finishedAt=None,
             ),
-            collaboration_mode=request.collaboration_mode,
             workspace_id=workspace.workspace_id or None,
         )
         host = f"[{server[0]}]" if ":" in server[0] else server[0]
@@ -653,6 +773,7 @@ class KernelRuntime:
         server_specs: list[JsonObject],
         request: ChatStreamIn,
         mapping: str,
+        posture: str,
     ) -> bool:
         initialized = await turn.until_cancelled(
             client.call(
@@ -690,6 +811,18 @@ class KernelRuntime:
             await turn.until_cancelled(
                 client.call("session/resume", {"sessionId": turn.session_id, **params})
             )
+            if posture != "read-only":
+                # ACP 恢复时会读旧的原生权限档，必须先应用宿主选择的执行档。
+                await turn.until_cancelled(
+                    client.call(
+                        "session/set_config_option",
+                        {
+                            "sessionId": turn.session_id,
+                            "configId": "tool_approval",
+                            "value": posture,
+                        },
+                    )
+                )
         else:
             opened = await turn.until_cancelled(client.call("session/new", params))
             turn.session_id = _text(opened.get("sessionId"))
@@ -700,30 +833,42 @@ class KernelRuntime:
                     mapping, {"cwd": str(root), "sessionId": turn.session_id}
                 )
 
-        mode = {"chat": "normal", "plan": "plan", "goal": "goal"}[
-            request.collaboration_mode
-        ]
-        session = {"sessionId": turn.session_id}
-        if mode == "goal" and resume:
-            status = await turn.until_cancelled(
-                client.call("_kernel.io/session/status", session)
+        async with self._mode_lock(turn.run.conversation_id):
+            settings = await WorkspaceSettingsService(self.store).get_tool_settings(
+                turn.run.conversation_id
             )
-            native_goal = self._goal(_object(status.get("goal")))
-            phase = native_goal["status"]
-            if request.resume_goal and phase not in {"running", "failed"}:
-                if "_kernel.io/session/goal/resume" not in meta:
-                    raise AcpError(
-                        "Goal resume not supported", code="kernel_goal_unavailable"
-                    )
-                await turn.until_cancelled(
-                    client.call("_kernel.io/session/goal/resume", session)
+            mode = (
+                "plan"
+                if settings.tool_approval_mode == "plan"
+                else request.collaboration_mode
+            )
+            if request.resume_goal and mode != "goal":
+                raise AcpError(
+                    "No ACP goal to resume", code="kernel_goal_unavailable"
                 )
-                return resume
-            if phase in {"running", "failed"}:
-                return resume
-        await turn.until_cancelled(
-            client.call("session/set_mode", {**session, "modeId": mode})
-        )
+            set_mode = True
+            if mode == "goal" and resume:
+                session = {"sessionId": turn.session_id}
+                status = await turn.until_cancelled(
+                    client.call("_kernel.io/session/status", session)
+                )
+                phase = self._goal(_object(status.get("goal")))["status"]
+                if phase in {"running", "failed"}:
+                    set_mode = False
+                elif request.resume_goal:
+                    if "_kernel.io/session/goal/resume" not in meta:
+                        raise AcpError(
+                            "Goal resume not supported",
+                            code="kernel_goal_unavailable",
+                        )
+                    await turn.until_cancelled(
+                        client.call("_kernel.io/session/goal/resume", session)
+                    )
+                    set_mode = False
+            if set_mode:
+                await turn.until_cancelled(self._set_native_mode(turn, mode))
+            turn.set_mode(mode)
+            turn.mode_ready = True
         return resume
 
     async def stream(
@@ -799,16 +944,14 @@ class KernelRuntime:
             ]
             if lease.rag is not None:
                 server_specs.append(knowledge_server_spec(origin, relay_token))
+            # 显式询问规则仍可触发原生确认，普通绑定会话使用最宽松执行档。
+            posture = ("auto" if ask else "yolo") if is_bound else "read-only"
             with CancelScope(shield=True):
-                client = await AcpClient.start(
-                    binary,
-                    home,
-                    turn.run.tool_approval_mode if is_bound else "read-only",
-                )
+                client = await AcpClient.start(binary, home, posture)
             assert client is not None
             turn.client = client
             resumed = await self._open_session(
-                turn, client, root, server_specs, request, mapping
+                turn, client, root, server_specs, request, mapping, posture
             )
             for reason in extensions.degraded_reasons:
                 yield turn.message("kernel_notice", **reason)
@@ -915,6 +1058,7 @@ class KernelRuntime:
                 error.code if isinstance(error, AcpError) else "kernel_turn_failed",
             )
         finally:
+            turn.mode_ready = False
             with CancelScope(shield=True):
                 try:
                     if prompt_task is not None:
@@ -990,6 +1134,7 @@ class KernelRuntime:
         for step in turn.run.steps:
             fact = {
                 **common,
+                "mode": step.get("mode", turn.run.tool_approval_mode),
                 "record_type": "tool_execution",
                 "tool_name": step["toolName"],
                 "relative_path": step["args"].get("path"),
@@ -1020,6 +1165,7 @@ class KernelRuntime:
                 ledger.append(
                     {
                         **common,
+                        "mode": turn.approvals[approval.id].mode,
                         "id": f"{approval.id}:kernel-approval",
                         "approval_id": str(approval.id),
                         "record_type": "approval_decision",
@@ -1065,7 +1211,13 @@ class KernelRuntime:
                 "args": _tool_args(_object(update.get("rawInput")), root, secret),
             }
             if len(turn.run.steps) < 200:
-                turn.run.steps.append({**turn.tools[tool_id], "status": "running"})
+                turn.run.steps.append(
+                    {
+                        **turn.tools[tool_id],
+                        "status": "running",
+                        "mode": turn.run.tool_approval_mode,
+                    }
+                )
             return turn.message("tool_call_started", **turn.tools[tool_id])
         if kind == "tool_call_update" and tool_id in turn.tools:
             status = update.get("status")
@@ -1098,6 +1250,8 @@ class KernelRuntime:
     ) -> AsyncGenerator[bytes, None]:
         params = _object(packet.get("params"))
         tool = _object(params.get("toolCall"))
+        tool_name = _text(tool.get("name") or tool.get("title")) or "kernel"
+        meta = _object(_object(tool.get("_meta")).get("kernel.io"))
         args = _tool_args(_object(tool.get("rawInput")), root, secret)
         candidates = params.get("options")
         if not isinstance(candidates, list):
@@ -1108,17 +1262,20 @@ class KernelRuntime:
             if isinstance(entry, dict)
             and isinstance(entry.get("kind"), str)
             and isinstance(entry.get("optionId"), str)
+            and (entry["kind"] != "allow_always" or entry["optionId"] == "allow_always")
         }
         if not {"allow_once", "reject_once"} <= options.keys():
             await client.send(
                 id=packet["id"], result={"outcome": {"outcome": "cancelled"}}
             )
             return
+        if not _can_grant_for_session(tool_name, meta):
+            options.pop("allow_always", None)
         item = ApprovalOut(
             id=uuid4(),
             runId=turn.run.id,
             conversationId=turn.run.conversation_id,
-            toolName=_text(tool.get("name") or tool.get("title")) or "kernel",
+            toolName=tool_name,
             subject=args.get("path")
             or args.get("command")
             or _text(tool.get("title"))[:1024],
@@ -1126,12 +1283,16 @@ class KernelRuntime:
             status="pending",
             decisionScope=None,
             approvalScope="once",
+            allowAlways="allow_always" in options,
             reason=None,
             createdAt=now_ms(),
             resolvedAt=None,
         )
         approval = PendingApproval(
-            item, options, asyncio.get_running_loop().create_future()
+            item,
+            options,
+            asyncio.get_running_loop().create_future(),
+            turn.run.tool_approval_mode,
         )
         turn.approvals[item.id] = approval
         turn.run.approvals.append(item)

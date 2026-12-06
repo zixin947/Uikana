@@ -3,7 +3,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-ToolApprovalMode = Literal["ask", "auto", "yolo"]
+SessionPermissionMode = Literal["auto", "plan"]
+ToolApprovalMode = Literal["ask", "auto", "yolo", "plan"]
+
+
+def session_permission_mode(value: object) -> SessionPermissionMode:
+    return "plan" if value == "plan" else "auto"
+
+
 WorkspacePlatform = Literal["macos"]
 WorkspaceAccessStatus = Literal["unknown", "ok", "missing", "denied", "partial"]
 WorkspaceBindingMode = Literal["project", "explicit", "isolated"]
@@ -94,7 +101,7 @@ class ToolSettingsOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     conversation_id: str = Field(alias="conversationId")
-    tool_approval_mode: ToolApprovalMode = Field(alias="toolApprovalMode")
+    tool_approval_mode: SessionPermissionMode = Field(alias="toolApprovalMode")
 
 
 class ToolPermissionRuleCreateIn(BaseModel):
@@ -195,6 +202,7 @@ class ApprovalDecisionIn(BaseModel):
 
 class ApprovalOut(BaseModel):
     approval_scope: Literal["once"] | None = Field(default=None, alias="approvalScope")
+    allow_always: bool = Field(default=False, alias="allowAlways")
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     id: UUID

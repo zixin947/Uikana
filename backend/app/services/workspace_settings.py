@@ -15,19 +15,19 @@ from pydantic import ValidationError
 
 from app.errors import ApiError
 from app.schemas.agent_runtime import (
-    ToolApprovalMode,
+    SessionPermissionMode,
     ToolAuditEventOut,
     ToolAuditEventsOut,
     ToolPermissionRuleCreateIn,
     ToolPermissionRuleOut,
     ToolPermissionRulesOut,
-    ToolSettingsIn,
     ToolSettingsOut,
     WorkspaceAccessOut,
     WorkspaceAccessStatus,
     WorkspaceBindingMode,
     WorkspaceIn,
     WorkspaceOut,
+    session_permission_mode,
 )
 from app.store import JsonObject, LocalStore, now_ms
 
@@ -415,23 +415,21 @@ class WorkspaceSettingsService:
             row = self._require_conversation(conversation_id)
             return ToolSettingsOut(
                 conversationId=conversation_id,
-                toolApprovalMode=cast(
-                    ToolApprovalMode, row.get("tool_approval_mode", "ask")
-                ),
+                toolApprovalMode=session_permission_mode(row.get("tool_approval_mode")),
             )
 
     async def save_tool_settings(
-        self, conversation_id: str, request: ToolSettingsIn
+        self, conversation_id: str, mode: SessionPermissionMode
     ) -> ToolSettingsOut:
         async with self._store.transaction():
             records = self._store.read_items(CONVERSATIONS_INDEX)
             row = self._require_conversation(conversation_id, records)
-            row["tool_approval_mode"] = request.tool_approval_mode
+            row["tool_approval_mode"] = mode
             row["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, records)
             return ToolSettingsOut(
                 conversationId=conversation_id,
-                toolApprovalMode=request.tool_approval_mode,
+                toolApprovalMode=mode,
             )
 
     async def list_tool_permission_rules(

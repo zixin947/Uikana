@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"kernel/internal/state/sessionstore"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"kernel/internal/ext/extension/uihub"
 	"kernel/internal/ext/plugin"
 	"kernel/internal/runtime/delegation"
+	"kernel/internal/safety/permission"
 	"kernel/internal/session/control"
 	"kernel/internal/state/store"
 	"kernel/internal/tools/jobs"
@@ -592,6 +594,11 @@ func (s *service) openExistingSession(ctx context.Context, method, id, cwdParam 
 		ctrl.Close()
 		return SessionConfigState{}, &RPCError{Code: ErrInvalidParams, Message: method + ": unknown session " + id}
 	}
+	// ACP 恢复使用全新控制器。取得租约后，从当前转录载入会话授权。
+	grants := slices.DeleteFunc(sessionstore.LoadSessionGrants(path), func(rule string) bool {
+		return !permission.ValidSessionGrantRule(rule)
+	})
+	ctrl.RestoreSessionAuthorizations(control.SessionAuthorizations{Grants: grants})
 	if err := resumeACPControllerForWrite(ctrl, loaded, path, lease); err != nil {
 		return SessionConfigState{}, sessionLeaseRefusal(method, err)
 	}

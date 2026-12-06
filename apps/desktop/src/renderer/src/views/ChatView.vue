@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, FileText, Plug, ShieldAlert, ShieldCheck, Terminal, X } from '@lucide/vue'
+import { Check, FileText, Plug, ShieldAlert, Terminal, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useInterfaceStore } from '../stores/interface'
@@ -18,8 +18,8 @@ import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
 import ExecutionTimeline from '../components/chat/ExecutionTimeline.vue'
 import { useDialogFocus } from '../lib/useDialogFocus'
-import RunInputComposer from '../components/chat/RunInputComposer.vue'
-import { requiresMcpApprovalConfirmation, sanitizeExtensionText } from '../stores/extensions'
+import { sanitizeExtensionText } from '../stores/extensions'
+import { permissionModes } from '../lib/agentPermissionMode'
 
 const ui = useInterfaceStore()
 const workspaceLayoutRef = ref<HTMLElement | null>(null)
@@ -86,33 +86,13 @@ function onMessageScroll(): void {
 }
 const approvalDialogRef = ref<HTMLElement | null>(null)
 const resolvingApprovalId = ref('')
-const pendingMcpDecision = ref<ApprovalDecision | null>(null)
 const pendingApproval = computed(
   () => activeApprovals.value.find((approval) => approval.status === 'pending') ?? null
 )
 const approvalOpen = computed(() => Boolean(pendingApproval.value))
-useDialogFocus(approvalDialogRef, approvalOpen, () => {
-  // Escape 仅退出二次确认；不隐式同意或拒绝正在等待的审批。
-  pendingMcpDecision.value = null
-})
-const approvalModeLabel = computed(() => {
-  const labels = {
-    ask: '询问模式',
-    auto: '自动模式',
-    yolo: '自动模式'
-  }
-
-  return labels[activeToolApprovalMode.value]
-})
-const approvalModeDescription = computed(() => {
-  const descriptions = {
-    ask: 'Kernel 按询问模式确认操作，并遵守工作区、沙箱和 macOS 权限。',
-    auto: 'Kernel 自动处理日常操作，敏感操作仍需确认。',
-    yolo: 'Kernel 自动处理日常操作，敏感操作仍需确认。'
-  }
-
-  return descriptions[activeToolApprovalMode.value]
-})
+// Escape 不替用户作出审批决定。
+useDialogFocus(approvalDialogRef, approvalOpen, () => {})
+const approvalMode = computed(() => permissionModes[activeToolApprovalMode.value])
 const pendingFileToolName = computed<FileToolName | null>(() => {
   return pendingApproval.value && isFileToolName(pendingApproval.value.tool)
     ? pendingApproval.value.tool
@@ -269,19 +249,9 @@ function handleRemoveContextDivider(messageId: string): void {
 
 async function handleResolveApproval(
   approval: AgentApproval,
-  decision: ApprovalDecision,
-  confirmed = false
+  decision: ApprovalDecision
 ): Promise<void> {
   if (!canUseAi.value || resolvingApprovalId.value) {
-    return
-  }
-
-  if (
-    decision !== 'deny' &&
-    requiresMcpApprovalConfirmation(approval.provider, activeToolApprovalMode.value) &&
-    !confirmed
-  ) {
-    pendingMcpDecision.value = decision
     return
   }
 
@@ -290,13 +260,8 @@ async function handleResolveApproval(
     await chatStore.resolveApproval(approval, decision)
   } finally {
     resolvingApprovalId.value = ''
-    pendingMcpDecision.value = null
   }
 }
-
-watch(pendingApproval, (approval) => {
-  if (!approval) pendingMcpDecision.value = null
-})
 
 function isFileToolName(value: string): value is FileToolName {
   return value === 'read_file' || value === 'write_file' || value === 'edit_file'
@@ -438,7 +403,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             <div>
               <h2 id="approval-dialog-title">{{ approvalTitle }}</h2>
               <p id="approval-dialog-description">
-                {{ approvalModeDescription }}
+                {{ approvalMode.description }}
               </p>
             </div>
           </header>
@@ -458,8 +423,8 @@ function getRelativePath(args?: Record<string, unknown>): string {
               </dd>
             </div>
             <div>
-              <dt>审批模式</dt>
-              <dd>{{ approvalModeLabel }}</dd>
+              <dt>权限模式</dt>
+              <dd>{{ approvalMode.label }}</dd>
             </div>
             <div>
               <dt>工作区</dt>
@@ -482,7 +447,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
             <ShieldAlert :size="15" /> 外部 MCP 工具按 Kernel 权限和已登记规则执行。
           </p>
 
-          <div v-if="!pendingMcpDecision" class="approval-dialog-actions">
+          <div class="approval-dialog-actions">
             <button
               type="button"
               class="danger"
@@ -491,6 +456,14 @@ function getRelativePath(args?: Record<string, unknown>): string {
             >
               <X :size="15" />
               拒绝
+            </button>
+            <button
+              v-if="pendingApproval.allowAlways"
+              type="button"
+              :disabled="!canUseAi || Boolean(resolvingApprovalId)"
+              @click="handleResolveApproval(pendingApproval, 'allow_conversation')"
+            >
+              本会话始终允许
             </button>
             <button
               type="button"
@@ -502,24 +475,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
               {{ pendingApproval.tool === 'exit_plan_mode' ? '确认并执行' : '允许一次' }}
             </button>
           </div>
-          <div v-else class="mcp-confirmation" role="alert">
-            <p>请再次确认允许此 MCP 工具操作。服务端仍会执行工作区、沙箱与内置拒绝检查。</p>
-            <div class="approval-dialog-actions">
-              <button type="button" @click="pendingMcpDecision = null">返回</button>
-              <button
-                type="button"
-                class="primary"
-                :disabled="!canUseAi || Boolean(resolvingApprovalId)"
-                @click="handleResolveApproval(pendingApproval, pendingMcpDecision, true)"
-              >
-                <ShieldCheck :size="15" /> 二次确认允许
-              </button>
-            </div>
-          </div>
-          <details v-if="!pendingMcpDecision" class="approval-input">
-            <summary tabindex="0">仅补充文字，保留待审批操作</summary>
-            <RunInputComposer :run-id="pendingApproval.runId" />
-          </details>
         </section>
       </div>
     </Teleport>
@@ -856,20 +811,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-}
-
-.mcp-confirmation {
-  display: grid;
-  gap: 12px;
-  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.2);
-  padding-top: 12px;
-}
-
-.mcp-confirmation > p {
-  margin: 0;
-  color: var(--ui-accent);
-  font-size: 12px;
-  line-height: 1.55;
 }
 
 .approval-dialog-actions button {

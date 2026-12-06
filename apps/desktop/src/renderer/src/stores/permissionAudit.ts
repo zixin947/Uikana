@@ -7,7 +7,7 @@ export type PermissionRuleScope = 'conversation' | 'workspace'
 export type PermissionRuleMatchType = 'literal' | 'glob'
 export type PermissionRuleDecision = 'allow' | 'ask' | 'deny'
 export type PermissionRuleCreatedFrom = 'user' | 'approval'
-export type ToolApprovalMode = 'ask' | 'auto' | 'yolo'
+export type ToolApprovalMode = 'ask' | 'auto' | 'yolo' | 'plan'
 export type ToolAuditStatus = 'started' | 'succeeded' | 'failed' | 'denied' | 'approved' | 'expired'
 export type ToolAuditRecordType = 'tool_execution' | 'approval_decision'
 export type ToolAuditEventName = 'started' | 'done' | 'approval_resolved'
@@ -726,7 +726,7 @@ function isRuleCreatedFrom(value: unknown): value is PermissionRuleCreatedFrom {
 }
 
 function isToolApprovalMode(value: unknown): value is ToolApprovalMode {
-  return value === 'ask' || value === 'auto' || value === 'yolo'
+  return value === 'ask' || value === 'auto' || value === 'yolo' || value === 'plan'
 }
 
 function isAuditStatus(value: unknown): value is ToolAuditStatus {
