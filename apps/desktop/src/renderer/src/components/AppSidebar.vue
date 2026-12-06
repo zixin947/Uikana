@@ -143,6 +143,14 @@ watch(
   { deep: true }
 )
 
+// 前端发起的回复流结束时，如果用户已经离开该会话，标记为已完成未查看。
+watch(
+  () => chatStore.streamingConversationIds,
+  (next, previous) => {
+    for (const id of previous ?? []) if (!next.has(id)) markCompleted(id)
+  }
+)
+
 watch(activeConversationId, (id) => {
   if (!id) return
   forgetCompleted(id)
@@ -182,9 +190,7 @@ async function loadActivity(): Promise<void> {
       const next = (await response.json()) as typeof activity.value
       // 后台跑完、用户还没看过的会话显示绿点。
       for (const [id, state] of Object.entries(activity.value)) {
-        if (state.running && !next[id]?.running && id !== activeConversationId.value) {
-          completedUnseen.value = new Set(completedUnseen.value).add(id)
-        }
+        if (state.running && !next[id]?.running) markCompleted(id)
       }
       activity.value = next
     }
@@ -203,10 +209,12 @@ function forgetCompleted(id: string): void {
 }
 
 function isRunning(id: string): boolean {
-  return (
-    (id === activeConversationId.value && chatStore.isGenerating) ||
-    activity.value[id]?.running === true
-  )
+  return chatStore.streamingConversationIds.has(id) || activity.value[id]?.running === true
+}
+
+function markCompleted(id: string): void {
+  if (id === activeConversationId.value || completedUnseen.value.has(id)) return
+  completedUnseen.value = new Set(completedUnseen.value).add(id)
 }
 
 function approvalsWaiting(id: string): number {

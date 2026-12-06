@@ -419,6 +419,9 @@ export const useChatStore = defineStore('chat', () => {
   // 标记助手当前是否正在生成回复。
   const isGenerating = ref(false)
 
+  // 前端发起且仍在接收的回复流；切换会话后旧流继续在后台接收，侧栏据此显示运行状态。
+  const streamingConversationIds = ref<Set<string>>(new Set())
+
   // 当前这一轮生成开始的时间；Composer 用它展示“歌う... 3s”。
   const generationStartedAt = ref<number | null>(null)
 
@@ -1668,6 +1671,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!conversationId || !trigger) return false
     replyRevision += 1
     isGenerating.value = true
+    streamingConversationIds.value = new Set(streamingConversationIds.value).add(conversationId)
     runtimeError.value = ''
     generationStartedAt.value = Date.now()
     isStopRequested.value = false
@@ -1750,6 +1754,9 @@ export const useChatStore = defineStore('chat', () => {
       )
       return false
     } finally {
+      const streaming = new Set(streamingConversationIds.value)
+      streaming.delete(conversationId)
+      streamingConversationIds.value = streaming
       if (activeChatStreamController === controller) {
         isGenerating.value = false
         generationStartedAt.value = null
@@ -3257,6 +3264,7 @@ export const useChatStore = defineStore('chat', () => {
     isPreparingAttachments,
     contextFileError,
     isGenerating,
+    streamingConversationIds,
     generationStartedAt,
     generatedTokenCount,
     isLoadingChatHistory,
