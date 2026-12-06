@@ -1056,8 +1056,16 @@ function getRoleLabel(role: ChatMessage['role']): string {
   transition: opacity 0.15s ease;
 }
 .message.user:hover .message-action,
-.message.user:focus-within .message-action {
+.message.user:focus-within .message-action,
+.message.user .copy-action {
   opacity: 1;
+}
+/* 隐藏的操作排在前面，时间与复制始终贴住气泡右缘。 */
+.message.user .message-time {
+  order: 98;
+}
+.message.user .copy-action {
+  order: 99;
 }
 .message-thinking summary {
   font-size: 13px;
