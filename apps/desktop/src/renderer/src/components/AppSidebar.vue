@@ -175,7 +175,9 @@ const favoriteSections = computed(() => {
     )
     .sort(compareFavorites)
   if (favoriteFilter.value === 'archived')
-    return [{ key: 'archived', heading: null, entries: withProjectHeadings(entries) }]
+    return entries.length
+      ? [{ key: 'archived', heading: null, entries: withProjectHeadings(entries) }]
+      : []
   const pinned = entries.filter((entry) => preferences.has('pinned', entry.conversation.id))
   const regular = entries.filter((entry) => !preferences.has('pinned', entry.conversation.id))
   return [
