@@ -9,6 +9,7 @@ import {
   Clock,
   Folder,
   FolderOpen,
+  GitFork,
   House,
   LayoutGrid,
   LibraryBig,
@@ -45,6 +46,7 @@ const favoriteDropActive = ref(false)
 // 依次展示日程、Obsidian、收藏、知识库、定时任务和 MCP/Skills。
 const tools: RailItem[] = [
   { id: 'terminal-input', label: '终端', icon: Terminal },
+  { id: 'child-sessions', label: '子会话', icon: GitFork },
   { id: 'todos', label: '待办', icon: ListTodo },
   { id: 'calendar', label: '日程', icon: CalendarDays },
   { id: 'vault', label: 'Obsidian', tooltip: 'Obsidian 笔记与文档', icon: ObsidianIcon },
@@ -114,7 +116,10 @@ function enterProject(folderId: string): void {
     return
   }
   const latest = chatStore.conversations
-    .filter((item) => item.folderId === folderId && !preferences.has('archived', item.id))
+    .filter(
+      (item) =>
+        !item.parentId && item.folderId === folderId && !preferences.has('archived', item.id)
+    )
     .reduce<(typeof chatStore.conversations)[number] | undefined>(
       (best, item) => (!best || best.updatedAt < item.updatedAt ? item : best),
       undefined

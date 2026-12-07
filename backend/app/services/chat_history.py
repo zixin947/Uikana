@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from app.errors import ApiError
 from app.schemas.conversations import (
     AttachmentOut,
+    ChildConversationIn,
     CollaborationMode,
     ContextDividerCreateIn,
     ContextDividerOut,
@@ -263,6 +264,99 @@ class ChatHistoryService:
                 self._require_conversation_record(conversation_id)
             )
 
+    async def list_children(self, parent_id: str) -> list[ConversationOut]:
+        async with self._store.transaction():
+            rows = self._conversation_records()
+            self._require_conversation_record(parent_id, rows)
+            return sorted(
+                [
+                    self._conversation_out(row)
+                    for row in rows
+                    if row.get("parent_id") == parent_id
+                    and row.get("deleted_at") is None
+                ],
+                key=lambda item: item.updated_at,
+                reverse=True,
+            )
+
+    async def ancestors(self, conversation_id: str) -> list[ConversationOut]:
+        async with self._store.transaction():
+            rows = self._conversation_records()
+            return [
+                self._conversation_out(row)
+                for row in self._ancestors(conversation_id, rows)
+            ]
+
+    def _ancestors(
+        self, conversation_id: str, rows: list[JsonObject]
+    ) -> list[JsonObject]:
+        current = self._require_conversation_record(conversation_id, rows)
+        found: list[JsonObject] = []
+        while parent_id := current.get("parent_id"):
+            if len(found) >= 2:
+                raise ApiError(409, "child_depth_exceeded", "子会话最多嵌套两级。")
+            current = self._require_conversation_record(cast(str, parent_id), rows)
+            found.append(current)
+        return found
+
+    async def create_child(
+        self, parent_id: str, request: ChildConversationIn
+    ) -> ConversationOut:
+        async with self._store.transaction():
+            rows = self._conversation_records()
+            parent = self._require_conversation_record(parent_id, rows)
+            ancestors = self._ancestors(parent_id, rows)
+            if parent.get("mode") == "chat":
+                raise ApiError(
+                    400, "child_agent_required", "请在 Agent 会话中创建子会话。"
+                )
+            if len(ancestors) >= 2:
+                raise ApiError(409, "child_depth_exceeded", "子会话最多嵌套两级。")
+            self._require_child_capacity(parent_id, rows)
+            now = now_ms()
+            child = {
+                "id": "conv_" + uuid4().hex,
+                "title": normalize_title(request.title),
+                "parent_id": parent_id,
+                "depth": len(ancestors) + 1,
+                "read_only": request.read_only or bool(parent.get("read_only")),
+                "mode": "agent",
+                "folder_id": parent.get("folder_id"),
+                "workspace_id": parent.get("workspace_id"),
+                "workspace_path": parent.get("workspace_path"),
+                "workspace_platform": "macos",
+                "workspace_binding_mode": (
+                    "explicit" if parent.get("workspace_path") else "isolated"
+                ),
+                "context_length": parent.get("context_length", "infinite"),
+                "tool_approval_mode": parent.get("tool_approval_mode", "auto"),
+                "rag_enabled": parent.get("rag_enabled", self._default_rag_enabled()),
+                "collaboration_mode": "chat",
+                "disabled_skill_ids": list(parent.get("disabled_skill_ids", [])),
+                "disabled_mcp_server_ids": list(
+                    parent.get("disabled_mcp_server_ids", [])
+                ),
+                "extension_overrides_revision": 1,
+                "extension_overrides_updated_at": now,
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": None,
+            }
+            rows.append(child)
+            self._store.write_items(CONVERSATIONS_INDEX, rows)
+            return self._conversation_out(child)
+
+    @staticmethod
+    def _require_child_capacity(parent_id: str, rows: list[JsonObject]) -> None:
+        if (
+            sum(
+                row.get("parent_id") == parent_id and row.get("deleted_at") is None
+                for row in rows
+            )
+            >= 32
+        ):
+            raise ApiError(409, "child_count_exceeded", "此会话的子会话数量已达上限。")
+
     async def branch_conversation(
         self,
         conversation_id: str,
@@ -278,6 +372,8 @@ class ChatHistoryService:
     ) -> ConversationBranchOut:
         conversations = self._conversation_records()
         source = self._require_conversation_record(conversation_id, conversations)
+        if isinstance(parent_id := source.get("parent_id"), str):
+            self._require_child_capacity(parent_id, conversations)
         source_messages = self._current_messages(conversation_id)
         target_index = next(
             (
@@ -295,7 +391,7 @@ class ChatHistoryService:
         folder_record: JsonObject | None = None
         if source.get("mode") == "chat":
             folder_id = None
-        elif folder_id is None:
+        elif folder_id is None and not source.get("parent_id"):
             now = now_ms()
             folder_id = f"folder_{uuid4().hex}"
             folder_record: JsonObject = {
@@ -321,6 +417,9 @@ class ChatHistoryService:
         branch: JsonObject = {
             "id": branch_id,
             "mode": source.get("mode", "agent"),
+            "parent_id": source.get("parent_id"),
+            "depth": source.get("depth", 0),
+            "read_only": source.get("read_only", False),
             "title": (
                 normalize_title(request.title)
                 if request.title is not None
@@ -410,6 +509,10 @@ class ChatHistoryService:
         async with self._store.transaction():
             conversations = self._conversation_records()
             record = self._require_conversation_record(conversation_id, conversations)
+            if record.get("parent_id") and "folder_id" in request.model_fields_set:
+                raise ApiError(
+                    409, "child_workspace_inherited", "子会话使用父会话的项目。"
+                )
             if record.get("mode") == "chat" and (
                 request.folder_id is not None
                 or request.collaboration_mode in {"plan", "goal"}
@@ -461,6 +564,12 @@ class ChatHistoryService:
         async with self._store.transaction():
             conversations = self._conversation_records()
             record = self._require_conversation_record(conversation_id, conversations)
+            if any(
+                child.get("parent_id") == conversation_id
+                and child.get("deleted_at") is None
+                for child in conversations
+            ):
+                raise ApiError(409, "child_sessions_exist", "请先删除此会话的子会话。")
             runtime = self._store.kernel_runtime
             if runtime and any(
                 turn.run.conversation_id == conversation_id
@@ -890,6 +999,9 @@ class ChatHistoryService:
             id=cast(str, record["id"]),
             title=cast(str, record["title"]),
             mode="chat" if record.get("mode") == "chat" else "agent",
+            parentId=record.get("parent_id"),
+            depth=record.get("depth", 0),
+            readOnly=bool(record.get("read_only")),
             folderId=cast(str | None, record.get("folder_id")),
             workspaceId=cast(str | None, record.get("workspace_id")),
             workspacePath=cast(str | None, record.get("workspace_path")),

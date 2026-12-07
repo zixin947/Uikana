@@ -556,7 +556,7 @@ func (b *builder) executor() *agent.Agent {
 		CompactionBudgets: compactionBudgets(cfg),
 		ArchiveDir:        b.roots.ArchiveDir(),
 		ReasoningLanguage: cfg.ReasoningLanguage(),
-		SubagentDepth:     0,
+		SubagentDepth:     b.opts.ConversationDepth,
 		MaxSubagentDepth:  t.sub.maxDepth,
 		ProviderRetries:   agent.ProviderRetriesFromConfig(cfg.Agent.MaxProviderRetries),
 	}, b.sink)

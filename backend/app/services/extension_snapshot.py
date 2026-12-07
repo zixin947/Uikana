@@ -17,15 +17,16 @@ class ExtensionSnapshotService:
         *,
         conversation_id: str | None,
         selected_skill_ids: list[str],
+        ancestors: tuple[str, ...] = (),
     ) -> AgentExtensionsSnapshotInternalIn:
         disabled_skill_ids: list[str] = []
         disabled_mcp_server_ids: list[str] = []
-        if conversation_id is not None:
-            overrides = await ExtensionRegistryService(self._store).get_overrides(
-                conversation_id
-            )
-            disabled_skill_ids = overrides.disabled_skill_ids
-            disabled_mcp_server_ids = overrides.disabled_mcp_server_ids
+        registry = ExtensionRegistryService(self._store)
+        for owner in (conversation_id, *ancestors):
+            if owner is not None:
+                overrides = await registry.get_overrides(owner)
+                disabled_skill_ids.extend(overrides.disabled_skill_ids)
+                disabled_mcp_server_ids.extend(overrides.disabled_mcp_server_ids)
         skills = await SkillService(self._store).build_snapshot(
             selected_skill_ids=selected_skill_ids,
             disabled_skill_ids=disabled_skill_ids,

@@ -34,7 +34,7 @@ from app.schemas.agent_runtime import (
     ToolSettingsOut,
 )
 from app.schemas.chat import ChatMessageIn, ChatStreamIn
-from app.schemas.conversations import ConversationCreateIn
+from app.schemas.conversations import ChildSteerIn, ConversationCreateIn
 from app.schemas.skills import AgentExtensionsSnapshotInternalIn
 from app.schemas.vault import VaultAttribution
 from app.services.chat_history import ChatHistoryService
@@ -115,6 +115,14 @@ class ProviderLease:
     vault: VaultBinding | None = field(default=None, repr=False)
     chat_only: bool = False
     todo_run_id: UUID | None = None
+    run_id: UUID | None = None
+
+
+@dataclass
+class TaskBudget:
+    deadline: float
+    model_calls: int = 0
+    deadline_timer: asyncio.TimerHandle | None = None
 
 
 @dataclass
@@ -138,6 +146,8 @@ class KernelTurn:
     collaboration_mode: str = "chat"
     mode_ready: bool = False
     workspace_id: str | None = None
+    ancestors: tuple[str, ...] = ()
+    read_only: bool = False
     chat_only: bool = False
     provider_key: str = field(default="", repr=False)
     has_background_commands: bool = False
@@ -311,6 +321,9 @@ def _config_text(
 
     lines = [
         'default_model = "uikana"',
+        "[agent]",
+        "max_subagent_depth = 2",
+        "max_subagent_concurrency = 4",
         "[network]",
         f"proxy_mode = {quoted(proxy_mode)}",
         "[sandbox]",
@@ -400,6 +413,7 @@ class KernelRuntime:
         self.store = store
         self.leases: dict[str, ProviderLease] = {}
         self.active: dict[UUID, KernelTurn] = {}
+        self.task_budgets: dict[str, TaskBudget] = {}
         self._mode_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.control = KernelControl(self)
 
@@ -426,14 +440,21 @@ class KernelRuntime:
         self, conversation_id: str, mode: SessionPermissionMode
     ) -> ToolSettingsOut:
         service = WorkspaceSettingsService(self.store)
-        if (
-            mode == "plan"
-            and (
-                await ChatHistoryService(self.store).get_conversation(conversation_id)
-            ).mode
-            == "chat"
-        ):
+        history = ChatHistoryService(self.store)
+        conversation = await history.get_conversation(conversation_id)
+        if mode == "plan" and conversation.mode == "chat":
             raise ApiError(400, "chat_mode_tools", "纯对话不能进入计划模式。")
+        if mode == "auto" and conversation.parent_id:
+            ancestors = await history.ancestors(conversation_id)
+            if await self.inherited_plan(tuple(parent.id for parent in ancestors)):
+                raise ApiError(409, "child_parent_plan", "父会话仍处于计划模式。")
+
+        async def save() -> ToolSettingsOut:
+            settings = await service.save_tool_settings(conversation_id, mode)
+            if mode == "plan":
+                self._stop_tree(conversation_id, descendants_only=True)
+            return settings
+
         with CancelScope(shield=True):
             async with self._mode_lock(conversation_id):
                 turn = next(
@@ -447,7 +468,7 @@ class KernelRuntime:
                     None,
                 )
                 if turn is None:
-                    return await service.save_tool_settings(conversation_id, mode)
+                    return await save()
                 previous = turn.collaboration_mode
                 next_mode = (
                     "plan"
@@ -455,7 +476,7 @@ class KernelRuntime:
                     else ("goal" if previous == "goal" else "chat")
                 )
                 if previous == next_mode:
-                    return await service.save_tool_settings(conversation_id, mode)
+                    return await save()
                 try:
                     await self._set_native_mode(turn, next_mode)
                 except (AcpError, TimeoutError) as error:
@@ -468,7 +489,7 @@ class KernelRuntime:
                         "内核未能切换权限模式。",
                     ) from error
                 try:
-                    settings = await service.save_tool_settings(conversation_id, mode)
+                    settings = await save()
                 except (ApiError, OSError, RuntimeError):
                     try:
                         await self._set_native_mode(turn, previous)
@@ -493,6 +514,50 @@ class KernelRuntime:
         return conversation_id in self.control.busy or any(
             turn.run.conversation_id == conversation_id for turn in self.active.values()
         )
+
+    def workspace_busy(self, conversation_id: str) -> bool:
+        return self.conversation_busy(conversation_id) or any(
+            conversation_id in turn.ancestors for turn in self.active.values()
+        )
+
+    @staticmethod
+    def task_root(turn: KernelTurn) -> str:
+        return turn.ancestors[-1] if turn.ancestors else turn.run.conversation_id
+
+    def _stop_tree(
+        self, conversation_id: str, *, descendants_only: bool = False
+    ) -> None:
+        for turn in self.active.values():
+            if conversation_id in turn.ancestors or (
+                not descendants_only and turn.run.conversation_id == conversation_id
+            ):
+                turn.cancelled.set()
+
+    def reserve_model_call(self, turn_id: UUID | None) -> None:
+        turn = self.active.get(turn_id) if turn_id is not None else None
+        if turn is None:
+            return
+        budget = self.task_budgets.get(self.task_root(turn))
+        if budget is None:
+            return
+        if budget.model_calls >= 48:
+            raise ApiError(429, "child_model_budget", "当前任务树已达到模型调用上限。")
+        budget.model_calls += 1
+
+    async def inherited_plan(self, ancestors: tuple[str, ...]) -> bool:
+        service = WorkspaceSettingsService(self.store)
+        for parent in ancestors:
+            if (
+                any(
+                    turn.run.conversation_id == parent
+                    and turn.collaboration_mode == "plan"
+                    for turn in self.active.values()
+                )
+                or (await service.get_tool_settings(parent)).tool_approval_mode
+                == "plan"
+            ):
+                return True
+        return False
 
     def snapshot(self, run_id: UUID) -> AgentRunOut | None:
         turn = self.active.get(run_id)
@@ -543,8 +608,21 @@ class KernelRuntime:
             raise ApiError(404, "agent_run_not_found", "运行不存在。")
         turn = self.active.get(run_id)
         if turn is not None:
-            turn.cancelled.set()
+            self._stop_tree(conversation_id)
         return run
+
+    async def steer_child(
+        self, parent_id: str, child_id: str, request: ChildSteerIn
+    ) -> JsonObject:
+        child = await ChatHistoryService(self.store).get_conversation(child_id)
+        owner = self.active.get(request.run_id)
+        if (
+            child.parent_id != parent_id
+            or owner is None
+            or owner.run.conversation_id != child_id
+        ):
+            raise ApiError(404, "child_run_not_found", "当前子会话的活动回合不存在。")
+        return await self.steer(request.run_id, request.text)
 
     async def _read_command_jobs(self, turn: KernelTurn) -> list[CommandJobOut]:
         if not turn.client or not turn.session_id or not turn.has_background_commands:
@@ -646,6 +724,14 @@ class KernelRuntime:
         async with self._mode_lock(turn.run.conversation_id):
             if approval.decision.done() or turn.cancelled.is_set():
                 raise ApiError(409, "approval_expired", "该审批已处理或过期。")
+            if (
+                approved
+                and turn.ancestors
+                and await self.inherited_plan(turn.ancestors)
+            ):
+                raise ApiError(
+                    409, "child_plan_inherited", "请先在父会话结束计划模式。"
+                )
             kind = (
                 "allow_always"
                 if scope == "conversation"
@@ -664,7 +750,7 @@ class KernelRuntime:
                     turn.run.conversation_id, "auto"
                 )
                 turn.set_mode("chat")
-            if approval.decision.done():
+            if approval.decision.done() or turn.cancelled.is_set():
                 raise ApiError(409, "approval_expired", "该审批已处理或过期。")
             approval.item.status = request.decision
             approval.item.resolved_at = now_ms()
@@ -730,7 +816,14 @@ class KernelRuntime:
         conversation = (
             await history.get_conversation(conversation_id) if conversation_id else None
         )
+        ancestors = (
+            await history.ancestors(conversation_id)
+            if conversation_id and conversation and conversation.parent_id
+            else []
+        )
+        lineage = tuple(parent.id for parent in ancestors)
         chat_only = conversation is not None and conversation.mode == "chat"
+        child_read_only = bool(conversation and conversation.read_only)
         if chat_only and conversation_id:
             if (
                 request.skill_ids
@@ -767,7 +860,9 @@ class KernelRuntime:
             )
             if chat_only
             else await extensions.build_snapshot(
-                conversation_id=conversation_id, selected_skill_ids=request.skill_ids
+                conversation_id=conversation_id,
+                selected_skill_ids=request.skill_ids,
+                ancestors=lineage,
             )
         )
         if not server or server[0] not in {"127.0.0.1", "::1"}:
@@ -800,11 +895,24 @@ class KernelRuntime:
             service.get_workspace(conversation_id),
             service.runtime_permission_rules(conversation_id),
         )
+        if ancestors:
+            if any(
+                parent.workspace_path != workspace.workspace_path
+                or (parent.workspace_id or "") != workspace.workspace_id
+                for parent in ancestors
+            ):
+                raise ApiError(
+                    409,
+                    "child_workspace_changed",
+                    "父会话的工作目录已变更，请新建子会话。",
+                )
+            for parent in lineage:
+                rules.extend(await service.runtime_permission_rules(parent))
         folder_id = hashlib.sha256(conversation_id.encode()).hexdigest()
         root = workspace_root(workspace.workspace_path, self.store.data_dir, folder_id)
         vault = (
             VaultService(self.store).configured()
-            if allow_vault and not chat_only
+            if allow_vault and not chat_only and not lineage
             else None
         )
         if vault and not vault.summary.enabled:
@@ -852,6 +960,7 @@ class KernelRuntime:
             vault=vault,
             chat_only=chat_only,
             todo_run_id=None if chat_only else run_id,
+            run_id=run_id,
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
@@ -883,6 +992,7 @@ class KernelRuntime:
                     lease.model,
                     lease.temperature,
                     vault=vault,
+                    run_id=run_id,
                 )
             else:
                 lease = ProviderLease(
@@ -892,6 +1002,7 @@ class KernelRuntime:
                     lease.temperature,
                     lease.rag,
                     vault=vault,
+                    run_id=run_id,
                 )
         trigger = next(m.id for m in reversed(request.messages) if m.role == "user")
         started = now_ms()
@@ -913,6 +1024,8 @@ class KernelRuntime:
                 finishedAt=None,
             ),
             workspace_id=workspace.workspace_id or None,
+            ancestors=lineage,
+            read_only=child_read_only,
             chat_only=chat_only,
             provider_key=key,
             vault=vault,
@@ -1088,6 +1201,7 @@ class KernelRuntime:
             mode = (
                 "plan"
                 if settings.tool_approval_mode == "plan"
+                or await self.inherited_plan(turn.ancestors)
                 else request.collaboration_mode
             )
             if request.resume_goal and mode != "goal":
@@ -1139,6 +1253,23 @@ class KernelRuntime:
             )
             return
 
+        root_id = self.task_root(turn)
+        loop = asyncio.get_running_loop()
+        budget = self.task_budgets.setdefault(root_id, TaskBudget(loop.time() + 900))
+        active = sum(self.task_root(item) == root_id for item in self.active.values())
+        if active >= 4 or loop.time() >= budget.deadline or budget.model_calls >= 48:
+            yield encode_sse(
+                "error",
+                {
+                    "code": "child_budget",
+                    "message": "当前任务树已达到并行、时间或模型调用上限。",
+                },
+            )
+            return
+        if budget.deadline_timer is None:
+            budget.deadline_timer = loop.call_at(
+                budget.deadline, self._stop_tree, root_id
+            )
         self.active[turn.run.id] = turn
         mapping = f"kernel/conversations/{home.name}.json"
         relay_token = secrets.token_urlsafe(32)
@@ -1159,6 +1290,18 @@ class KernelRuntime:
                 raise AcpError(
                     "工作文件夹已变更，请重新发送消息。", code="workspace_changed"
                 )
+            if turn.ancestors:
+                actual = await ChatHistoryService(self.store).ancestors(
+                    turn.run.conversation_id
+                )
+                if tuple(parent.id for parent in actual) != turn.ancestors or any(
+                    parent.workspace_path != workspace.workspace_path
+                    or (parent.workspace_id or "") != workspace.workspace_id
+                    for parent in actual
+                ):
+                    raise AcpError(
+                        "父会话的工作目录已变更。", code="child_workspace_changed"
+                    )
             if turn.vault:
                 vault = VaultService(self.store).require(turn.vault.summary.vault_id)
                 await asyncio.to_thread(vault.files().check_root)
@@ -1205,6 +1348,7 @@ class KernelRuntime:
                     ),
                 )
                 for server in extensions.mcp_servers
+                if not turn.read_only
             ]
             if lease.rag is not None:
                 server_specs.append(knowledge_server_spec(origin, relay_token))
@@ -1223,7 +1367,9 @@ class KernelRuntime:
                 )
             # 显式询问规则仍可触发原生确认，普通绑定会话使用最宽松执行档。
             posture = (
-                ("auto" if ask else "yolo") if is_bound or turn.vault else "read-only"
+                ("auto" if ask else "yolo")
+                if (is_bound or turn.vault) and not turn.read_only
+                else "read-only"
             )
             with CancelScope(shield=True):
                 client = await AcpClient.start(
@@ -1232,6 +1378,7 @@ class KernelRuntime:
                     posture,
                     workspace_attachments=turn.vault is not None,
                     chat_only=turn.chat_only,
+                    conversation_depth=len(turn.ancestors),
                     proxy_environment=network.kernel_environment(proxy_settings),
                 )
             assert client is not None
@@ -1401,6 +1548,12 @@ class KernelRuntime:
                 finally:
                     self.leases.pop(relay_token, None)
                     self.active.pop(turn.run.id, None)
+                    if not any(
+                        self.task_root(item) == root_id for item in self.active.values()
+                    ):
+                        self.task_budgets.pop(root_id, None)
+                        if budget.deadline_timer is not None:
+                            budget.deadline_timer.cancel()
                     if relay_file is not None:
                         relay_file.unlink(missing_ok=True)
                     if skills_path is not None:

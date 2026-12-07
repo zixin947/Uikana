@@ -25,11 +25,8 @@ async def forward_model(
 ) -> StreamingResponse:
     auth = request.headers.get("authorization", "")
     scheme, _, token = auth.partition(" ")
-    lease = (
-        get_kernel_runtime(store).leases.get(token)
-        if scheme.lower() == "bearer"
-        else None
-    )
+    runtime = get_kernel_runtime(store)
+    lease = runtime.leases.get(token) if scheme.lower() == "bearer" else None
     if (
         lease is None
         or request.client is None
@@ -52,6 +49,7 @@ async def forward_model(
         raise ApiError(400, "kernel_provider_model_invalid", "模型与本轮设定不符。")
     if lease.chat_only and (payload.get("tools") or payload.get("functions")):
         raise ApiError(400, "chat_mode_tools", "纯对话不允许注册工具。")
+    runtime.reserve_model_call(lease.run_id)
     payload["temperature"] = lease.temperature
     if lease.vault is not None:
         add_vault_workflow(payload, lease.vault)

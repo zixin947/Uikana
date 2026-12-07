@@ -43,6 +43,7 @@ class AcpClient:
         *,
         workspace_attachments: bool = False,
         chat_only: bool = False,
+        conversation_depth: int = 0,
         proxy_environment: dict[str, str] | None = None,
     ) -> "AcpClient":
         env = {
@@ -66,6 +67,11 @@ class AcpClient:
             mode,
             "--workspace-only",
             *(("--chat-only",) if chat_only else ()),
+            *(
+                ("--conversation-depth", str(conversation_depth))
+                if conversation_depth
+                else ()
+            ),
             *(("--workspace-attachments",) if workspace_attachments else ()),
             "--sandbox-network",
             "off",

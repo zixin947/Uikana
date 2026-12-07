@@ -17,6 +17,7 @@ import AutomationsPage from './components/automations/AutomationsPage.vue'
 import ChatModePage from './components/ChatModePage.vue'
 import TerminalDock from './components/terminal/TerminalDock.vue'
 import TodoPage from './components/organizer/TodoPage.vue'
+import ChildSessionsPage from './components/child/ChildSessionsPage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
@@ -220,6 +221,7 @@ onBeforeUnmount(() => {
         <VaultWorkspace v-if="ui.activePage === 'vault'" />
         <CalendarPage v-if="ui.activePage === 'calendar'" />
         <TodoPage v-if="ui.activePage === 'todos'" />
+        <ChildSessionsPage v-if="ui.activePage === 'child-sessions'" />
         <AutomationsPage v-if="ui.activePage === 'automations'" />
         <TerminalDock v-if="ui.activePage === 'terminal-input'" expanded />
         <IntegrationPage
@@ -231,6 +233,7 @@ onBeforeUnmount(() => {
               'vault',
               'calendar',
               'todos',
+              'child-sessions',
               'automations',
               'chat-mode',
               'favorites',

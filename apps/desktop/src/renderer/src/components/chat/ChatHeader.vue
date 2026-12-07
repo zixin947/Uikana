@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   FolderOpen,
+  GitFork,
   LoaderCircle,
   Pencil,
   RefreshCcw,
@@ -252,6 +253,15 @@ function handleToggleTerminal(): void {
         </span>
       </div>
       <div class="header-actions" aria-label="会话操作">
+        <button
+          v-if="activeConversation"
+          type="button"
+          title="打开子会话"
+          aria-label="打开子会话"
+          @click="ui.showPage('child-sessions')"
+        >
+          <GitFork :size="16" />
+        </button>
         <button
           class="terminal-button"
           type="button"

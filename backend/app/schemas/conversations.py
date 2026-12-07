@@ -87,6 +87,22 @@ class ConversationCreateIn(BaseModel):
     updated_at: int | None = Field(default=None, alias="updatedAt")
 
 
+class ChildConversationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    title: str = Field(min_length=1, max_length=200)
+    read_only: bool = Field(default=True, alias="readOnly")
+
+
+class ChildSteerIn(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", populate_by_name=True, str_strip_whitespace=True
+    )
+
+    run_id: UUID = Field(alias="runId")
+    text: str = Field(min_length=1, max_length=16_384)
+
+
 class ConversationUpdateIn(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -106,6 +122,13 @@ class ConversationOut(BaseModel):
     id: str
     title: str
     mode: Literal["agent", "chat"] = "agent"
+    parent_id: str | None = Field(
+        default=None, alias="parentId", exclude_if=lambda value: value is None
+    )
+    depth: int = Field(default=0, ge=0, le=2, exclude_if=lambda value: value == 0)
+    read_only: bool = Field(
+        default=False, alias="readOnly", exclude_if=lambda value: not value
+    )
     folder_id: str | None = Field(alias="folderId")
     workspace_id: str | None = Field(default=None, alias="workspaceId")
     workspace_path: str | None = Field(default=None, alias="workspacePath")

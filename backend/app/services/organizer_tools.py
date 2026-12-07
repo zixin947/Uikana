@@ -75,8 +75,8 @@ async def save_todo(
 ) -> str:
     """创建或更新本机待办。更新时传入现有待办 id，省略的字段保持原值。"""
     service, turn = _authorize(ctx)
-    if turn.collaboration_mode == "plan":
-        raise ValueError("计划模式不能修改待办事项。")
+    if turn.collaboration_mode == "plan" or turn.read_only:
+        raise ValueError("本轮仅可读取待办事项。")
     fields = {
         name: value
         for name, value in (

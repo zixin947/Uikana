@@ -47,8 +47,13 @@ func acpCommand(args []string, version string) int {
 	workspaceOnly := fs.Bool("workspace-only", false, "ignore configured extra write roots and confine writes to the session cwd")
 	workspaceAttachments := fs.Bool("workspace-attachments", false, "with --workspace-only, include only the directories explicitly approved by the ACP host")
 	chatOnly := fs.Bool("chat-only", false, "stream text conversation without tools or workspace context")
+	conversationDepth := fs.Int("conversation-depth", 0, "depth of a persistent child conversation")
 	if code, ok := parseCommandFlags(fs, args); !ok {
 		return code
+	}
+	if *conversationDepth < 0 || *conversationDepth > 2 {
+		fmt.Fprintln(os.Stderr, i18n.M.ErrorPrefix, "子会话最多嵌套两级")
+		return 2
 	}
 	if *workspaceAttachments && !*workspaceOnly {
 		fmt.Fprintln(os.Stderr, i18n.M.ErrorPrefix, "--workspace-attachments requires --workspace-only")
@@ -104,7 +109,8 @@ func acpCommand(args []string, version string) int {
 		model: *model, profile: profile, plannerOff: plannerMode == "off",
 		networkOverride: networkOverride, workspaceOnly: *workspaceOnly,
 		bashOverride: bashMode, requireSandbox: bashMode == "enforce", workspaceAttachments: *workspaceAttachments,
-		chatOnly: *chatOnly,
+		chatOnly:          *chatOnly,
+		conversationDepth: *conversationDepth,
 	}
 	info := acp.AgentInfo{Name: "uikana-kernel", Version: version, ChatOnly: *chatOnly}
 	if err := acp.Serve(ctx, os.Stdin, os.Stdout, factory, info); err != nil {
@@ -120,6 +126,7 @@ func acpCommand(args []string, version string) int {
 // for this session only.
 type acpFactory struct {
 	chatOnly             bool
+	conversationDepth    int
 	postureCeiling       string
 	permissionAllow      []string
 	model                string
@@ -209,8 +216,9 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 		taskStore = taskmonitor.NewInMemoryStore()
 	}
 	return boot.Options{
-		ChatOnly:         f.chatOnly,
-		AgentComposition: p.AgentComposition, Composition: p.Composition,
+		ChatOnly:          f.chatOnly,
+		ConversationDepth: f.conversationDepth,
+		AgentComposition:  p.AgentComposition, Composition: p.Composition,
 		Model:                    firstNonEmpty(p.Model, f.model),
 		TokenMode:                firstNonEmpty(p.RuntimeProfile, f.profile),
 		AgentPreset:              boot.NormalizeAgentPreset(firstNonEmpty(p.RuntimeProfile, f.profile)),

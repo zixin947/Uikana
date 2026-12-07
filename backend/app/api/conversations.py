@@ -7,6 +7,8 @@ from app.dependencies import (
     get_store,
 )
 from app.schemas.conversations import (
+    ChildConversationIn,
+    ChildSteerIn,
     ContextDividerCreateIn,
     ContextDividerOut,
     ConversationBranchCreateIn,
@@ -38,7 +40,7 @@ from app.schemas.rag import (
 )
 from app.services.chat_history import ChatHistoryService
 from app.services.extensions import ExtensionRegistryService
-from app.store import LocalStore
+from app.store import JsonObject, LocalStore
 
 router = APIRouter(tags=["conversations"])
 
@@ -99,6 +101,42 @@ async def create_conversation(
     service: ChatHistoryService = Depends(get_chat_history_service),
 ) -> ConversationOut:
     return await service.create_conversation(request)
+
+
+@router.get(
+    "/api/v1/conversations/{conversation_id}/children",
+    response_model=list[ConversationOut],
+)
+async def list_children(
+    conversation_id: str,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> list[ConversationOut]:
+    return await service.list_children(conversation_id)
+
+
+@router.post(
+    "/api/v1/conversations/{conversation_id}/children", response_model=ConversationOut
+)
+async def create_child(
+    conversation_id: str,
+    request: ChildConversationIn,
+    service: ChatHistoryService = Depends(get_chat_history_service),
+) -> ConversationOut:
+    return await service.create_child(conversation_id, request)
+
+
+@router.post("/api/v1/conversations/{conversation_id}/children/{child_id}/steer")
+async def steer_child(
+    conversation_id: str,
+    child_id: str,
+    request: ChildSteerIn,
+    store: LocalStore = Depends(get_store),
+) -> JsonObject:
+    from app.services.kernel_runtime import get_kernel_runtime
+
+    return await get_kernel_runtime(store).steer_child(
+        conversation_id, child_id, request
+    )
 
 
 @router.post(

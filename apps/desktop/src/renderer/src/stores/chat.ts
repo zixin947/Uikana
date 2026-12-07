@@ -97,6 +97,9 @@ export interface Conversation {
   contextLength: ContextLength
   folderId: string | null
   mode?: ConversationMode
+  parentId?: string
+  depth?: number
+  readOnly?: boolean
   workspaceId?: string | null
   workspacePath?: string | null
   workspacePlatform?: string | null
@@ -2092,7 +2095,8 @@ export const useChatStore = defineStore('chat', () => {
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
-    onMessage: (data: unknown) => void
+    onMessage: (data: unknown) => void,
+    includeVault = true
   ): Promise<ChatStreamDonePayload> {
     servicesStore.assertAiReady()
     const vault = useVaultStore()
@@ -2100,7 +2104,9 @@ export const useChatStore = defineStore('chat', () => {
     const chatOnly =
       conversations.value.find((item) => item.id === request.conversationId)?.mode === 'chat'
     const authorization =
-      !chatOnly && vault.summary?.enabled ? await vaultAuthorization().catch(() => '') : ''
+      includeVault && !chatOnly && vault.summary?.enabled
+        ? await vaultAuthorization().catch(() => '')
+        : ''
     if (
       authorization &&
       ui.activePage === 'chat' &&
@@ -2857,6 +2863,9 @@ export const useChatStore = defineStore('chat', () => {
       id: conversation.id,
       title: conversation.title || defaultConversationTitle,
       mode: conversation.mode === 'chat' ? 'chat' : 'agent',
+      parentId: typeof conversation.parentId === 'string' ? conversation.parentId : undefined,
+      depth: typeof conversation.depth === 'number' ? conversation.depth : undefined,
+      readOnly: conversation.readOnly === true || undefined,
       createdAt: Number(conversation.createdAt) || Date.now(),
       updatedAt: Number(conversation.updatedAt) || Date.now(),
       contextLength: normalizeContextLength(conversation.contextLength),
@@ -3439,6 +3448,7 @@ export const useChatStore = defineStore('chat', () => {
     clearContextAfterLatestMessage,
     removeContextDivider,
     sendDraft,
+    streamAssistantReply,
     uploadComposerImage,
     resumeGoal,
     pauseGoal,

@@ -138,7 +138,9 @@ def test_native_ask_tool_disabled(tmp_path: Path, bound_workspace: bool) -> None
         bound_workspace=bound_workspace,
         vision=False,
     )
-    tools = tomllib.loads(text)["tools"]
+    config = tomllib.loads(text)
+    assert config["agent"] == {"max_subagent_depth": 2, "max_subagent_concurrency": 4}
+    tools = config["tools"]
     assert tools["disabled"] == ["ask"]
     assert "ask" not in tools["enabled"]
 

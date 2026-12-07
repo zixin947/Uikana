@@ -114,7 +114,7 @@ def register_workspace(store: LocalStore, path: str, timestamp: int) -> JsonObje
 
 def require_idle_workspace(store: LocalStore, conversation_id: str) -> None:
     runtime = store.kernel_runtime
-    if runtime is not None and runtime.conversation_busy(conversation_id):
+    if runtime is not None and runtime.workspace_busy(conversation_id):
         raise ApiError(409, "kernel_turn_busy", "请在本轮结束后更换工作文件夹。")
 
 
@@ -360,6 +360,10 @@ class WorkspaceSettingsService:
             conversation = self._require_conversation(conversation_id, conversations)
             if conversation.get("mode") == "chat":
                 raise ApiError(400, "chat_mode_project", "纯对话不能绑定工作目录。")
+            if conversation.get("parent_id"):
+                raise ApiError(
+                    409, "child_workspace_inherited", "子会话使用父会话的工作目录。"
+                )
             require_idle_workspace(self._store, conversation_id)
             workspace: JsonObject | None = None
             if request.binding_mode == "project":

@@ -93,7 +93,10 @@ const menuConversation = computed(() =>
 )
 const visibleConversations = computed(() =>
   conversations.value.filter(
-    (item) => (item.mode ?? 'agent') === ui.appMode && !preferences.isConversationArchived(item)
+    (item) =>
+      !item.parentId &&
+      (item.mode ?? 'agent') === ui.appMode &&
+      !preferences.isConversationArchived(item)
   )
 )
 const activeFolders = computed(() =>

@@ -56,3 +56,9 @@
 - Electron 的 `window.api.organizer.status/authorize/bind/sync` 接入 EventKit。提醒事项和日历分别授权，只同步用户选定的系统列表或日历。日程需指定应用分组，日期窗口为最近 30 天至未来 365 天。
 - 桥接通过私有回环接口提交系统快照并回传写入结果。同步关联、冲突和批次记录在 `store/v1/organizer`。两端同时修改时提示冲突，保留两端数据。仅在两端版本仍匹配且系统项目仍位于绑定目标时传播应用侧删除。
 - Swift 桥接使用系统 EventKit，不加第三方依赖。重复日程、系统列表迁移后的失配项保留原状。授权、选定专用列表或日历后才做系统写入验收。 [EventKit 权限](https://developer.apple.com/documentation/eventkit/ekauthorizationstatus)
+
+## 己批子会话契约
+
+- `GET/POST /api/v1/conversations/{id}/children` 列出与创建直接子会话。会话响应新增可选 `parentId`、`depth`、`readOnly`。子会话使用独立历史与内核会话，支持同一子会话追加、停止和重新打开。用户点击引用后，选定的结果进入父会话草稿。
+- 子会话继承授权工作区和限制，创建时可再收紧为只读。工作区变化、祖先失效或权限收紧时重新校验。内核工具委派和持久会话共享深度上限 2。活动任务树最多 4 个回合，共用 48 次模型调用、15 分钟和父回合取消。
+- 复用原聊天流与停止接口。新增 `POST /api/v1/conversations/{id}/children/{child_id}/steer` 校验父子和活动回合归属后转发。无 IPC 和依赖变更。
