@@ -57,3 +57,10 @@ async def merge_worktree(
     task_id: UUID, request: ProjectMergeIn, store: LocalStore = Depends(get_store)
 ) -> JsonObject:
     return await ProjectTeams(store).merge(str(task_id), request)
+
+
+@router.delete("/worktrees/{task_id}")
+async def remove_worktree(
+    task_id: UUID, discard: bool = False, store: LocalStore = Depends(get_store)
+) -> JsonObject:
+    return await ProjectTeams(store).remove(str(task_id), discard=discard)

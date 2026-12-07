@@ -83,3 +83,4 @@
 - `GET/POST /api/v1/project-teams` 管理任务和最多四个已授权的本地项目。启动时为每个项目基于本地 `main` 创建独立 Git 工作树和 Agent 会话，可并行发起任务。会话归属原项目，工作目录绑定到单独的检出目录。
 - `/api/v1/project-teams/projects` 和 `/by-conversation/{id}` 提供项目选择及右侧面板关联。`/worktrees/{id}` 查看与当前本地 `main` 的改动，其 `/check` 运行用户填写的验收命令并记录实际退出码及提交 SHA，`/merge` 按已经验收的工作树提交和原 main 基线复核。合入只接受用户确认的快进更新。支持各项目独立合入，不跨仓库回滚已成功的提交。 [工作树](https://git-scm.com/docs/git-worktree) · [快进合并](https://git-scm.com/docs/git-merge)
 - Git 面板支持由应用登记的链接工作树，外部未登记的工作树仍无法通过面板更改。终端沿用受控工作目录接口。验收命令使用内核原有系统沙箱，只写工作树与临时目录，禁止联网，沙箱不可用时退出。任务和验收存入新的项目 JSON 文件，无迁移和新增依赖。
+- `DELETE /api/v1/project-teams/worktrees/{id}` 删除检出目录、原仓库中对应的工作树元数据和登记，会话记录保留。Agent 回合运行中拒绝删除。有未提交改动、未被任何本地分支包含的提交，或无法确认状态时返回 `worktree_discard_required`，用户再次确认后以 `?discard=true` 删除。创建中断的任务在列表中显示为失败，残留内容同样经确认后删除。

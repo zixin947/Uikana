@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { GitBranch, Plus } from '@lucide/vue'
+import ProjectWorktreeRemove from './ProjectWorktreeRemove.vue'
 import ProjectWorktreeReview from './ProjectWorktreeReview.vue'
 import { teamApi, type ProjectOption, type ProjectTeam } from '../../lib/projectTeams'
 import { useChildSessionsStore } from '../../stores/childSessions'
@@ -53,6 +54,14 @@ async function create(): Promise<void> {
   } finally {
     busy.value = false
   }
+}
+
+function removed(id: string): void {
+  teams.value = teams.value
+    .map((team) => ({ ...team, worktrees: team.worktrees.filter((task) => task.id !== id) }))
+    .filter((team) => team.worktrees.length)
+  if (!active.value) selected.value = teams.value[0]?.id ?? ''
+  if (!selected.value) edit.value = true
 }
 
 async function resolve(id: string | null, approved: boolean): Promise<void> {
@@ -138,6 +147,12 @@ async function resolve(id: string | null, approved: boolean): Promise<void> {
             <ProjectWorktreeReview :task="task" />
           </div>
           <p v-else>{{ task.project }} · {{ task.error ?? '创建中' }}</p>
+          <ProjectWorktreeRemove
+            v-if="task.state !== 'preparing'"
+            :task="task"
+            :disabled="Boolean(task.conversationId && sessions.turns[task.conversationId]?.running)"
+            @removed="removed"
+          />
         </article>
       </template>
     </div>
@@ -176,6 +191,10 @@ h1 {
 .team-create,
 .team-select,
 .team-worktree {
+  display: grid;
+  gap: 8px;
+}
+article {
   display: grid;
   gap: 8px;
 }

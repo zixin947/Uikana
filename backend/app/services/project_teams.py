@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import shutil
 import signal
+from contextlib import nullcontext
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,11 +16,16 @@ from app.errors import ApiError
 from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services.chat_history import ChatHistoryService
+from app.services.kernel_runtime import get_kernel_runtime
 from app.services.managed_worktrees import TEAM_INDEX, WORKTREE_INDEX, owned_base
 from app.services.workspace_files import WorkspaceFileService
 from app.services.workspace_git import _LOCKS, WorkspaceGit
 from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import JsonObject, LocalStore, now_ms
+
+_WORKTREE_LIMIT = 64
+# 正在由本进程创建的任务。重启后遗留的 preparing 记录不在其中。
+_CREATING: set[str] = set()
 
 
 class ProjectTeamIn(BaseModel):
@@ -60,15 +67,22 @@ class ProjectTeams:
             return [self._team(row, tasks) for row in reversed(rows)]
 
     @staticmethod
-    def _team(row: JsonObject, tasks: list[JsonObject]) -> JsonObject:
+    def _public(task: JsonObject) -> JsonObject:
+        output = {
+            key: value
+            for key, value in task.items()
+            if key not in {"source", "checkout", "teamId"}
+        }
+        if task.get("state") == "preparing" and task.get("id") not in _CREATING:
+            output.update(state="failed", error="创建过程已中断，请删除后重新创建。")
+        return output
+
+    @classmethod
+    def _team(cls, row: JsonObject, tasks: list[JsonObject]) -> JsonObject:
         return {
             **row,
             "worktrees": [
-                {
-                    key: value
-                    for key, value in task.items()
-                    if key not in {"source", "checkout", "teamId"}
-                }
+                cls._public(task)
                 for task in tasks
                 if task.get("teamId") == row.get("id")
             ],
@@ -151,14 +165,27 @@ class ProjectTeams:
                     "createdAt": now_ms(),
                 }
             )
-        async with self.store.transaction():
-            teams = self.store.read_items(TEAM_INDEX)
-            projects = self.store.read_items(WORKTREE_INDEX)
-            if len(projects) + len(tasks) > 64:
-                raise ApiError(409, "project_task_limit", "已有工作树数量达到上限。")
-            self.store.write_items(TEAM_INDEX, [*teams, team])
-            self.store.write_items(WORKTREE_INDEX, [*projects, *tasks])
+        creating = {str(task["id"]) for task in tasks}
+        _CREATING.update(creating)
+        try:
+            async with self.store.transaction():
+                teams = self.store.read_items(TEAM_INDEX)
+                projects = self.store.read_items(WORKTREE_INDEX)
+                if len(projects) + len(tasks) > _WORKTREE_LIMIT:
+                    raise ApiError(
+                        409,
+                        "project_task_limit",
+                        f"任务工作树最多 {_WORKTREE_LIMIT} 个，"
+                        "请先删除不再需要的工作树。",
+                    )
+                self.store.write_items(TEAM_INDEX, [*teams, team])
+                self.store.write_items(WORKTREE_INDEX, [*projects, *tasks])
+            await self._prepare(title, tasks)
+        finally:
+            _CREATING.difference_update(creating)
+        return self._team(team, [self._find(str(task["id"])) for task in tasks])
 
+    async def _prepare(self, title: str, tasks: list[JsonObject]) -> None:
         for task in tasks:
             task_id = str(task["id"])
             source = Path(str(task["source"]))
@@ -203,7 +230,6 @@ class ProjectTeams:
                         else "无法创建工作树。"
                     ),
                 )
-        return self._team(team, [self._find(str(task["id"])) for task in tasks])
 
     def current(self, conversation: str) -> JsonObject | None:
         row = next(
@@ -214,15 +240,7 @@ class ProjectTeams:
             ),
             None,
         )
-        return (
-            {
-                key: value
-                for key, value in row.items()
-                if key not in {"source", "checkout", "teamId"}
-            }
-            if row
-            else None
-        )
+        return self._public(row) if row else None
 
     async def _check_owner(self, record: JsonObject) -> tuple[Path, Path, WorkspaceGit]:
         if record.get("state") not in {"ready", "merged"} or not record.get(
@@ -373,6 +391,101 @@ class ProjectTeams:
                     )
                 await self._change(task_id, state="merged", mergedAt=now_ms())
                 return {"merged": True, "revision": after.head}
+
+    async def remove(self, task_id: str, *, discard: bool) -> JsonObject:
+        """删除任务工作树，保留会话记录。
+
+        先删检出目录，再清理原仓库的工作树元数据，最后删除登记，中途失败可以重试。
+        """
+        record = self._find(task_id)
+        source = Path(str(record["source"]))
+        base = owned_base(self.store)
+        checkout = base / UUID(task_id).hex
+        if (
+            record.get("checkout") != str(checkout)
+            or base.resolve() != base
+            or checkout.is_symlink()
+        ):
+            raise ApiError(403, "worktree_path_invalid", "工作树路径不在授权位置。")
+        async with _LOCKS.setdefault(source, asyncio.Lock()):
+            async with _LOCKS.setdefault(checkout, asyncio.Lock()):
+                if task_id in _CREATING:
+                    raise ApiError(409, "worktree_creating", "工作树仍在创建中。")
+                task = self._find(task_id)
+                owner = task.get("conversationId")
+                if owner:
+                    self._require_idle(task)
+                control = get_kernel_runtime(self.store).control
+                async with control.hold(str(owner)) if owner else nullcontext():
+                    if not discard:
+                        await self._require_saved(task, source, checkout)
+                    await self._delete_checkout(source, checkout)
+                    async with self.store.transaction():
+                        rows = [
+                            row
+                            for row in self.store.read_items(WORKTREE_INDEX)
+                            if row["id"] != task_id
+                        ]
+                        self.store.write_items(WORKTREE_INDEX, rows)
+                        if all(row.get("teamId") != task["teamId"] for row in rows):
+                            teams = self.store.read_items(TEAM_INDEX)
+                            self.store.write_items(
+                                TEAM_INDEX,
+                                [row for row in teams if row["id"] != task["teamId"]],
+                            )
+        return {"removed": True}
+
+    async def _require_saved(
+        self, task: JsonObject, source: Path, checkout: Path
+    ) -> None:
+        """确认删除不会丢失内容；无法确认时同样要求用户明确放弃。"""
+        if not checkout.exists() and not self._metadata(source, checkout).exists():
+            return
+        try:
+            _, root, git = await self._check_owner(task)
+            live = await git._status(root)
+            # 工作树使用分离的 HEAD，未被任何本地分支包含的提交会随删除丢失。
+            lost, _ = await git._git(
+                root, "rev-list", "--max-count=1", "HEAD", "--not", "--branches"
+            )
+        except (ApiError, OSError) as error:
+            raise ApiError(
+                409,
+                "worktree_discard_required",
+                "无法确认工作树内的改动是否已保存。",
+            ) from error
+        if live.files or live.busy or lost.strip():
+            raise ApiError(
+                409,
+                "worktree_discard_required",
+                "工作树有未提交的改动或未合入的提交。",
+            )
+
+    @staticmethod
+    def _metadata(source: Path, checkout: Path) -> Path:
+        return source / ".git" / "worktrees" / checkout.name
+
+    async def _delete_checkout(self, source: Path, checkout: Path) -> None:
+        entry = self._metadata(source, checkout)
+        try:
+            if checkout.exists():
+                await asyncio.to_thread(shutil.rmtree, checkout)
+            registered = entry.is_dir()
+            if registered and entry.resolve() != entry:
+                raise ApiError(
+                    403, "worktree_path_invalid", "工作树元数据不在授权位置。"
+                )
+        except OSError as error:
+            raise ApiError(
+                409,
+                "worktree_remove_failed",
+                "工作树目录未能完整删除，请关闭占用它的程序并检查权限后重试。",
+            ) from error
+        # 原项目可能已被移走。创建中断会留下带锁的元数据，需要两次 --force。
+        if registered:
+            await self.git._git(
+                source, "worktree", "remove", "--force", "--force", str(checkout)
+            )
 
 
 async def run_project_check(root: Path, argv: list[str], private: Path) -> JsonObject:

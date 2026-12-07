@@ -37,6 +37,15 @@ export interface CheckoutReview {
   merged: boolean
 }
 
+export class ProjectTeamError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string
+  ) {
+    super(message)
+  }
+}
+
 const base = 'http://127.0.0.1:8000/api/v1/project-teams'
 async function call<T>(path = '', body?: unknown, method?: string): Promise<T> {
   const response = await fetch(base + path, {
@@ -46,7 +55,7 @@ async function call<T>(path = '', body?: unknown, method?: string): Promise<T> {
   })
   if (!response.ok) {
     const error = await response.json().catch(() => null)
-    throw new Error(error?.message ?? '项目工作树操作失败。')
+    throw new ProjectTeamError(error?.message ?? '项目工作树操作失败。', error?.code)
   }
   return await response.json()
 }
@@ -61,5 +70,7 @@ export const teamApi = {
   check: (id: string, command: string, revision: string): Promise<Acceptance> =>
     call(checkout(id) + '/check', { command, revision }),
   merge: (id: string, revision: string): Promise<{ merged: boolean; revision: string }> =>
-    call(checkout(id) + '/merge', { approved: true, revision })
+    call(checkout(id) + '/merge', { approved: true, revision }),
+  remove: (id: string, discard: boolean): Promise<{ removed: boolean }> =>
+    call(checkout(id) + (discard ? '?discard=true' : ''), undefined, 'DELETE')
 }

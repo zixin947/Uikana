@@ -13,5 +13,12 @@ export const useTerminalsStore = defineStore('terminals', () => {
     }
   }
 
-  return { byConversation, register }
+  async function remove(conversationId: string): Promise<void> {
+    const terminal = byConversation[conversationId]
+    if (!terminal) return
+    delete byConversation[conversationId]
+    await window.api.terminal.close(terminal.id).catch(() => {})
+  }
+
+  return { byConversation, register, remove }
 })
