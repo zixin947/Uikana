@@ -13,7 +13,7 @@ macOS 开发启动和打包从仓库的 `kernel/` 按需编译 `uikana-kernel`�
 | `POST /api/v1/agent-runs/{id}/goal/pause` | 使用原生 Goal 暂停。用户继续时通过 `resumeGoal` 入参与同一原生会话衔接。 |
 | `GET /api/v1/conversations/{id}/kernel/files` | 原生 Git 改动、逐文件 Diff 及 内核 检查点列表。 |
 | `POST /api/v1/conversations/{id}/kernel/rewind/{preview,decision}` | 在空闲原生会话预览代码回退，确认后提交同一份计划。未确认预览 90 秒过期。 |
-| `POST /api/v1/conversations/{id}/kernel/compact` | 向空闲原生会话请求压缩。自动压缩由 内核 执行。 |
+| `POST /api/v1/conversations/{id}/kernel/compact` | 向空闲原生会话请求压缩，使用与该会话聊天相同的模型渠道。自动压缩由 内核 执行。 |
 
 ### 会话权限
 

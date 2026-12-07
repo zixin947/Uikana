@@ -1,6 +1,7 @@
 """Run the pinned Darwin CLI against a loopback model fixture and the real API."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -209,7 +211,9 @@ def _port() -> int:
 
 
 @contextlib.contextmanager
-def _api(path: Path, provider: str, binary: Path) -> Iterator[tuple[httpx.Client, int]]:
+def _api(
+    path: Path, provider: str, binary: Path, **overrides: str
+) -> Iterator[tuple[httpx.Client, int]]:
     port = _port()
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("UIKANA_")
@@ -223,6 +227,7 @@ def _api(path: Path, provider: str, binary: Path) -> Iterator[tuple[httpx.Client
         UIKANA_KERNEL_BINARY=str(binary),
         UIKANA_KEYCHAIN_SERVICE=f"Uikana-025-Test-{uuid4().hex}",
     )
+    env.update(overrides)
     with (path / "business.log").open("w+", encoding="utf-8") as log:
         process = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)],
@@ -960,3 +965,55 @@ def test_native_goal_pauses_and_resumes(
             state = client.get(f"/api/v1/agent-runs/{run_id}").raise_for_status().json()
             assert state["goal"]["status"] in {"paused", "blocked"}
             assert state["goal"]["objective"] == "GOAL-DELAY-025 合成目标"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="桌面内核测试需要 macOS")
+def test_manual_compaction_uses_the_routed_channel(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict[str, object]]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先构建桌面内核")
+    address, _ = model_endpoint
+    # 默认模型没有 Key，地址也不可用，只有渠道能连到模型。
+    with _api(
+        tmp_path,
+        f"http://127.0.0.1:{_port()}/v1",
+        binary,
+        UIKANA_API_KEY="",
+        UIKANA_MODEL="unused-default-model",
+        UIKANA_CHANNEL_TEST_KEY=FIXTURE_KEY,
+    ) as (client, _):
+        channel = {
+            "title": "专用渠道",
+            "baseUrl": address,
+            "model": MODEL,
+            "credential": "environment",
+            "envName": "UIKANA_CHANNEL_TEST_KEY",
+        }
+        channels = "/api/v1/models/channels"
+        channel_id = client.post(channels, json=channel).raise_for_status().json()["id"]
+        client.put(
+            "/api/v1/models/routes", json={"agent": channel_id}
+        ).raise_for_status()
+        cid = (
+            client.post("/api/v1/conversations", json={"title": "渠道压缩"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        for index in range(4):
+            _assert_completed(
+                _run(client, cid, f"第 {index} 段资料。" + "背景 " * 4000)
+            )
+        client.put(
+            f"{channels}/{channel_id}", json={**channel, "wire": "responses"}
+        ).raise_for_status()
+
+        result = client.post(f"/api/v1/conversations/{cid}/kernel/compact")
+
+        assert (result.status_code, result.json()) == (200, {"compacted": True})
+        home = tmp_path / "data/kernel" / hashlib.sha256(cid.encode()).hexdigest()
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+        (provider,) = config["providers"]
+        assert (provider["model"], provider["kind"]) == (MODEL, "responses")
+        assert provider["request_url"].endswith("/provider/responses")

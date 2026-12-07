@@ -1067,11 +1067,15 @@ class KernelRuntime:
             raise ApiError(503, "kernel_service_address", "内核需要本地回环服务。")
         async with self.control.hold(conversation_id):
             session = await self.control.session(conversation_id)
-            settings, key = await asyncio.gather(
-                settings_service.load_file(), settings_service.get_api_key()
+            conversation = await ChatHistoryService(self.store).get_conversation(
+                conversation_id
+            )
+            settings, key, channel = await ModelChannels(self.store).select(
+                "chat" if conversation.mode == "chat" else "agent", settings_service
             )
             if not key:
                 raise ApiError(400, "api_key_required", "请先保存 API Key。")
+            wire = channel.wire if channel else "completions"
             host = f"[{server[0]}]" if ":" in server[0] else server[0]
             origin = f"http://{host}:{server[1]}"
             relay_token = secrets.token_urlsafe(32)
@@ -1089,14 +1093,19 @@ class KernelRuntime:
                         [],
                         bound_workspace=session.bound,
                         vision=self._known_vision_model(settings.model),
+                        wire=wire,
                     ),
                 )
                 _write_private(relay_file, f"UIKANA_KERNEL_RELAY_TOKEN={relay_token}\n")
                 self.leases[relay_token] = ProviderLease(
                     key,
-                    _provider_endpoint(settings.base_url),
+                    _provider_endpoint(settings.base_url, wire),
                     settings.model,
                     settings.temperature,
+                    run_id=uuid4(),
+                    conversation_id=conversation_id,
+                    channel_id=str(channel.id) if channel else "default",
+                    wire=wire,
                 )
                 async with self.control.client(binary, session) as client:
                     result = await self.control.request(
