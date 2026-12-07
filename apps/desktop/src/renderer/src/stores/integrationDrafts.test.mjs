@@ -35,9 +35,9 @@ const { integrationPages, visibleIntegrationPages } = await import('../lib/integ
 const { useConversationPreferencesStore } = await import('./conversationPreferences.ts')
 test('全部待接入页面有独立身份、分类、表单及空态', () => {
   assert.equal(new Set(integrationPages.map((page) => page.id)).size, integrationPages.length)
-  assert.ok(integrationPages.length >= 18)
-  // 日程与定时任务已接入 Business API，不再作为页面草稿。
-  for (const id of ['calendar', 'automations']) {
+  assert.ok(integrationPages.length >= 17)
+  // 已接入的页面使用各自的业务组件。
+  for (const id of ['calendar', 'automations', 'chat-mode']) {
     assert.equal(
       integrationPages.some((page) => page.id === id),
       false

@@ -87,6 +87,8 @@ export interface ChatMessage {
   completedRunId?: string
 }
 
+export type ConversationMode = 'agent' | 'chat'
+
 export interface Conversation {
   id: string
   title: string
@@ -94,6 +96,7 @@ export interface Conversation {
   updatedAt: number
   contextLength: ContextLength
   folderId: string | null
+  mode?: ConversationMode
   workspaceId?: string | null
   workspacePath?: string | null
   workspacePlatform?: string | null
@@ -581,7 +584,8 @@ export const useChatStore = defineStore('chat', () => {
   // 创建一个新会话，并立即切换到这个新会话。
   function createConversation(
     folderId: string | null = activeConversation.value?.folderId ?? null,
-    title = defaultConversationTitle
+    title = defaultConversationTitle,
+    mode: ConversationMode = 'agent'
   ): void {
     const now = Date.now()
     const conversation: Conversation = {
@@ -590,8 +594,10 @@ export const useChatStore = defineStore('chat', () => {
       createdAt: now,
       updatedAt: now,
       contextLength: defaultContextLength,
+      mode,
       folderId:
-        folderId && useConversationPreferencesStore().has('archivedProjects', folderId)
+        mode === 'chat' ||
+        (folderId && useConversationPreferencesStore().has('archivedProjects', folderId))
           ? null
           : folderId
     }
@@ -615,8 +621,33 @@ export const useChatStore = defineStore('chat', () => {
     }, '创建会话失败')
   }
 
+  function createConversationInMode(mode = useInterfaceStore().appMode): void {
+    useInterfaceStore().setAppMode(mode)
+    createConversation(
+      mode === 'agent' ? activeConversation.value?.folderId : null,
+      undefined,
+      mode
+    )
+  }
+
+  function restoreModeConversation(mode: ConversationMode): void {
+    if (activeConversation.value && (activeConversation.value.mode ?? 'agent') === mode) return
+    const preferences = useConversationPreferencesStore()
+    const next = conversations.value.find(
+      (item) => (item.mode ?? 'agent') === mode && !preferences.isConversationArchived(item)
+    )
+    if (next) selectConversation(next.id)
+    else createConversation(null, undefined, mode)
+  }
+
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
+    const selected = conversations.value.find((item) => item.id === conversationId)
+    const ui = useInterfaceStore()
+    if (selected && ['chat', 'chat-mode'].includes(ui.activePage)) {
+      const mode = selected.mode ?? 'agent'
+      if (ui.appMode !== mode) ui.setAppMode(mode)
+    }
     activeConversationId.value = conversationId
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
@@ -661,7 +692,7 @@ export const useChatStore = defineStore('chat', () => {
       await saveDesktopStateRemote(activeConversationId.value || null)
 
       if (conversations.value.length === 0) {
-        createConversation()
+        createConversation(null, undefined, targetConversation.mode)
         return
       }
 
@@ -675,6 +706,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function removeConversationLocal(conversationId: string): void {
+    const mode = activeConversation.value?.mode ?? 'agent'
     conversations.value = conversations.value.filter(
       (conversation) => conversation.id !== conversationId
     )
@@ -688,7 +720,11 @@ export const useChatStore = defineStore('chat', () => {
     toolSettingsRequestRegistry.cancel(conversationId)
     delete savingToolSettingsByConversation.value[conversationId]
     if (activeConversationId.value === conversationId) {
-      activeConversationId.value = conversations.value[0]?.id ?? ''
+      const preferences = useConversationPreferencesStore()
+      activeConversationId.value =
+        conversations.value.find(
+          (item) => (item.mode ?? 'agent') === mode && !preferences.isConversationArchived(item)
+        )?.id ?? ''
     }
     unsavedConversationIds.value.delete(conversationId)
   }
@@ -931,6 +967,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!conversationId) {
       return
     }
+    if (conversations.value.find((item) => item.id === conversationId)?.mode === 'chat') return
 
     await Promise.all([
       loadWorkspace(conversationId),
@@ -1667,6 +1704,7 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const conversationId = activeConversationId.value
+    const chatOnly = activeConversation.value?.mode === 'chat'
     const trigger = sourceMessages.findLast((message) => message.role === 'user')
     if (!conversationId || !trigger) return false
     replyRevision += 1
@@ -1704,12 +1742,14 @@ export const useChatStore = defineStore('chat', () => {
           ...(message.imageAttachmentIds ? { imageAttachmentIds: message.imageAttachmentIds } : {})
         })
       )
-      const skillIds = [
-        ...new Set([
-          ...extensionsStore.selectedSkillIds(conversationId),
-          ...(options.skillIds ?? [])
-        ])
-      ]
+      const skillIds = chatOnly
+        ? []
+        : [
+            ...new Set([
+              ...extensionsStore.selectedSkillIds(conversationId),
+              ...(options.skillIds ?? [])
+            ])
+          ]
       const done = await streamAssistantReply(
         {
           conversationId,
@@ -1717,7 +1757,7 @@ export const useChatStore = defineStore('chat', () => {
           messages: requestMessages,
           ...(attachmentIds.length ? { attachmentIds } : {}),
           ...createSkillIdsRequest(skillIds),
-          ragMode: ragStore.consumeNextRagMode(),
+          ragMode: chatOnly ? 'disabled' : ragStore.consumeNextRagMode(),
           collaborationMode: options.collaborationMode,
           resumeGoal: options.resumeGoal,
           resetSession: options.resetSession
@@ -1772,6 +1812,19 @@ export const useChatStore = defineStore('chat', () => {
     const conversationId = activePersistedConversationId.value
     if (!conversationId) return
     const original = composerDrafts.capture(conversationId)
+    if (activeConversation.value?.mode === 'chat') {
+      const text = original.text.trim()
+      if (!text || !canStartGeneration()) return
+      if (!servicesStore.canUseAi) {
+        runtimeError.value = servicesStore.aiUnavailableMessage
+        return
+      }
+      renameActiveConversationFromFirstMessage(text)
+      addMessage('user', text)
+      composerDrafts.clear(conversationId)
+      await generateAssistantReply()
+      return
+    }
     if (/^\s*\/compact\s*$/i.test(original.text)) {
       await requestManualContextCompression()
       if (activeConversationId.value === conversationId && draft.value === original.text)
@@ -2004,7 +2057,10 @@ export const useChatStore = defineStore('chat', () => {
     servicesStore.assertAiReady()
     const vault = useVaultStore()
     const ui = useInterfaceStore()
-    const authorization = vault.summary?.enabled ? await vaultAuthorization().catch(() => '') : ''
+    const chatOnly =
+      conversations.value.find((item) => item.id === request.conversationId)?.mode === 'chat'
+    const authorization =
+      !chatOnly && vault.summary?.enabled ? await vaultAuthorization().catch(() => '') : ''
     if (
       authorization &&
       ui.activePage === 'chat' &&
@@ -2757,6 +2813,7 @@ export const useChatStore = defineStore('chat', () => {
     return {
       id: conversation.id,
       title: conversation.title || defaultConversationTitle,
+      mode: conversation.mode === 'chat' ? 'chat' : 'agent',
       createdAt: Number(conversation.createdAt) || Date.now(),
       updatedAt: Number(conversation.updatedAt) || Date.now(),
       contextLength: normalizeContextLength(conversation.contextLength),
@@ -3281,6 +3338,7 @@ export const useChatStore = defineStore('chat', () => {
     isPreparingAttachments,
     contextFileError,
     isGenerating,
+    isStopRequested,
     streamingConversationIds,
     generationStartedAt,
     generatedTokenCount,
@@ -3310,6 +3368,8 @@ export const useChatStore = defineStore('chat', () => {
     activeRagEnabled,
     activeApprovals,
     createConversation,
+    createConversationInMode,
+    restoreModeConversation,
     selectConversation,
     renameConversation,
     deleteConversation,

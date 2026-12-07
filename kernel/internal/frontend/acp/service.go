@@ -9,12 +9,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"uikana/kernel/internal/state/sessionstore"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"uikana/kernel/internal/state/sessionstore"
 
 	"uikana/kernel/internal/contract/provider"
 	"uikana/kernel/internal/ext/extension/uihub"
@@ -80,8 +80,9 @@ type SessionRebuilder interface {
 
 // AgentInfo identifies this agent to clients in the initialize reply.
 type AgentInfo struct {
-	Name    string
-	Version string
+	Name     string
+	Version  string
+	ChatOnly bool
 }
 
 // Serve runs an ACP agent on r/w (stdin/stdout in production) until the input

@@ -12,6 +12,7 @@ import {
   House,
   LayoutGrid,
   LibraryBig,
+  MessageCircle,
   PanelLeft,
   Search,
   Settings,
@@ -51,7 +52,7 @@ const tools: RailItem[] = [
 const collapsedTools: RailItem[] = [...tools, { id: 'archived', label: '已归档', icon: Archive }]
 
 // 首页（会话页）上是侧栏开关，其他页面上变成返回首页。
-const onHome = computed(() => ui.activePage === 'chat')
+const onHome = computed(() => ['chat', 'chat-mode'].includes(ui.activePage))
 // 侧栏收起时，导航栏补上新建任务、项目、搜索，工具收进一个弹出菜单。
 const sidebarCollapsed = computed(() => onHome.value && !ui.sidebarVisible)
 const popover = ref<{ kind: 'projects' | 'tools'; top: number; left: number } | null>(null)
@@ -85,8 +86,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
 
 function newTask(): void {
   popover.value = null
-  ui.showPage('chat')
-  chatStore.createConversation()
+  chatStore.createConversationInMode()
 }
 
 function openSearch(): void {
@@ -205,9 +205,18 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry"
         title="返回首页"
         aria-label="返回首页"
-        @click="ui.showPage('chat')"
+        @click="ui.setAppMode(ui.appMode)"
       >
         <span class="rail-icon"><House /></span>
+      </button>
+      <button
+        class="rail-entry"
+        :title="ui.appMode === 'chat' ? '切换到 Agent' : '切换到 Chat'"
+        :aria-label="ui.appMode === 'chat' ? '切换到 Agent' : '切换到 Chat'"
+        :data-active="ui.activePage === 'chat-mode' ? 'true' : undefined"
+        @click="ui.setAppMode(ui.appMode === 'chat' ? 'agent' : 'chat')"
+      >
+        <span class="rail-icon"><MessageCircle /></span>
       </button>
     </div>
     <nav v-if="sidebarCollapsed" class="rail-group">
@@ -215,6 +224,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         <span class="rail-icon"><SquarePen /></span>
       </button>
       <button
+        v-if="ui.appMode === 'agent'"
         class="rail-entry"
         title="查看项目"
         aria-label="查看项目"

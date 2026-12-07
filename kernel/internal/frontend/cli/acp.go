@@ -45,6 +45,7 @@ func acpCommand(args []string, version string) int {
 	permissionFlag := fs.String("permission-mode", "", "tool approval posture the session starts in and clients cannot raise: read-only | dontAsk | manual | ask | auto | acceptEdits | bypassPermissions (default: unset, clients choose)")
 	workspaceOnly := fs.Bool("workspace-only", false, "ignore configured extra write roots and confine writes to the session cwd")
 	workspaceAttachments := fs.Bool("workspace-attachments", false, "with --workspace-only, include only the directories explicitly approved by the ACP host")
+	chatOnly := fs.Bool("chat-only", false, "stream text conversation without tools or workspace context")
 	if code, ok := parseCommandFlags(fs, args); !ok {
 		return code
 	}
@@ -102,8 +103,9 @@ func acpCommand(args []string, version string) int {
 		model: *model, profile: profile, plannerOff: plannerMode == "off",
 		networkOverride: networkOverride, workspaceOnly: *workspaceOnly,
 		bashOverride: bashMode, requireSandbox: bashMode == "enforce", workspaceAttachments: *workspaceAttachments,
+		chatOnly: *chatOnly,
 	}
-	info := acp.AgentInfo{Name: "uikana-kernel", Version: version}
+	info := acp.AgentInfo{Name: "uikana-kernel", Version: version, ChatOnly: *chatOnly}
 	if err := acp.Serve(ctx, os.Stdin, os.Stdout, factory, info); err != nil {
 		fmt.Fprintln(os.Stderr, i18n.M.ErrorPrefix, err)
 		return 1
@@ -116,6 +118,7 @@ func acpCommand(args []string, version string) int {
 // desktop, and serve assembly while still adding the host-supplied MCP servers
 // for this session only.
 type acpFactory struct {
+	chatOnly             bool
 	postureCeiling       string
 	permissionAllow      []string
 	model                string
@@ -189,6 +192,9 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 	if root != "" && !filepath.IsAbs(root) {
 		return boot.Options{}, fmt.Errorf("session cwd must be an absolute path: %s", root)
 	}
+	if f.chatOnly && (len(p.AdditionalDirs) > 0 || len(p.MCPServers) > 0 || p.AgentComposition != "" || p.Composition != nil) {
+		return boot.Options{}, errors.New("纯对话不能启用附加目录或扩展")
+	}
 	if f.workspaceOnly && !f.workspaceAttachments && len(p.AdditionalDirs) > 0 {
 		return boot.Options{}, acp.ErrAdditionalDirectoriesDisabled
 	}
@@ -197,6 +203,7 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 		bashOverride = "enforce"
 	}
 	return boot.Options{
+		ChatOnly:         f.chatOnly,
 		AgentComposition: p.AgentComposition, Composition: p.Composition,
 		Model:                    firstNonEmpty(p.Model, f.model),
 		TokenMode:                firstNonEmpty(p.RuntimeProfile, f.profile),

@@ -122,9 +122,6 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
         </div>
       </section>
       <p v-if="state.feedback" class="feedback" role="status">{{ state.feedback }}</p>
-      <button v-if="pageId === 'chat-mode'" class="primary" @click="ui.showPage('chat')">
-        进入 Agent 会话
-      </button>
     </div>
   </section>
 </template>

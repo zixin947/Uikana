@@ -2,9 +2,9 @@ package boot
 
 import (
 	"context"
-	"uikana/kernel/internal/runtime/capability"
 	"runtime"
 	"strings"
+	"uikana/kernel/internal/runtime/capability"
 
 	"uikana/kernel/internal/contract/config"
 	"uikana/kernel/internal/contract/event"
@@ -41,6 +41,9 @@ type promptAssembly struct {
 // Order is the contract: it decides the cache-stable prefix bytes every turn
 // reuses. Saving does not rebuild a runtime; the next build reads saved values.
 func buildPromptAssembly(ctx context.Context, opts Options, cfg *config.Config, root string, shell sandbox.Shell, sink event.Sink, timer *phaseTimer) (promptAssembly, error) {
+	if opts.ChatOnly {
+		return promptAssembly{prompt: "你是 Uikana 的对话助手。根据用户消息与本会话历史回答。你没有工具或本机文件访问能力。"}, nil
+	}
 	sysPrompt, err := cfg.ResolveSystemPromptForRoot(root)
 	if err != nil {
 		if !config.IsMissingSystemPromptFile(err) {

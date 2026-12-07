@@ -204,13 +204,15 @@ func (b *builder) load() error {
 			return err
 		}
 	}
-	b.repo = workspaceRepo(b.ctx, opts.WorkspaceRepo, b.root)
+	if !opts.ChatOnly {
+		b.repo = workspaceRepo(b.ctx, opts.WorkspaceRepo, b.root)
+	}
 	var err error
 	if b.additionalDirs, err = normalizeAdditionalDirs(b.root, opts.AdditionalDirs); err != nil {
 		return err
 	}
 	var migrations configMigrations
-	if opts.Observe == nil {
+	if opts.Observe == nil && !opts.ChatOnly {
 		migrations = runConfigMigrations(b.roots, b.root)
 	}
 	if b.cfg, err = b.loadConfig(); err != nil {
@@ -259,7 +261,9 @@ func (b *builder) load() error {
 
 	migrations.report(b.sink, cfg)
 	b.timer.mark("config")
-	migrateLegacySources(opts, b.sink)
+	if !opts.ChatOnly {
+		migrateLegacySources(opts, b.sink)
+	}
 	b.timer.mark("migrations")
 	b.reportModelNotices()
 	if b.session, err = startSessionRuntime(opts, cfg, b.root, b.sink); err != nil {
@@ -283,7 +287,7 @@ func (b *builder) load() error {
 	b.timer.mark("provider")
 	if opts.resolvedShell != nil {
 		b.shell = *opts.resolvedShell
-	} else {
+	} else if !opts.ChatOnly {
 		confine := sandbox.BashConfine(effectiveBashMode(opts, cfg), opts.roots().SandboxDir())
 		b.shell = resolveShellWithNotice(opts, cfg.Tools.Shell.Prefer, cfg.Tools.Shell.Path, cfg.Tools.Shell.Args, confine, b.stderr, b.sink)
 	}
@@ -319,7 +323,7 @@ func resolveShellWithNotice(opts Options, prefer, path string, args []string, co
 // posture takes the user's own and nothing the workspace declares, and holds no
 // MCP server at all.
 func (b *builder) loadConfig() (*config.Config, error) {
-	if b.opts.Observe == nil {
+	if b.opts.Observe == nil && !b.opts.ChatOnly {
 		return b.roots.LoadForRoot(b.root)
 	}
 	cfg, err := b.roots.LoadUserScopeForRoot(b.root)
@@ -365,6 +369,13 @@ func (b *builder) wireTools() error {
 	opts, cfg, root := b.opts, b.cfg, b.root
 	t := &b.tools
 	t.reg = newToolRegistry(opts)
+	if opts.ChatOnly {
+		t.caps = &capabilitySurface{}
+		t.policy = permission.New("read-only", nil, nil, nil)
+		t.gate = control.NewSharedHeadlessGate(t.policy, opts.HeadlessApprovalMode)
+		b.cleanup = func() {}
+		return nil
+	}
 	t.env = resolveToolEnvironment(opts, cfg, b.roots, root, b.additionalDirs, b.shell, b.stderr)
 	env := t.env
 	// The full inventory registers for use_capability; the provider-visible surface narrows later.
@@ -462,6 +473,16 @@ func (b *builder) wireTools() error {
 func (b *builder) controller() (*control.Controller, error) {
 	t := &b.tools
 	executor := b.executor()
+	if b.opts.ChatOnly {
+		ctrl := control.New(control.Options{
+			ChatOnly: true, Runner: executor, Executor: executor, Sink: b.sink,
+			SystemPrompt: b.prompt.prompt, ModelRef: b.model.ref, ModelEntry: b.model.entry,
+			SessionDir: b.session.dir, Registry: t.reg, Policy: t.policy,
+			Cleanup: func() { defer b.closeLifetime(); b.cleanup() },
+		})
+		b.ext.publish(ctrl)
+		return ctrl, nil
+	}
 	runner, label, err := t.roles.planner(b.opts, executor, b.model.entry.Model, b.prompt.memory.StaticContext(), t.caps.runtime)
 	if err != nil {
 		return nil, err
@@ -710,10 +731,12 @@ func (b *builder) freeze(ctrl *control.Controller) (*BuildResult, error) {
 		}
 	}
 	ctrl.SealObserveSurface()
-	ctrl.ConfigureCompositions(b.roots.Home(), nil)
-	if err := b.finishComposition(ctrl, snap); err != nil {
-		ctrl.ReleaseResources()
-		return nil, err
+	if !b.opts.ChatOnly {
+		ctrl.ConfigureCompositions(b.roots.Home(), nil)
+		if err := b.finishComposition(ctrl, snap); err != nil {
+			ctrl.ReleaseResources()
+			return nil, err
+		}
 	}
 	assembly := &ReusedAssembly{
 		SystemPrompt:            b.prompt.prompt,

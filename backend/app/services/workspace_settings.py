@@ -358,6 +358,8 @@ class WorkspaceSettingsService:
             timestamp = now_ms()
             conversations = self._store.read_items(CONVERSATIONS_INDEX)
             conversation = self._require_conversation(conversation_id, conversations)
+            if conversation.get("mode") == "chat":
+                raise ApiError(400, "chat_mode_project", "纯对话不能绑定工作目录。")
             require_idle_workspace(self._store, conversation_id)
             workspace: JsonObject | None = None
             if request.binding_mode == "project":

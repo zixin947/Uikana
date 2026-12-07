@@ -16,12 +16,12 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"uikana/kernel/internal/state/sessionstore"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"uikana/kernel/internal/state/sessionstore"
 
 	"uikana/kernel/internal/base/nilutil"
 	"uikana/kernel/internal/contract/ablation"
@@ -84,6 +84,7 @@ var errNoSessionPath = errors.New("session has content but no session path; conv
 // Controller drives one chat session. Construct with New; drive with the command
 // methods; observe through the Sink passed in Options.
 type Controller struct {
+	chatOnly              bool
 	providerHealth        providerhealth.Checker
 	composition           *compositionControl
 	compositionMutationMu sync.Mutex
@@ -289,6 +290,7 @@ type externalFolderToolRefs interface {
 // Options carries the already-built pieces setup assembles. Lifecycle metadata
 // lets it mint/rotate session files; Host/Commands surface MCP prompts and slash commands.
 type Options struct {
+	ChatOnly bool
 	Runner   agent.Runner
 	Executor *agent.Agent
 	Observe  *ObserveRun
@@ -475,6 +477,7 @@ func New(opts Options) *Controller {
 		opts.Hooks.SetSessionID(sessionstore.BranchID(opts.SessionPath))
 	}
 	c := &Controller{
+		chatOnly:           opts.ChatOnly,
 		controllerDeps:     newControllerDeps(opts, sink, usageTee, runtimeOwner, pluginCtx),
 		guardianPath:       guardian.PathFor(opts.SessionPath),
 		systemPrompt:       opts.SystemPrompt,

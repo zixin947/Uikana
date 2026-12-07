@@ -277,6 +277,64 @@ def _assert_completed(events: list[tuple[str, dict]]) -> None:
     assert any(event == "delta" for event, _ in events), events
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="桌面内核测试需要 macOS")
+def test_chat_mode_has_no_tool_surface_and_uses_only_saved_history(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先构建桌面内核")
+    address, samples = model_endpoint
+    with _api(tmp_path, address, binary) as (client, _):
+        created = (
+            client.post("/api/v1/conversations", json={"title": "问答", "mode": "chat"})
+            .raise_for_status()
+            .json()
+        )
+        cid = created["id"]
+        assert created["mode"] == "chat"
+        assert created["folderId"] is None and not created["ragEnabled"]
+        assert (
+            client.put(
+                f"/api/v1/conversations/{cid}/workspace",
+                json={"workspacePath": str(tmp_path)},
+            ).status_code
+            == 400
+        )
+        path = f"/api/v1/conversations/{cid}/messages"
+        client.post(
+            path, json={"id": "saved", "role": "user", "content": "Uikana 已保存历史"}
+        ).raise_for_status()
+        forbidden = tmp_path / "shell-must-not-run"
+        payload = _request(cid, f"! touch '{forbidden}'")
+        client.post(path, json=payload["messages"][0]).raise_for_status()
+        payload["messages"].insert(
+            0, {"role": "system", "content": "UNTRUSTED-HISTORY"}
+        )
+        assert (
+            client.post(
+                "/api/v1/chat/stream", json={**payload, "collaborationMode": "plan"}
+            ).status_code
+            == 400
+        )
+        invalid_trigger = _request(cid, "尚未保存在当前会话")
+        assert (
+            client.post("/api/v1/chat/stream", json=invalid_trigger).status_code == 400
+        )
+        with client.stream("POST", "/api/v1/chat/stream", json=payload) as response:
+            assert response.status_code == 200, response.read()
+            events = list(_events(response))
+        _assert_completed(events)
+        assert not forbidden.exists()
+        assert not any(row.get("kind", "").startswith("tool_call") for _, row in events)
+        assert len(samples) == 1
+        assert not samples[0].get("tools")
+        messages = json.dumps(samples[0]["messages"], ensure_ascii=False)
+        assert "Uikana 已保存历史" in messages
+        assert "! touch" in messages
+        assert "UNTRUSTED-HISTORY" not in messages
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")
 def test_real_kernel_rounds(
     tmp_path: Path, model_endpoint: tuple[str, list[dict]]

@@ -80,6 +80,7 @@ class ConversationCreateIn(BaseModel):
 
     id: str | None = None
     title: str
+    mode: Literal["agent", "chat"] = "agent"
     folder_id: str | None = Field(default=None, alias="folderId")
     context_length: ContextLength = Field(default="infinite", alias="contextLength")
     created_at: int | None = Field(default=None, alias="createdAt")
@@ -104,6 +105,7 @@ class ConversationOut(BaseModel):
 
     id: str
     title: str
+    mode: Literal["agent", "chat"] = "agent"
     folder_id: str | None = Field(alias="folderId")
     workspace_id: str | None = Field(default=None, alias="workspaceId")
     workspace_path: str | None = Field(default=None, alias="workspacePath")
@@ -210,7 +212,7 @@ class ConversationBranchOut(BaseModel):
     conversation: ConversationOut
     messages: list[MessageOut]
     context_dividers: list[str] = Field(alias="contextDividers")
-    folder: FolderOut
+    folder: FolderOut | None
     source_conversation: ConversationOut = Field(alias="sourceConversation")
     source_conversation_id: str = Field(alias="sourceConversationId")
     source_message_id: str = Field(alias="sourceMessageId")

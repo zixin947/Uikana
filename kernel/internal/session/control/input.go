@@ -3,8 +3,8 @@ package control
 import (
 	"context"
 	"fmt"
-	"uikana/kernel/internal/state/sessionstore"
 	"strings"
+	"uikana/kernel/internal/state/sessionstore"
 	"unicode"
 
 	"uikana/kernel/internal/contract/planmode"
@@ -123,6 +123,9 @@ func (c *Controller) composeWithGoal(
 	includeHookContext bool,
 	goal, goalStatus, goalStopCause string,
 ) string {
+	if c.chatOnly {
+		return text
+	}
 	c.mu.Lock()
 	plan := c.PlanMode()
 	responseLanguage := c.display.responseLanguage

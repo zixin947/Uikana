@@ -39,18 +39,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: '归档接口尚未接入'
   },
   {
-    id: 'chat-mode',
-    title: 'Chat 对话',
-    group: 'AI 与工具',
-    description: '面向问答和内容创作的独立对话空间。',
-    tabs: ['对话', '对话选项'],
-    fields: [
-      { key: 'model', label: '模型', type: 'select', options: ['跟随模型设置'] },
-      { key: 'context', label: '上下文策略', type: 'select', options: ['最近对话', '完整历史'] }
-    ],
-    empty: '独立 Chat 模式等待后端接入。当前可使用 Agent 会话进行交流。'
-  },
-  {
     id: 'connections',
     title: '远程连接',
     group: '连接',

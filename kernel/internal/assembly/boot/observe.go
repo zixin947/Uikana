@@ -61,6 +61,9 @@ func observeOverrides(opts Options) Options {
 func newToolRegistry(opts Options) *tool.Registry {
 	reg := tool.NewRegistry()
 	reg.Restrict(func(t tool.Tool) bool {
+		if opts.ChatOnly {
+			return false
+		}
 		if opts.Composition != nil && !compositionAdmits(opts.Composition.Resolved)(t) {
 			return false
 		}

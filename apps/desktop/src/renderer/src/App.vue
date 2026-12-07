@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from './stores/chat'
 import { useServicesStore } from './stores/services'
@@ -34,6 +34,14 @@ const ragStore = useRagStore()
 const browser = useBrowserStore()
 const vault = useVaultStore()
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
+const conversationVisible = computed(
+  () =>
+    ['chat', 'chat-mode'].includes(ui.activePage) ||
+    (ui.activePage === 'favorites' && !!ui.favoriteOpenId)
+)
+const pureChatVisible = computed(
+  () => ui.activePage === 'chat-mode' || chatStore.activeConversation?.mode === 'chat'
+)
 
 function applyShortcut(key: string): boolean {
   if (!businessDataReady.value) return false
@@ -54,8 +62,7 @@ function applyShortcut(key: string): boolean {
       window.dispatchEvent(new CustomEvent('uikana:calendar-new'))
       return true
     }
-    ui.showPage('chat')
-    chatStore.createConversation()
+    chatStore.createConversationInMode()
   } else if (key === ',') {
     ui.paletteOpen = false
     if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
@@ -85,8 +92,18 @@ const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (r
     throw new Error('只读业务数据加载失败')
   }
 
-  if (reason === 'initial') chatStore.initializeChat()
+  if (reason === 'initial') {
+    chatStore.initializeChat()
+    ui.setAppMode(chatStore.activeConversation?.mode ?? 'agent')
+  }
 })
+
+watch(
+  [businessDataReady, () => ui.activePage, () => chatStore.activeConversationId],
+  ([ready, page]) => {
+    if (ready && ['chat', 'chat-mode'].includes(page)) chatStore.restoreModeConversation(ui.appMode)
+  }
+)
 
 watch(businessReady, (ready) => {
   if (!ready) {
@@ -175,11 +192,9 @@ onBeforeUnmount(() => {
         />
       </div>
       <div class="workspace-area" :class="{ 'with-tabs': ui.preferences.showSessionTabs }">
-        <SessionTabs v-if="ui.preferences.showSessionTabs" /><ChatView
-          v-show="
-            ui.activePage === 'chat' || (ui.activePage === 'favorites' && !!ui.favoriteOpenId)
-          "
-        />
+        <SessionTabs v-if="ui.preferences.showSessionTabs" />
+        <ChatView v-if="!pureChatVisible" v-show="conversationVisible" />
+        <ChatModePage v-else-if="conversationVisible" />
         <section
           v-if="ui.activePage === 'favorites' && !ui.favoriteOpenId"
           class="favorites-empty"
@@ -195,7 +210,6 @@ onBeforeUnmount(() => {
         <VaultWorkspace v-if="ui.activePage === 'vault'" />
         <CalendarPage v-if="ui.activePage === 'calendar'" />
         <AutomationsPage v-if="ui.activePage === 'automations'" />
-        <ChatModePage v-if="ui.activePage === 'chat-mode'" />
         <IntegrationPage
           v-if="
             ![

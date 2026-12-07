@@ -10,11 +10,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"uikana/kernel/internal/state/sessionstore"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+	"uikana/kernel/internal/state/sessionstore"
 
 	"uikana/kernel/internal/contract/provider"
 	"uikana/kernel/internal/session/control"
@@ -237,6 +237,9 @@ func (s *service) sessionSetMode(ctx context.Context, raw json.RawMessage) (any,
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/set_mode: " + err.Error()}
 	}
+	if s.info.ChatOnly && p.ModeID != sessionModeNormal {
+		return nil, &RPCError{Code: ErrInvalidParams, Message: "纯对话不能切换执行模式"}
+	}
 	sess := s.session(p.SessionID)
 	if sess == nil {
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/set_mode: unknown session " + p.SessionID}
@@ -359,6 +362,14 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 	if sess == nil {
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/prompt: unknown session " + p.SessionID}
 	}
+	if s.info.ChatOnly {
+		for _, block := range p.Prompt {
+			if block.Type != "text" && (block.Type != "resource" || block.Resource == nil ||
+				block.Resource.Blob != "" || block.Resource.MimeType != "text/plain") {
+				return nil, &RPCError{Code: ErrInvalidParams, Message: "纯对话仅支持文本消息"}
+			}
+		}
+	}
 	text, err := promptText(sess.cwd, p.Prompt)
 	if err != nil {
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/prompt: " + err.Error()}
@@ -367,7 +378,10 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/prompt: empty prompt"}
 	}
 	rawText := text
-	text, invokedSkill := s.resolveSlashPrompt(ctx, sess, text)
+	var invokedSkill string
+	if !s.info.ChatOnly {
+		text, invokedSkill = s.resolveSlashPrompt(ctx, sess, text)
+	}
 
 	runCtx, cancel, ok := sess.begin(ctx)
 	if !ok {
@@ -379,7 +393,7 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 	sess.status.beginTurn()
 	s.publishStatus(sess, "phase")
 	sess.sink.setTurnContext(runCtx)
-	if sess.takeGoalDraftMode() {
+	if !s.info.ChatOnly && sess.takeGoalDraftMode() {
 		sess.currentCtrl().SetGoal(text)
 		sess.saveMetaIfPresent()
 	}
@@ -388,7 +402,12 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 		s.finishTurn(ctx, sess)
 		cancel()
 	}()
-	runErr := drainACPInbox(runCtx, sess.ctrl, runPrompt(runCtx, sess.ctrl, text, rawText, invokedSkill))
+	var runErr error
+	if s.info.ChatOnly {
+		runErr = sess.ctrl.RunTurnWithRaw(runCtx, text, rawText, "")
+	} else {
+		runErr = drainACPInbox(runCtx, sess.ctrl, runPrompt(runCtx, sess.ctrl, text, rawText, invokedSkill))
+	}
 
 	statusEvent := sess.status.finishTurn(
 		runErr,

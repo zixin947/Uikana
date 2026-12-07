@@ -2,8 +2,8 @@ package boot
 
 import (
 	"io"
-	"uikana/kernel/internal/state/sessionstore"
 	"time"
+	"uikana/kernel/internal/state/sessionstore"
 
 	"uikana/kernel/internal/contract/agentcomposition"
 	"uikana/kernel/internal/contract/config"
@@ -33,6 +33,7 @@ import (
 // run/serve pass true so a missing key fails fast, chat/desktop false so the UI
 // is reachable before one is set.
 type Options struct {
+	ChatOnly bool
 	// SummarizeFolds keeps the model-written digest for a fold. Without it a
 	// fold moves the earlier conversation into a file the model reads back.
 	SummarizeFolds   bool

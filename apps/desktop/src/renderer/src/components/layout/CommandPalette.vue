@@ -105,8 +105,7 @@ const actions: Match[] = [
     detail: '⌘ N',
     icon: Plus,
     activate: () => {
-      ui.showPage('chat')
-      chat.createConversation()
+      chat.createConversationInMode()
       close()
     }
   },

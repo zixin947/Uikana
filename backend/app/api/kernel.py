@@ -50,6 +50,8 @@ async def forward_model(
         ) from error
     if not isinstance(payload, dict) or payload.get("model") != lease.model:
         raise ApiError(400, "kernel_provider_model_invalid", "模型与本轮设定不符。")
+    if lease.chat_only and (payload.get("tools") or payload.get("functions")):
+        raise ApiError(400, "chat_mode_tools", "纯对话不允许注册工具。")
     payload["temperature"] = lease.temperature
     if lease.vault is not None:
         add_vault_workflow(payload, lease.vault)

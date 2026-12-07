@@ -12,7 +12,6 @@ import {
   FolderInput,
   FolderOpen,
   Inbox,
-  MessageCircle,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -93,7 +92,9 @@ const menuConversation = computed(() =>
   conversations.value.find((item) => item.id === openConversationMenuId.value)
 )
 const visibleConversations = computed(() =>
-  conversations.value.filter((item) => !preferences.isConversationArchived(item))
+  conversations.value.filter(
+    (item) => (item.mode ?? 'agent') === ui.appMode && !preferences.isConversationArchived(item)
+  )
 )
 const activeFolders = computed(() =>
   folders.value.filter((folder) => !preferences.has('archivedProjects', folder.id))
@@ -286,7 +287,11 @@ const ungroupedGroup = computed<SessionGroup>(() =>
   )
 )
 
-const groups = computed(() => [...folderGroups.value, ungroupedGroup.value])
+const groups = computed(() =>
+  ui.appMode === 'chat'
+    ? [{ ...ungroupedGroup.value, isCollapsed: false }]
+    : [...folderGroups.value, ungroupedGroup.value]
+)
 
 watch(
   collapsedFolderIds,
@@ -510,8 +515,7 @@ function getFolderMeta(folder: ConversationFolder): string {
 // 侧栏顶部的新建任务，在当前项目中新建会话。
 function startNewTask(): void {
   closeMenus()
-  ui.showPage('chat')
-  chatStore.createConversation()
+  chatStore.createConversationInMode()
 }
 
 function createInFolder(id: string | null): void {
@@ -640,7 +644,7 @@ watch(
 function handleSelectConversation(conversationId: string): void {
   closeMenus()
   forgetCompleted(conversationId)
-  ui.showPage('chat')
+  ui.setAppMode(ui.appMode)
   chatStore.selectConversation(conversationId)
 }
 
@@ -1159,9 +1163,9 @@ function clearDragState(): void {
 
     <template v-else>
       <div class="project-actions">
-        <button class="new-task-button" type="button" title="新建任务（⌘N）" @click="startNewTask">
+        <button class="new-task-button" type="button" @click="startNewTask">
           <span class="new-task-icon"><Plus :size="17" :stroke-width="1.75" /></span>
-          <span class="new-task-label">新建任务</span>
+          <span class="new-task-label">{{ ui.appMode === 'chat' ? '新建对话' : '新建任务' }}</span>
           <span class="shortcut" aria-label="⌘N"><kbd>⌘</kbd><kbd>N</kbd></span>
         </button>
         <button
@@ -1175,16 +1179,10 @@ function clearDragState(): void {
       </div>
       <p v-if="chatHistoryError" class="sidebar-error" role="alert">{{ chatHistoryError }}</p>
 
-      <section v-if="ui.appMode === 'chat'" class="chat-mode-placeholder" aria-live="polite">
-        <MessageCircle :size="18" aria-hidden="true" />
-        <strong>Chat 模式即将推出</strong>
-        <p>对话记录会显示在这里<br />当前请使用 Agent</p>
-      </section>
-
-      <section v-else class="conversation-section">
+      <section class="conversation-section">
         <div class="project-heading">
-          <span>项目</span>
-          <div class="project-actions-inline">
+          <span>{{ ui.appMode === 'chat' ? '对话历史' : '项目' }}</span>
+          <div v-if="ui.appMode === 'agent'" class="project-actions-inline">
             <button
               type="button"
               :title="allFoldersCollapsed ? '展开所有项目' : '折叠所有项目'"
@@ -1217,7 +1215,11 @@ function clearDragState(): void {
           </div>
         </div>
 
-        <form v-if="isCreatingFolder" class="folder-create" @submit.prevent="commitCreateFolder">
+        <form
+          v-if="ui.appMode === 'agent' && isCreatingFolder"
+          class="folder-create"
+          @submit.prevent="commitCreateFolder"
+        >
           <input
             v-model="newFolderName"
             data-new-folder-input="true"
@@ -1244,6 +1246,7 @@ function clearDragState(): void {
             @drop="handleDropConversation(dropKey(group.key), $event)"
           >
             <div
+              v-if="ui.appMode === 'agent'"
               class="project-row"
               :class="{
                 'menu-open': openFolderMenuId === group.key,
@@ -1384,7 +1387,9 @@ function clearDragState(): void {
                 role="button"
                 tabindex="0"
                 :aria-current="conversation.id === activeConversationId ? 'true' : undefined"
-                :draggable="editingConversationId !== conversation.id"
+                :draggable="
+                  conversation.mode !== 'chat' && editingConversationId !== conversation.id
+                "
                 @click="handleSelectConversation(conversation.id)"
                 @keydown="handleSessionKeydown($event, conversation.id)"
                 @contextmenu.prevent="toggleConversationMenu(conversation.id, $event)"
@@ -1533,33 +1538,35 @@ function clearDragState(): void {
         <button role="menuitem" @click="exportMarkdown(menuConversation)">
           <FileDown :size="13" />导出 Markdown
         </button>
-        <button
-          role="menuitem"
-          :disabled="!menuConversation.workspacePath"
-          @click="copyWorkspace(menuConversation)"
-        >
-          <Copy :size="13" />复制工作区路径
-        </button>
-        <hr />
-        <p class="menu-label"><FolderInput :size="13" />迁移到其他项目</p>
-        <button
-          v-for="folder in activeFolders"
-          :key="folder.id"
-          role="menuitem"
-          class="menu-indent"
-          :disabled="menuConversation.folderId === folder.id"
-          @click="handleMoveConversation(menuConversation, folder.id)"
-        >
-          {{ folder.name }}
-        </button>
-        <button
-          role="menuitem"
-          class="menu-indent"
-          :disabled="menuConversation.folderId === null"
-          @click="handleMoveConversation(menuConversation, null)"
-        >
-          未分组
-        </button>
+        <template v-if="menuConversation.mode !== 'chat'">
+          <button
+            role="menuitem"
+            :disabled="!menuConversation.workspacePath"
+            @click="copyWorkspace(menuConversation)"
+          >
+            <Copy :size="13" />复制工作区路径
+          </button>
+          <hr />
+          <p class="menu-label"><FolderInput :size="13" />迁移到其他项目</p>
+          <button
+            v-for="folder in activeFolders"
+            :key="folder.id"
+            role="menuitem"
+            class="menu-indent"
+            :disabled="menuConversation.folderId === folder.id"
+            @click="handleMoveConversation(menuConversation, folder.id)"
+          >
+            {{ folder.name }}
+          </button>
+          <button
+            role="menuitem"
+            class="menu-indent"
+            :disabled="menuConversation.folderId === null"
+            @click="handleMoveConversation(menuConversation, null)"
+          >
+            未分组
+          </button>
+        </template>
         <hr />
         <button class="danger" role="menuitem" @click="requestDeleteConversation(menuConversation)">
           <Trash2 :size="13" />删除会话
@@ -1697,30 +1704,6 @@ function clearDragState(): void {
   background: rgba(var(--ui-text-rgb), 0.07);
 }
 @media (prefers-reduced-motion: reduce) {
-}
-
-/* Chat 模式占位 */
-.chat-mode-placeholder {
-  display: flex;
-  min-height: 0;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  color: rgba(var(--ui-text-rgb), 0.45);
-  padding: 0 16px 48px;
-  text-align: center;
-}
-.chat-mode-placeholder strong {
-  color: rgba(var(--ui-text-rgb), 0.75);
-  font-size: 13px;
-  font-weight: 500;
-}
-.chat-mode-placeholder p {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
 }
 
 /* 项目区标题 */

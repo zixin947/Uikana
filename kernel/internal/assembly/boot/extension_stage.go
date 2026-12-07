@@ -48,6 +48,9 @@ func startExtensions(ctx context.Context, opts Options, roots config.Roots, root
 	}
 	// A fresh controller has no session path; the handshake only needs a stable identity.
 	ext.sessionID = fmt.Sprintf("boot-%d", ext.generation)
+	if opts.ChatOnly {
+		return ext, nil
+	}
 	ext.warn = func(msg string) {
 		redacted := secrets.RedactCredentials(msg)
 		slog.Warn("boot: extension runtime: "+redacted, "root", root)

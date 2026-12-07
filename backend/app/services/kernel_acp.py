@@ -42,6 +42,7 @@ class AcpClient:
         mode: str,
         *,
         workspace_attachments: bool = False,
+        chat_only: bool = False,
         proxy_environment: dict[str, str] | None = None,
     ) -> "AcpClient":
         env = {
@@ -64,11 +65,12 @@ class AcpClient:
             "--permission-mode",
             mode,
             "--workspace-only",
+            *(("--chat-only",) if chat_only else ()),
             *(("--workspace-attachments",) if workspace_attachments else ()),
             "--sandbox-network",
             "off",
             "--sandbox-bash",
-            "enforce",
+            "auto" if chat_only else "enforce",
             cwd=home,
             env=env,
             stdin=asyncio.subprocess.PIPE,

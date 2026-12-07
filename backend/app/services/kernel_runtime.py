@@ -31,7 +31,7 @@ from app.schemas.agent_runtime import (
     ToolApprovalMode,
     ToolSettingsOut,
 )
-from app.schemas.chat import ChatStreamIn
+from app.schemas.chat import ChatMessageIn, ChatStreamIn
 from app.schemas.conversations import ConversationCreateIn
 from app.schemas.skills import AgentExtensionsSnapshotInternalIn
 from app.schemas.vault import VaultAttribution
@@ -111,6 +111,7 @@ class ProviderLease:
     temperature: float
     rag: JsonObject | None = field(default=None, repr=False)
     vault: VaultBinding | None = field(default=None, repr=False)
+    chat_only: bool = False
 
 
 @dataclass
@@ -134,6 +135,7 @@ class KernelTurn:
     collaboration_mode: str = "chat"
     mode_ready: bool = False
     workspace_id: str | None = None
+    chat_only: bool = False
     vault: VaultBinding | None = None
     vault_filter: VaultPathFilter | None = None
     vault_reads: dict[str, VaultAttribution] = field(default_factory=dict)
@@ -419,6 +421,14 @@ class KernelRuntime:
         self, conversation_id: str, mode: SessionPermissionMode
     ) -> ToolSettingsOut:
         service = WorkspaceSettingsService(self.store)
+        if (
+            mode == "plan"
+            and (
+                await ChatHistoryService(self.store).get_conversation(conversation_id)
+            ).mode
+            == "chat"
+        ):
+            raise ApiError(400, "chat_mode_tools", "纯对话不能进入计划模式。")
         with CancelScope(shield=True):
             async with self._mode_lock(conversation_id):
                 turn = next(
@@ -629,8 +639,49 @@ class KernelRuntime:
         allow_vault: bool = False,
     ) -> StreamingResponse:
         conversation_id = request.conversation_id
-        snapshot = await extensions.build_snapshot(
-            conversation_id=conversation_id, selected_skill_ids=request.skill_ids
+        history = ChatHistoryService(self.store)
+        conversation = (
+            await history.get_conversation(conversation_id) if conversation_id else None
+        )
+        chat_only = conversation is not None and conversation.mode == "chat"
+        if chat_only and conversation_id:
+            if (
+                request.skill_ids
+                or request.attachment_ids
+                or any(m.image_attachment_ids for m in request.messages)
+                or request.vault_focus
+                or request.collaboration_mode != "chat"
+                or request.resume_goal
+            ):
+                raise ApiError(400, "chat_mode_tools", "纯对话仅支持文本消息。")
+            trigger_id = next(
+                (m.id for m in reversed(request.messages) if m.role == "user"), None
+            )
+            stored = await history.list_messages(conversation_id)
+            saved_messages = []
+            for message in stored.messages:
+                if message.role not in {"user", "assistant"}:
+                    continue
+                saved_messages.append(
+                    ChatMessageIn(
+                        id=message.id, role=message.role, content=message.content
+                    )
+                )
+                if message.role == "user" and message.id == trigger_id:
+                    break
+                if message.id in stored.context_dividers:
+                    saved_messages.clear()
+            else:
+                raise ApiError(400, "chat_mode_message", "请先在当前会话保存用户消息。")
+            request = request.model_copy(update={"messages": saved_messages})
+        snapshot = (
+            AgentExtensionsSnapshotInternalIn(
+                registryRevision=1, snapshotSha256="", skills=[]
+            )
+            if chat_only
+            else await extensions.build_snapshot(
+                conversation_id=conversation_id, selected_skill_ids=request.skill_ids
+            )
         )
         if not server or server[0] not in {"127.0.0.1", "::1"}:
             raise ApiError(503, "kernel_service_address", "内核需要本地回环服务。")
@@ -664,7 +715,11 @@ class KernelRuntime:
         )
         folder_id = hashlib.sha256(conversation_id.encode()).hexdigest()
         root = workspace_root(workspace.workspace_path, self.store.data_dir, folder_id)
-        vault = VaultService(self.store).configured() if allow_vault else None
+        vault = (
+            VaultService(self.store).configured()
+            if allow_vault and not chat_only
+            else None
+        )
         if vault and not vault.summary.enabled:
             vault = None
         if vault:
@@ -681,10 +736,14 @@ class KernelRuntime:
         if vault and (focus := vault.focus(request.vault_focus)):
             blocks.append(focus_resource(focus))
         try:
-            rag = await rag_service.conversation_chat_rag(
-                conversation_id,
-                disabled=request.rag_mode == "disabled",
-                request_id=uuid4().hex,
+            rag = (
+                None
+                if chat_only
+                else await rag_service.conversation_chat_rag(
+                    conversation_id,
+                    disabled=request.rag_mode == "disabled",
+                    request_id=uuid4().hex,
+                )
             )
         except ApiError as error:
             if error.code not in {
@@ -703,6 +762,7 @@ class KernelRuntime:
             settings.temperature,
             rag,
             vault=vault,
+            chat_only=chat_only,
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
@@ -754,6 +814,7 @@ class KernelRuntime:
                 finishedAt=None,
             ),
             workspace_id=workspace.workspace_id or None,
+            chat_only=chat_only,
             vault=vault,
             vault_filter=VaultPathFilter(vault.root) if vault else None,
         )
@@ -876,7 +937,7 @@ class KernelRuntime:
         meta = _object(capabilities.get("_meta"))
         vendor = _object(meta.get("uikana.local"))
         steer = _text(_object(vendor.get("sessionSteer")).get("method"))
-        if steer.startswith("_uikana.local/"):
+        if not turn.chat_only and steer.startswith("_uikana.local/"):
             turn.steer_method = steer
         turn.supports_goal_pause = "_uikana.local/session/goal/pause" in meta
         async with self.store.transaction():
@@ -918,6 +979,8 @@ class KernelRuntime:
                     mapping, {"cwd": str(root), "sessionId": turn.session_id}
                 )
 
+        if turn.chat_only:
+            return resume
         async with self._mode_lock(turn.run.conversation_id):
             settings = await WorkspaceSettingsService(self.store).get_tool_settings(
                 turn.run.conversation_id
@@ -1055,6 +1118,7 @@ class KernelRuntime:
                     home,
                     posture,
                     workspace_attachments=turn.vault is not None,
+                    chat_only=turn.chat_only,
                     proxy_environment=network.kernel_environment(proxy_settings),
                 )
             assert client is not None
@@ -1103,6 +1167,9 @@ class KernelRuntime:
                         and params.get("sessionId") == turn.session_id
                         and "id" in packet
                     ):
+                        if turn.chat_only:
+                            await client.reject(packet)
+                            continue
                         async with aclosing(
                             self.permission(turn, root, client, packet, lease.api_key)
                         ) as events:
@@ -1339,6 +1406,8 @@ class KernelRuntime:
                 delta = turn.vault_filter.feed(kind, delta)
             if delta:
                 return turn.delta(kind, delta)
+        if turn.chat_only and kind != "usage_update":
+            return None
         tool_id = _text(update.get("toolCallId"))
         if kind == "tool_call" and tool_id:
             tool_name = _text(update.get("name") or update.get("title"))

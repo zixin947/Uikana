@@ -35,8 +35,8 @@ const projectConversations = computed(() => {
 })
 
 function open(id: string): void {
-  chat.selectConversation(id)
   ui.showPage('chat')
+  chat.selectConversation(id)
 }
 
 function restoreConversation(item: Conversation): void {

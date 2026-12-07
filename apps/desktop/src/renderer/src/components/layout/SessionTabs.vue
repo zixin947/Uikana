@@ -29,8 +29,7 @@ watch(
   }
 )
 function createConversation(): void {
-  ui.showPage('chat')
-  chat.createConversation()
+  chat.createConversationInMode()
 }
 function activate(id: string): void {
   ui.showPage('chat')
@@ -61,7 +60,10 @@ function drop(event: DragEvent, target: string): void {
       v-for="tab in tabs"
       :key="tab.id"
       class="session-tab"
-      :class="{ active: tab.id === chat.activeConversationId && ui.activePage === 'chat' }"
+      :class="{
+        active:
+          tab.id === chat.activeConversationId && ['chat', 'chat-mode'].includes(ui.activePage)
+      }"
       draggable="true"
       @dragstart="start($event, tab.id)"
       @dragover.prevent

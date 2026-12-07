@@ -199,6 +199,8 @@ class ChatHistoryService:
     async def create_conversation(
         self, request: ConversationCreateIn
     ) -> ConversationOut:
+        if request.mode == "chat" and request.folder_id is not None:
+            raise ApiError(400, "chat_mode_project", "纯对话不能绑定项目。")
         async with self._store.transaction():
             folder: JsonObject | None = None
             if request.folder_id is not None:
@@ -218,13 +220,14 @@ class ChatHistoryService:
             record: JsonObject = {
                 "id": normalize_id(request.id, "conv"),
                 "title": normalize_title(request.title),
+                "mode": request.mode,
                 "folder_id": request.folder_id,
                 "workspace_id": workspace_id,
                 "workspace_path": workspace_path,
                 "workspace_platform": "macos",
                 "context_length": request.context_length,
                 "tool_approval_mode": "auto",
-                "rag_enabled": self._default_rag_enabled(),
+                "rag_enabled": request.mode == "agent" and self._default_rag_enabled(),
                 "collaboration_mode": "chat",
                 "disabled_skill_ids": [],
                 "disabled_mcp_server_ids": [],
@@ -289,7 +292,10 @@ class ChatHistoryService:
 
         folders = self._folder_records()
         folder_id = cast(str | None, source.get("folder_id"))
-        if folder_id is None:
+        folder_record: JsonObject | None = None
+        if source.get("mode") == "chat":
+            folder_id = None
+        elif folder_id is None:
             now = now_ms()
             folder_id = f"folder_{uuid4().hex}"
             folder_record: JsonObject = {
@@ -314,6 +320,7 @@ class ChatHistoryService:
         target_source = source_messages[target_index]
         branch: JsonObject = {
             "id": branch_id,
+            "mode": source.get("mode", "agent"),
             "title": (
                 normalize_title(request.title)
                 if request.title is not None
@@ -372,9 +379,10 @@ class ChatHistoryService:
             if item.get("message_id") in id_map
         ]
         self._write_dividers(branch_id, copied_dividers)
-        folder_record["updated_at"] = now
+        if folder_record is not None:
+            folder_record["updated_at"] = now
+            self._store.write_items(FOLDERS_INDEX, folders)
         self._store.write_items(CONVERSATIONS_INDEX, conversations)
-        self._store.write_items(FOLDERS_INDEX, folders)
         self._store.write_json(
             DESKTOP_STATE,
             {
@@ -386,7 +394,9 @@ class ChatHistoryService:
             conversation=self._conversation_out(branch),
             messages=[self._message_out(item) for item in copied],
             contextDividers=[item["message_id"] for item in copied_dividers],
-            folder=self._folder_out(folder_record),
+            folder=(
+                self._folder_out(folder_record) if folder_record is not None else None
+            ),
             sourceConversation=self._conversation_out(source),
             sourceConversationId=conversation_id,
             sourceMessageId=cast(str, target_source["id"]),
@@ -400,6 +410,13 @@ class ChatHistoryService:
         async with self._store.transaction():
             conversations = self._conversation_records()
             record = self._require_conversation_record(conversation_id, conversations)
+            if record.get("mode") == "chat" and (
+                request.folder_id is not None
+                or request.collaboration_mode in {"plan", "goal"}
+            ):
+                raise ApiError(
+                    400, "chat_mode_project", "纯对话不能绑定项目或执行任务。"
+                )
             if "folder_id" in request.model_fields_set:
                 if request.folder_id is not None:
                     self._require_folder_record(request.folder_id)
@@ -429,6 +446,8 @@ class ChatHistoryService:
         async with self._store.transaction():
             conversations = self._conversation_records()
             record = self._require_conversation_record(conversation_id, conversations)
+            if enabled and record.get("mode") == "chat":
+                raise ApiError(400, "chat_mode_rag", "纯对话不能启用知识检索。")
             record["rag_enabled"] = enabled
             record["updated_at"] = now_ms()
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
@@ -870,6 +889,7 @@ class ChatHistoryService:
         return ConversationOut(
             id=cast(str, record["id"]),
             title=cast(str, record["title"]),
+            mode="chat" if record.get("mode") == "chat" else "agent",
             folderId=cast(str | None, record.get("folder_id")),
             workspaceId=cast(str | None, record.get("workspace_id")),
             workspacePath=cast(str | None, record.get("workspace_path")),
