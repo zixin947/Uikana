@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import {
+  Check,
   ChevronDown,
   FolderOpen,
   LoaderCircle,
+  Pencil,
   RefreshCcw,
   ShieldAlert,
-  Terminal
+  Terminal,
+  X
 } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
@@ -81,9 +84,68 @@ function onWorkspacePointerDown(event: PointerEvent): void {
   }
 }
 
-watch(() => activeConversation.value?.id, closeWorkspaceMenu)
-onMounted(() => document.addEventListener('pointerdown', onWorkspacePointerDown))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onWorkspacePointerDown))
+// 与 参考应用 一致：左上角显示会话标题，点开菜单可重命名；后面跟项目标签。
+const titleControl = ref<HTMLElement | null>(null)
+const titleInput = ref<HTMLInputElement | null>(null)
+const titleMenuOpen = ref(false)
+const renaming = ref(false)
+const titleDraft = ref('')
+const titleComposing = ref(false)
+
+function startRename(): void {
+  titleMenuOpen.value = false
+  titleDraft.value = activeConversation.value?.title ?? ''
+  renaming.value = true
+  void nextTick(() => titleInput.value?.select())
+}
+
+function commitRename(): void {
+  if (!renaming.value) return
+  const title = titleDraft.value.trim()
+  const conversation = activeConversation.value
+  renaming.value = false
+  if (conversation && title && title !== conversation.title) {
+    chatStore.renameConversation(conversation.id, title)
+  }
+}
+
+function cancelRename(): void {
+  renaming.value = false
+}
+
+function handleTitleKeydown(event: KeyboardEvent): void {
+  if (titleComposing.value || event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    commitRename()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelRename()
+  }
+}
+
+function onTitlePointerDown(event: PointerEvent): void {
+  if (event.target instanceof Node && !titleControl.value?.contains(event.target)) {
+    titleMenuOpen.value = false
+  }
+}
+
+watch(
+  () => activeConversation.value?.id,
+  () => {
+    closeWorkspaceMenu()
+    titleMenuOpen.value = false
+    renaming.value = false
+  }
+)
+onMounted(() => {
+  document.addEventListener('pointerdown', onWorkspacePointerDown)
+  document.addEventListener('pointerdown', onTitlePointerDown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onWorkspacePointerDown)
+  document.removeEventListener('pointerdown', onTitlePointerDown)
+})
 
 function toggleWorkspace(): void {
   if (!activeWorkspace.value.workspacePath && !project.value?.workspacePath) {
@@ -129,6 +191,53 @@ function handleToggleTerminal(): void {
   <div class="chat-header-wrap">
     <header class="chat-header" data-window-drag>
       <div class="title-group">
+        <div v-if="activeConversation" ref="titleControl" class="title-control" data-window-no-drag>
+          <div v-if="renaming" class="title-edit">
+            <input
+              ref="titleInput"
+              v-model="titleDraft"
+              aria-label="会话名称"
+              maxlength="100"
+              @compositionstart="titleComposing = true"
+              @compositionend="titleComposing = false"
+              @keydown="handleTitleKeydown"
+              @blur="commitRename"
+            />
+            <button type="button" aria-label="保存名称" @mousedown.prevent @click="commitRename">
+              <Check :size="14" />
+            </button>
+            <button type="button" aria-label="取消重命名" @mousedown.prevent @click="cancelRename">
+              <X :size="14" />
+            </button>
+          </div>
+          <button
+            v-else
+            type="button"
+            class="title-button"
+            :aria-label="`会话菜单：${activeConversation.title}`"
+            :aria-expanded="titleMenuOpen"
+            @click="titleMenuOpen = !titleMenuOpen"
+          >
+            <span class="title-text">{{ activeConversation.title }}</span>
+            <ChevronDown class="title-chevron" :class="{ open: titleMenuOpen }" :size="12" />
+          </button>
+          <div
+            v-if="titleMenuOpen"
+            class="title-menu"
+            role="menu"
+            @keydown.esc="titleMenuOpen = false"
+          >
+            <button type="button" role="menuitem" @click="startRename">
+              <Pencil :size="14" />重命名
+            </button>
+          </div>
+        </div>
+        <span
+          v-if="project && !renaming"
+          class="project-badge"
+          :title="project.workspacePath || project.name"
+          >{{ project.name }}</span
+        >
         <span
           v-if="activeWorkspace.workspacePath && accessStatus !== 'ok'"
           class="access-status"
@@ -235,6 +344,117 @@ function handleToggleTerminal(): void {
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+.title-control {
+  position: relative;
+  min-width: 0;
+  margin-left: -8px;
+}
+.title-button {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  cursor: pointer;
+}
+.title-button:hover,
+.title-button[aria-expanded='true'] {
+  background: rgba(var(--ui-text-rgb), 0.06);
+}
+.title-text {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.title-chevron {
+  flex: none;
+  color: var(--ui-muted);
+  transition: transform 150ms ease;
+}
+.title-chevron.open {
+  transform: rotate(180deg);
+}
+.title-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+}
+.title-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.title-menu button:hover {
+  background: var(--ui-hover);
+}
+.title-edit {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 8px;
+}
+.title-edit input {
+  width: min(320px, 40cqw);
+  min-width: 80px;
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.5);
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 15px;
+  outline: none;
+}
+.title-edit button {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.title-edit button:hover {
+  color: var(--ui-text);
+}
+.project-badge {
+  flex-shrink: 1;
+  max-width: 160px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.045);
+  color: var(--ui-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 h2 {
   margin: 0;
@@ -389,6 +609,11 @@ h2 {
     gap: 1px;
   }
   .access-status span {
+    display: none;
+  }
+}
+@container (max-width: 560px) {
+  .project-badge {
     display: none;
   }
 }

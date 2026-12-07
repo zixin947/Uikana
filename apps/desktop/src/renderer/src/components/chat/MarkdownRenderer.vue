@@ -10,6 +10,11 @@ import taskLists from 'markdown-it-task-lists'
 import 'highlight.js/styles/github-dark-dimmed.css'
 import 'katex/dist/katex.min.css'
 import 'markdown-it-texmath/css/texmath.css'
+import { fileIconUrl } from '../../lib/fileIcons'
+import { looksLikeFileName, workspaceRelativePath } from '../../lib/fileReference'
+import { useChatStore } from '../../stores/chat'
+import { useInterfaceStore } from '../../stores/interface'
+import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 
 const props = defineProps<{
   content: string
@@ -49,8 +54,14 @@ function openMedia(target: Element): boolean {
   return true
 }
 function mediaKey(event: KeyboardEvent): void {
-  if (event.key === 'Enter' && event.target instanceof Element && openMedia(event.target))
+  if (event.key !== 'Enter' || !(event.target instanceof Element)) return
+  const fileRef = event.target.closest<HTMLElement>('.file-ref')
+  if (fileRef?.dataset.fileRef) {
     event.preventDefault()
+    void openFileReference(fileRef.dataset.fileRef)
+    return
+  }
+  if (openMedia(event.target)) event.preventDefault()
 }
 let mermaidRenderVersion = 0
 let mermaidId = 0
@@ -78,8 +89,41 @@ const languageAliases: Record<string, string> = {
   zsh: 'bash'
 }
 
+const ui = useInterfaceStore()
+const chatStore = useChatStore()
+const workspaceFiles = useWorkspaceFilesStore()
 const markdown = createMarkdownRenderer()
-const renderedHtml = computed(() => markdown.render(props.content))
+const renderedHtml = computed(() =>
+  markdown.render(props.content, { theme: ui.effectiveTheme === 'light' ? 'light' : 'dark' })
+)
+
+// 点击文件标签：有相对路径时直接预览；只有文件名时在工作区里搜索，唯一命中就打开。
+async function openFileReference(text: string): Promise<void> {
+  const root = chatStore.activeWorkspace.workspacePath
+  if (!root) {
+    ui.notify('当前会话没有工作文件夹，无法打开文件')
+    return
+  }
+  const name = text.slice(text.lastIndexOf('/') + 1)
+  const path = workspaceRelativePath(text, root)
+  if (path) {
+    await workspaceFiles.selectWorkspaceEntry({ kind: 'file', path, name, size: 0 })
+    return
+  }
+  workspaceFiles.searchQuery = name
+  await workspaceFiles.searchWorkspace()
+  const matches = workspaceFiles.searchResults.filter(
+    (entry) => entry.kind === 'file' && entry.name === name
+  )
+  if (matches.length === 1) {
+    workspaceFiles.searchQuery = ''
+    await workspaceFiles.selectWorkspaceEntry(matches[0])
+    return
+  }
+  ui.explorerOpen = true
+  ui.explorerTab = 'files'
+  if (!matches.length) ui.notify(`工作区中没有找到 ${name}`)
+}
 
 let mermaidModulePromise: Promise<(typeof import('mermaid'))['default']> | null = null
 
@@ -153,6 +197,20 @@ function createMarkdownRenderer(): MarkdownIt {
     tokens[index]?.attrSet('rel', 'noopener noreferrer')
 
     return defaultLinkOpen(tokens, index, options, environment, self)
+  }
+
+  // 与 参考应用 一致：行内代码是文件名或路径时，显示为带文件图标的可点击标签。
+  const defaultCodeInline = renderer.renderer.rules.code_inline
+  renderer.renderer.rules.code_inline = (tokens, index, options, environment, self) => {
+    const content = tokens[index]?.content ?? ''
+    if (!looksLikeFileName(content))
+      return defaultCodeInline
+        ? defaultCodeInline(tokens, index, options, environment, self)
+        : `<code>${renderer.utils.escapeHtml(content)}</code>`
+    const name = content.slice(content.lastIndexOf('/') + 1)
+    const theme = (environment as { theme?: 'light' | 'dark' } | undefined)?.theme ?? 'dark'
+    const icon = escapeAttribute(fileIconUrl(name, false, false, theme))
+    return `<code class="file-ref" role="button" tabindex="0" title="打开 ${escapeAttribute(content)}" data-file-ref="${escapeAttribute(content)}"><img class="file-ref-icon" src="${icon}" alt="" draggable="false">${renderer.utils.escapeHtml(content)}</code>`
   }
 
   renderer.renderer.rules.table_open = () => '<div class="markdown-table-scroll"><table>'
@@ -332,6 +390,11 @@ async function handleMarkdownClick(event: MouseEvent): Promise<void> {
     return
   }
   if (!target.closest('a') && openMedia(target)) return
+  const fileRef = target.closest<HTMLElement>('.file-ref')
+  if (fileRef?.dataset.fileRef) {
+    await openFileReference(fileRef.dataset.fileRef)
+    return
+  }
   const copyButton = target.closest<HTMLButtonElement>('.markdown-code-copy')
 
   if (!copyButton) {
@@ -595,13 +658,43 @@ watch(
 }
 
 .markdown-body :deep(code:not(pre code)) {
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
-  border-radius: 5px;
-  background: rgba(var(--ui-text-rgb), 0.64);
-  color: var(--ui-accent);
-  font-family: 'SFMono-Regular', Consolas, monospace;
-  font-size: 0.9em;
-  padding: 0.12em 0.35em;
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.055);
+  color: rgba(var(--ui-text-rgb), 0.9);
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
+    monospace;
+  font-size: 0.875em;
+  padding: 0 5px;
+}
+
+.markdown-body :deep(code.file-ref) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25em;
+  max-width: 100%;
+  padding: 0 0.35em;
+  vertical-align: -0.1em;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.markdown-body :deep(code.file-ref:hover),
+.markdown-body :deep(code.file-ref:focus-visible) {
+  background: rgba(var(--ui-text-rgb), 0.1);
+  outline: none;
+}
+
+.markdown-body :deep(.file-ref-icon) {
+  display: inline-block;
+  width: 1.05em;
+  height: 1.05em;
+  flex: none;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  pointer-events: none;
 }
 
 .markdown-body :deep(.markdown-code-block) {

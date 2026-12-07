@@ -45,6 +45,8 @@ function openVoiceSettings(): void {
 const isToolbarMenuOpen = ref(false)
 const composerInput = ref<InstanceType<typeof ComposerInput> | null>(null)
 const toolbarMoreRef = ref<HTMLElement | null>(null)
+const isAttachMenuOpen = ref(false)
+const attachMenuRef = ref<HTMLElement | null>(null)
 
 type EffortLevel = 'auto' | 'low' | 'medium' | 'high'
 
@@ -279,8 +281,14 @@ function toggleGoalMode(): void {
 }
 
 // 通过主进程打开系统文件选择器，并添加一个文本文件快照。
-function handleSelectContextFile(): void {
-  chatStore.selectContextFile()
+function attachTextFile(): void {
+  isAttachMenuOpen.value = false
+  void chatStore.selectContextFile()
+}
+
+function attachImages(): void {
+  isAttachMenuOpen.value = false
+  void composerInput.value?.selectImages()
 }
 
 // 移除待发送的文件快照，不会修改或删除磁盘原文件。
@@ -406,6 +414,8 @@ function handleDocumentPointerDown(event: PointerEvent): void {
   if (target instanceof Element && target.closest('[data-composer-overlay]')) return
   if (!(target instanceof Node) || !toolbarMoreRef.value?.contains(target))
     isToolbarMenuOpen.value = false
+  if (!(target instanceof Node) || !attachMenuRef.value?.contains(target))
+    isAttachMenuOpen.value = false
 
   if (!(target instanceof Node)) {
     return
@@ -440,6 +450,7 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
   }
 
   isToolbarMenuOpen.value = false
+  isAttachMenuOpen.value = false
   isContextMenuOpen.value = false
   isModelMenuOpen.value = false
   isEffortMenuOpen.value = false
@@ -693,18 +704,6 @@ function stopGenerationTimer(): void {
         <div class="toolbar-left">
           <button
             class="tool-button icon-only"
-            type="button"
-            aria-label="目标推进"
-            :aria-pressed="isGoalModeEnabled"
-            title="目标推进"
-            :class="{ active: isGoalModeEnabled }"
-            :disabled="!canUseAi || activeToolApprovalMode === 'plan'"
-            @click="toggleGoalMode"
-          >
-            <Target :size="16" />
-          </button>
-          <button
-            class="tool-button icon-only"
             title="语音输入（待接入后端）"
             aria-label="语音输入设置"
             @click="openVoiceSettings"
@@ -712,40 +711,60 @@ function stopGenerationTimer(): void {
             <Mic :size="16" />
           </button>
           <button
+            ref="attachMenuRef"
             class="tool-button icon-only"
             type="button"
-            title="添加文本文件"
-            aria-label="添加文本文件"
-            :disabled="!canUseAi || isGenerating || isSelectingContextFile"
-            @click="handleSelectContextFile"
+            title="附加文件或图片"
+            aria-label="附加文件或图片"
+            :class="{ active: isAttachMenuOpen }"
+            :aria-expanded="isAttachMenuOpen"
+            :disabled="!canUseAi"
+            @click="isAttachMenuOpen = !isAttachMenuOpen"
           >
-            <LoaderCircle v-if="isSelectingContextFile" class="loading-icon" :size="16" />
+            <LoaderCircle
+              v-if="isSelectingContextFile || isReadingAttachments"
+              class="loading-icon"
+              :size="16"
+            />
             <Paperclip v-else :size="16" />
           </button>
-          <button
-            class="tool-button icon-only"
-            type="button"
-            title="添加图片"
-            aria-label="添加图片"
-            :disabled="!canUseAi || isReadingAttachments"
-            @click="composerInput?.selectImages()"
+          <FloatingPanel :open="isAttachMenuOpen" :anchor="attachMenuRef" :width="180"
+            ><div class="attach-options" role="menu" aria-label="附加内容">
+              <button
+                type="button"
+                role="menuitem"
+                :disabled="isGenerating || isSelectingContextFile"
+                @click="attachTextFile"
+              >
+                <FileText :size="15" />文本文件
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                :disabled="isReadingAttachments"
+                @click="attachImages"
+              >
+                <ImagePlus :size="15" />图片
+              </button>
+            </div></FloatingPanel
           >
-            <ImagePlus :size="16" />
-          </button>
           <button
             ref="toolbarMoreRef"
             class="tool-button icon-only"
             type="button"
-            :class="{ active: isToolbarMenuOpen }"
+            :class="{ active: isToolbarMenuOpen || isGoalModeEnabled }"
             :aria-expanded="isToolbarMenuOpen"
             aria-label="更多对话选项"
-            title="上下文、Skills 与知识检索"
+            title="目标推进、上下文、Skills 与知识检索"
             @click="isToolbarMenuOpen = !isToolbarMenuOpen"
           >
             <MoreHorizontal :size="16" />
           </button>
+        </div>
+
+        <div class="toolbar-right">
           <button
-            class="tool-button icon-only"
+            class="tool-button icon-only permission-button"
             type="button"
             :aria-label="`权限模式：${permissionMode.label}，点击切换`"
             :aria-pressed="activeToolApprovalMode === 'plan'"
@@ -754,12 +773,9 @@ function stopGenerationTimer(): void {
             :disabled="!businessReady || !activePersistedConversationId || isSavingToolSettings"
             @click="cyclePermissionMode"
           >
-            <MapIcon v-if="activeToolApprovalMode === 'plan'" :size="16" />
-            <Zap v-else :size="16" />
+            <MapIcon v-if="activeToolApprovalMode === 'plan'" :size="15" />
+            <Zap v-else :size="15" />
           </button>
-        </div>
-
-        <div class="toolbar-right">
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
               class="tool-select"
@@ -825,6 +841,18 @@ function stopGenerationTimer(): void {
         <FloatingPanel :open="isToolbarMenuOpen" :anchor="toolbarMoreRef" :width="340"
           ><div class="toolbar-options">
             <p class="toolbar-options-title">对话选项</p>
+            <button
+              class="tool-button"
+              type="button"
+              :aria-pressed="isGoalModeEnabled"
+              :class="{ active: isGoalModeEnabled }"
+              :disabled="!canUseAi || activeToolApprovalMode === 'plan'"
+              title="持续推进直到目标完成"
+              @click="toggleGoalMode"
+            >
+              <Target class="tool-icon" :size="14" />
+              {{ isGoalModeEnabled ? '目标推进开' : '目标推进' }}
+            </button>
             <div ref="contextMenuRef" class="tool-popover-anchor context-popover-anchor">
               <button
                 class="tool-select compact"
@@ -2150,9 +2178,54 @@ function stopGenerationTimer(): void {
   border-color: rgba(var(--ui-text-rgb), 0.08);
   background: var(--ui-surface);
 }
+.composer-panel :deep(.composer-input) {
+  font-size: 15px;
+  line-height: 25px;
+}
 .composer-panel :deep(textarea) {
-  min-height: calc(3 * 22px + 2 * var(--composer-input-padding));
+  min-height: calc(3 * 25px + 2 * var(--composer-input-padding) + 8px);
   padding-top: 12px;
+}
+.toolbar-right .permission-button {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.toolbar-right .permission-button:hover:enabled,
+.toolbar-right .permission-button.active {
+  background: var(--ui-hover);
+  color: var(--ui-text);
+}
+.attach-options {
+  display: grid;
+  padding: 4px;
+}
+.attach-options button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.attach-options button:hover:enabled {
+  background: var(--ui-hover);
+}
+.attach-options button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 .composer-panel :deep(textarea::placeholder) {
   color: rgba(var(--ui-text-rgb), 0.35);

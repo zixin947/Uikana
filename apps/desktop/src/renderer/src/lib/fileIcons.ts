@@ -57,6 +57,16 @@ export function fileIconName(
   return icons.file
 }
 
+// 文件名或扩展名能匹配到专门图标时才视为文件引用，避免把 console.log 之类误判。
+export function hasFileIcon(name: string): boolean {
+  const key = name.toLowerCase()
+  if (lookup(icons.fileNames, key)) return true
+  for (let index = key.indexOf('.'); index !== -1; index = key.indexOf('.', index + 1)) {
+    if (lookup(icons.fileExtensions, key.slice(index + 1))) return true
+  }
+  return false
+}
+
 export function fileIconUrl(
   name: string,
   isDirectory: boolean,
