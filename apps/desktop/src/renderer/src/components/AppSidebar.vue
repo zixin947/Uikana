@@ -93,9 +93,17 @@ const menuConversation = computed(() =>
   conversations.value.find((item) => item.id === openConversationMenuId.value)
 )
 const visibleConversations = computed(() =>
-  conversations.value.filter((item) => !preferences.has('archived', item.id))
+  conversations.value.filter((item) => !preferences.isConversationArchived(item))
 )
-const archivedCount = computed(() => conversations.value.length - visibleConversations.value.length)
+const activeFolders = computed(() =>
+  folders.value.filter((folder) => !preferences.has('archivedProjects', folder.id))
+)
+const archivedCount = computed(
+  () =>
+    conversations.value.filter((item) => preferences.has('archived', item.id)).length +
+    folders.value.length -
+    activeFolders.value.length
+)
 
 // 收藏页：支持搜索、按收藏时间 / 最新活跃 / 项目排序，以及已归档收藏。
 const FAVORITE_SORT_LABELS: Record<FavoriteSort, string> = {
@@ -123,7 +131,7 @@ const allFavorites = computed(() =>
     .map((conversation) => ({
       conversation,
       folder: folders.value.find((folder) => folder.id === conversation.folderId) ?? null,
-      archived: preferences.has('archived', conversation.id),
+      archived: preferences.isConversationArchived(conversation),
       starredAt: preferences.starredAt(conversation.id) ?? conversation.updatedAt,
       projectHeading: null as string | null
     }))
@@ -250,7 +258,7 @@ const activeFolderId = computed(() => {
 const currentGroupKey = computed(() => activeFolderId.value ?? UNGROUPED_KEY)
 
 const folderGroups = computed<SessionGroup[]>(() => {
-  return folders.value
+  return activeFolders.value
     .map((folder) => {
       const folderConversations = sortConversations(
         visibleConversations.value.filter((conversation) => conversation.folderId === folder.id)
@@ -551,6 +559,12 @@ async function importProject(): Promise<void> {
 
 // 新建或导入项目后直接进入：有会话打开最近的，没有就新建一个。
 function enterNewProject(folderId: string): void {
+  if (preferences.has('archivedProjects', folderId)) {
+    ui.archiveTab = 'projects'
+    ui.showPage('archived')
+    ui.notify('此项目已归档，可在此恢复')
+    return
+  }
   const group = groups.value.find((entry) => entry.key === folderId)
   if (group?.isCollapsed) toggleFolder(folderId)
   const target = group ? latestConversation(group) : undefined
@@ -615,8 +629,11 @@ watch(
     if (page !== 'favorites') return
     favoriteQuery.value = ''
     favoriteSortOpen.value = false
-    favoriteFilter.value =
-      ui.favoriteOpenId && preferences.has('archived', ui.favoriteOpenId) ? 'archived' : 'active'
+    favoriteFilter.value = allFavorites.value.some(
+      (entry) => entry.conversation.id === ui.favoriteOpenId && entry.archived
+    )
+      ? 'archived'
+      : 'active'
   }
 )
 
@@ -828,8 +845,10 @@ function toggleConversationMenu(conversationId: string, event: MouseEvent): void
 function toggleConversationPreference(type: 'pinned' | 'archived', item: Conversation): void {
   const enabled = preferences.toggle(type, item.id)
   closeMenus()
-  if (type === 'archived' && enabled && item.id === activeConversationId.value)
+  if (type === 'archived' && enabled && item.id === activeConversationId.value) {
+    ui.archiveTab = 'conversations'
     ui.showPage('archived')
+  }
   ui.notify(
     type === 'pinned'
       ? enabled
@@ -839,6 +858,14 @@ function toggleConversationPreference(type: 'pinned' | 'archived', item: Convers
         ? '会话已归档'
         : '会话已恢复到侧栏'
   )
+}
+
+function archiveProject(folder: ConversationFolder): void {
+  preferences.setPreference('archivedProjects', folder.id, true)
+  closeMenus()
+  ui.archiveTab = 'projects'
+  ui.showPage('archived')
+  ui.notify('项目已归档')
 }
 
 async function exportMarkdown(item: Conversation): Promise<void> {
@@ -1321,6 +1348,9 @@ function clearDragState(): void {
                   <FolderOpen :size="13" />
                   {{ group.folder.workspacePath ? '更换项目目录' : '关联项目目录' }}
                 </button>
+                <button type="button" role="menuitem" @click="archiveProject(group.folder)">
+                  <Archive :size="13" />归档项目
+                </button>
                 <hr />
                 <button
                   type="button"
@@ -1513,7 +1543,7 @@ function clearDragState(): void {
         <hr />
         <p class="menu-label"><FolderInput :size="13" />迁移到其他项目</p>
         <button
-          v-for="folder in folders"
+          v-for="folder in activeFolders"
           :key="folder.id"
           role="menuitem"
           class="menu-indent"
@@ -1538,7 +1568,7 @@ function clearDragState(): void {
     </Teleport>
     <footer v-if="ui.activePage !== 'favorites'" class="project-footer">
       <button
-        :aria-label="archivedCount ? `查看已归档会话（${archivedCount}）` : '查看已归档会话'"
+        :aria-label="archivedCount ? `查看已归档（${archivedCount}）` : '查看已归档'"
         @click="ui.showPage('archived')"
       >
         <Archive :size="15" />已归档<small v-if="archivedCount">{{ archivedCount }}</small>

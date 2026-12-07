@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { ArrowLeft, Search, Plus, Inbox, Info, Plug } from '@lucide/vue'
-import { integrationPage } from '../../lib/integrationPages'
+import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useIntegrationDraftsStore } from '../../stores/integrationDrafts'
 import { useSettingsStore } from '../../stores/settings'
 import { useInterfaceStore } from '../../stores/interface'
@@ -13,7 +13,7 @@ function openPlatform(index: number): void {
   settings.openSettings()
 }
 const drafts = useIntegrationDraftsStore()
-const definition = computed(() => integrationPage(props.pageId))
+const definition = computed(() => visibleIntegrationPages.find((page) => page.id === props.pageId))
 const state = computed(() => drafts.page(props.pageId))
 watch(
   () => props.pageId,

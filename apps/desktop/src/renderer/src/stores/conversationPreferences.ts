@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import type { Conversation } from './chat'
 
-type Preference = 'pinned' | 'archived'
+type Preference = 'pinned' | 'archived' | 'archivedProjects'
 interface StarRecord {
   id: string
   at: number
@@ -9,6 +10,7 @@ interface StarRecord {
 interface PreferenceRecords {
   pinned: string[]
   archived: string[]
+  archivedProjects: string[]
   // 收藏需要记录收藏时间，供收藏页按收藏时间排序。
   starred: StarRecord[]
 }
@@ -20,10 +22,11 @@ function read(): PreferenceRecords {
     return {
       pinned: valid(value?.pinned),
       archived: valid(value?.archived),
+      archivedProjects: valid(value?.archivedProjects),
       starred: validStars(value?.starred)
     }
   } catch {
-    return { pinned: [], archived: [], starred: [] }
+    return { pinned: [], archived: [], archivedProjects: [], starred: [] }
   }
 }
 
@@ -54,13 +57,25 @@ export const useConversationPreferencesStore = defineStore('conversation-prefere
     return records.value[type].includes(id)
   }
 
-  function toggle(type: Preference, id: string): boolean {
-    const enabled = !has(type, id)
+  function setPreference(type: Preference, id: string, enabled: boolean): void {
+    if (has(type, id) === enabled) return
     records.value[type] = enabled
       ? [...records.value[type], id]
       : records.value[type].filter((value) => value !== id)
     save()
+  }
+
+  function toggle(type: Preference, id: string): boolean {
+    const enabled = !has(type, id)
+    setPreference(type, id, enabled)
     return enabled
+  }
+
+  function isConversationArchived(conversation: Pick<Conversation, 'id' | 'folderId'>): boolean {
+    return (
+      has('archived', conversation.id) ||
+      (conversation.folderId !== null && has('archivedProjects', conversation.folderId))
+    )
   }
 
   function isStarred(id: string): boolean {
@@ -85,5 +100,14 @@ export const useConversationPreferencesStore = defineStore('conversation-prefere
     return starred
   }
 
-  return { has, toggle, isStarred, starredAt, setStarred, toggleStar }
+  return {
+    has,
+    setPreference,
+    toggle,
+    isConversationArchived,
+    isStarred,
+    starredAt,
+    setStarred,
+    toggleStar
+  }
 })

@@ -1,5 +1,6 @@
 import { isUuid } from '../lib/uuid'
 import { useComposerDraftsStore } from './composerDrafts'
+import { useConversationPreferencesStore } from './conversationPreferences'
 import type { ComposerDraft, ImageDraft } from './composerDrafts'
 import {
   ComposerMaterialError,
@@ -589,7 +590,10 @@ export const useChatStore = defineStore('chat', () => {
       createdAt: now,
       updatedAt: now,
       contextLength: defaultContextLength,
-      folderId
+      folderId:
+        folderId && useConversationPreferencesStore().has('archivedProjects', folderId)
+          ? null
+          : folderId
     }
 
     unsavedConversationIds.value.add(conversation.id)

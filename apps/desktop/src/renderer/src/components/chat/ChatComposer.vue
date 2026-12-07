@@ -2,7 +2,6 @@
 import {
   CornerDownLeft,
   MoreHorizontal,
-  Mic,
   Check,
   ChevronsUpDown,
   Database,
@@ -31,17 +30,11 @@ import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
 import { useExtensionsStore } from '../../stores/extensions'
 
-import { useInterfaceStore } from '../../stores/interface'
 import FloatingPanel from '../layout/FloatingPanel.vue'
 import ComposerInput from './ComposerInput.vue'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 
-const ui = useInterfaceStore()
 const emit = defineEmits<{ rewind: [] }>()
-function openVoiceSettings(): void {
-  ui.settingsPage = 'voice'
-  settingsStore.openSettings()
-}
 const isToolbarMenuOpen = ref(false)
 const composerInput = ref<InstanceType<typeof ComposerInput> | null>(null)
 const toolbarMoreRef = ref<HTMLElement | null>(null)
@@ -702,14 +695,6 @@ function stopGenerationTimer(): void {
 
       <div class="toolbar">
         <div class="toolbar-left">
-          <button
-            class="tool-button icon-only"
-            title="语音输入（待接入后端）"
-            aria-label="语音输入设置"
-            @click="openVoiceSettings"
-          >
-            <Mic :size="16" />
-          </button>
           <button
             ref="attachMenuRef"
             class="tool-button icon-only"

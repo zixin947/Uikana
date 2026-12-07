@@ -25,7 +25,7 @@ import ShortcutPanel from './ShortcutPanel.vue'
 import BrowserSettings from '../browser/BrowserSettings.vue'
 import IntegrationPage from '../integrations/IntegrationPage.vue'
 import VaultSettingsPanel from '../vault/VaultSettingsPanel.vue'
-import { integrationPages } from '../../lib/integrationPages'
+import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useInterfaceStore } from '../../stores/interface'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 
@@ -41,7 +41,7 @@ const settingsNavigation = [
   { id: 'appearance', title: '外观', group: '界面与交互', icon: Palette },
   { id: 'shortcuts', title: '快捷键', group: '界面与交互', icon: Keyboard },
   { id: 'updates', title: '关于与更新', group: '系统', icon: RefreshCw },
-  ...integrationPages.map((page) => ({ ...page, icon: Plug }))
+  ...visibleIntegrationPages.map((page) => ({ ...page, icon: Plug }))
 ]
 const navigationGroups = ['界面与交互', 'AI 与工具', '工作空间', '连接', '系统']
 const settingsStore = useSettingsStore()
@@ -49,7 +49,8 @@ const { isSettingsOpen } = storeToRefs(settingsStore)
 
 useDialogFocus(panelRef, isSettingsOpen, settingsStore.closeSettings)
 const activeTab = computed({
-  get: () => ui.settingsPage,
+  get: () =>
+    settingsNavigation.some((item) => item.id === ui.settingsPage) ? ui.settingsPage : 'model',
   set: (value) => {
     ui.settingsPage = value
   }

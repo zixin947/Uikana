@@ -1,13 +1,24 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { FileText, Globe, Search, MessageSquare, Plus, Settings, Terminal, X } from '@lucide/vue'
+import {
+  Archive,
+  FileText,
+  Globe,
+  Search,
+  MessageSquare,
+  Plus,
+  Settings,
+  Terminal,
+  X
+} from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
 import { useWorkspaceFilesStore, type WorkspaceEntry } from '../../stores/workspaceFiles'
 import { useDialogFocus } from '../../lib/useDialogFocus'
-import { integrationPages } from '../../lib/integrationPages'
+import { visibleIntegrationPages } from '../../lib/integrationPages'
+import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 
 interface Match {
   id: string
@@ -25,6 +36,7 @@ interface MessageHit {
 
 const ui = useInterfaceStore()
 const chat = useChatStore()
+const preferences = useConversationPreferencesStore()
 const settings = useSettingsStore()
 const workspace = useWorkspaceFilesStore()
 const { paletteOpen } = storeToRefs(ui)
@@ -47,7 +59,11 @@ const sectionIndex = [
   { id: 'appearance', title: '外观', keywords: '主题 浅色 深色 系统' },
   { id: 'shortcuts', title: '快捷键', keywords: '键盘 命令' },
   { id: 'updates', title: '关于与更新', keywords: '版本 下载' },
-  ...integrationPages.map(({ id, title, description }) => ({ id, title, keywords: description }))
+  ...visibleIntegrationPages.map(({ id, title, description }) => ({
+    id,
+    title,
+    keywords: description
+  }))
 ]
 
 function close(): void {
@@ -74,6 +90,15 @@ function openFile(entry: WorkspaceEntry): void {
   void workspace.selectWorkspaceEntry(entry)
 }
 const actions: Match[] = [
+  {
+    id: 'archived',
+    title: '查看已归档',
+    icon: Archive,
+    activate: () => {
+      ui.showPage('archived')
+      close()
+    }
+  },
   {
     id: 'new',
     title: '新建会话',
@@ -114,6 +139,11 @@ const actions: Match[] = [
   }
 ]
 
+const activeConversations = computed(() =>
+  chat.conversations.filter((item) => !preferences.isConversationArchived(item))
+)
+const activeIds = computed(() => new Set(activeConversations.value.map((item) => item.id)))
+
 const groups = computed(() => {
   const term = keyword.value
   const matches = (value: string): boolean => !term || value.toLocaleLowerCase().includes(term)
@@ -121,7 +151,7 @@ const groups = computed(() => {
     { name: '快捷动作', items: actions.filter((item) => matches(item.title)) },
     {
       name: '会话',
-      items: chat.conversations
+      items: activeConversations.value
         .filter((item) => matches(item.title))
         .slice(0, 20)
         .map((item): Match => ({
@@ -133,13 +163,15 @@ const groups = computed(() => {
     },
     {
       name: '历史消息',
-      items: messageHits.value.map((hit): Match => ({
-        id: 'message-' + hit.conversationId + '-' + hit.messageId,
-        title: hit.excerpt,
-        detail: hit.title,
-        icon: MessageSquare,
-        activate: () => open(hit.conversationId, hit.messageId)
-      }))
+      items: messageHits.value
+        .filter((hit) => activeIds.value.has(hit.conversationId))
+        .map((hit): Match => ({
+          id: 'message-' + hit.conversationId + '-' + hit.messageId,
+          title: hit.excerpt,
+          detail: hit.title,
+          icon: MessageSquare,
+          activate: () => open(hit.conversationId, hit.messageId)
+        }))
     },
     {
       name: '工作区文件',
@@ -195,7 +227,7 @@ watch(
       const q = encodeURIComponent(term)
       const [messages, files] = await Promise.allSettled([
         get<MessageHit[]>(base + '/workbench/search?q=' + q, controller.signal),
-        chat.activeWorkspace.workspacePath
+        activeIds.value.has(id) && chat.activeWorkspace.workspacePath
           ? get<{ items: WorkspaceEntry[] }>(
               scope + '?kind=file&limit=20&q=' + q,
               controller.signal

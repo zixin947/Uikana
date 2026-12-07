@@ -31,7 +31,8 @@ const hook = registerHooks({
 })
 
 const { useIntegrationDraftsStore } = await import('./integrationDrafts.ts')
-const { integrationPages } = await import('../lib/integrationPages.ts')
+const { integrationPages, visibleIntegrationPages } = await import('../lib/integrationPages.ts')
+const { useConversationPreferencesStore } = await import('./conversationPreferences.ts')
 test('全部待接入页面有独立身份、分类、表单及空态', () => {
   assert.equal(new Set(integrationPages.map((page) => page.id)).size, integrationPages.length)
   assert.ok(integrationPages.length >= 18)
@@ -74,6 +75,69 @@ test('待接入动作仅反馈状态，不能发起网络写入', () => {
   } finally {
     globalThis.fetch = oldFetch
     disposePinia(pinia)
+  }
+})
+
+test('隐藏功能不进入设置索引，保留继续开发的入口', () => {
+  const exposed = new Set(visibleIntegrationPages.map((page) => page.id))
+  for (const id of [
+    'archived',
+    'voice',
+    'vision',
+    'storage',
+    'prompts',
+    'connections',
+    'feishu',
+    'dingtalk',
+    'slack',
+    'wechat',
+    'api',
+    'account'
+  ])
+    assert.equal(exposed.has(id), false, id)
+  for (const id of ['proxy', 'channels', 'usage', 'terminal-input'])
+    assert.equal(exposed.has(id), true, id)
+})
+
+test('项目归档可重新加载，恢复后兼容旧会话归档、收藏和置顶', () => {
+  let stored = JSON.stringify({
+    pinned: ['one'],
+    archived: ['two'],
+    starred: [{ id: 'one', at: 10 }]
+  })
+  const previousWindow = globalThis.window
+  globalThis.window = {
+    localStorage: {
+      getItem: () => stored,
+      setItem: (_, value) => {
+        stored = value
+      }
+    }
+  }
+  const pinia = createPinia()
+  const reopenedPinia = createPinia()
+  try {
+    const before = useConversationPreferencesStore(pinia)
+    const one = { id: 'one', folderId: 'project' }
+    const two = { id: 'two', folderId: 'project' }
+    assert.equal(before.isConversationArchived(one), false)
+    assert.equal(before.isConversationArchived(two), true)
+    before.setPreference('archivedProjects', 'project', true)
+    const reopened = useConversationPreferencesStore(reopenedPinia)
+    assert.equal(reopened.isConversationArchived(one), true)
+    assert.equal(reopened.isConversationArchived(two), true)
+    assert.equal(reopened.isConversationArchived({ id: 'three', folderId: null }), false)
+    reopened.setPreference('archivedProjects', 'project', false)
+    reopened.setPreference('archivedProjects', 'project', false)
+    assert.equal(reopened.isConversationArchived(one), false)
+    assert.equal(reopened.isConversationArchived(two), true)
+    assert.equal(reopened.has('pinned', 'one'), true)
+    assert.equal(reopened.starredAt('one'), 10)
+  } finally {
+    disposePinia(pinia)
+    disposePinia(reopenedPinia)
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
   }
 })
 hook.deregister()

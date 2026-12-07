@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch, type Component } from 'vue'
 import {
+  Archive,
   Blocks,
   Bookmark,
   CalendarDays,
@@ -13,8 +14,8 @@ import {
   LibraryBig,
   PanelLeft,
   Search,
-  SquarePen,
-  UserRound
+  Settings,
+  SquarePen
 } from '@lucide/vue'
 import ObsidianIcon from './ObsidianIcon.vue'
 import { useChatStore, type ConversationFolder } from '../../stores/chat'
@@ -47,6 +48,7 @@ const tools: RailItem[] = [
   { id: 'automations', label: '定时任务', icon: Clock },
   { id: 'extensions', label: 'MCP/Skills', icon: Blocks, settings: true }
 ]
+const collapsedTools: RailItem[] = [...tools, { id: 'archived', label: '已归档', icon: Archive }]
 
 // 首页（会话页）上是侧栏开关，其他页面上变成返回首页。
 const onHome = computed(() => ui.activePage === 'chat')
@@ -56,7 +58,9 @@ const popover = ref<{ kind: 'projects' | 'tools'; top: number; left: number } | 
 const openingProject = ref(false)
 
 const projects = computed(() =>
-  [...chatStore.folders].sort((first, second) => second.updatedAt - first.updatedAt)
+  chatStore.folders
+    .filter((folder) => !preferences.has('archivedProjects', folder.id))
+    .sort((first, second) => second.updatedAt - first.updatedAt)
 )
 
 function togglePopover(kind: 'projects' | 'tools', event: MouseEvent): void {
@@ -99,6 +103,12 @@ function projectMeta(folder: ConversationFolder): string {
 // 打开项目里最近的会话；空项目新建一个会话。
 function enterProject(folderId: string): void {
   popover.value = null
+  if (preferences.has('archivedProjects', folderId)) {
+    ui.archiveTab = 'projects'
+    ui.showPage('archived')
+    ui.notify('此项目已归档，可在此恢复')
+    return
+  }
   const latest = chatStore.conversations
     .filter((item) => item.folderId === folderId && !preferences.has('archived', item.id))
     .reduce<(typeof chatStore.conversations)[number] | undefined>(
@@ -127,10 +137,10 @@ function isActive(item: RailItem): boolean {
 }
 
 function openFavorites(): void {
-  const activeId = chatStore.activeConversationId
+  const item = chatStore.activeConversation
   const keepOpen =
-    !!activeId && preferences.isStarred(activeId) && !preferences.has('archived', activeId)
-  ui.openFavorites(keepOpen ? activeId : null)
+    item && preferences.isStarred(item.id) && !preferences.isConversationArchived(item)
+  ui.openFavorites(keepOpen ? item.id : null)
 }
 
 function open(item: RailItem): void {
@@ -270,9 +280,9 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry rail-avatar"
         title="设置"
         aria-label="打开设置"
-        @click="openSettings('account')"
+        @click="openSettings('model')"
       >
-        <UserRound :size="16" />
+        <Settings :size="16" />
       </button>
     </footer>
     <Teleport to="body">
@@ -316,7 +326,7 @@ function handleFavoriteDrop(event: DragEvent): void {
           </template>
           <template v-else>
             <button
-              v-for="item in tools"
+              v-for="item in collapsedTools"
               :key="item.id"
               type="button"
               role="menuitem"

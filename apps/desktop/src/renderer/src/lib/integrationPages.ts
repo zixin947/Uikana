@@ -226,3 +226,22 @@ export const integrationPages: IntegrationPageDefinition[] = [
 export function integrationPage(id: string): IntegrationPageDefinition | undefined {
   return integrationPages.find((page) => page.id === id)
 }
+
+const hiddenIntegrationIds = new Set([
+  'archived',
+  'voice',
+  'vision',
+  'storage',
+  'prompts',
+  'connections',
+  'feishu',
+  'dingtalk',
+  'slack',
+  'wechat',
+  'api',
+  'account'
+])
+
+export const visibleIntegrationPages = integrationPages.filter(
+  (page) => !hiddenIntegrationIds.has(page.id)
+)

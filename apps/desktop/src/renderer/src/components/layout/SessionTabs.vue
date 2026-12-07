@@ -2,15 +2,18 @@
 import { computed, ref, watch } from 'vue'
 import { MessageSquare, Plus, X } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
+import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 import { useInterfaceStore } from '../../stores/interface'
 
 const chat = useChatStore()
+const preferences = useConversationPreferencesStore()
 const ui = useInterfaceStore()
 const opened = ref<string[]>([])
 const tabs = computed(() =>
-  opened.value
-    .map((id) => chat.conversations.find((item) => item.id === id))
-    .filter((item) => !!item)
+  opened.value.flatMap((id) => {
+    const item = chat.conversations.find((candidate) => candidate.id === id)
+    return item && !preferences.isConversationArchived(item) ? [item] : []
+  })
 )
 watch(
   () => chat.activeConversationId,
@@ -34,8 +37,8 @@ function activate(id: string): void {
   chat.selectConversation(id)
 }
 function close(id: string): void {
-  const index = opened.value.indexOf(id)
-  const next = opened.value[index + 1] || opened.value[index - 1]
+  const index = tabs.value.findIndex((item) => item.id === id)
+  const next = tabs.value[index + 1]?.id || tabs.value[index - 1]?.id
   if (id === chat.activeConversationId && !next) return
   opened.value = opened.value.filter((item) => item !== id)
   if (id === chat.activeConversationId && next) activate(next)

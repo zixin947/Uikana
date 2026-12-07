@@ -51,6 +51,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   let toastSequence = 0
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
+  const archiveTab = ref<'conversations' | 'projects'>('conversations')
   // 侧栏顶部的 Agent / Chat 模式；Chat 目前是占位页。
   const appMode = ref<'agent' | 'chat'>('agent')
   // 收藏页右侧打开的会话；为空时显示收藏页引导。
@@ -238,6 +239,7 @@ export const useInterfaceStore = defineStore('interface', () => {
     notify,
     dismissToast,
     activePage,
+    archiveTab,
     appMode,
     setAppMode,
     favoriteOpenId,

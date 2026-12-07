@@ -1,0 +1,32 @@
+# 027 桌面能力分批交付
+
+主目录的 `main` 为开发基线，每批独立验收、提交和回传。桌面交互沿用 Uikana 的设计系统。验证用独立 Electron profile、数据目录、监听端口和临时工作区。
+
+## 批次与契约
+
+| 批次 | 交付 | 涉及层 | 新增接口或数据 |
+|---|---|---|---|
+| A | 23 隐藏七类入口及各远程平台子入口。8 查看、搜索、恢复归档会话和项目 | Renderer | 在已有 `uikana.conversation-preferences.v1` 增加项目归档 ID。保留旧会话归档、置顶和收藏，恢复项目时按原有的会话级归档状态显示。保留项目及会话正文、目录绑定和运行状态。 |
+| B | 1 系统、直连、手动代理与连接检查 | Renderer、Business API、Electron、内核、检索服务 | 增加网络设置与探测入口。业务外联请求、模型列表和流、检索外联、内核及扩展按同一代理选择。Electron 提供系统代理解析，子进程接收标准代理变量，程序管理的传输可按 URL 解析系统规则。内部本机服务始终直连。手动模式先支持 HTTP/HTTPS 代理。第三方可执行文件需支持代理变量或自己的代理协议。 |
+| C | 2 独立的纯对话模式，使用同一模型配置和流式消息能力 | Renderer、Business API、内核 | 会话新增可选 `mode`，旧记录默认为 Agent。复用现有聊天 HTTP/SSE，服务端根据持久化模式进入内核的无工具运行路径，隔离 Chat 会话列表、工作目录、扩展、提示和历史。 |
+| D | 3、E 可操作的内置终端，Agent 命令与命令任务的日志、停止、重跑 | Renderer、Business API、Electron、内核 | 用户的 PTY 与 Agent 的受控命令在同一面板分开标识。绑定已有授权工作目录，输出带序号并支持有界回放。复用内核 PTY，业务层记录任务生命周期，Electron 只暴露受限终端会话与输入、尺寸、关闭。 |
+| E | 4 Todo、输入区引用和 Agent 创建更新；5 日程双向同步。先提醒事项，后日历，独立验证 | Renderer、Business API、Electron、内核 | 新增 Todo CRUD 和两类同步设置、映射、冲突状态。复用日程 API，EventKit 只同步明确选中的列表或日历。用已同步版本比较双方变化，保留无法自动合并的冲突。Agent 使用按会话授权的结构化操作。 |
+| F | 7、B、C 子会话并行探索、嵌套委派、定向指引和续跑 | Renderer、Business API、内核 | 复用内核子会话能力，扩展父子关系、独立快照、结果显式引用、定向 steer 与 resume。子树共用父级预算和取消，权限只能继承或收窄。 |
+| G | 9、11 供应商分流、三种账号登录、会话和模型用量 | Renderer、Business API、Electron、内核 | 新增渠道、路由规则、OAuth 会话与用量查询。提供商凭据保存在 Keychain 或环境变量。使用支持第三方客户端的 OAuth 注册或官方登录入口。用量按服务商回传和运行 ID 去重，显式区分缺失数据。 |
+| H | 17、18、19、20、21 首次引导、快速任务、全局唤起、会话标签、Dock 角标和截图附件 | Renderer、Business API、Electron | 新增本机引导、快捷键、打开标签和已读状态。快速任务复用会话创建，截图经用户预览与选择后进入现有附件上传。用 IPC 注册、释放快捷键和读回实际状态。 |
+| I | 22、A、D 任务自动工作树、跨项目团队合并、单独项目验收 | Renderer、Business API、Electron、内核 | 新增工作树和团队的项目授权记录、与项目主分支的变更比较、验收命令与结果、显式合并确认。用内核已有 Git 工作树能力，验收结果绑定被测版本，应用改动前核对基线与冲突。 |
+| J | F Agent 安装 Uikana 扩展 | Renderer、Business API、内核 | 复用已有扩展安装器、审批和全局注册，新增运行内安装结果与权限回传。记录来源、目标版本与批准范围，直到实际注册才返回成功。 |
+
+## 依赖与系统权限
+
+- A–C、F–J 暂沿用现有依赖。D 暂定锁定 `@xterm/xterm@6.0.0` 渲染终端与 `@xterm/addon-fit@0.11.0` 跟随面板尺寸。PTY 先复用内核已有的 `github.com/creack/pty v1.1.24` 和平台实现。 [终端版本](https://github.com/xtermjs/xterm.js/releases) · [Addon Fit](https://www.npmjs.com/package/@xterm/addon-fit)
+- E 使用 macOS EventKit，复用系统框架并在构建中编译 Swift 桥接。提醒事项和日历分别向用户请求完整访问，双向同步需要读取并更新。测试只选测试列表和日历。 [EventKit 权限](https://developer.apple.com/documentation/technotes/tn3153-adopting-api-changes-for-eventkit-in-ios-macos-and-watchos)
+- H 快捷键使用 Electron 原生注册，普通组合键先按实际注册结果处理，部分媒体键可能要求辅助功能。窗口或屏幕截取按系统要求提示屏幕录制，Dock 角标读取应用状态。 [快捷键](https://www.electronjs.org/docs/latest/api/global-shortcut) · [屏幕捕获](https://www.electronjs.org/docs/latest/api/desktop-capturer)
+- G 在该批开工前逐家确认官方客户端注册、授权和模型 API 可用性。账号确认、设备码和用户授权由用户完成。
+
+## 实施与验收
+
+- OpenAPI、SSE 和 `window.api` 保持向后兼容。每个涉及接口的批次先列精确 diff。新增系统胶水同步 Main、Preload 和 `index.d.ts`。持久化采用原有 LocalStore 或相应 Renderer 用户偏好。
+- 桌面以单用户本地工作为基线。列表和事件流按批读取，流、日志和子任务设置可追踪上限，网络探测用短超时。设置变更、并发操作和失败时保留已确认状态，用户授权以界面和实际运行结果为准。
+- 每批跑桌面 typecheck、lint、单测、浏览器 E2E 与 Business API 全量 pytest。内核或检索变更补相应测试。真实 Electron 通过真实 Business API 和当前配置的 `deepseek-v4.1-flash` 验收并截图。系统能力要实际触发并核对原生状态。
+- 每批回传提交 SHA、逐项实机证据、接口和依赖变更、待用户操作及未验证项。系统授权或账号缺失时，将该场景标为待验并继续独立工作。
