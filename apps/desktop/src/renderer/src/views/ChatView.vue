@@ -760,7 +760,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
   position: fixed;
   z-index: 1000;
   display: grid;
-  background: rgba(var(--ui-text-rgb), 0.72);
+  background: var(--ui-overlay);
   inset: 0;
   padding: 20px;
   place-items: center;

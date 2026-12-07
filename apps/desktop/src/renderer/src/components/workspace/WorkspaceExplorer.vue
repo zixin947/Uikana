@@ -1110,7 +1110,7 @@ function parentPath(path: string): string {
   display: grid;
   inset: 0;
   place-items: center;
-  background: rgba(var(--ui-text-rgb), 0.72);
+  background: var(--ui-overlay);
   padding: 20px;
 }
 .confirm-dialog {

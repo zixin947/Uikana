@@ -123,7 +123,7 @@ const activeTab = computed({
   z-index: 20;
   display: flex;
   justify-content: flex-end;
-  background: rgba(var(--ui-text-rgb), 0.46);
+  background: var(--ui-overlay);
   backdrop-filter: blur(10px);
 }
 

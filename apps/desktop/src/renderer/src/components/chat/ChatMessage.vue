@@ -747,7 +747,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
   resize: vertical;
   border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
   border-radius: 10px;
-  background: rgba(var(--ui-text-rgb), 0.72);
+  background: var(--ui-surface);
   color: var(--ui-text);
   font: inherit;
   line-height: 1.6;

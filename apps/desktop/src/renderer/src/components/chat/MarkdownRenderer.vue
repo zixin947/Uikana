@@ -755,7 +755,7 @@ watch(
   max-width: 100%;
   overflow-x: auto;
   margin: 0.85em 0;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
+  border: 1px solid var(--ui-border);
   border-radius: 8px;
 }
 
@@ -763,25 +763,31 @@ watch(
   width: 100%;
   min-width: 420px;
   border-collapse: collapse;
-  background: rgba(var(--ui-text-rgb), 0.42);
+  background: transparent;
 }
 
 .markdown-body :deep(th),
 .markdown-body :deep(td) {
-  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
-  padding: 8px 10px;
+  border-bottom: 1px solid var(--ui-border);
+  padding: 8px 12px;
   text-align: left;
+  vertical-align: top;
+}
+
+.markdown-body :deep(tr:last-child td) {
+  border-bottom: 0;
 }
 
 .markdown-body :deep(th) {
-  background: rgba(var(--ui-accent-rgb), 0.1);
-  color: var(--ui-accent);
-  font-size: 12px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
+  font-size: 0.875em;
+  font-weight: 600;
 }
 
 .markdown-body :deep(td) {
-  color: var(--ui-text);
-  font-size: 12px;
+  color: rgba(var(--ui-text-rgb), 0.9);
+  font-size: 0.875em;
 }
 
 .markdown-body :deep(hr) {
