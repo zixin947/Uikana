@@ -11,6 +11,7 @@ import { registerWorkspaceIpc } from './workspace'
 import { registerVaultIpc } from './vault'
 import { registerTerminalIpc } from './terminal'
 import { registerOrganizerIpc } from './organizer'
+import { registerDesktopFeatures } from './desktopFeatures'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
@@ -36,6 +37,7 @@ const hasSingleInstanceLock = app.requestSingleInstanceLock()
 let supervisor: ServiceSupervisor | null = null
 let proxyResolver: SystemProxyResolver | undefined
 let shutdownComplete = false
+let releaseDesktopFeatures: (() => void) | undefined
 const browserHosts = new Map<number, BrowserHost>()
 const windowChromeControllers = new Map<number, WindowChromeController>()
 
@@ -153,6 +155,10 @@ if (hasSingleInstanceLock) {
       (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false
     )
     registerWindowChromeIpc(ipcMain, windowChromeControllers)
+    releaseDesktopFeatures = registerDesktopFeatures(ipcMain, {
+      trusted: (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false,
+      window: () => BrowserWindow.getAllWindows()[0] ?? createWindow()
+    })
     const updater = new AppUpdaterController({
       isPackaged: app.isPackaged,
       broadcast: (snapshot) => {
@@ -230,12 +236,16 @@ if (hasSingleInstanceLock) {
 app.on('before-quit', (event) => {
   if (!supervisor || shutdownComplete) return
   event.preventDefault()
+  releaseDesktopFeatures?.()
   void supervisor.shutdown().finally(() => {
     shutdownComplete = true
     app.exit(0)
   })
 })
-app.on('will-quit', () => proxyResolver?.close())
+app.on('will-quit', () => {
+  releaseDesktopFeatures?.()
+  proxyResolver?.close()
+})
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits

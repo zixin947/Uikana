@@ -247,13 +247,14 @@ class ChatHistoryService:
                 raise ApiError(409, "conversation_exists", "会话已存在。")
             conversations.append(record)
             self._store.write_items(CONVERSATIONS_INDEX, conversations)
-            self._store.write_json(
-                DESKTOP_STATE,
-                {
-                    "activeConversationId": record["id"],
-                    "recentWorkspaceId": workspace_id,
-                },
-            )
+            if request.activate:
+                self._store.write_json(
+                    DESKTOP_STATE,
+                    {
+                        "activeConversationId": record["id"],
+                        "recentWorkspaceId": workspace_id,
+                    },
+                )
             if request.folder_id is not None:
                 self._touch_folder(request.folder_id)
             return self._conversation_out(record)

@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { defineStore } from 'pinia'
 import { useChatStore, type ChatMessage, type Conversation } from './chat'
+import { useDesktopFeaturesStore } from './desktopFeatures'
 
 interface ChildTurn {
   messages: ChatMessage[]
@@ -38,6 +39,7 @@ async function api<T>(
 
 export const useChildSessionsStore = defineStore('child-sessions', () => {
   const chat = useChatStore()
+  const desktop = useDesktopFeaturesStore()
   const children = reactive<Record<string, Conversation[]>>(Object.create(null))
   const turns = reactive<Record<string, ChildTurn>>(Object.create(null))
   const streams = new Map<string, AbortController>()
@@ -75,6 +77,32 @@ export const useChildSessionsStore = defineStore('child-sessions', () => {
     if (state.running) return
     const result = await api<{ messages: ChatMessage[] }>(conversationPath(id) + '/messages')
     if (!state.running) state.messages = result.messages
+  }
+
+  async function prepareQuickTask(
+    text: string,
+    source: Conversation | undefined
+  ): Promise<Conversation> {
+    const record = await api<Conversation>(
+      'conversations',
+      {
+        title: text.split('\n', 1)[0].slice(0, 48),
+        folderId: source?.folderId ?? null,
+        activate: false
+      },
+      'POST'
+    )
+    if (source?.workspacePath && source.workspacePath !== record.workspacePath) {
+      await api(
+        conversationPath(record.id) + '/workspace',
+        {
+          workspacePath: source.workspacePath
+        },
+        'PUT'
+      )
+    }
+    thread(record.id).draft = text
+    return record
   }
 
   async function send(child: Conversation): Promise<void> {
@@ -149,6 +177,7 @@ export const useChildSessionsStore = defineStore('child-sessions', () => {
           state.output = ''
         }
         state.feedback = done.status === 'paused' ? '回合已暂停' : '回合已完成'
+        if (done.status === 'completed') desktop.completed(child.id)
       } else state.feedback = '回合已停止'
     } catch (reason) {
       if (!ctl.signal.aborted)
@@ -206,5 +235,18 @@ export const useChildSessionsStore = defineStore('child-sessions', () => {
     await list(parent)
   }
 
-  return { children, turns, thread, list, create, load, send, steer, resolve, stop, remove }
+  return {
+    children,
+    turns,
+    thread,
+    list,
+    create,
+    load,
+    prepareQuickTask,
+    send,
+    steer,
+    resolve,
+    stop,
+    remove
+  }
 })

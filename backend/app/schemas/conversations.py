@@ -81,6 +81,7 @@ class ConversationCreateIn(BaseModel):
     id: str | None = None
     title: str
     mode: Literal["agent", "chat"] = "agent"
+    activate: bool = True
     folder_id: str | None = Field(default=None, alias="folderId")
     context_length: ContextLength = Field(default="infinite", alias="contextLength")
     created_at: int | None = Field(default=None, alias="createdAt")

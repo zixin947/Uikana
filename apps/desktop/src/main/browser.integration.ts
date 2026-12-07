@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createBrowserHost } from './browserHost'
 import { registerBrowserIpc } from './browser'
+import { registerDesktopFeatures } from './desktopFeatures'
 import {
   WindowChromeController,
   registerWindowChromeIpc,
@@ -94,6 +95,8 @@ void app
           temperature: 0.7,
           availableModels: []
         }
+      } else if (parsed.pathname === '/api/v1/models/channels') {
+        body = { channels: [], routes: { agent: null, chat: null } }
       } else if (parsed.pathname === '/api/v1/vault/config') {
         assert.equal(request.headers.get('authorization'), 'Bearer fixture-vault')
         body = null
@@ -180,6 +183,11 @@ void app
       'uikana-browser-e2e-pages'
     )
     registerBrowserIpc(ipcMain, new Map([[window.webContents.id, host]]))
+    const releaseDesktop = registerDesktopFeatures(ipcMain, {
+      window: () => window,
+      trusted: (event) => host.owns(event)
+    })
+    app.on('will-quit', releaseDesktop)
     const js = (source: string): Promise<unknown> =>
       window.webContents.executeJavaScript(source, true)
     const click = async (selector: string): Promise<void> => {
@@ -257,6 +265,19 @@ void app
       await waitFor(
         async () => Boolean(await js("document.querySelector('.icon-rail')")),
         '真实应用初始化'
+      )
+      const guide = '[aria-label="开始使用 Uikana"]'
+      await waitFor(
+        async () => Boolean(await js('document.querySelector(' + JSON.stringify(guide) + ')')),
+        '首次使用引导出现'
+      )
+      assert.ok(
+        await js(`(() => {
+        const button = [...document.querySelectorAll('${guide} button')].find(item => item.textContent?.trim() === '以后设置')
+        if (!button) return false
+        button.click()
+        return true
+      })()`)
       )
       if (process.platform === 'darwin') {
         assert.deepEqual(window.getWindowButtonPosition(), { x: 16, y: 16 })

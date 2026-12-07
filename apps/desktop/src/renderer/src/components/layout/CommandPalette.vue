@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
   Archive,
+  Camera,
   FileText,
   Globe,
   Search,
@@ -10,7 +11,8 @@ import {
   Plus,
   Settings,
   Terminal,
-  X
+  X,
+  Zap
 } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
@@ -19,6 +21,7 @@ import { useWorkspaceFilesStore, type WorkspaceEntry } from '../../stores/worksp
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
+import { useDesktopFeaturesStore } from '../../stores/desktopFeatures'
 
 interface Match {
   id: string
@@ -39,6 +42,7 @@ const chat = useChatStore()
 const preferences = useConversationPreferencesStore()
 const settings = useSettingsStore()
 const workspace = useWorkspaceFilesStore()
+const desktop = useDesktopFeaturesStore()
 const { paletteOpen } = storeToRefs(ui)
 const dialog = ref<HTMLElement | null>(null)
 const query = ref('')
@@ -90,6 +94,24 @@ function openFile(entry: WorkspaceEntry): void {
   void workspace.selectWorkspaceEntry(entry)
 }
 const actions: Match[] = [
+  {
+    id: 'quick-task',
+    title: '快速任务',
+    icon: Zap,
+    activate: () => {
+      close()
+      desktop.quickOpen = true
+    }
+  },
+  {
+    id: 'screenshot',
+    title: '截图发给 Agent',
+    icon: Camera,
+    activate: () => {
+      close()
+      desktop.captureOpen = true
+    }
+  },
   {
     id: 'archived',
     title: '查看已归档',

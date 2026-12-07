@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, watch } from 'vue'
 import { MessageSquare, Plus, X } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 import { useInterfaceStore } from '../../stores/interface'
+import { useDesktopFeaturesStore } from '../../stores/desktopFeatures'
 
 const chat = useChatStore()
 const preferences = useConversationPreferencesStore()
 const ui = useInterfaceStore()
-const opened = ref<string[]>([])
+const desktop = useDesktopFeaturesStore()
+const opened = computed({
+  get: () => desktop.openedTabs,
+  set: (value) => {
+    desktop.openedTabs = value
+  }
+})
 const tabs = computed(() =>
   opened.value.flatMap((id) => {
     const item = chat.conversations.find((candidate) => candidate.id === id)
@@ -18,7 +25,7 @@ const tabs = computed(() =>
 watch(
   () => chat.activeConversationId,
   (id) => {
-    if (id && !opened.value.includes(id)) opened.value.push(id)
+    if (id && !opened.value.includes(id)) opened.value = [...opened.value, id]
   },
   { immediate: true }
 )
@@ -76,6 +83,7 @@ function drop(event: DragEvent, target: string): void {
         @click="activate(tab.id)"
       >
         <MessageSquare :size="13" /><span>{{ tab.title }}</span>
+        <i v-if="desktop.unread.includes(tab.id)" class="tab-unread" aria-label="有未读结果"></i>
       </button>
       <button
         class="tab-close"
@@ -133,6 +141,12 @@ function drop(event: DragEvent, target: string): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tab-unread {
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ui-info);
 }
 .tab-select svg {
   flex-shrink: 0;

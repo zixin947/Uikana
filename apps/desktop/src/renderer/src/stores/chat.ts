@@ -10,6 +10,7 @@ import {
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
+import { useDesktopFeaturesStore } from './desktopFeatures'
 import { useServicesStore } from './services'
 import { canStartChatGeneration, useRagStore } from './rag'
 import type { RagCitation } from './rag'
@@ -1818,6 +1819,14 @@ export const useChatStore = defineStore('chat', () => {
         beforePersist?.()
         if (!assistant.content.trim() && done.status === 'completed')
           replaceMessageContent(assistant.id, '本轮已结束，模型未返回正文。', { persist: false })
+      }
+      if (done.status === 'completed') {
+        const ui = useInterfaceStore()
+        const viewed =
+          activeConversationId.value === conversationId &&
+          ['chat', 'chat-mode', 'favorites'].includes(ui.activePage) &&
+          document.hasFocus()
+        useDesktopFeaturesStore().completed(conversationId, viewed)
       }
       if (assistant.content.trim() && findMessage(assistant.id).message) {
         queueChatHistoryMutation(async () => {

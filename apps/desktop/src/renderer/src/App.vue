@@ -19,6 +19,7 @@ import TerminalDock from './components/terminal/TerminalDock.vue'
 import TodoPage from './components/organizer/TodoPage.vue'
 import ChildSessionsPage from './components/child/ChildSessionsPage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
+import DesktopDialogs from './components/layout/DesktopDialogs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
 import IconRail from './components/layout/IconRail.vue'
@@ -27,6 +28,7 @@ import { useBrowserStore } from './stores/browser'
 import ArchivedConversations from './components/layout/ArchivedConversations.vue'
 import VaultWorkspace from './components/vault/VaultWorkspace.vue'
 import { useVaultStore } from './stores/vault'
+import { useDesktopFeaturesStore } from './stores/desktopFeatures'
 import { CircleCheck, AlertCircle, X } from '@lucide/vue'
 
 const ui = useInterfaceStore()
@@ -36,6 +38,8 @@ const servicesStore = useServicesStore()
 const ragStore = useRagStore()
 const browser = useBrowserStore()
 const vault = useVaultStore()
+const desktop = useDesktopFeaturesStore()
+let releaseDesktop: (() => void) | undefined
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
 const conversationVisible = computed(
   () =>
@@ -45,6 +49,21 @@ const conversationVisible = computed(
 const pureChatVisible = computed(
   () => ui.activePage === 'chat-mode' || chatStore.activeConversation?.mode === 'chat'
 )
+
+function markVisibleRead(): void {
+  if (
+    conversationVisible.value &&
+    document.hasFocus() &&
+    !settingsStore.isSettingsOpen &&
+    !desktop.quickOpen &&
+    !desktop.captureOpen &&
+    !desktop.introOpen
+  ) {
+    desktop.markRead(chatStore.activeConversationId)
+  }
+}
+
+watch([conversationVisible, () => chatStore.activeConversationId], markVisibleRead)
 
 function applyShortcut(key: string): boolean {
   if (!businessDataReady.value) return false
@@ -107,6 +126,9 @@ const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (r
   if (reason === 'initial') {
     chatStore.initializeChat()
     ui.setAppMode(chatStore.activeConversation?.mode ?? 'agent')
+    desktop.checkIntro(
+      settingsStore.isModelReady || Boolean(settingsStore.routeFor(ui.appMode)?.hasCredential)
+    )
   }
 })
 
@@ -143,12 +165,16 @@ watch(
 // 先注册 ready loader，再由 services store 订阅状态事件并读取当前快照。
 onMounted(() => {
   ui.initialize()
+  releaseDesktop = desktop.initialize()
+  window.addEventListener('focus', markVisibleRead)
   document.addEventListener('keydown', shortcut)
   void servicesStore.initialize()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', shortcut)
+  window.removeEventListener('focus', markVisibleRead)
+  releaseDesktop?.()
   ui.dispose()
   ragStore.invalidateReads()
   unregisterReadyLoader()
@@ -252,6 +278,7 @@ onBeforeUnmount(() => {
     </section>
     <SettingsPanel />
     <CommandPalette />
+    <DesktopDialogs />
     <Teleport to="body">
       <div class="workbench-toasts" aria-live="polite">
         <div v-for="toast in ui.toasts" :key="toast.id" class="workbench-toast" :class="toast.kind">

@@ -11,6 +11,7 @@ import type { BrowserAPI, BrowserShortcut, BrowserSnapshot } from './browserType
 import type { WindowChromeAPI, WindowChromeState } from './windowChromeTypes'
 import type { TerminalAPI } from './terminalTypes'
 import type { OrganizerAPI } from './organizerTypes'
+import type { DesktopFeaturesAPI } from './desktopFeatureTypes'
 
 const windowChrome: WindowChromeAPI = {
   getState: () => ipcRenderer.invoke('window:get-chrome-state'),
@@ -52,6 +53,19 @@ const browser: BrowserAPI = {
 // Custom APIs for renderer
 const api = {
   browser,
+  desktop: {
+    state: () => ipcRenderer.invoke('desktop:state'),
+    saveShortcut: (enabled, accelerator) =>
+      ipcRenderer.invoke('desktop:save-shortcut', enabled, accelerator),
+    countUnread: (count) => ipcRenderer.invoke('desktop:count-unread', count),
+    sources: () => ipcRenderer.invoke('desktop:screenshot-sources'),
+    capture: (source) => ipcRenderer.invoke('desktop:screenshot', source),
+    onQuickTask: (listener) => {
+      const wrapped = (_event: IpcRendererEvent, request: number): void => listener(request)
+      ipcRenderer.on('desktop:quick-task', wrapped)
+      return () => ipcRenderer.removeListener('desktop:quick-task', wrapped)
+    }
+  } satisfies DesktopFeaturesAPI,
   organizer: {
     status: (kind) => ipcRenderer.invoke('organizer:status', kind),
     authorize: (kind) => ipcRenderer.invoke('organizer:authorize', kind),

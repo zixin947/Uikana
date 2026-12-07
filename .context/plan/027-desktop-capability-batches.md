@@ -69,3 +69,9 @@
 - `GET /api/v1/models/usage` 接受 1 至 31 天窗口和可选 `conversationId`。每次实际出站请求记录到每日 JSONL，归入固定渠道、会话和模型。供应商未返回用量时累加未报告次数。统计不读取正文或密钥。
 - `GET /api/v1/models/accounts` 读取授权状态，`POST/DELETE /api/v1/models/accounts/{chatgpt|copilot}` 发起、取消或退出。ChatGPT 使用官方本地授权、PKCE、签名校验，订阅推理使用官方 Responses 端点。凭据进入钥匙串。`PyJWT[crypto]` 从现有锁文件中的版本提升为直接依赖，避免自行实现签名校验。 [ChatGPT 授权](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
 - GitHub 设备授权需要已登记且启用设备流的 OAuth 应用。`UIKANA_COPILOT_CLIENT_ID` 可配置，账号授权和 Copilot 订阅推理适配分别显示。xAI 支持 API Key 渠道，其账号 OAuth 需要官方合作伙伴权限。 [GitHub 授权](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow) · [xAI OAuth](https://docs.grok.com/build/agents-window/security/oauth-applications)
+
+## 辛批桌面快捷入口
+
+- 新配置实例显示模型引导，可稍后处理或从快捷键设置重开。快速任务复用会话、历史和流接口。`POST /api/v1/conversations` 新增默认 true 的 `activate`，快速任务传 false 保留原活动会话，选择工作文件夹时使用已绑定的当前目录。
+- `window.api.desktop` 新增 `state`、`saveShortcut`、`onQuickTask`、`countUnread`、`sources`、`capture`。全局快捷键注册并读回真实系统状态，默认关闭。任务结束、查看会话和标为已读会同步 Dock。会话标签页保留打开顺序和关闭状态。
+- 截图先选来源并预览，用户确认后进入目标会话的图片附件草稿。截图只读且留在本机，随消息发送前可移除。采用 Electron 原生接口，外部窗口和屏幕遵循 macOS 屏幕录制权限。无新增依赖。 [快捷键](https://www.electronjs.org/docs/latest/api/global-shortcut) · [屏幕捕获](https://www.electronjs.org/docs/latest/api/desktop-capturer)

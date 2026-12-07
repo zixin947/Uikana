@@ -117,6 +117,7 @@ export interface UikanaUpdaterActionOut {
 
 export interface UikanaAPI {
   browser: BrowserAPI
+  desktop: import('./desktopFeatureTypes').DesktopFeaturesAPI
   terminal: TerminalAPI
   organizer: OrganizerAPI
   vault: VaultAPI

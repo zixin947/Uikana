@@ -8,6 +8,30 @@ from app.store import LocalStore
 pytestmark = pytest.mark.anyio
 
 
+async def test_quick_conversation_preserves_active_conversation(
+    api_client: AsyncClient,
+) -> None:
+    async with api_client as client:
+        first = (
+            (await client.post("/api/v1/conversations", json={"title": "当前会话"}))
+            .raise_for_status()
+            .json()
+        )
+        second = (
+            (
+                await client.post(
+                    "/api/v1/conversations",
+                    json={"title": "快速任务", "activate": False},
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        listed = (await client.get("/api/v1/conversations")).raise_for_status().json()
+        assert listed["activeConversationId"] == first["id"]
+        assert second["id"] in {entry["id"] for entry in listed["conversations"]}
+
+
 async def test_conversation_message_crud_and_restart(
     api_client: AsyncClient, local_store: LocalStore
 ) -> None:
