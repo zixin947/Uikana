@@ -18,6 +18,7 @@ import ChatModePage from './components/ChatModePage.vue'
 import TerminalDock from './components/terminal/TerminalDock.vue'
 import TodoPage from './components/organizer/TodoPage.vue'
 import ChildSessionsPage from './components/child/ChildSessionsPage.vue'
+import ProjectTeamsPage from './components/projects/ProjectTeamsPage.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import DesktopDialogs from './components/layout/DesktopDialogs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
@@ -249,6 +250,7 @@ onBeforeUnmount(() => {
         <CalendarPage v-if="ui.activePage === 'calendar'" />
         <TodoPage v-if="ui.activePage === 'todos'" />
         <ChildSessionsPage v-if="ui.activePage === 'child-sessions'" />
+        <ProjectTeamsPage v-if="ui.activePage === 'project-teams'" />
         <AutomationsPage v-if="ui.activePage === 'automations'" />
         <TerminalDock v-if="ui.activePage === 'terminal-input'" expanded />
         <IntegrationPage
@@ -261,6 +263,7 @@ onBeforeUnmount(() => {
               'calendar',
               'todos',
               'child-sessions',
+              'project-teams',
               'automations',
               'chat-mode',
               'favorites',

@@ -15,6 +15,12 @@ from app.schemas.workspace_git import (
     GitStatusOut,
 )
 from app.services.chat_history import ChatHistoryService
+from app.services.managed_worktrees import (
+    check_pointer,
+    managed_git_dir,
+    managed_paths,
+    managed_record,
+)
 from app.services.workspace_files import WorkspaceFileService
 from app.store import LocalStore
 
@@ -60,7 +66,7 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _check_metadata(root: Path) -> None:
+def _check_metadata(root: Path, worktrees: dict[str, Path] | None = None) -> None:
     git_dir = root / ".git"
     if not git_dir.exists() and not git_dir.is_symlink():
         raise ApiError(404, "git_repository_missing", "当前工作区不是 Git 仓库根目录。")
@@ -71,12 +77,21 @@ def _check_metadata(root: Path) -> None:
         for path in (
             "commondir",
             "config.worktree",
-            "worktrees",
             "objects/info/alternates",
             "objects/info/http-alternates",
         )
     ):
         raise _unsupported()
+    worktree_index = git_dir / "worktrees"
+    if worktree_index.exists() or worktree_index.is_symlink():
+        if _linked(worktree_index) or not worktree_index.is_dir():
+            raise _unsupported()
+        for item in worktree_index.iterdir():
+            expected = (worktrees or {}).get(item.name)
+            if expected is None or _linked(item) or not item.is_dir():
+                raise _unsupported()
+            check_pointer(item / "gitdir", str(expected / ".git"))
+            check_pointer(item / "commondir", "../..")
     inspected = 0
     # Git 会查找引用、对象和索引。先防止仓库元数据重定向到工作区外部。
     for directory, directories, files in os.walk(git_dir, onerror=_raise_walk_error):
@@ -167,8 +182,8 @@ class WorkspaceGit:
             )
         return root
 
-    @staticmethod
     async def _git(
+        self,
         root: Path,
         *args: str,
         limit: int = _OUTPUT_LIMIT,
@@ -198,7 +213,7 @@ class WorkspaceGit:
         if global_config or (args[0] == "config" and "--file" in args):
             argv += [f"--git-dir={os.devnull}"]
         else:
-            argv += ["--git-dir=.git", "--work-tree=."]
+            argv += [f"--git-dir={managed_git_dir(self.store, root)}", "--work-tree=."]
         for setting in _ISOLATED_CONFIG:
             argv += ["-c", setting]
         try:
@@ -243,13 +258,19 @@ class WorkspaceGit:
 
     async def _validate(self, root: Path) -> None:
         try:
-            await asyncio.to_thread(_check_metadata, root)
+            checkout = managed_record(self.store, root)
+            origin = Path(str(checkout["source"])) if checkout else root
+            await asyncio.to_thread(
+                _check_metadata, origin, managed_paths(self.store, origin)
+            )
+            if checkout:
+                managed_git_dir(self.store, root)
         except OSError as error:
             raise ApiError(
                 403, "git_repository_unreadable", "无法安全读取仓库元数据。"
             ) from error
         config, truncated = await self._git(
-            root,
+            origin,
             "config",
             "--file",
             ".git/config",
@@ -292,7 +313,8 @@ class WorkspaceGit:
             raise ApiError(413, "git_output_limit", "仓库变更过多，无法完整显示。")
         revision = hashlib.sha256(os.fsencode(root) + b"\0" + raw + refs)
         head = branch = None
-        busy = any((root / ".git" / marker).exists() for marker in _IN_PROGRESS)
+        git_dir = managed_git_dir(self.store, root)
+        busy = any((git_dir / marker).exists() for marker in _IN_PROGRESS)
         files: list[GitFileOut] = []
         for item in raw.decode("utf-8", "surrogateescape").split("\0"):
             if item.startswith("# branch.head "):
@@ -450,6 +472,10 @@ class WorkspaceGit:
                     "请先在 Git 中完成当前合并、变基或冲突处理。",
                 )
             if request.action == "switch":
+                if managed_record(self.store, root) is not None:
+                    raise ApiError(
+                        409, "worktree_switch_denied", "任务工作树使用独立验收版本。"
+                    )
                 if request.branch not in state.branches or state.files:
                     raise ApiError(
                         409,

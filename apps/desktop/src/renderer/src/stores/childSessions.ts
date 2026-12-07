@@ -105,7 +105,7 @@ export const useChildSessionsStore = defineStore('child-sessions', () => {
     return record
   }
 
-  async function send(child: Conversation): Promise<void> {
+  async function send(child: Pick<Conversation, 'id'>): Promise<void> {
     const state = thread(child.id)
     const content = state.draft.trim()
     if (!content || state.running) return

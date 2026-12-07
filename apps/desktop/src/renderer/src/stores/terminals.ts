@@ -4,5 +4,14 @@ import type { DesktopTerminal } from '../../../preload/terminalTypes'
 
 export const useTerminalsStore = defineStore('terminals', () => {
   const byConversation = reactive<Record<string, DesktopTerminal>>({})
-  return { byConversation }
+
+  async function register(terminal: DesktopTerminal): Promise<void> {
+    const previous = byConversation[terminal.conversationId]
+    byConversation[terminal.conversationId] = terminal
+    if (previous && previous.id !== terminal.id) {
+      await window.api.terminal.close(previous.id).catch(() => {})
+    }
+  }
+
+  return { byConversation, register }
 })

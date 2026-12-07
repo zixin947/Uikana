@@ -197,10 +197,7 @@ async function openShell(runId?: string, taskId?: string): Promise<void> {
         ? await window.api.terminal.rerun(owner, runId, taskId, size)
         : await window.api.terminal.start(owner, size)
     if (!created) return
-    const former = terminals.byConversation[owner]
-    terminals.byConversation[owner] = created
-    if (former && former.id !== created.id)
-      await window.api.terminal.close(former.id).catch(() => {})
+    await terminals.register(created)
     if (chat.activeConversationId === owner) tab.value = 'shell'
   } catch (reason) {
     if (chat.activeConversationId === owner) showError(reason, '打开终端失败')

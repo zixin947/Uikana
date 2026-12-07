@@ -9,6 +9,7 @@ import {
   Clock,
   Folder,
   FolderOpen,
+  GitBranch,
   GitFork,
   House,
   LayoutGrid,
@@ -47,6 +48,7 @@ const favoriteDropActive = ref(false)
 const tools: RailItem[] = [
   { id: 'terminal-input', label: '终端', icon: Terminal },
   { id: 'child-sessions', label: '子会话', icon: GitFork },
+  { id: 'project-teams', label: '项目团队', icon: GitBranch },
   { id: 'todos', label: '待办', icon: ListTodo },
   { id: 'calendar', label: '日程', icon: CalendarDays },
   { id: 'vault', label: 'Obsidian', tooltip: 'Obsidian 笔记与文档', icon: ObsidianIcon },

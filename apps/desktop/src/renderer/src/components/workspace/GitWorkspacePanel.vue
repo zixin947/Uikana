@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { FileDiff, GitBranch, Minus, Plus, RefreshCcw } from '@lucide/vue'
 import { useInterfaceStore } from '../../stores/interface'
+import { teamApi, type TaskCheckout } from '../../lib/projectTeams'
+import ProjectWorktreeReview from '../projects/ProjectWorktreeReview.vue'
 
 interface GitFile {
   path: string
@@ -38,6 +40,7 @@ const loading = ref(false)
 const writing = ref(false)
 const error = ref('')
 const diffError = ref('')
+const worktree = ref<TaskCheckout | null>(null)
 const detached = computed(() => state.value?.head?.slice(0, 7) || '未提交')
 const groups = computed(() => [
   {
@@ -82,6 +85,7 @@ async function refresh(): Promise<void> {
     if (read !== request) return
     if (state.value?.revision !== updated.revision) clearDiff()
     state.value = updated
+    if (worktree.value) reviewRevision.value += 1
   } catch (failure) {
     if (read === request)
       error.value = failure instanceof Error ? failure.message : 'Git 状态读取失败。'
@@ -132,6 +136,7 @@ async function mutate(action: GitMutation): Promise<void> {
     })
     if (owner !== epoch) return
     state.value = updated
+    if (worktree.value) reviewRevision.value += 1
     clearDiff()
     if (action.action === 'commit') message.value = ''
     const result = {
@@ -167,12 +172,23 @@ function reset(): void {
   error.value = ''
   confirming.value = null
   message.value = ''
+  worktree.value = null
 }
+const reviewRevision = ref(0)
 watch(
   () => [props.conversationId, props.workspace],
   () => {
     reset()
     void refresh()
+    const owner = epoch
+    if (props.workspace && props.conversationId) {
+      void teamApi
+        .current(props.conversationId)
+        .then((value) => {
+          if (owner === epoch) worktree.value = value
+        })
+        .catch(() => {})
+    }
   },
   { immediate: true }
 )
@@ -183,12 +199,15 @@ onBeforeUnmount(reset)
   <section class="git-panel" aria-label="工作区 Git">
     <p v-if="!workspace" class="muted">打开工作区后可以管理 Git。</p>
     <template v-else>
+      <ProjectWorktreeReview v-if="worktree" :key="reviewRevision" :task="worktree" compact />
       <div class="git-toolbar">
         <GitBranch :size="16" />
         <select
           aria-label="本地分支"
           :value="state?.branch ?? ''"
-          :disabled="!state || !!state.files.length || state.busy || loading || writing"
+          :disabled="
+            !!worktree || !state || !!state.files.length || state.busy || loading || writing
+          "
           @change="selectBranch"
         >
           <option v-if="state && !state.branch" value="" disabled>{{ detached }}</option>

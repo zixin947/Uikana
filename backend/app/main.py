@@ -21,6 +21,7 @@ from app.api.models import router as models_router
 from app.api.network_proxy import router as network_proxy_router
 from app.api.organizer import internal as organizer_internal_router
 from app.api.organizer import router as todo_router
+from app.api.project_teams import router as project_teams_router
 from app.api.rag import router as rag_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
@@ -112,6 +113,7 @@ app.include_router(settings_router)
 app.include_router(models_router)
 app.include_router(model_channels_router)
 app.include_router(network_proxy_router)
+app.include_router(project_teams_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)

@@ -56,6 +56,9 @@ func RunWithBuildInfo(args []string, info BuildInfo) int {
 	if len(args) > 0 && args[0] == "desktop-terminal" {
 		return desktopTerminal(args[1:])
 	}
+	if len(args) > 0 && args[0] == "desktop-check" {
+		return desktopCheck(args[1:])
+	}
 	info = info.withDefaults()
 	version := info.Version
 	// Usage recording is asynchronous so provider/UI paths never wait on disk.
