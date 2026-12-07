@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronRight, FolderGit2, GitBranch, History, RefreshCw, Search, X } from '@lucide/vue'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import FileIcon from '../workspace/FileIcon.vue'
+import { shortenHome } from '../../lib/agentTurn'
 
 interface Change {
   path: string
@@ -259,7 +260,7 @@ onBeforeUnmount(() => {
     <div v-if="workspacePath" class="workspace-chip" :title="workspacePath">
       <FolderGit2 :size="15" />
       <span class="chip-name">{{ workspaceName }}</span>
-      <span class="chip-path">{{ workspacePath }}</span>
+      <span class="chip-path">{{ shortenHome(workspacePath) }}</span>
     </div>
     <div class="change-search">
       <Search :size="15" />
@@ -452,8 +453,6 @@ ul {
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
-  direction: rtl;
-  text-align: left;
 }
 .change-search {
   display: flex;

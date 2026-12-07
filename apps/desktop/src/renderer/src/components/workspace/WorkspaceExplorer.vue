@@ -160,10 +160,10 @@ function openMenu(event: MouseEvent | KeyboardEvent, entry: WorkspaceEntry | nul
   selectedEntry.value = entry
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
   const fromButton = event.currentTarget instanceof HTMLButtonElement
-  const x = event instanceof MouseEvent && !fromButton ? event.clientX : rect.left
+  const x = event instanceof MouseEvent && !fromButton ? event.clientX : rect.right - 216
   const y = event instanceof MouseEvent && !fromButton ? event.clientY : rect.bottom + 4
   menu.value = {
-    x: Math.max(8, Math.min(x, window.innerWidth - 184)),
+    x: Math.max(8, Math.min(x, window.innerWidth - 224)),
     y: Math.max(8, Math.min(y, window.innerHeight - 300)),
     entry
   }
