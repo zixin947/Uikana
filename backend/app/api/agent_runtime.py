@@ -12,6 +12,8 @@ from app.schemas.agent_runtime import (
     ApprovalDecisionIn,
     ApprovalOut,
     CancelAgentRunIn,
+    CommandJobOut,
+    StopCommandIn,
     ToolApprovalMode,
     ToolAuditEventsOut,
     ToolAuditStatus,
@@ -210,6 +212,26 @@ async def cancel_agent_run(
     if result.finished_at is None:
         response.status_code = 202
     return result
+
+
+@router.get(
+    "/api/v1/agent-runs/{run_id}/commands/jobs", response_model=list[CommandJobOut]
+)
+async def command_jobs(
+    run_id: UUID,
+    conversation_id: str = Query(alias="conversationId"),
+    store: LocalStore = Depends(get_store),
+) -> list[CommandJobOut]:
+    return await get_kernel_runtime(store).command_jobs(run_id, conversation_id)
+
+
+@router.post("/api/v1/agent-runs/{run_id}/commands/stop")
+async def stop_command(
+    run_id: UUID,
+    request: StopCommandIn,
+    store: LocalStore = Depends(get_store),
+) -> JsonObject:
+    return await get_kernel_runtime(store).stop_command(run_id, request)
 
 
 @router.post(

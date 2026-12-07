@@ -1,6 +1,7 @@
 import type { BrowserAPI } from './browserTypes'
 import type { VaultAPI } from './vaultTypes'
 import type { WindowChromeAPI } from './windowChromeTypes'
+import type { TerminalAPI } from './terminalTypes'
 
 export interface SelectedTextFile {
   path: string
@@ -115,6 +116,7 @@ export interface UikanaUpdaterActionOut {
 
 export interface UikanaAPI {
   browser: BrowserAPI
+  terminal: TerminalAPI
   vault: VaultAPI
   windowChrome: WindowChromeAPI
   fileContext: {

@@ -53,6 +53,9 @@ func Run(args []string, version string) int {
 // RunWithBuildInfo is the full CLI entry with optional build metadata for
 // `uikana-kernel version --verbose` / `--json`.
 func RunWithBuildInfo(args []string, info BuildInfo) int {
+	if len(args) > 0 && args[0] == "desktop-terminal" {
+		return desktopTerminal(args[1:])
+	}
 	info = info.withDefaults()
 	version := info.Version
 	// Usage recording is asynchronous so provider/UI paths never wait on disk.

@@ -9,6 +9,7 @@ import type { UikanaUpdaterActionOut, UikanaUpdaterSnapshot } from '../main/upda
 import type { KnowledgeSourceSelection } from '../main/knowledgeSelection'
 import type { BrowserAPI, BrowserShortcut, BrowserSnapshot } from './browserTypes'
 import type { WindowChromeAPI, WindowChromeState } from './windowChromeTypes'
+import type { TerminalAPI } from './terminalTypes'
 
 const windowChrome: WindowChromeAPI = {
   getState: () => ipcRenderer.invoke('window:get-chrome-state'),
@@ -50,6 +51,15 @@ const browser: BrowserAPI = {
 // Custom APIs for renderer
 const api = {
   browser,
+  terminal: {
+    start: (conversationId, size) => ipcRenderer.invoke('terminal:start', conversationId, size),
+    read: (id, after) => ipcRenderer.invoke('terminal:read', id, after),
+    write: (id, text) => ipcRenderer.invoke('terminal:write', id, text),
+    resize: (id, size) => ipcRenderer.invoke('terminal:resize', id, size),
+    close: (id) => ipcRenderer.invoke('terminal:close', id),
+    rerun: (conversationId, runId, taskId, size) =>
+      ipcRenderer.invoke('terminal:rerun', conversationId, runId, taskId, size)
+  } satisfies TerminalAPI,
   windowChrome,
   vault: {
     discover: () => ipcRenderer.invoke('vault:discover'),

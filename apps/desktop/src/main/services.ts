@@ -425,6 +425,20 @@ export class ServiceSupervisor {
     }
   }
 
+  terminalExecutable(): string {
+    const explicit = this.environment['UIKANA_KERNEL_BINARY']
+    if (!this.options.isPackaged && explicit) return explicit
+    if (this.options.isPackaged) return join(this.options.resourcesPath, 'kernel', 'uikana-kernel')
+    const root = findRepositoryRoot(this.options.appPath)
+    if (!root) throw new Error('找不到 Uikana 内核，请先构建。')
+    return join(
+      root,
+      'apps/desktop/resources/kernel',
+      process.platform + '-' + this.options.arch,
+      'uikana-kernel'
+    )
+  }
+
   start(): Promise<ServiceSupervisorSnapshot> {
     if (!this.isEnabled()) return Promise.resolve(this.getStatus())
     return this.runExclusive(async () => {
@@ -686,13 +700,7 @@ export class ServiceSupervisor {
         )
       }
       if (id === 'business_api' && process.platform === 'darwin') {
-        const kernel = join(
-          repositoryRoot,
-          'apps/desktop/resources/kernel',
-          'darwin-' + this.options.arch,
-          'uikana-kernel'
-        )
-        environment['UIKANA_KERNEL_BINARY'] ||= kernel
+        environment['UIKANA_KERNEL_BINARY'] ||= this.terminalExecutable()
       }
       return id === 'ai_service'
         ? {
@@ -720,11 +728,7 @@ export class ServiceSupervisor {
 
     const serviceRoot = resolve(this.options.resourcesPath, 'services', this.options.arch)
     if (id === 'business_api' && process.platform === 'darwin') {
-      environment['UIKANA_KERNEL_BINARY'] = join(
-        this.options.resourcesPath,
-        'kernel',
-        'uikana-kernel'
-      )
+      environment['UIKANA_KERNEL_BINARY'] = this.terminalExecutable()
     }
     const executable =
       id === 'business_api'

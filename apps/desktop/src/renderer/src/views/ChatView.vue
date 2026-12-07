@@ -470,7 +470,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
       <WorkspaceExplorer />
     </div>
 
-    <TerminalDock />
+    <TerminalDock v-if="ui.commandActivityOpen && ui.activePage === 'chat'" />
     <Teleport to="body">
       <div v-if="pendingApproval" class="approval-backdrop">
         <section

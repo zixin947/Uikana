@@ -110,6 +110,16 @@ class ModelFixture(BaseHTTPRequestHandler):
                 call = ("write_file", {"path": "../outside.md", "content": "blocked"})
             elif "执行长任务" in prompt:
                 call = ("bash", {"command": "sleep 30"})
+            elif "UIKANA-BACKGROUND-COMMAND" in prompt:
+                call = (
+                    "bash",
+                    {
+                        "command": "printf recovered-log; sleep 30",
+                        "run_in_background": True,
+                    },
+                )
+            elif "UIKANA-FAILURE-COMMAND" in prompt:
+                call = ("bash", {"command": "printf failure-log; exit 7"})
             elif "运行 ls" in prompt:
                 call = ("bash", {"command": "ls"})
         if call is not None:
@@ -159,8 +169,10 @@ class ModelFixture(BaseHTTPRequestHandler):
         self.end_headers()
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             if (
-                "STEER-DELAY-025" in prompt and not type(self).delayed
-            ) or "GOAL-DELAY-025" in prompt:
+                ("STEER-DELAY-025" in prompt and not type(self).delayed)
+                or "GOAL-DELAY-025" in prompt
+                or ("UIKANA-BACKGROUND-COMMAND" in prompt and last["role"] == "tool")
+            ):
                 type(self).delayed = True
                 first, sep, tail = data.partition(b"\n\n")
                 self.wfile.write(first + sep)
@@ -275,6 +287,84 @@ def _assert_completed(events: list[tuple[str, dict]]) -> None:
     assert not any(event == "error" for event, _ in events), events
     assert events[-1][0] == "done" and events[-1][1]["status"] == "completed", events
     assert any(event == "delta" for event, _ in events), events
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="桌面内核测试需要 macOS")
+def test_background_command_log_and_stop_keep_the_parent_run(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先构建桌面内核")
+    address, _ = model_endpoint
+    with _api(tmp_path, address, binary) as (client, _):
+        (workspace := tmp_path / "workspace").mkdir()
+        cid = (
+            client.post("/api/v1/conversations", json={"title": "命令任务"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        client.put(
+            f"/api/v1/conversations/{cid}/workspace",
+            json={"workspacePath": str(workspace)},
+        ).raise_for_status()
+        events = []
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json=_request(cid, "UIKANA-BACKGROUND-COMMAND"),
+        ) as response:
+            assert response.status_code == 200
+            for kind, data in _events(response):
+                events.append((kind, data))
+                if data.get("kind") != "tool_call_done" or not data.get("jobId"):
+                    continue
+                run_id, job_id = data["runId"], data["jobId"]
+                route = f"/api/v1/agent-runs/{run_id}/commands"
+                assert (
+                    client.get(
+                        route + "/jobs", params={"conversationId": "other"}
+                    ).status_code
+                    == 404
+                )
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    jobs = (
+                        client.get(route + "/jobs", params={"conversationId": cid})
+                        .raise_for_status()
+                        .json()
+                    )
+                    if jobs and "recovered-log" in jobs[0]["output"]:
+                        break
+                    time.sleep(0.025)
+                assert jobs[0]["id"] == job_id and jobs[0]["status"] == "running", jobs
+                assert "recovered-log" in jobs[0]["output"]
+                request = {"conversationId": cid, "id": job_id, "kind": "job"}
+                assert (
+                    client.post(
+                        route + "/stop", json={**request, "conversationId": "other"}
+                    ).status_code
+                    == 404
+                )
+                assert (
+                    client.post(route + "/stop", json=request)
+                    .raise_for_status()
+                    .json()["stopping"]
+                )
+        _assert_completed(events)
+        run = client.get(f"/api/v1/agent-runs/{run_id}").raise_for_status().json()
+        assert run["status"] == "completed"
+        assert run["commandJobs"][0]["status"] == "killed"
+        assert "recovered-log" in run["commandJobs"][0]["output"]
+        assert not (workspace / ".uikana-kernel" / "tasks").exists()
+        failed = _run(client, cid, "UIKANA-FAILURE-COMMAND")
+        _assert_completed(failed)
+        command = next(
+            row
+            for _, row in failed
+            if row.get("kind") == "tool_call_done" and row.get("toolName") == "bash"
+        )
+        assert command["exitCode"] == 7 and "failure-log" in command["output"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="桌面内核测试需要 macOS")
@@ -688,7 +778,8 @@ def test_native_contents_steer_parallel_and_rewind(
         skills = tmp_path / "fixture-skill"
         skills.mkdir()
         (skills / "SKILL.md").write_text(
-            "---\nname: fixture-skill\ndescription: Native activation test\n---\nKERNEL-025-SKILL-BODY\n"
+            "---\nname: fixture-skill\n"
+            "description: Native activation test\n---\nKERNEL-025-SKILL-BODY\n"
         )
         installed = (
             client.post("/api/v1/skills/import-local", json={"path": str(skills)})

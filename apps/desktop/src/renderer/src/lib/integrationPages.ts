@@ -196,18 +196,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     tabs: ['账户', '订阅', '账单'],
     fields: [{ key: 'email', label: '账户邮箱', placeholder: 'name@example.com' }],
     empty: '账户服务尚未接入'
-  },
-  {
-    id: 'terminal-input',
-    title: '交互式终端',
-    group: '工作空间',
-    description: '配置交互式命令会话。',
-    tabs: ['终端配置', '会话'],
-    fields: [
-      { key: 'shell', label: 'Shell', type: 'select', options: ['系统默认', 'zsh', 'bash'] },
-      { key: 'cwd', label: '工作目录' }
-    ],
-    empty: '交互式 PTY 尚未接入，已有命令任务可在终端任务面板查看。'
   }
 ]
 

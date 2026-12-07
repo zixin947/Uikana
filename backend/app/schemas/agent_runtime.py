@@ -170,6 +170,22 @@ class CancelAgentRunIn(BaseModel):
     conversation_id: str = Field(alias="conversationId", min_length=1, max_length=160)
 
 
+class StopCommandIn(CancelAgentRunIn):
+    kind: Literal["call", "job"]
+    id: str = Field(min_length=1, max_length=256)
+
+
+class CommandJobOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    command: str
+    status: Literal["running", "done", "failed", "killed", "interrupted"]
+    output: str
+    started_at: int = Field(alias="startedAt")
+    exit_code: int | None = Field(default=None, alias="exitCode")
+
+
 class AgentRunOut(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -189,6 +205,7 @@ class AgentRunOut(BaseModel):
     finished_at: int | None = Field(alias="finishedAt")
     goal: dict[str, Any] | None = None
     steps: list[dict[str, Any]] = Field(default_factory=list)
+    command_jobs: list[CommandJobOut] = Field(default_factory=list, alias="commandJobs")
     approvals: list["ApprovalOut"] = Field(default_factory=list)
 
 

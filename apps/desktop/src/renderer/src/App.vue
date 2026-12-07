@@ -15,6 +15,7 @@ import IntegrationPage from './components/integrations/IntegrationPage.vue'
 import CalendarPage from './components/calendar/CalendarPage.vue'
 import AutomationsPage from './components/automations/AutomationsPage.vue'
 import ChatModePage from './components/ChatModePage.vue'
+import TerminalDock from './components/terminal/TerminalDock.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import ResizeHandle from './components/layout/ResizeHandle.vue'
@@ -70,7 +71,8 @@ function applyShortcut(key: string): boolean {
   } else if (key === 'b') {
     ui.toggleSidebar()
   } else if (key === 'j') {
-    ui.commandActivityOpen = !ui.commandActivityOpen
+    if (ui.activePage === 'chat') ui.commandActivityOpen = !ui.commandActivityOpen
+    else ui.showPage('terminal-input')
   } else return false
   return true
 }
@@ -78,6 +80,13 @@ function applyShortcut(key: string): boolean {
 function shortcut(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey) return
   if (event.key !== 'Escape' && !event.metaKey && !event.ctrlKey) return
+  if (
+    event.ctrlKey &&
+    !event.metaKey &&
+    event.target instanceof Element &&
+    event.target.closest('.xterm')
+  )
+    return
   if (applyShortcut(event.key.toLowerCase())) event.preventDefault()
 }
 
@@ -210,6 +219,7 @@ onBeforeUnmount(() => {
         <VaultWorkspace v-if="ui.activePage === 'vault'" />
         <CalendarPage v-if="ui.activePage === 'calendar'" />
         <AutomationsPage v-if="ui.activePage === 'automations'" />
+        <TerminalDock v-if="ui.activePage === 'terminal-input'" expanded />
         <IntegrationPage
           v-if="
             ![
@@ -220,7 +230,8 @@ onBeforeUnmount(() => {
               'calendar',
               'automations',
               'chat-mode',
-              'favorites'
+              'favorites',
+              'terminal-input'
             ].includes(ui.activePage)
           "
           :page-id="ui.activePage"

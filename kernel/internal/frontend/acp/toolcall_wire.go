@@ -23,10 +23,11 @@ type ToolCallLocation struct {
 
 // toolCallUpdateMsg is a "tool_call_update" update (status + result content).
 type toolCallUpdateMsg struct {
-	SessionUpdate string        `json:"sessionUpdate"`
-	ToolCallID    string        `json:"toolCallId"`
-	Status        string        `json:"status,omitempty"`
-	Content       []toolContent `json:"content,omitempty"`
+	SessionUpdate string         `json:"sessionUpdate"`
+	ToolCallID    string         `json:"toolCallId"`
+	Status        string         `json:"status,omitempty"`
+	Content       []toolContent  `json:"content,omitempty"`
+	Meta          map[string]any `json:"_meta,omitempty"`
 }
 
 // toolContent wraps a tool result's text, per the ACP tool_call_update shape.

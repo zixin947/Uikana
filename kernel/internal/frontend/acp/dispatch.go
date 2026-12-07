@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"uikana/kernel/internal/state/sessionstore"
 	"strconv"
 	"strings"
 	"sync"
+	"uikana/kernel/internal/state/sessionstore"
 	"unicode/utf8"
 
 	"uikana/kernel/internal/base/shellparse"
@@ -199,9 +199,27 @@ func (s *updateSink) Emit(e event.Event) {
 	case event.ToolResult:
 		status := "completed"
 		text := e.Tool.Output
+		var meta map[string]any
+		if e.Tool.Execution != nil {
+			meta = map[string]any{"uikana.local": map[string]any{
+				"state": e.Tool.Execution.State, "exitCode": e.Tool.Execution.ExitCode,
+				"jobId": e.Tool.Execution.JobID,
+			}}
+		}
 		if e.Tool.Err != "" {
 			status = "failed"
-			text = e.Tool.Err
+			if e.Tool.Execution == nil {
+				text = e.Tool.Err
+			} else {
+				if text == "" {
+					text = e.Tool.Execution.OutputTail
+				}
+				if text == "" {
+					text = e.Tool.Err
+				} else if !strings.Contains(text, e.Tool.Err) {
+					text = strings.TrimRight(text, "\n") + "\n" + e.Tool.Err
+				}
+			}
 		}
 		if e.Tool.ID != "" {
 			s.mu.Lock()
@@ -213,6 +231,7 @@ func (s *updateSink) Emit(e event.Event) {
 			ToolCallID:    e.Tool.ID,
 			Status:        status,
 			Content:       []toolContent{{Type: "content", Content: textBlock(toolResultText(text, e.Tool.OutputDiff))}},
+			Meta:          meta,
 		})
 
 	case event.Notice:

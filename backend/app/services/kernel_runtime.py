@@ -8,7 +8,7 @@ import secrets
 import shutil
 import stat
 from collections.abc import AsyncGenerator, Awaitable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -26,8 +26,10 @@ from app.schemas.agent_runtime import (
     AgentRunsOut,
     ApprovalDecisionIn,
     ApprovalOut,
+    CommandJobOut,
     RunStatus,
     SessionPermissionMode,
+    StopCommandIn,
     ToolApprovalMode,
     ToolSettingsOut,
 )
@@ -136,6 +138,8 @@ class KernelTurn:
     mode_ready: bool = False
     workspace_id: str | None = None
     chat_only: bool = False
+    provider_key: str = field(default="", repr=False)
+    has_background_commands: bool = False
     vault: VaultBinding | None = None
     vault_filter: VaultPathFilter | None = None
     vault_reads: dict[str, VaultAttribution] = field(default_factory=dict)
@@ -541,6 +545,88 @@ class KernelRuntime:
             turn.cancelled.set()
         return run
 
+    async def _read_command_jobs(self, turn: KernelTurn) -> list[CommandJobOut]:
+        if not turn.client or not turn.session_id or not turn.has_background_commands:
+            return turn.run.command_jobs
+        reply = await turn.client.call(
+            "_uikana.local/session/commands/list",
+            {"sessionId": turn.session_id},
+            timeout=3,
+        )
+
+        def redact(value: object, limit: int) -> str:
+            text = _text(value)
+            if turn.provider_key:
+                text = text.replace(turn.provider_key, "[redacted]")
+            return text[:limit]
+
+        rows = reply.get("jobs")
+        if not isinstance(rows, list):
+            return turn.run.command_jobs
+        result = [
+            CommandJobOut.model_validate(
+                {
+                    "id": row["id"],
+                    "command": redact(row.get("detail") or row.get("label"), 4096),
+                    "status": row["status"],
+                    "output": redact(row.get("output"), 4096),
+                    "startedAt": row["startedAt"],
+                    "exitCode": row.get("exitCode"),
+                }
+            )
+            for row in rows[:24]
+        ]
+        turn.run.command_jobs = result
+        return result
+
+    async def command_jobs(
+        self, run_id: UUID, conversation_id: str
+    ) -> list[CommandJobOut]:
+        run = self.snapshot(run_id)
+        if run is None or run.conversation_id != conversation_id:
+            raise ApiError(404, "agent_run_not_found", "运行不存在。")
+        turn = self.active.get(run_id)
+        if turn and not turn.chat_only and turn.run.finished_at is None:
+            try:
+                return await self._read_command_jobs(turn)
+            except (AcpError, TimeoutError):
+                return turn.run.command_jobs
+        return run.command_jobs
+
+    async def stop_command(self, run_id: UUID, request: StopCommandIn) -> JsonObject:
+        turn = self.active.get(run_id)
+        if not turn or turn.run.conversation_id != request.conversation_id:
+            raise ApiError(404, "agent_run_not_found", "当前回合未在运行。")
+        task_id = request.id
+        if request.kind == "call":
+            prefix = f"{run_id}:"
+            if not task_id.startswith(prefix) or not any(
+                step["toolCallId"] == task_id
+                and step["toolName"] == "bash"
+                and step["status"] == "running"
+                for step in turn.run.steps
+            ):
+                raise ApiError(404, "command_not_found", "运行中的命令不存在。")
+            task_id = task_id.removeprefix(prefix)
+        elif not any(
+            job.id == task_id
+            for job in await self.command_jobs(run_id, request.conversation_id)
+        ):
+            raise ApiError(404, "command_not_found", "后台命令不存在。")
+        if not turn.client or not turn.session_id or turn.chat_only:
+            raise ApiError(409, "command_not_running", "命令已结束。")
+        try:
+            outcome = await turn.client.call(
+                "_uikana.local/session/commands/stop",
+                {"sessionId": turn.session_id, "id": task_id, "kind": request.kind},
+                timeout=3,
+            )
+        except (AcpError, TimeoutError) as error:
+            raise ApiError(409, "command_stop_failed", "未能确认命令停止。") from error
+        if outcome.get("stopping") is not True:
+            raise ApiError(409, "command_not_running", "命令已结束。")
+        return {"stopping": True}
+
     async def decide(
         self, run_id: UUID, approval_id: UUID, request: ApprovalDecisionIn
     ) -> ApprovalOut | None:
@@ -815,6 +901,7 @@ class KernelRuntime:
             ),
             workspace_id=workspace.workspace_id or None,
             chat_only=chat_only,
+            provider_key=key,
             vault=vault,
             vault_filter=VaultPathFilter(vault.root) if vault else None,
         )
@@ -1246,10 +1333,16 @@ class KernelRuntime:
                             prompt_task.cancel()
                         await asyncio.gather(prompt_task, return_exceptions=True)
                     if client is not None:
+                        if turn.has_background_commands:
+                            with suppress(AcpError, TimeoutError):
+                                await self._read_command_jobs(turn)
                         await client.close(
                             turn.session_id,
                             cancel=turn.run.status not in {"completed", "paused"},
                         )
+                        for job in turn.run.command_jobs:
+                            if job.status == "running":
+                                job.status = "interrupted"
                     for item in turn.run.approvals:
                         if item.status == "pending":
                             item.status = "interrupted"
@@ -1450,6 +1543,15 @@ class KernelRuntime:
                 ):
                     turn.vault_attributions[source.path] = source
                 finished: JsonObject = {"finishedAt": now_ms()}
+                execution = _object(_object(update.get("_meta")).get("uikana.local"))
+                if turn.tools[tool_id]["toolName"] == "bash":
+                    if execution.get("state") in {"cancelled", "timed_out"}:
+                        finished["commandState"] = execution["state"]
+                    if isinstance(execution.get("exitCode"), int):
+                        finished["exitCode"] = execution["exitCode"]
+                    if isinstance(execution.get("jobId"), str) and execution["jobId"]:
+                        finished["jobId"] = execution["jobId"]
+                        turn.has_background_commands = True
                 if output := _tool_output(update, secret):
                     if turn.vault_filter:
                         output = turn.vault_filter.redact(output)

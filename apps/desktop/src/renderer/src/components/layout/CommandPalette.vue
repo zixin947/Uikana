@@ -118,12 +118,11 @@ const actions: Match[] = [
   },
   {
     id: 'terminal',
-    title: '打开命令记录',
+    title: '打开终端',
     detail: '⌘ J',
     icon: Terminal,
     activate: () => {
-      ui.showPage('chat')
-      ui.commandActivityOpen = true
+      ui.showPage('terminal-input')
       close()
     }
   },

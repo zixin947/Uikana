@@ -22,6 +22,7 @@ import (
 	"uikana/kernel/internal/contract/tool"
 	"uikana/kernel/internal/ext/extension/providerext"
 	"uikana/kernel/internal/frontend/acp"
+	"uikana/kernel/internal/runtime/taskmonitor"
 	"uikana/kernel/internal/safety/sandbox"
 	"uikana/kernel/internal/session/control"
 	"uikana/kernel/internal/tools/builtin"
@@ -202,6 +203,11 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 	if f.bashOverride == "enforce" {
 		bashOverride = "enforce"
 	}
+	var taskStore taskmonitor.WriteStore
+	if f.workspaceOnly {
+		// 宿主保存本轮命令记录，内核的运行中记录不写入用户项目。
+		taskStore = taskmonitor.NewInMemoryStore()
+	}
 	return boot.Options{
 		ChatOnly:         f.chatOnly,
 		AgentComposition: p.AgentComposition, Composition: p.Composition,
@@ -224,6 +230,7 @@ func (f *acpFactory) sessionBootOptions(p acp.SessionParams) (boot.Options, erro
 		SandboxNetworkOverride:   f.networkOverride,
 		SandboxBashOverride:      bashOverride,
 		WorkspaceOnly:            f.workspaceOnly,
+		TaskStore:                taskStore,
 		ScopeWorkspaceReads:      f.workspaceAttachments,
 		NewConversation:          p.NewConversation,
 		PermissionAllow:          f.permissionAllow,

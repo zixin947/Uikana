@@ -7,6 +7,9 @@ export interface TurnStep {
   args: Record<string, unknown>
   status: string
   output?: string
+  exitCode?: number
+  jobId?: string
+  commandState?: string
   startedAt?: number
   finishedAt?: number
   thinkingOffset?: number

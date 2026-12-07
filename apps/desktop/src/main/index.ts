@@ -9,6 +9,7 @@ import { registerServicesIpc, serviceStatusChannel, ServiceSupervisor } from './
 import { AppUpdaterController, updaterStatusChannel } from './updater'
 import { registerWorkspaceIpc } from './workspace'
 import { registerVaultIpc } from './vault'
+import { registerTerminalIpc } from './terminal'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
@@ -190,6 +191,17 @@ if (hasSingleInstanceLock) {
       revealLog: (path) => shell.showItemInFolder(path)
     })
     registerServicesIpc(ipcMain, supervisor)
+    registerTerminalIpc(ipcMain, {
+      trusted: (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false,
+      port: () => {
+        if (!supervisor) throw new Error('本地服务未就绪。')
+        return supervisor.getStatus().businessApi.port
+      },
+      executable: () => {
+        if (!supervisor) throw new Error('本地服务未就绪。')
+        return supervisor.terminalExecutable()
+      }
+    })
 
     createWindow()
     void supervisor.start()

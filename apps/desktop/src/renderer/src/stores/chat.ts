@@ -248,9 +248,18 @@ export interface KernelGoal {
 
 export type KernelStep = TurnStep
 
+export interface CommandJob {
+  id: string
+  command: string
+  output: string
+  status: string
+  exitCode: number | null
+}
+
 export interface AgentRun {
   goal?: KernelGoal
   steps?: KernelStep[]
+  commandJobs?: CommandJob[]
   approvals?: unknown[]
   id: string
   conversationId: string
@@ -1076,6 +1085,37 @@ export const useChatStore = defineStore('chat', () => {
   async function refreshAgentRun(runId: string): Promise<void> {
     const owner = captureRuntimeOwner()
     if (ownsRuntime(owner)) await readRunDetail(runId)
+  }
+
+  async function readCommandJobs(runId: string, signal: AbortSignal): Promise<void> {
+    const run = agentRuns.value[runId]
+    if (!run || run.conversationId !== activeConversationId.value) return
+    const jobs = await requestJson<CommandJob[]>(
+      `/api/v1/agent-runs/${encodeURIComponent(runId)}/commands/jobs?conversationId=${encodeURIComponent(run.conversationId)}`,
+      { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) },
+      '读取后台命令失败'
+    )
+    if (
+      !signal.aborted &&
+      run.conversationId === activeConversationId.value &&
+      agentRuns.value[runId]
+    ) {
+      agentRuns.value[runId].commandJobs = jobs
+    }
+  }
+
+  async function stopCommand(runId: string, id: string, kind: 'call' | 'job'): Promise<void> {
+    const run = agentRuns.value[runId]
+    if (!run || run.conversationId !== activeConversationId.value) return
+    await requestJson(
+      `/api/v1/agent-runs/${encodeURIComponent(runId)}/commands/stop`,
+      {
+        method: 'POST',
+        headers: jsonHeaders(),
+        body: JSON.stringify({ conversationId: run.conversationId, id, kind })
+      },
+      '停止命令失败'
+    )
   }
 
   // 只合并缺失的受理消息，不能用全量历史覆盖正在增长的助手正文和 Thinking。
@@ -2322,6 +2362,9 @@ export const useChatStore = defineStore('chat', () => {
         if (value !== undefined) step[key] = value
       }
       if (typeof data.output === 'string') step.output = data.output
+      if (typeof data.exitCode === 'number') step.exitCode = data.exitCode
+      if (typeof data.jobId === 'string') step.jobId = data.jobId
+      if (typeof data.commandState === 'string') step.commandState = data.commandState
       // 原位更新，保持调用顺序。
       run.steps = previous
         ? steps.map((item) => (item.toolCallId === step.toolCallId ? step : item))
@@ -2937,6 +2980,9 @@ export const useChatStore = defineStore('chat', () => {
         typeof source.triggerMessageId === 'string' ? source.triggerMessageId : undefined,
       goal: isPlainRecord(source.goal) ? normalizeNativeGoal(source.goal) : undefined,
       steps: Array.isArray(source.steps) ? (source.steps as KernelStep[]) : undefined,
+      commandJobs: Array.isArray(source.commandJobs)
+        ? (source.commandJobs as CommandJob[])
+        : undefined,
       approvals: Array.isArray(source.approvals) ? source.approvals : undefined
     }
   }
@@ -3413,6 +3459,8 @@ export const useChatStore = defineStore('chat', () => {
     stopGeneration,
     resolveApproval,
     cancelAgentRun,
+    readCommandJobs,
+    stopCommand,
     loadAgentRuns,
     refreshAgentRun,
     setDraft,
