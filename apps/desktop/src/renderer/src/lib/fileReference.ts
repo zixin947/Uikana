@@ -1,7 +1,8 @@
 // 回复里的文件引用：行内代码看起来像文件名或路径时，显示成带图标、可点击的文件标签。
 import { hasFileIcon } from './fileIcons'
 
-const fileLike = /^(?:~|\.{1,2})?\/?(?:[\w.@+-]+\/)*[\w@+-][\w.@+-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/
+const fileLike =
+  /^(?:~|\.{1,2})?\/?(?:[\p{L}\p{N}_.@+-]+\/)*[\p{L}\p{N}_@+-][\p{L}\p{N}_.@+-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/u
 
 export function looksLikeFileName(text: string): boolean {
   if (text.length > 200 || !fileLike.test(text)) return false
