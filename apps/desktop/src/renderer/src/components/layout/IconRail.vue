@@ -12,6 +12,7 @@ import {
   House,
   LayoutGrid,
   LibraryBig,
+  ListTodo,
   MessageCircle,
   PanelLeft,
   Search,
@@ -44,6 +45,7 @@ const favoriteDropActive = ref(false)
 // 依次展示日程、Obsidian、收藏、知识库、定时任务和 MCP/Skills。
 const tools: RailItem[] = [
   { id: 'terminal-input', label: '终端', icon: Terminal },
+  { id: 'todos', label: '待办', icon: ListTodo },
   { id: 'calendar', label: '日程', icon: CalendarDays },
   { id: 'vault', label: 'Obsidian', tooltip: 'Obsidian 笔记与文档', icon: ObsidianIcon },
   { id: 'favorites', label: '收藏', tooltip: '收藏会话', icon: Bookmark },

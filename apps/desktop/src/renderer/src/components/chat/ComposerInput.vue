@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { AtSign, FileText, Folder, Hash, LoaderCircle, Sparkles, X } from '@lucide/vue'
+import { AtSign, FileText, Folder, Hash, ListTodo, LoaderCircle, Sparkles, X } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import type { ImageDraft } from '../../stores/composerDrafts'
@@ -16,6 +16,7 @@ import {
 import { parseWorkspaceReference, workspaceReferenceType } from '../../lib/workspaceDrag'
 import FloatingPanel from '../layout/FloatingPanel.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
+import { quoteTodo, todoApi, type Todo } from '../../lib/todos'
 
 const props = defineProps<{ disabled: boolean; placeholder: string }>()
 const emit = defineEmits<{ send: []; busy: [value: boolean] }>()
@@ -44,19 +45,21 @@ type Candidate = {
   id: string
   name: string
   detail: string
-  kind: 'file' | 'directory' | 'skill' | 'tool'
+  kind: 'file' | 'directory' | 'skill' | 'tool' | 'todo'
   path?: string
   serverId?: string
   serverName?: string
+  todo?: Todo
 }
 const files = ref<Candidate[]>([])
+const todos = ref<Candidate[]>([])
 const loading = ref(false)
 const searchError = ref('')
 let searchController: AbortController | null = null
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 const candidates = computed<Candidate[]>(() => {
   const query = trigger.value?.query.toLowerCase() || ''
-  if (trigger.value?.kind === '@') return files.value
+  if (trigger.value?.kind === '@') return [...todos.value, ...files.value]
   if (trigger.value?.kind === '/')
     return extensions.enabledSkills
       .filter(
@@ -99,6 +102,7 @@ watch(
     clearTimeout(searchTimer)
     searchController?.abort()
     files.value = []
+    todos.value = []
     index.value = 0
     loading.value = false
     searchError.value = ''
@@ -120,10 +124,6 @@ watch(
       return
     }
     if (trigger.value?.kind !== '@') return
-    if (!chat.activeWorkspace.workspacePath) {
-      searchError.value = '请先打开工作区。'
-      return
-    }
     const owner = chat.activeConversationId
     const workspace = chat.activeWorkspace.workspacePath
     const query = trigger.value.query
@@ -132,7 +132,28 @@ watch(
     loading.value = true
     searchTimer = setTimeout(
       async () => {
+        const onlyTodos = /^(?:todo|待办)[:：]/i.test(query)
+        const todoQuery = query.replace(/^(?:todo|待办)[:：]?/i, '').toLowerCase()
+        const readTodos = todoApi
+          .list(controller.signal)
+          .then((items) => {
+            if (controller.signal.aborted || owner !== chat.activeConversationId) return
+            todos.value = items
+              .filter((item) => item.title.toLowerCase().includes(todoQuery))
+              .slice(0, 8)
+              .map((item) => ({
+                id: 'todo:' + item.id,
+                name: item.title,
+                kind: 'todo',
+                todo: item,
+                detail: item.completed ? '待办 · 已完成' : '待办 · 待完成'
+              }))
+          })
+          .catch(() => {
+            if (onlyTodos && !controller.signal.aborted) searchError.value = '读取待办失败。'
+          })
         try {
+          if (!workspace || onlyTodos) return
           const params = new URLSearchParams(
             query
               ? { q: query, kind: 'all', limit: '30' }
@@ -168,6 +189,7 @@ watch(
         } catch {
           if (!controller.signal.aborted) searchError.value = '读取工作区候选失败，请稍后重试。'
         } finally {
+          await readTodos
           if (!controller.signal.aborted) loading.value = false
         }
       },
@@ -196,7 +218,12 @@ function select(item: Candidate): void {
   if (!token) return
   if (item.kind === 'file' || item.kind === 'directory')
     chat.addWorkspaceReference({ kind: item.kind, path: item.path || '', name: item.name })
-  else if (item.kind === 'skill') {
+  else if (item.kind === 'todo' && item.todo) {
+    if (!quoteTodo(current.value, item.todo)) {
+      searchError.value = '引用已达上限，请先移除一个引用。'
+      return
+    }
+  } else if (item.kind === 'skill') {
     if (!current.value.skillIds.includes(item.id)) current.value.skillIds.push(item.id)
   } else if (!current.value.tools.some((tool) => tool.id === item.id))
     current.value.tools.push({
@@ -534,7 +561,7 @@ onBeforeUnmount(() => {
             :size="14"
           /><Hash v-else :size="14" />{{
             trigger?.kind === '@'
-              ? '工作区文件'
+              ? '文件和待办'
               : trigger?.kind === '/'
                 ? '已安装 Skill'
                 : '已配置 MCP 工具'
@@ -563,7 +590,10 @@ onBeforeUnmount(() => {
           <Folder v-if="item.kind === 'directory'" :size="15" /><FileText
             v-else-if="item.kind === 'file'"
             :size="15"
-          /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><Hash v-else :size="15" /><span
+          /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><ListTodo
+            v-else-if="item.kind === 'todo'"
+            :size="15"
+          /><Hash v-else :size="15" /><span
             ><strong>{{ item.name }}</strong
             ><small>{{ item.detail }}</small></span
           >

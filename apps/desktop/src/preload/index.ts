@@ -10,6 +10,7 @@ import type { KnowledgeSourceSelection } from '../main/knowledgeSelection'
 import type { BrowserAPI, BrowserShortcut, BrowserSnapshot } from './browserTypes'
 import type { WindowChromeAPI, WindowChromeState } from './windowChromeTypes'
 import type { TerminalAPI } from './terminalTypes'
+import type { OrganizerAPI } from './organizerTypes'
 
 const windowChrome: WindowChromeAPI = {
   getState: () => ipcRenderer.invoke('window:get-chrome-state'),
@@ -51,6 +52,13 @@ const browser: BrowserAPI = {
 // Custom APIs for renderer
 const api = {
   browser,
+  organizer: {
+    status: (kind) => ipcRenderer.invoke('organizer:status', kind),
+    authorize: (kind) => ipcRenderer.invoke('organizer:authorize', kind),
+    bind: (kind, calendarId, groupId) =>
+      ipcRenderer.invoke('organizer:bind', kind, calendarId, groupId),
+    sync: (kind) => ipcRenderer.invoke('organizer:sync', kind)
+  } satisfies OrganizerAPI,
   terminal: {
     start: (conversationId, size) => ipcRenderer.invoke('terminal:start', conversationId, size),
     read: (id, after) => ipcRenderer.invoke('terminal:read', id, after),

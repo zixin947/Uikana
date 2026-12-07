@@ -10,6 +10,7 @@ import { AppUpdaterController, updaterStatusChannel } from './updater'
 import { registerWorkspaceIpc } from './workspace'
 import { registerVaultIpc } from './vault'
 import { registerTerminalIpc } from './terminal'
+import { registerOrganizerIpc } from './organizer'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
@@ -22,6 +23,7 @@ import {
 
 const APP_ID = 'com.uikana.desktop'
 const vaultHostToken = randomBytes(32).toString('hex')
+const organizerHostToken = randomBytes(32).toString('hex')
 
 // 开发环境下使用临时目录绕过 macOS TCC 保护
 if (!app.isPackaged) {
@@ -179,7 +181,8 @@ if (hasSingleInstanceLock) {
       environment: {
         ...process.env,
         ...proxyResolver?.environment,
-        UIKANA_VAULT_HOST_TOKEN: vaultHostToken
+        UIKANA_VAULT_HOST_TOKEN: vaultHostToken,
+        UIKANA_ORGANIZER_HOST_TOKEN: organizerHostToken
       },
       broadcast: (snapshot) => {
         for (const window of BrowserWindow.getAllWindows()) {
@@ -201,6 +204,18 @@ if (hasSingleInstanceLock) {
         if (!supervisor) throw new Error('本地服务未就绪。')
         return supervisor.terminalExecutable()
       }
+    })
+    registerOrganizerIpc(ipcMain, {
+      trusted: (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false,
+      port: () => {
+        if (!supervisor) throw new Error('本地服务未就绪。')
+        return supervisor.getStatus().businessApi.port
+      },
+      executable: () => {
+        if (!supervisor) throw new Error('本地服务未就绪。')
+        return supervisor.organizerExecutable()
+      },
+      token: organizerHostToken
     })
 
     createWindow()

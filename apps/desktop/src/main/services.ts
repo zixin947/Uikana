@@ -439,6 +439,21 @@ export class ServiceSupervisor {
     )
   }
 
+  organizerExecutable(): string {
+    const explicit = this.environment['UIKANA_ORGANIZER_BINARY']
+    if (!this.options.isPackaged && explicit) return explicit
+    if (this.options.isPackaged)
+      return join(this.options.resourcesPath, 'organizer', 'uikana-organizer')
+    const root = findRepositoryRoot(this.options.appPath)
+    if (!root) throw new Error('找不到日程桥接，请先构建。')
+    return join(
+      root,
+      'apps/desktop/resources/organizer',
+      'darwin-' + this.options.arch,
+      'uikana-organizer'
+    )
+  }
+
   start(): Promise<ServiceSupervisorSnapshot> {
     if (!this.isEnabled()) return Promise.resolve(this.getStatus())
     return this.runExclusive(async () => {
@@ -687,6 +702,7 @@ export class ServiceSupervisor {
       environment['UIKANA_AI_SERVICE_URL'] = 'http://127.0.0.1:8001'
     } else {
       delete environment['UIKANA_VAULT_HOST_TOKEN']
+      delete environment['UIKANA_ORGANIZER_HOST_TOKEN']
       delete environment['UIKANA_PROXY_RESOLVER_URL']
       delete environment['UIKANA_PROXY_RESOLVER_TOKEN']
     }

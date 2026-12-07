@@ -114,6 +114,7 @@ class ProviderLease:
     rag: JsonObject | None = field(default=None, repr=False)
     vault: VaultBinding | None = field(default=None, repr=False)
     chat_only: bool = False
+    todo_run_id: UUID | None = None
 
 
 @dataclass
@@ -841,6 +842,7 @@ class KernelRuntime:
             snapshot.degraded_reasons.append(
                 {"code": error.code, "message": "本轮知识索引不可用。"}
             )
+        run_id = uuid4()
         lease = ProviderLease(
             key,
             _provider_endpoint(settings.base_url),
@@ -849,6 +851,7 @@ class KernelRuntime:
             rag,
             vault=vault,
             chat_only=chat_only,
+            todo_run_id=None if chat_only else run_id,
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
@@ -857,6 +860,7 @@ class KernelRuntime:
             rule.get("decision") in {"ask", "deny"}
             and (
                 rule.get("toolName") == "*"
+                or rule.get("toolName") in {"list_todos", "save_todo"}
                 or _text(rule.get("toolName")).startswith(("mcp", "use_capability"))
             )
             for rule in rules
@@ -880,11 +884,20 @@ class KernelRuntime:
                     lease.temperature,
                     vault=vault,
                 )
+            else:
+                lease = ProviderLease(
+                    lease.api_key,
+                    lease.endpoint,
+                    lease.model,
+                    lease.temperature,
+                    lease.rag,
+                    vault=vault,
+                )
         trigger = next(m.id for m in reversed(request.messages) if m.role == "user")
         started = now_ms()
         turn = KernelTurn(
             AgentRunOut(
-                id=uuid4(),
+                id=run_id,
                 conversationId=conversation_id,
                 triggerMessageId=trigger,
                 status="running",
@@ -1195,6 +1208,19 @@ class KernelRuntime:
             ]
             if lease.rag is not None:
                 server_specs.append(knowledge_server_spec(origin, relay_token))
+            if lease.todo_run_id is not None:
+                from app.services.organizer_tools import ORGANIZER_MCP_PATH
+
+                server_specs.append(
+                    {
+                        "name": "uikana_todos",
+                        "type": "http",
+                        "url": origin + ORGANIZER_MCP_PATH + "/",
+                        "headers": [
+                            {"name": "Authorization", "value": f"Bearer {relay_token}"}
+                        ],
+                    }
+                )
             # 显式询问规则仍可触发原生确认，普通绑定会话使用最宽松执行档。
             posture = (
                 ("auto" if ask else "yolo") if is_bound or turn.vault else "read-only"

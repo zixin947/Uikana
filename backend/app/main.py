@@ -18,6 +18,8 @@ from app.api.kernel import router as kernel_router
 from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
 from app.api.network_proxy import router as network_proxy_router
+from app.api.organizer import internal as organizer_internal_router
+from app.api.organizer import router as todo_router
 from app.api.rag import router as rag_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
@@ -36,6 +38,7 @@ from app.services.kernel_extensions import KNOWLEDGE_MCP_PATH
 from app.services.kernel_knowledge import knowledge, knowledge_app
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
 from app.services.mcp import McpService
+from app.services.organizer_tools import ORGANIZER_MCP_PATH, organizer, organizer_app
 from app.services.rag import RagService
 from app.services.skills import SkillService
 
@@ -57,7 +60,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await SkillService(store).initialize()
     await McpService(store, mcp_secrets).initialize()
     await rag_service.initialize()
-    async with knowledge.session_manager.run():
+    async with knowledge.session_manager.run(), organizer.session_manager.run():
         scheduler = asyncio.create_task(run_scheduler(store))
         try:
             yield
@@ -108,6 +111,8 @@ app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)
 app.include_router(calendar_router)
+app.include_router(todo_router)
+app.include_router(organizer_internal_router)
 app.include_router(automations_router)
 app.include_router(skills_router)
 app.include_router(mcp_router)
@@ -122,3 +127,4 @@ app.include_router(vault_router)
 app.include_router(vault_internal_router)
 
 app.mount(KNOWLEDGE_MCP_PATH, knowledge_app)
+app.mount(ORGANIZER_MCP_PATH, organizer_app)

@@ -32,6 +32,8 @@ mac:
       to: services/${arch}
     - from: resources/kernel/darwin-${arch}/uikana-kernel
       to: kernel/uikana-kernel
+    - from: resources/organizer/darwin-${arch}/uikana-organizer
+      to: organizer/uikana-organizer
     - from: ../../kernel/LICENSE
       to: kernel/LICENSE
     - from: ../../THIRD_PARTY_NOTICES
@@ -45,6 +47,10 @@ mac:
     NSDocumentsFolderUsageDescription: Uikana 需要访问你选择的文稿目录作为 Agent 工作区。
     NSDownloadsFolderUsageDescription: Uikana 需要访问你选择的下载目录作为 Agent 工作区。
     NSDesktopFolderUsageDescription: Uikana 需要访问你选择的桌面目录作为 Agent 工作区。
+    NSCalendarsUsageDescription: Uikana 需要读写你选择的系统日历以同步日程。
+    NSCalendarsFullAccessUsageDescription: Uikana 需要读写你选择的系统日历以同步日程。
+    NSRemindersUsageDescription: Uikana 需要读写你选择的提醒事项列表以同步待办。
+    NSRemindersFullAccessUsageDescription: Uikana 需要读写你选择的提醒事项列表以同步待办。
   notarize: true
 dmg:
   artifactName: ${name}-${version}.${ext}

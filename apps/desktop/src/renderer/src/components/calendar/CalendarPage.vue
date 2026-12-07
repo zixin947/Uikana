@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SystemSync from '../organizer/SystemSync.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Plus, Trash2, X } from '@lucide/vue'
 import {
@@ -384,6 +385,7 @@ onBeforeUnmount(() => {
         <span class="shortcut" aria-hidden="true"><kbd>⌘</kbd>+<kbd>N</kbd></span>
       </button>
     </header>
+    <SystemSync kind="calendar" :groups="groups" @synced="load" />
 
     <div class="toolbar">
       <div class="segmented" role="tablist" aria-label="视图">

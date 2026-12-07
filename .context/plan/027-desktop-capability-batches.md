@@ -49,3 +49,10 @@
 - `window.api.terminal` 新增 `start`、`read`、`write`、`resize`、`close`、`rerun`。传入会话标识，Electron 通过 Business API 读取已授权的工作目录。终端绑定窗口和工作目录，关闭时回收 PTY；输出按序号读取并设回放上限。
 - Agent 命令记录继续消费已有步骤与 SSE，`AgentRunOut` 增加 `commandJobs`。新增单命令停止与实时后台命令日志，分别调用内核回合内的工具取消和后台任务控制；保留真实终态与退出状态。
 - 重跑由用户显式确认，在仍然绑定原目录的独立用户终端执行，保留原 Agent 工具记录。依赖锁定为上述两个终端前端包，无用户数据迁移。
+
+## 戊批待办与日程契约
+
+- 新增 `GET/POST /api/v1/todos`、`PUT/DELETE /api/v1/todos/{id}`，存于 `store/v1/todos/items.json`。Agent 使用当前回合授权查询及新增、更新待办，计划模式不可写。输入框沿用文本引用草稿发送所选待办。
+- Electron 的 `window.api.organizer.status/authorize/bind/sync` 接入 EventKit。提醒事项和日历分别授权，只同步用户选定的系统列表或日历。日程需指定应用分组，日期窗口为最近 30 天至未来 365 天。
+- 桥接通过私有回环接口提交系统快照并回传写入结果。同步关联、冲突和批次记录在 `store/v1/organizer`。两端同时修改时提示冲突，保留两端数据。仅在两端版本仍匹配且系统项目仍位于绑定目标时传播应用侧删除。
+- Swift 桥接使用系统 EventKit，不加第三方依赖。重复日程、系统列表迁移后的失配项保留原状。授权、选定专用列表或日历后才做系统写入验收。 [EventKit 权限](https://developer.apple.com/documentation/eventkit/ekauthorizationstatus)

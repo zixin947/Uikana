@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.uikana.desktop.organizer</string>
+  <key>CFBundleName</key>
+  <string>Uikana</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Uikana 需要读写你选择的系统日历以同步日程。</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Uikana 需要读写你选择的系统日历以同步日程。</string>
+  <key>NSRemindersUsageDescription</key>
+  <string>Uikana 需要读写你选择的提醒事项列表以同步待办。</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Uikana 需要读写你选择的提醒事项列表以同步待办。</string>
+</dict>
+</plist>
