@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import { defineStore } from 'pinia'
 import { useChatStore, type ChatMessage, type Conversation } from './chat'
 import { useDesktopFeaturesStore } from './desktopFeatures'
+import { useExtensionsStore } from './extensions'
 
 interface ChildTurn {
   messages: ChatMessage[]
@@ -12,7 +13,7 @@ interface ChildTurn {
   activity: string
   error: string
   feedback: string
-  approval: { id: string; subject: string } | null
+  approval: { id: string; subject: string; tool: string } | null
 }
 
 const base = 'http://127.0.0.1:8000/api/v1/'
@@ -158,11 +159,14 @@ export const useChildSessionsStore = defineStore('child-sessions', () => {
           if (event.kind === 'approval_requested' && typeof event.id === 'string') {
             state.approval = {
               id: event.id,
-              subject: String(event.subject || event.toolName || '操作确认')
+              subject: String(event.subject || event.toolName || '操作确认'),
+              tool: String(event.toolName ?? '')
             }
           }
           if (event.kind === 'approval_resolved' && state.approval?.id === event.id)
             state.approval = null
+          if (event.kind === 'kernel_extension_installed')
+            void useExtensionsStore().refreshGlobalRegistry(false)
         },
         false
       )

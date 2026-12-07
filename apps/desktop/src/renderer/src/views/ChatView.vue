@@ -146,6 +146,7 @@ const approvalOpen = computed(() => Boolean(pendingApproval.value))
 // Escape 不替用户作出审批决定。
 useDialogFocus(approvalDialogRef, approvalOpen, () => {})
 const approvalMode = computed(() => permissionModes[activeToolApprovalMode.value])
+const isExtensionApproval = computed(() => pendingApproval.value?.tool === 'install_extension')
 const pendingFileToolName = computed<FileToolName | null>(() => {
   return pendingApproval.value && isFileToolName(pendingApproval.value.tool)
     ? pendingApproval.value.tool
@@ -159,6 +160,7 @@ const approvalTitle = computed(() => {
   }
 
   if (pendingApproval.value?.tool === 'exit_plan_mode') return '确认计划并开始执行？'
+  if (isExtensionApproval.value) return '安装全局扩展？'
   return pendingApproval.value?.provider === 'mcp'
     ? '允许调用外部 MCP 工具？'
     : pendingFileToolName.value
@@ -175,6 +177,9 @@ const approvalRiskDescription = computed(() => {
     edit_file: '此操作会修改工作区内现有文本文件，请确认目标路径和变更范围。'
   }
 
+  if (isExtensionApproval.value) {
+    return '扩展将添加到设置中的全局目录，可供后续 Agent 回合使用。请核对来源与版本。'
+  }
   return pendingFileToolName.value
     ? risks[pendingFileToolName.value]
     : '命令可能读取或修改工作区内容，请确认命令、工作目录与影响范围。'
@@ -185,6 +190,7 @@ const approvalWorkspaceLabel = computed(
 )
 const approvalDisplayTool = computed(() => {
   if (!pendingApproval.value) return ''
+  if (isExtensionApproval.value) return '扩展安装'
   if (isMcpApproval.value) {
     return sanitizeExtensionText(
       pendingApproval.value.mcpOriginalToolName || pendingApproval.value.tool,
@@ -502,7 +508,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <dt>工具</dt>
               <dd>
                 <FileText v-if="pendingFileToolName" :size="14" />
-                <Plug v-else-if="isMcpApproval" :size="14" />
+                <Plug v-else-if="isMcpApproval || isExtensionApproval" :size="14" />
                 <Terminal v-else :size="14" />
                 {{ approvalDisplayTool }}
               </dd>
@@ -524,7 +530,9 @@ function getRelativePath(args?: Record<string, unknown>): string {
           <p class="approval-risk"><ShieldAlert :size="15" /> {{ approvalRiskDescription }}</p>
 
           <div class="approval-command">
-            <span>{{ pendingFileToolName ? '操作详情' : '准备执行' }}</span>
+            <span>{{
+              isExtensionApproval ? '安装来源' : pendingFileToolName ? '操作详情' : '准备执行'
+            }}</span>
             <pre>{{ approvalSafeSubject }}</pre>
           </div>
 
@@ -557,7 +565,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
               @click="handleResolveApproval(pendingApproval, 'allow_once')"
             >
               <Check :size="15" />
-              {{ pendingApproval.tool === 'exit_plan_mode' ? '确认并执行' : '允许一次' }}
+              {{
+                isExtensionApproval
+                  ? '确认安装'
+                  : pendingApproval.tool === 'exit_plan_mode'
+                    ? '确认并执行'
+                    : '允许一次'
+              }}
             </button>
           </div>
         </section>

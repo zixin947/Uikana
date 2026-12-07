@@ -271,7 +271,7 @@ async function attachScreenshot(): Promise<void> {
                 .catch((error) => (quickError = readable(error)))
             "
           >
-            允许一次
+            {{ quickTurn.approval.tool === 'install_extension' ? '确认安装' : '允许一次' }}
           </button>
         </div>
         <form class="quick-form" @submit.prevent="runQuick">

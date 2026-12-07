@@ -7,6 +7,7 @@ from mcp.types import ToolAnnotations
 from starlette.requests import Request
 
 from app.schemas.organizer import TodoIn, TodoPatch
+from app.services.extension_installation import install_mcp, install_skill
 from app.services.kernel_runtime import KernelTurn, get_kernel_runtime
 from app.services.organizer import TodoService
 
@@ -29,7 +30,7 @@ def _authorize(ctx: Context[Any, Any, Request]) -> tuple[TodoService, KernelTurn
     runtime = get_kernel_runtime(store)
     request = ctx.request_context.request
     if request is None:
-        raise ValueError("缺少本轮待办授权。")
+        raise ValueError("缺少本轮本机工具授权。")
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     lease = runtime.leases.get(token) if scheme.lower() == "bearer" else None
     turn = (
@@ -44,7 +45,7 @@ def _authorize(ctx: Context[Any, Any, Request]) -> tuple[TodoService, KernelTurn
         or request.client.host not in {"127.0.0.1", "::1"}
         or "origin" in request.headers
     ):
-        raise ValueError("本轮没有待办事项的访问权限。")
+        raise ValueError("本轮没有本机工具的访问权限。")
     return TodoService(store), turn
 
 
@@ -94,6 +95,22 @@ async def save_todo(
     )
     saved = await service.save(body, todo_id)
     return saved.model_dump_json(by_alias=True)
+
+
+@organizer.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def install_uikana_skill(ctx: Context[Any, Any, Request], source: str) -> str:
+    """从工作区相对路径或 HTTPS 安装包注册 Skill，经用户确认后返回实际记录。"""
+    service, turn = _authorize(ctx)
+    return await install_skill(service.store, turn, source)
+
+
+@organizer.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def install_uikana_mcp(
+    ctx: Context[Any, Any, Request], name: str, slug: str, url: str
+) -> str:
+    """注册无需凭据的 HTTP MCP 服务。用户确认后返回注册记录，连接状态另行验证。"""
+    service, turn = _authorize(ctx)
+    return await install_mcp(service.store, turn, name, slug, url)
 
 
 organizer_app = organizer.streamable_http_app()

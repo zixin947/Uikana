@@ -29,7 +29,7 @@ class AcpClient:
         self.process = process
         self._sequence = 0
         self._pending: dict[int, asyncio.Future[JsonObject]] = {}
-        self._updates: asyncio.Queue[JsonObject | None] = asyncio.Queue()
+        self._updates: asyncio.Queue[JsonObject | bytes | None] = asyncio.Queue()
         self._reader = asyncio.create_task(self._read_stdout())
         self._diagnostics = asyncio.create_task(self._drain_stderr())
         self._write_lock = asyncio.Lock()
@@ -170,9 +170,12 @@ class AcpClient:
         finally:
             self._pending.pop(request_id, None)
 
+    def push_host_event(self, frame: bytes) -> None:
+        self._updates.put_nowait(frame)
+
     async def updates_until(
         self, completed: asyncio.Task[JsonObject]
-    ) -> AsyncGenerator[JsonObject, None]:
+    ) -> AsyncGenerator[JsonObject | bytes, None]:
         while not completed.done() or not self._updates.empty():
             if self._updates.empty():
                 update = asyncio.create_task(self._updates.get())

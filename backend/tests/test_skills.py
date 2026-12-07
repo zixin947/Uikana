@@ -5,6 +5,8 @@ import os
 import shutil
 import socket
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -38,11 +40,13 @@ class FakeRemoteSkillClient:
     async def __aexit__(self, *_args: object) -> None:
         return None
 
-    async def get(self, url: str) -> httpx.Response:
+    @asynccontextmanager
+    async def stream(self, method: str, url: str) -> AsyncIterator[httpx.Response]:
+        assert method == "GET"
         self.urls.append(url)
         if not self.responses:
             raise AssertionError("缺少远程 Skill 响应。")
-        return self.responses.pop(0)
+        yield self.responses.pop(0)
 
 
 def public_getaddrinfo(

@@ -14,6 +14,7 @@ import shutil
 import socket
 import stat
 import zipfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
@@ -21,6 +22,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
+from anyio import CancelScope, to_thread
 
 from app.errors import ApiError
 from app.schemas.skills import (
@@ -47,6 +49,7 @@ from app.services.extensions import (
     registry_revision,
 )
 from app.services.network_proxy import NetworkProxy
+from app.services.vault_files import open_directory
 from app.store import JsonObject, LocalStore, now_ms
 
 SKILL_MD_LIMIT = 256 * 1024
@@ -82,6 +85,9 @@ class PackageValidation:
     @property
     def status(self) -> Literal["valid", "invalid"]:
         return "invalid" if self.errors else "valid"
+
+
+ConfirmPackage = Callable[[PackageValidation], Awaitable[None]]
 
 
 class SkillService:
@@ -169,52 +175,54 @@ class SkillService:
             skill_id,
             request.path,
         )
-        try:
-            validation = await asyncio.to_thread(self._validate_package_sync, stage)
-            timestamp = now_ms()
-            record = self._record_from_validation(
-                skill_id=skill_id,
-                validation=validation,
-                enabled=request.enabled and not validation.errors,
-                revision=1,
-                created_at=timestamp,
-                updated_at=timestamp,
-            )
-            await self._commit_record(
-                operation="imported",
-                record=record,
-                stage=stage,
-                precondition=lambda records: self._validate_create(
-                    records, validation.name
-                ),
-            )
-            return self._out(record)
-        except Exception:
-            await asyncio.to_thread(self._cleanup_unreferenced_stage_sync, stage)
-            raise
+        return await self._register_import(skill_id, stage, request.enabled, "imported")
 
-    async def import_url_skill(self, request: SkillImportUrlIn) -> SkillOut:
+    async def import_workspace_skill(
+        self, root: Path, parts: tuple[str, ...], confirm: ConfirmPackage
+    ) -> SkillOut:
+        skill_id = f"skill_{uuid4().hex}"
+        stage = await to_thread.run_sync(
+            self._stage_from_workspace_sync, skill_id, root, parts
+        )
+        return await self._register_import(skill_id, stage, True, "imported", confirm)
+
+    async def import_url_skill(
+        self, request: SkillImportUrlIn, *, confirm: ConfirmPackage | None = None
+    ) -> SkillOut:
         skill_id = f"skill_{uuid4().hex}"
         body, final_url = await self._download_remote_skill(request.url)
-        stage = await asyncio.to_thread(
-            self._stage_from_remote_bytes_sync,
-            skill_id,
-            body,
-            final_url,
+        stage = await to_thread.run_sync(
+            self._stage_from_remote_bytes_sync, skill_id, body, final_url
         )
+        return await self._register_import(
+            skill_id, stage, request.enabled, "imported_remote", confirm
+        )
+
+    async def _register_import(
+        self,
+        skill_id: str,
+        stage: Path,
+        enabled: bool,
+        operation: str,
+        confirm: ConfirmPackage | None = None,
+    ) -> SkillOut:
         try:
             validation = await asyncio.to_thread(self._validate_package_sync, stage)
+            if confirm is not None:
+                if validation.errors:
+                    raise ApiError(422, "skill_invalid", "Skill 校验未通过，未安装。")
+                await confirm(validation)
             timestamp = now_ms()
             record = self._record_from_validation(
                 skill_id=skill_id,
                 validation=validation,
-                enabled=request.enabled and not validation.errors,
+                enabled=enabled and not validation.errors,
                 revision=1,
                 created_at=timestamp,
                 updated_at=timestamp,
             )
             await self._commit_record(
-                operation="imported_remote",
+                operation=operation,
                 record=record,
                 stage=stage,
                 precondition=lambda records: self._validate_create(
@@ -222,8 +230,9 @@ class SkillService:
                 ),
             )
             return self._out(record)
-        except Exception:
-            await asyncio.to_thread(self._cleanup_unreferenced_stage_sync, stage)
+        except (Exception, asyncio.CancelledError):
+            with CancelScope(shield=True):
+                await to_thread.run_sync(self._cleanup_unreferenced_stage_sync, stage)
             raise
 
     async def get_skill(self, skill_id: str) -> SkillDetailOut:
@@ -829,61 +838,155 @@ class SkillService:
             shutil.rmtree(stage.parent, ignore_errors=True)
             raise
 
+    def _stage_from_workspace_sync(
+        self, skill_id: str, root: Path, parts: tuple[str, ...]
+    ) -> Path:
+        stage = self._new_stage(skill_id)
+        try:
+            if parts[-1] == "SKILL.md":
+                with open_directory(root.joinpath(*parts[:-1])) as directory:
+                    content = self._read_package_file_sync(
+                        directory, "SKILL.md", SKILL_MD_LIMIT
+                    )
+                (stage / "SKILL.md").write_bytes(content)
+            else:
+                with open_directory(root.joinpath(*parts)) as directory:
+                    self._copy_workspace_package(directory, stage)
+            self._fsync_tree(stage)
+            return stage
+        except Exception:
+            shutil.rmtree(stage.parent, ignore_errors=True)
+            raise
+
+    def _copy_workspace_package(self, directory: int, stage: Path) -> None:
+        remaining = PACKAGE_LIMIT
+        entries_left = REMOTE_SKILL_MAX_FILES
+
+        def copy(source: int, target: Path, depth: int) -> None:
+            nonlocal remaining, entries_left
+            with os.scandir(source) as entries:
+                for entry in entries:
+                    entries_left -= 1
+                    if entries_left < 0 or depth >= 16:
+                        raise ApiError(
+                            413,
+                            "skill_package_too_large",
+                            "Skill 包的层级或条目数超过限制。",
+                        )
+                    if (
+                        entry.name
+                        in IGNORED_PACKAGE_FILENAMES | IGNORED_PACKAGE_DIRECTORIES
+                    ):
+                        continue
+                    destination = target / entry.name
+                    relative = destination.relative_to(stage).as_posix()
+                    if entry.is_dir(follow_symlinks=False):
+                        if relative.split("/", 1)[0] not in ALLOWED_RESOURCE_ROOTS:
+                            raise ApiError(
+                                400, "skill_invalid", "Skill 包含不支持的资源目录。"
+                            )
+                        fd = os.open(
+                            entry.name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=source,
+                        )
+                        try:
+                            destination.mkdir()
+                            copy(fd, destination, depth + 1)
+                        finally:
+                            os.close(fd)
+                        continue
+                    if relative != "SKILL.md" and not self._resource_path_allowed(
+                        relative
+                    ):
+                        raise ApiError(400, "skill_invalid", "Skill 资源路径无效。")
+                    limit = SKILL_MD_LIMIT if relative == "SKILL.md" else RESOURCE_LIMIT
+                    content = self._read_package_file_sync(
+                        source, entry.name, min(limit, remaining)
+                    )
+                    destination.write_bytes(content)
+                    remaining -= len(content)
+
+        copy(directory, stage, 0)
+
     async def _download_remote_skill(self, raw_url: str) -> tuple[bytes, str]:
-        current_url = self._validate_remote_url(raw_url)
-        headers = {"Accept": "application/zip, text/markdown, text/plain, */*"}
+        headers = {
+            "Accept": "application/zip, text/markdown, text/plain, */*",
+            "Accept-Encoding": "identity",
+        }
         network = NetworkProxy(self._store)
         try:
-            for _ in range(REMOTE_SKILL_MAX_REDIRECTS + 1):
-                proxy = await network.route(current_url)
-                async with httpx.AsyncClient(
-                    timeout=REMOTE_SKILL_TIMEOUT_SECONDS,
-                    follow_redirects=False,
-                    trust_env=False,
-                    proxy=proxy,
-                    headers=headers,
-                ) as client:
-                    response = await client.get(current_url)
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location:
+            async with asyncio.timeout(REMOTE_SKILL_TIMEOUT_SECONDS):
+                current_url = await asyncio.to_thread(
+                    self._validate_remote_url, raw_url
+                )
+                for _ in range(REMOTE_SKILL_MAX_REDIRECTS + 1):
+                    proxy = await network.route(current_url)
+                    async with (
+                        httpx.AsyncClient(
+                            timeout=REMOTE_SKILL_TIMEOUT_SECONDS,
+                            follow_redirects=False,
+                            trust_env=False,
+                            proxy=proxy,
+                            headers=headers,
+                        ) as client,
+                        client.stream("GET", current_url) as response,
+                    ):
+                        if response.is_redirect:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise ApiError(
+                                    502,
+                                    "skill_remote_redirect_invalid",
+                                    "Skill 下载重定向缺少目标地址。",
+                                )
+                            current_url = await asyncio.to_thread(
+                                self._validate_remote_url,
+                                urljoin(current_url, location),
+                            )
+                            continue
+                        if response.status_code >= 400:
                             raise ApiError(
                                 502,
-                                "skill_remote_redirect_invalid",
-                                "Skill 下载重定向缺少目标地址。",
+                                "skill_remote_download_failed",
+                                "Skill 下载地址返回了错误响应。",
                             )
-                        current_url = self._validate_remote_url(
-                            urljoin(current_url, location)
-                        )
-                        continue
-                    if response.status_code >= 400:
-                        raise ApiError(
-                            502,
-                            "skill_remote_download_failed",
-                            "Skill 下载地址返回了错误响应。",
-                        )
-                    content_length = response.headers.get("content-length")
-                    if content_length is not None:
-                        try:
-                            if int(content_length) > PACKAGE_LIMIT:
+                        if (
+                            response.headers.get("content-encoding", "identity").lower()
+                            != "identity"
+                        ):
+                            raise ApiError(
+                                502,
+                                "skill_remote_download_failed",
+                                "远程地址返回了不支持的传输编码。",
+                            )
+                        content_length = response.headers.get("content-length", "")
+                        if (
+                            content_length.isascii()
+                            and content_length.isdecimal()
+                            and (
+                                len(content_length) > 12
+                                or int(content_length) > PACKAGE_LIMIT
+                            )
+                        ):
+                            raise ApiError(
+                                413,
+                                "skill_remote_package_too_large",
+                                "远程 Skill 包超过 5 MiB 大小限制。",
+                            )
+                        body = bytearray()
+                        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                            if len(body) + len(chunk) > PACKAGE_LIMIT:
                                 raise ApiError(
                                     413,
                                     "skill_remote_package_too_large",
                                     "远程 Skill 包超过 5 MiB 大小限制。",
                                 )
-                        except ValueError:
-                            pass
-                    body = response.content
-                    if len(body) > PACKAGE_LIMIT:
-                        raise ApiError(
-                            413,
-                            "skill_remote_package_too_large",
-                            "远程 Skill 包超过 5 MiB 大小限制。",
-                        )
-                    return body, current_url
+                            body.extend(chunk)
+                        return bytes(body), current_url
         except ApiError:
             raise
-        except (httpx.HTTPError, OSError) as error:
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError) as error:
             raise ApiError(
                 502,
                 "skill_remote_download_failed",
@@ -1542,12 +1645,16 @@ class SkillService:
             ) from error
 
     @staticmethod
-    def _read_package_file_sync(root: Path, relative: str, limit: int) -> bytes:
+    def _read_package_file_sync(root: Path | int, relative: str, limit: int) -> bytes:
         """从 package 根 fd 逐级 nofollow 打开，避免链接替换逃逸。"""
         parts = PurePosixPath(relative).parts
         descriptors: list[int] = []
         try:
-            current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            current = (
+                os.dup(root)
+                if isinstance(root, int)
+                else os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            )
             descriptors.append(current)
             for component in parts[:-1]:
                 current = os.open(
@@ -1558,7 +1665,7 @@ class SkillService:
                 descriptors.append(current)
             file_descriptor = os.open(
                 parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=current,
             )
             descriptors.append(file_descriptor)

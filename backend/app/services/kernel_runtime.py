@@ -76,6 +76,13 @@ _CHAT_TOOLS = (
 )
 _BUILTINS = (*_FILE_TOOLS, "bash", *_CHAT_TOOLS)
 _DISABLED_TOOLS = ("ask",)
+_ORGANIZER_TOOLS = {
+    "list_todos",
+    "save_todo",
+    "install_extension",
+    "install_uikana_skill",
+    "install_uikana_mcp",
+}
 
 
 def _object(value: Any) -> JsonObject:
@@ -982,7 +989,7 @@ class KernelRuntime:
             rule.get("decision") in {"ask", "deny"}
             and (
                 rule.get("toolName") == "*"
-                or rule.get("toolName") in {"list_todos", "save_todo"}
+                or _text(rule.get("toolName")) in _ORGANIZER_TOOLS
                 or _text(rule.get("toolName")).startswith(("mcp", "use_capability"))
             )
             for rule in rules
@@ -1400,6 +1407,9 @@ class KernelRuntime:
                 while (
                     packet := await turn.until_cancelled(anext(updates, None))
                 ) is not None:
+                    if isinstance(packet, bytes):
+                        yield packet
+                        continue
                     method = packet.get("method")
                     params = _object(packet.get("params"))
                     if (

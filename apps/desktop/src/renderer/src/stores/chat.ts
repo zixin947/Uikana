@@ -2351,6 +2351,10 @@ export const useChatStore = defineStore('chat', () => {
       }
       return
     }
+    if (kind === 'kernel_extension_installed') {
+      void extensionsStore.refreshGlobalRegistry(false)
+      return
+    }
     if (kind === 'kernel_notice' || kind === 'kernel_compacted') {
       contextNotices.value[conversationId] = String(data.message ?? '')
       return

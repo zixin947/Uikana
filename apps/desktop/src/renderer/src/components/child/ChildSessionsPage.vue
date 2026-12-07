@@ -282,7 +282,7 @@ async function quote(child: Conversation, message: ChatMessage): Promise<void> {
               拒绝
             </button>
             <button type="button" @click="sessions.resolve(selected.id, true).catch(showError)">
-              允许一次
+              {{ turn.approval.tool === 'install_extension' ? '确认安装' : '允许一次' }}
             </button>
           </div>
           <form v-if="turn.running" class="child-composer" @submit.prevent="sendInstruction">

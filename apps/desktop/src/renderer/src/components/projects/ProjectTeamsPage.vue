@@ -54,6 +54,15 @@ async function create(): Promise<void> {
     busy.value = false
   }
 }
+
+async function resolve(id: string | null, approved: boolean): Promise<void> {
+  if (!id) return
+  try {
+    await sessions.resolve(id, approved)
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '操作确认失败。'
+  }
+}
 </script>
 <template>
   <section class="project-teams">
@@ -110,6 +119,22 @@ async function create(): Promise<void> {
             >
               {{ sessions.turns[task.conversationId].error }}
             </p>
+            <div
+              v-if="task.conversationId && sessions.turns[task.conversationId]?.approval"
+              class="team-approval"
+              role="group"
+              aria-label="工具审批"
+            >
+              <p>{{ sessions.turns[task.conversationId].approval?.subject }}</p>
+              <button type="button" @click="resolve(task.conversationId, false)">拒绝</button>
+              <button type="button" @click="resolve(task.conversationId, true)">
+                {{
+                  sessions.turns[task.conversationId].approval?.tool === 'install_extension'
+                    ? '确认安装'
+                    : '允许一次'
+                }}
+              </button>
+            </div>
             <ProjectWorktreeReview :task="task" />
           </div>
           <p v-else>{{ task.project }} · {{ task.error ?? '创建中' }}</p>
@@ -153,6 +178,20 @@ h1 {
 .team-worktree {
   display: grid;
   gap: 8px;
+}
+.team-approval {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+}
+.team-approval p {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .team-create {
   border: 1px solid var(--ui-border);

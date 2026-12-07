@@ -22,6 +22,8 @@
 | I | 22、A、D 任务自动工作树、跨项目团队合并、单独项目验收 | Renderer、Business API、Electron、内核 | 新增工作树和团队的项目授权记录、与项目主分支的变更比较、验收命令与结果、显式合并确认。用内核已有 Git 工作树能力，验收结果绑定被测版本，应用改动前核对基线与冲突。 |
 | J | F Agent 安装 Uikana 扩展 | Renderer、Business API、内核 | 复用已有扩展安装器、审批和全局注册，新增运行内安装结果与权限回传。记录来源、目标版本与批准范围，直到实际注册才返回成功。 |
 
+癸批沿用本轮授权的本机 MCP 和现有审批接口，新增 `install_uikana_skill`、`install_uikana_mcp`。Skill 接受当前工作区相对路径或公开 HTTPS 直链，先校验并固定包内容，审批展示来源、版本与 SHA-256。MCP 支持无凭据的 HTTP 配置，注册和连接测试是两个独立动作。需要可执行程序或密钥的 MCP 继续在设置中配置。批准仅对这次安装有效，计划、纯对话和只读模式停用安装。注册表落盘并读回后发送 `message/kernel_extension_installed` 刷新扩展列表，下次回合加载新增扩展。公开路由、IPC 和数据格式沿用现有契约。
+
 ## 依赖与系统权限
 
 - A–C、F–J 暂沿用现有依赖。D 暂定锁定 `@xterm/xterm@6.0.0` 渲染终端与 `@xterm/addon-fit@0.11.0` 跟随面板尺寸。PTY 先复用内核已有的 `github.com/creack/pty v1.1.24` 和平台实现。 [终端版本](https://github.com/xtermjs/xterm.js/releases) · [Addon Fit](https://www.npmjs.com/package/@xterm/addon-fit)
