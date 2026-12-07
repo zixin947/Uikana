@@ -96,6 +96,7 @@ const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (r
   await Promise.all([
     chatStore.loadChatHistory(),
     settingsStore.loadSettings(),
+    settingsStore.loadChannels().catch(() => {}),
     ragStore.loadControlPlane(),
     vault.loadConfig()
   ])

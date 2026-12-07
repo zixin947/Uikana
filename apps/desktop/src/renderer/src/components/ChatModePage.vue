@@ -11,6 +11,7 @@ const chat = useChatStore()
 const ui = useInterfaceStore()
 const services = useServicesStore()
 const settings = useSettingsStore()
+const routedChannel = computed(() => settings.routeFor('chat'))
 const log = useTemplateRef<HTMLElement>('log')
 const streaming = computed(() => chat.streamingConversationIds.has(chat.activeConversationId))
 const messages = computed(() => chat.activeMessages.filter((message) => message.role !== 'system'))
@@ -118,8 +119,16 @@ function configureModels(): void {
           @keydown="onKeydown"
         />
         <div class="chat-mode-actions">
+          <button
+            v-if="routedChannel"
+            type="button"
+            :title="routedChannel.title"
+            @click="settings.openSettings('channels')"
+          >
+            {{ routedChannel.model }}
+          </button>
           <select
-            v-if="models.length"
+            v-else-if="models.length"
             :value="settings.settings.model"
             aria-label="选择模型"
             :disabled="chat.isGenerating || !services.canUseAi"

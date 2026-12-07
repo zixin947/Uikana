@@ -50,6 +50,11 @@ def register_error_handlers(app: FastAPI) -> None:
                     "detail": None,
                 },
             )
+        if request.url.path.startswith("/api/v1/models/channels"):
+            return JSONResponse(
+                status_code=422,
+                content={"code": "invalid_channel", "message": "模型渠道参数无效。"},
+            )
         return await request_validation_exception_handler(request, error)
 
     @app.exception_handler(ApiError)

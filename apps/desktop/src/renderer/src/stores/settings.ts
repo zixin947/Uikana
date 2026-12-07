@@ -1,6 +1,13 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { useServicesStore } from './services'
+import { useInterfaceStore } from './interface'
+import {
+  modelChannels,
+  type ChannelSettings,
+  type ModelChannel,
+  type ModelScope
+} from '../lib/modelChannels'
 
 export interface ModelSettings {
   hasApiKey: boolean
@@ -44,6 +51,11 @@ export const useSettingsStore = defineStore('settings', () => {
   const settings = ref<ModelSettings>({
     ...defaultSettings
   })
+  const channelSettings = ref<ChannelSettings>({
+    channels: [],
+    routes: { agent: null, chat: null }
+  })
+  let channelRead = 0
   let savedSettings = { ...defaultSettings }
   let contextWindowChanges: Record<string, number | null> = {}
 
@@ -82,6 +94,18 @@ export const useSettingsStore = defineStore('settings', () => {
       settings.value.model.trim().length > 0
     )
   })
+
+  function routeFor(scope: ModelScope): ModelChannel | undefined {
+    return channelSettings.value.channels.find(
+      (entry) => entry.id === channelSettings.value.routes[scope]
+    )
+  }
+
+  async function loadChannels(): Promise<void> {
+    const revision = ++channelRead
+    const data = await modelChannels.list()
+    if (revision === channelRead) channelSettings.value = data
+  }
 
   // 从 Python 业务 API 读取设置。
   async function loadSettings(): Promise<void> {
@@ -149,7 +173,8 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   // 打开设置面板。
-  function openSettings(): void {
+  function openSettings(page?: string): void {
+    if (page) useInterfaceStore().settingsPage = page
     settingsError.value = ''
     clearModelFetchFeedback()
     isSettingsOpen.value = true
@@ -394,6 +419,9 @@ export const useSettingsStore = defineStore('settings', () => {
     availableModels,
     hasApiKey,
     isModelReady,
+    channelSettings,
+    routeFor,
+    loadChannels,
     loadSettings,
     saveSettings,
     openSettings,

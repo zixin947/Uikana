@@ -125,7 +125,10 @@ watch(activeToolApprovalMode, (mode) => {
   if (mode === 'plan') isGoalModeEnabled.value = false
 })
 
-const modelLabel = computed(() => settings.value.model || 'deepseek-chat')
+const routedChannel = computed(() => settingsStore.routeFor('agent'))
+const modelLabel = computed(
+  () => routedChannel.value?.model || settings.value.model || 'deepseek-chat'
+)
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
@@ -767,11 +770,11 @@ function stopGenerationTimer(): void {
               type="button"
               aria-haspopup="listbox"
               :aria-label="`选择模型，当前模型 ${modelLabel}`"
-              :title="modelLabel"
+              :title="routedChannel ? routedChannel.title + ' · ' + modelLabel : modelLabel"
               :aria-expanded="isModelMenuOpen"
               :class="{ active: isModelMenuOpen }"
               :disabled="!canUseAi || isGenerating"
-              @click="toggleModelMenu"
+              @click="routedChannel ? settingsStore.openSettings('channels') : toggleModelMenu()"
             >
               <Gauge class="tool-icon" :size="14" />
               <span class="tool-label">{{ modelLabel }}</span>

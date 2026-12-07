@@ -9,7 +9,7 @@ import shutil
 import stat
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import aclosing, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
@@ -52,6 +52,7 @@ from app.services.kernel_extensions import (
 from app.services.kernel_migration import BACKUP_DIR, LEGACY_LOCAL_ID
 from app.services.kernel_vault import VaultPathFilter, focus_resource, vault_source
 from app.services.model_catalog import provider_base_url
+from app.services.model_channels import ChannelWire, ModelChannels
 from app.services.network_proxy import NetworkProxy
 from app.services.rag import RagService
 from app.services.settings import SettingsFile, SettingsService
@@ -62,6 +63,7 @@ from app.store import JsonObject, LocalStore, now_ms
 
 _T = TypeVar("_T")
 _PROVIDER_PATH = "/internal/v1/kernel/provider/chat/completions"
+_RESPONSES_PATH = "/internal/v1/kernel/provider/responses"
 _FILE_TOOLS = ("read_file", "ls", "glob", "grep", "write_file", "edit_file")
 _MUTATIONS = ("write_file", "edit_file", "bash")
 _CHAT_TOOLS = (
@@ -116,6 +118,9 @@ class ProviderLease:
     chat_only: bool = False
     todo_run_id: UUID | None = None
     run_id: UUID | None = None
+    conversation_id: str = ""
+    channel_id: str = "default"
+    wire: ChannelWire = "completions"
 
 
 @dataclass
@@ -265,11 +270,12 @@ def _can_grant_for_session(tool_name: str, meta: JsonObject) -> bool:
     )
 
 
-def _provider_endpoint(value: str) -> str:
+def _provider_endpoint(value: str, wire: ChannelWire = "completions") -> str:
     base = provider_base_url(value)
     if not urlsplit(base).path and urlsplit(base).hostname != "api.deepseek.com":
         base += "/v1"
-    return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    suffix = "/responses" if wire == "responses" else "/chat/completions"
+    return base if base.endswith(suffix) else base + suffix
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -296,6 +302,7 @@ def _config_text(
     vision: bool,
     vault: VaultBinding | None = None,
     proxy_mode: str = "auto",
+    wire: ChannelWire = "completions",
 ) -> str:
     window = settings.context_windows_for(settings.base_url).get(settings.model)
     protected = (
@@ -319,6 +326,7 @@ def _config_text(
     def quoted(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False)
 
+    relay_path = _RESPONSES_PATH if wire == "responses" else _PROVIDER_PATH
     lines = [
         'default_model = "uikana"',
         "[agent]",
@@ -342,14 +350,16 @@ def _config_text(
         f"paths = {quoted([str(skills_path)])}",
         "[[providers]]",
         'name = "uikana"',
-        'kind = "openai"',
+        f"kind = {quoted('responses' if wire == 'responses' else 'openai')}",
         f"model = {quoted(settings.model)}",
-        f'request_url = "{origin}{_PROVIDER_PATH}"',
+        f'request_url = "{origin}{relay_path}"',
         f'base_url = "{origin}/internal/v1/kernel/provider"',
         'api_key_env = "UIKANA_KERNEL_RELAY_TOKEN"',
         f"vision = {'true' if vision else 'false'}",
     ]
-    if urlsplit(settings.base_url).hostname == "api.deepseek.com":
+    if wire == "responses":
+        lines.append('responses_mode = "stateless"')
+    elif urlsplit(settings.base_url).hostname == "api.deepseek.com":
         lines.append('reasoning_protocol = "deepseek"')
     if window is not None:
         lines.append(f"context_window = {window}")
@@ -878,9 +888,8 @@ class KernelRuntime:
             skill.name for skill in snapshot.skills if skill.explicitly_selected
         ]
         blocks = await prompt_blocks(self.store, request, conversation_id, selected)
-        settings, key = await asyncio.gather(
-            settings_service.load_file(),
-            settings_service.get_api_key(),
+        settings, key, channel = await ModelChannels(self.store).select(
+            "chat" if chat_only else "agent", settings_service
         )
         if not key:
             raise ApiError(400, "api_key_required", "请先保存 API Key。")
@@ -951,9 +960,10 @@ class KernelRuntime:
                 {"code": error.code, "message": "本轮知识索引不可用。"}
             )
         run_id = uuid4()
+        wire = channel.wire if channel else "completions"
         lease = ProviderLease(
             key,
-            _provider_endpoint(settings.base_url),
+            _provider_endpoint(settings.base_url, wire),
             settings.model,
             settings.temperature,
             rag,
@@ -961,6 +971,9 @@ class KernelRuntime:
             chat_only=chat_only,
             todo_run_id=None if chat_only else run_id,
             run_id=run_id,
+            conversation_id=conversation_id,
+            channel_id=str(channel.id) if channel else "default",
+            wire=wire,
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
@@ -986,24 +999,9 @@ class KernelRuntime:
                 rule.get("toolName") == "*" and rule.get("decision") != "allow"
                 for rule in rules
             ):
-                lease = ProviderLease(
-                    lease.api_key,
-                    lease.endpoint,
-                    lease.model,
-                    lease.temperature,
-                    vault=vault,
-                    run_id=run_id,
-                )
+                lease = replace(lease, rag=None, todo_run_id=None)
             else:
-                lease = ProviderLease(
-                    lease.api_key,
-                    lease.endpoint,
-                    lease.model,
-                    lease.temperature,
-                    lease.rag,
-                    vault=vault,
-                    run_id=run_id,
-                )
+                lease = replace(lease, todo_run_id=None)
         trigger = next(m.id for m in reversed(request.messages) if m.role == "user")
         started = now_ms()
         turn = KernelTurn(
@@ -1333,6 +1331,7 @@ class KernelRuntime:
                     or self._known_vision_model(settings.model),
                     vault=turn.vault,
                     proxy_mode=proxy_mode,
+                    wire=lease.wire,
                 ),
             )
             relay_file = home / ".env"

@@ -10,12 +10,14 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Globe,
+  Network,
   BookOpen
 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useSettingsStore } from '../../stores/settings'
 import ModelSettingsPanel from './ModelSettingsPanel.vue'
+import ModelChannelsPanel from './ModelChannelsPanel.vue'
 import PermissionAuditPanel from './PermissionAuditPanel.vue'
 import RagSettingsPanel from '../rag/RagSettingsPanel.vue'
 import ExtensionsPanel from './ExtensionsPanel.vue'
@@ -34,6 +36,7 @@ const ui = useInterfaceStore()
 const panelRef = ref<HTMLElement | null>(null)
 const settingsNavigation = [
   { id: 'model', title: '模型设置', group: 'AI 与工具', icon: SlidersHorizontal },
+  { id: 'channels', title: '模型渠道与用量', group: 'AI 与工具', icon: Network },
   { id: 'extensions', title: 'Skills 与 MCP', group: 'AI 与工具', icon: Puzzle },
   { id: 'permissions', title: '权限与审计', group: 'AI 与工具', icon: ShieldCheck },
   { id: 'rag', title: '知识库', group: '工作空间', icon: Database },
@@ -93,6 +96,7 @@ const activeTab = computed({
         <div class="settings-content" :class="{ 'model-content': activeTab === 'model' }">
           <div class="settings-content-inner">
             <ModelSettingsPanel v-if="activeTab === 'model'" />
+            <ModelChannelsPanel v-else-if="activeTab === 'channels'" />
             <PermissionAuditPanel v-else-if="activeTab === 'permissions'" />
             <RagSettingsPanel v-else-if="activeTab === 'rag'" />
             <ExtensionsPanel v-else-if="activeTab === 'extensions'" />

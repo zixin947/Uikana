@@ -62,3 +62,10 @@
 - `GET/POST /api/v1/conversations/{id}/children` 列出与创建直接子会话。会话响应新增可选 `parentId`、`depth`、`readOnly`。子会话使用独立历史与内核会话，支持同一子会话追加、停止和重新打开。用户点击引用后，选定的结果进入父会话草稿。
 - 子会话继承授权工作区和限制，创建时可再收紧为只读。工作区变化、祖先失效或权限收紧时重新校验。内核工具委派和持久会话共享深度上限 2。活动任务树最多 4 个回合，共用 48 次模型调用、15 分钟和父回合取消。
 - 复用原聊天流与停止接口。新增 `POST /api/v1/conversations/{id}/children/{child_id}/steer` 校验父子和活动回合归属后转发。无 IPC 和依赖变更。
+
+## 庚批模型渠道与用量
+
+- `GET/POST /api/v1/models/channels` 与 `PUT/DELETE /api/v1/models/channels/{id}` 管理 Chat Completions 和无状态 Responses 渠道。`PUT /api/v1/models/routes` 分别给 Agent 和纯对话选渠道。没有规则时使用原模型配置。已开始的回合持有独立配置。默认密钥只复用于同一端点，独立渠道使用钥匙串或 `UIKANA_CHANNEL_*` 专用环境变量。
+- `GET /api/v1/models/usage` 接受 1 至 31 天窗口和可选 `conversationId`。每次实际出站请求记录到每日 JSONL，归入固定渠道、会话和模型。供应商未返回用量时累加未报告次数。统计不读取正文或密钥。
+- `GET /api/v1/models/accounts` 读取授权状态，`POST/DELETE /api/v1/models/accounts/{chatgpt|copilot}` 发起、取消或退出。ChatGPT 使用官方本地授权、PKCE、签名校验，订阅推理使用官方 Responses 端点。凭据进入钥匙串。`PyJWT[crypto]` 从现有锁文件中的版本提升为直接依赖，避免自行实现签名校验。 [ChatGPT 授权](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+- GitHub 设备授权需要已登记且启用设备流的 OAuth 应用。`UIKANA_COPILOT_CLIENT_ID` 可配置，账号授权和 Copilot 订阅推理适配分别显示。xAI 支持 API Key 渠道，其账号 OAuth 需要官方合作伙伴权限。 [GitHub 授权](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow) · [xAI OAuth](https://docs.grok.com/build/agents-window/security/oauth-applications)

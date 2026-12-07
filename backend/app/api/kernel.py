@@ -1,6 +1,7 @@
 """Short-lived loopback model relay for the Kernel subprocess."""
 
 import json
+import logging
 from collections.abc import AsyncIterator
 
 import httpx
@@ -10,16 +11,23 @@ from fastapi.responses import StreamingResponse
 
 from app.dependencies import get_store
 from app.errors import ApiError
-from app.services.kernel_runtime import _PROVIDER_PATH, get_kernel_runtime
+from app.services.kernel_runtime import (
+    _PROVIDER_PATH,
+    _RESPONSES_PATH,
+    get_kernel_runtime,
+)
 from app.services.kernel_vault import add_vault_workflow
+from app.services.model_usage import ProviderUsageReader, write_usage
 from app.services.network_proxy import NetworkProxy
 from app.store import LocalStore
 
 router = APIRouter(include_in_schema=False)
 _REQUEST_LIMIT = 32 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 @router.post(_PROVIDER_PATH)
+@router.post(_RESPONSES_PATH)
 async def forward_model(
     request: Request, store: LocalStore = Depends(get_store)
 ) -> StreamingResponse:
@@ -27,8 +35,10 @@ async def forward_model(
     scheme, _, token = auth.partition(" ")
     runtime = get_kernel_runtime(store)
     lease = runtime.leases.get(token) if scheme.lower() == "bearer" else None
+    wire = "responses" if request.url.path == _RESPONSES_PATH else "completions"
     if (
         lease is None
+        or lease.wire != wire
         or request.client is None
         or request.client.host not in {"127.0.0.1", "::1"}
         or "origin" in request.headers
@@ -50,7 +60,12 @@ async def forward_model(
     if lease.chat_only and (payload.get("tools") or payload.get("functions")):
         raise ApiError(400, "chat_mode_tools", "纯对话不允许注册工具。")
     runtime.reserve_model_call(lease.run_id)
-    payload["temperature"] = lease.temperature
+    if wire == "responses":
+        payload.pop("temperature", None)
+        payload["store"] = False
+        payload["stream"] = True
+    else:
+        payload["temperature"] = lease.temperature
     if lease.vault is not None:
         add_vault_workflow(payload, lease.vault)
     proxy = await NetworkProxy(store).route(lease.endpoint)
@@ -60,6 +75,23 @@ async def forward_model(
         trust_env=False,
         proxy=proxy,
     )
+    usage = ProviderUsageReader(streaming=bool(payload.get("stream")))
+
+    async def record(*, interrupted: bool) -> None:
+        if lease.conversation_id and lease.run_id is not None:
+            try:
+                await write_usage(
+                    store,
+                    lease.conversation_id,
+                    lease.run_id,
+                    lease.model,
+                    lease.channel_id,
+                    usage.finish(),
+                    interrupted=interrupted,
+                )
+            except (ValueError, OSError, RuntimeError):
+                logger.warning("本次模型调用的用量未能保存。")
+
     try:
         upstream = await client.send(
             client.build_request(
@@ -80,6 +112,7 @@ async def forward_model(
     except BaseException as error:
         with CancelScope(shield=True):
             await client.aclose()
+            await record(interrupted=True)
         if isinstance(error, (httpx.HTTPError, ValueError)):
             raise ApiError(
                 502, "kernel_provider_unavailable", "无法连接模型服务。"
@@ -87,13 +120,17 @@ async def forward_model(
         raise
 
     async def stream() -> AsyncIterator[bytes]:
+        interrupted = True
         try:
             async for chunk in upstream.aiter_bytes():
+                usage.add(chunk)
                 yield chunk
+            interrupted = False
         finally:
             with CancelScope(shield=True):
                 await upstream.aclose()
                 await client.aclose()
+                await record(interrupted=interrupted)
 
     media_type = "text/event-stream" if payload.get("stream") else "application/json"
     return StreamingResponse(stream(), media_type=media_type)

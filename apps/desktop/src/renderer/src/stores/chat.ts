@@ -1741,13 +1741,15 @@ export const useChatStore = defineStore('chat', () => {
     beforePersist?: () => void
   ): Promise<boolean> {
     if (!canStartGeneration()) return false
-    if (!useSettingsStore().isModelReady) {
+    const modelSettings = useSettingsStore()
+    const chatOnly = activeConversation.value?.mode === 'chat'
+    const channel = modelSettings.routeFor(chatOnly ? 'chat' : 'agent')
+    if ((channel?.hasCredential ?? modelSettings.isModelReady) === false) {
       runtimeError.value = '请先在设置中配置模型和 API Key。'
       return false
     }
 
     const conversationId = activeConversationId.value
-    const chatOnly = activeConversation.value?.mode === 'chat'
     const trigger = sourceMessages.findLast((message) => message.role === 'user')
     if (!conversationId || !trigger) return false
     replyRevision += 1
