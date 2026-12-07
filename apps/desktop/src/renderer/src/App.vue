@@ -146,7 +146,7 @@ onBeforeUnmount(() => {
       data-window-drag
       aria-hidden="true"
       :style="{
-        width: `${!ui.compact && ui.sidebarVisible ? 52 + ui.preferences.sidebarWidth : 88}px`
+        width: `${!ui.compact && ui.sidebarVisible ? 60 + ui.preferences.sidebarWidth : 88}px`
       }"
     />
     <div class="service-status"><ServiceStatusBanner /></div>
@@ -176,8 +176,17 @@ onBeforeUnmount(() => {
       </div>
       <div class="workspace-area" :class="{ 'with-tabs': ui.preferences.showSessionTabs }">
         <SessionTabs v-if="ui.preferences.showSessionTabs" /><ChatView
-          v-show="ui.activePage === 'chat'"
+          v-show="
+            ui.activePage === 'chat' || (ui.activePage === 'favorites' && !!ui.favoriteOpenId)
+          "
         />
+        <section
+          v-if="ui.activePage === 'favorites' && !ui.favoriteOpenId"
+          class="favorites-empty"
+          data-window-drag
+        >
+          <p>从左侧选择收藏会话，继续工作。<br />你也可以在会话菜单中添加收藏，方便随时回来。</p>
+        </section>
         <BrowserWorkspace
           v-show="ui.activePage === 'browser'"
           :active="ui.activePage === 'browser'"
@@ -196,7 +205,8 @@ onBeforeUnmount(() => {
               'vault',
               'calendar',
               'automations',
-              'chat-mode'
+              'chat-mode',
+              'favorites'
             ].includes(ui.activePage)
           "
           :page-id="ui.activePage"
@@ -322,12 +332,28 @@ onBeforeUnmount(() => {
 }
 .sidebar-container.floating {
   position: fixed;
-  left: 52px;
+  left: 60px;
   top: 0;
   bottom: 0;
-  max-width: calc(100vw - 52px);
+  max-width: calc(100vw - 60px);
   z-index: 110;
   box-shadow: var(--ui-shadow);
+}
+.favorites-empty {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0 32px;
+  background: var(--ui-bg);
+  color: var(--ui-muted);
+  font-size: 14px;
+  line-height: 1.75;
+  text-align: center;
+}
+.favorites-empty p {
+  margin: 0;
 }
 .workspace-area {
   flex: 1;

@@ -27,6 +27,8 @@ export const useInterfaceStore = defineStore('interface', () => {
   const activePage = ref('chat')
   // 侧栏顶部的 Agent / Chat 模式；Chat 目前是占位页。
   const appMode = ref<'agent' | 'chat'>('agent')
+  // 收藏页右侧打开的会话；为空时显示收藏页引导。
+  const favoriteOpenId = ref<string | null>(null)
   const workbenchWidth = ref(1024)
   const explorerDocked = computed(() => workbenchWidth.value >= 820)
   const previewDocked = computed(
@@ -157,6 +159,14 @@ export const useInterfaceStore = defineStore('interface', () => {
     else if (page === 'chat-mode') appMode.value = 'chat'
   }
 
+  // 与 参考应用 一致：进入收藏页会展开侧栏；当前会话已收藏时继续显示它。
+  function openFavorites(openId: string | null): void {
+    favoriteOpenId.value = openId
+    showPage('favorites')
+    if (compact.value) sidebarOpen.value = true
+    else preferences.value.sidebarCollapsed = false
+  }
+
   function setAppMode(mode: 'agent' | 'chat'): void {
     showPage(mode === 'chat' ? 'chat-mode' : 'chat')
   }
@@ -201,6 +211,8 @@ export const useInterfaceStore = defineStore('interface', () => {
     activePage,
     appMode,
     setAppMode,
+    favoriteOpenId,
+    openFavorites,
     settingsPage,
     initialize,
     dispose,

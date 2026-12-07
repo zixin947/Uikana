@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
+  ArrowLeft,
   Bot,
+  ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -18,6 +20,7 @@ import {
   PinOff,
   Plus,
   Search,
+  Star,
   Trash2
 } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
@@ -28,6 +31,16 @@ import { useConversationPreferencesStore } from '../stores/conversationPreferenc
 import { useServicesStore } from '../stores/services'
 
 type SessionStatus = 'blocked' | 'running' | 'completed'
+type FavoriteSort = 'collected' | 'updated' | 'project'
+
+interface FavoriteEntry {
+  conversation: Conversation
+  folder: ConversationFolder | null
+  archived: boolean
+  starredAt: number
+  // 按项目排序时，项目切换处显示项目名。
+  projectHeading: string | null
+}
 
 // 未分组与项目共用同一套分组逻辑，key 为项目 id 或 UNGROUPED_KEY。
 interface SessionGroup {
@@ -84,6 +97,139 @@ const visibleConversations = computed(() =>
   conversations.value.filter((item) => !preferences.has('archived', item.id))
 )
 const archivedCount = computed(() => conversations.value.length - visibleConversations.value.length)
+
+// 收藏页：与 参考应用 一致，支持搜索、按收藏时间 / 最新活跃 / 项目排序，以及已归档收藏。
+const FAVORITE_SORT_LABELS: Record<FavoriteSort, string> = {
+  collected: '收藏时间',
+  updated: '最新活跃',
+  project: '项目'
+}
+const FAVORITE_SORT_OPTIONS: [FavoriteSort, string][] = [
+  ['collected', '按收藏时间'],
+  ['updated', '按最新活跃'],
+  ['project', '按项目']
+]
+const favoriteQuery = ref('')
+const favoriteSort = ref<FavoriteSort>('collected')
+const favoriteFilter = ref<'active' | 'archived'>('active')
+const favoriteSortOpen = ref(false)
+
+function folderName(folder: ConversationFolder | null): string {
+  return folder?.name ?? '未分组'
+}
+
+const allFavorites = computed(() =>
+  conversations.value
+    .filter((conversation) => preferences.isStarred(conversation.id))
+    .map((conversation) => ({
+      conversation,
+      folder: folders.value.find((folder) => folder.id === conversation.folderId) ?? null,
+      archived: preferences.has('archived', conversation.id),
+      starredAt: preferences.starredAt(conversation.id) ?? conversation.updatedAt,
+      projectHeading: null as string | null
+    }))
+)
+const archivedFavoriteCount = computed(
+  () => allFavorites.value.filter((entry) => entry.archived).length
+)
+
+function compareFavorites(first: FavoriteEntry, second: FavoriteEntry): number {
+  if (favoriteSort.value === 'project') {
+    const byProject = folderName(first.folder).localeCompare(
+      folderName(second.folder),
+      'zh-Hans-CN'
+    )
+    if (byProject) return byProject
+  }
+  const byTime =
+    favoriteSort.value === 'updated'
+      ? second.conversation.updatedAt - first.conversation.updatedAt
+      : second.starredAt - first.starredAt
+  if (byTime) return byTime
+  return (
+    first.conversation.title.localeCompare(second.conversation.title, 'zh-Hans-CN') ||
+    first.conversation.id.localeCompare(second.conversation.id)
+  )
+}
+
+function withProjectHeadings(entries: FavoriteEntry[]): FavoriteEntry[] {
+  if (favoriteSort.value !== 'project') return entries
+  let previous: string | null = null
+  return entries.map((entry) => {
+    const key = entry.folder?.id ?? UNGROUPED_KEY
+    const heading = key === previous ? null : folderName(entry.folder)
+    previous = key
+    return { ...entry, projectHeading: heading }
+  })
+}
+
+const favoriteSections = computed(() => {
+  const query = favoriteQuery.value.trim().toLocaleLowerCase()
+  const entries = allFavorites.value
+    .filter((entry) => (favoriteFilter.value === 'archived' ? entry.archived : !entry.archived))
+    .filter(
+      (entry) =>
+        !query ||
+        entry.conversation.title.toLocaleLowerCase().includes(query) ||
+        folderName(entry.folder).toLocaleLowerCase().includes(query)
+    )
+    .sort(compareFavorites)
+  if (favoriteFilter.value === 'archived')
+    return [{ key: 'archived', heading: null, entries: withProjectHeadings(entries) }]
+  const pinned = entries.filter((entry) => preferences.has('pinned', entry.conversation.id))
+  const regular = entries.filter((entry) => !preferences.has('pinned', entry.conversation.id))
+  return [
+    { key: 'pinned', heading: pinned.length ? '置顶' : null, entries: withProjectHeadings(pinned) },
+    {
+      key: 'regular',
+      heading: pinned.length && regular.length ? '收藏会话' : null,
+      entries: withProjectHeadings(regular)
+    }
+  ].filter((section) => section.entries.length)
+})
+
+const favoriteEmptyText = computed(() =>
+  favoriteQuery.value.trim()
+    ? '没有匹配的收藏'
+    : favoriteFilter.value === 'archived'
+      ? '还没有已归档的收藏'
+      : '还没有收藏会话'
+)
+
+function favoriteContext(entry: FavoriteEntry): string | null {
+  if (favoriteSort.value === 'project') return null
+  return `${folderName(entry.folder)}${entry.archived ? ' · 已归档' : ''}`
+}
+
+function setFavoriteFilter(filter: 'active' | 'archived'): void {
+  favoriteQuery.value = ''
+  favoriteFilter.value = filter
+}
+
+function chooseFavoriteSort(sort: FavoriteSort): void {
+  favoriteSort.value = sort
+  favoriteSortOpen.value = false
+}
+
+function openFavorite(conversationId: string): void {
+  closeMenus()
+  forgetCompleted(conversationId)
+  ui.favoriteOpenId = conversationId
+  chatStore.selectConversation(conversationId)
+}
+
+function handleFavoriteKeydown(event: KeyboardEvent, conversationId: string): void {
+  if (event.target !== event.currentTarget || event.isComposing) return
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  if (!event.repeat) openFavorite(conversationId)
+}
+
+function toggleStar(item: Conversation): void {
+  const starred = preferences.toggleStar(item.id)
+  closeMenus()
+  ui.notify(starred ? '已收藏会话' : '已取消收藏')
+}
 const activity = ref<Record<string, { running: boolean; approvals: number }>>({})
 // 每个分组已展示的行数只增不减，避免会话状态变化时列表在眼前收缩；折叠或改变展开量时重置。
 const watermarks = new Map<string, { key: string; value: number }>()
@@ -455,6 +601,17 @@ function handleRenameConversationKeydown(event: KeyboardEvent): void {
   handleNamingKeydown(event, commitRenameConversation, cancelRenameConversation)
 }
 
+watch(
+  () => ui.activePage,
+  (page) => {
+    if (page !== 'favorites') return
+    favoriteQuery.value = ''
+    favoriteSortOpen.value = false
+    favoriteFilter.value =
+      ui.favoriteOpenId && preferences.has('archived', ui.favoriteOpenId) ? 'archived' : 'active'
+  }
+)
+
 function handleSelectConversation(conversationId: string): void {
   closeMenus()
   forgetCompleted(conversationId)
@@ -732,6 +889,7 @@ function toggleFolderMenu(folderId: string): void {
 function closeMenus(): void {
   openConversationMenuId.value = ''
   openFolderMenuId.value = ''
+  favoriteSortOpen.value = false
 }
 
 function handleMoveConversation(conversation: Conversation, folderId: string | null): void {
@@ -836,318 +994,475 @@ function clearDragState(): void {
 
 <template>
   <aside class="app-sidebar">
-    <div class="project-actions">
-      <div
-        class="mode-switcher-track"
-        :class="`mode-${ui.appMode}`"
-        role="radiogroup"
-        aria-label="工作模式"
-      >
-        <span class="mode-slider" aria-hidden="true" />
+    <section v-if="ui.activePage === 'favorites'" class="favorites-panel" aria-label="收藏会话">
+      <header class="favorites-title" data-window-drag>
+        {{ favoriteFilter === 'archived' ? '已归档收藏' : '收藏会话' }}
+      </header>
+      <p class="favorites-hint">
+        {{
+          favoriteFilter === 'archived'
+            ? '已归档的收藏会话会保留在这里，随时可以恢复处理'
+            : '点击星标即可收藏会话，方便回顾和后续处理重要事务'
+        }}
+      </p>
+      <label class="favorites-search">
+        <Search :size="14" aria-hidden="true" />
+        <input
+          v-model="favoriteQuery"
+          :placeholder="favoriteFilter === 'archived' ? '搜索已归档收藏' : '搜索收藏'"
+          :aria-label="favoriteFilter === 'archived' ? '搜索已归档收藏' : '搜索收藏'"
+        />
+      </label>
+      <div class="favorites-sort">
         <button
           type="button"
-          role="radio"
-          :aria-checked="ui.appMode === 'agent'"
-          title="Agent：读写项目、调用工具完成任务（⌘N 新建任务）"
-          @click="ui.setAppMode('agent')"
+          class="favorites-sort-button"
+          data-sidebar-menu-trigger="favorite-sort"
+          aria-haspopup="menu"
+          :aria-expanded="favoriteSortOpen"
+          :aria-label="`排序方式：${FAVORITE_SORT_LABELS[favoriteSort]}`"
+          @click="favoriteSortOpen = !favoriteSortOpen"
         >
-          <Bot :size="15" />Agent
+          排序：{{ FAVORITE_SORT_LABELS[favoriteSort] }}<ChevronDown :size="13" />
         </button>
-        <button
-          type="button"
-          role="radio"
-          :aria-checked="ui.appMode === 'chat'"
-          title="Chat：轻量对话，即将推出"
-          @click="ui.setAppMode('chat')"
+        <div
+          v-if="favoriteSortOpen"
+          class="favorites-sort-menu"
+          role="menu"
+          data-sidebar-menu="favorite-sort"
         >
-          <MessageCircle :size="15" />Chat
-        </button>
-      </div>
-      <button
-        class="project-search"
-        aria-label="搜索任务"
-        title="搜索任务"
-        @click="ui.paletteOpen = true"
-      >
-        <Search :size="17" />
-      </button>
-    </div>
-    <p v-if="chatHistoryError" class="sidebar-error" role="alert">{{ chatHistoryError }}</p>
-
-    <section v-if="ui.appMode === 'chat'" class="chat-mode-placeholder" aria-live="polite">
-      <MessageCircle :size="18" aria-hidden="true" />
-      <strong>Chat 模式即将推出</strong>
-      <p>对话记录会显示在这里<br />当前请使用 Agent</p>
-    </section>
-
-    <section v-else class="conversation-section">
-      <div class="project-heading">
-        <span>项目</span>
-        <div class="project-actions-inline">
           <button
+            v-for="[value, label] in FAVORITE_SORT_OPTIONS"
+            :key="value"
             type="button"
-            :title="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
-            :aria-label="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
-            :disabled="!folderGroups.length"
-            @click="toggleAllFolders"
+            role="menuitemradio"
+            :aria-checked="favoriteSort === value"
+            :class="{ selected: favoriteSort === value }"
+            @click="chooseFavoriteSort(value)"
           >
-            <ChevronsUpDown v-if="allFoldersCollapsed" :size="15" />
-            <ChevronsDownUp v-else :size="15" />
-          </button>
-          <button
-            type="button"
-            title="打开本地项目"
-            aria-label="打开本地项目"
-            :disabled="isOpeningProject"
-            @click="importProject"
-          >
-            <FolderOpen :size="15" />
-          </button>
-          <button
-            type="button"
-            title="新建空白项目"
-            aria-label="新建空白项目"
-            :disabled="isOpeningProject"
-            :aria-expanded="isCreatingFolder"
-            @click="isCreatingFolder ? cancelCreateFolder() : startCreateFolder()"
-          >
-            <Plus :size="15" />
+            {{ label }}
           </button>
         </div>
       </div>
-
-      <form v-if="isCreatingFolder" class="folder-create" @submit.prevent="commitCreateFolder">
-        <input
-          v-model="newFolderName"
-          data-new-folder-input="true"
-          aria-label="项目名称"
-          placeholder="项目名称"
-          @compositionstart="startNamingComposition"
-          @compositionend="endNamingComposition"
-          @keydown="handleCreateFolderKeydown"
-        />
-        <button type="submit" :disabled="!newFolderName.trim() || isOpeningProject">创建</button>
-      </form>
-
-      <div class="sidebar-scroll">
-        <article
-          v-for="group in groups"
-          :key="group.key"
-          class="project-block"
-          :class="{
-            ungrouped: !group.folder,
-            'drop-target': draggingConversationId && dragOverFolderId === dropKey(group.key)
-          }"
-          @dragover="handleDropZoneDragOver(dropKey(group.key), $event)"
-          @dragleave="handleDropZoneLeave(dropKey(group.key), $event)"
-          @drop="handleDropConversation(dropKey(group.key), $event)"
-        >
-          <div
-            class="project-row"
-            :class="{
-              'menu-open': openFolderMenuId === group.key,
-              missing: group.folder?.missing
-            }"
-          >
-            <div v-if="group.folder && editingFolderId === group.folder.id" class="project-editing">
-              <FolderOpen :size="16" class="project-icon" aria-hidden="true" />
-              <input
-                v-model="editingFolderName"
-                class="inline-title-input"
-                :data-folder-rename-input="group.folder.id"
-                maxlength="50"
-                @blur="commitRenameFolder"
-                @compositionstart="startNamingComposition"
-                @compositionend="endNamingComposition"
-                @keydown="handleRenameFolderKeydown"
-              />
-            </div>
-
-            <button
-              v-else
-              class="project-button"
-              type="button"
-              :aria-expanded="!group.isCollapsed"
-              :aria-controls="`project-sessions-${group.key}`"
-              :aria-current="group.key === currentGroupKey ? 'true' : undefined"
-              :title="group.folder?.workspacePath || group.folder?.name || '未分组的会话'"
-              @click="selectProject(group.key)"
-            >
-              <Inbox v-if="!group.folder" :size="16" class="project-icon" aria-hidden="true" />
-              <Folder
-                v-else-if="group.isCollapsed"
-                :size="16"
-                class="project-icon"
-                aria-hidden="true"
-              />
-              <FolderOpen v-else :size="16" class="project-icon" aria-hidden="true" />
-              <span class="project-name">{{ group.folder?.name ?? '未分组' }}</span>
-              <small
-                v-if="group.folder"
-                class="project-badge"
-                :class="{ missing: group.folder.missing || group.folder.accessStatus === 'denied' }"
-              >
-                {{ getFolderMeta(group.folder) }}
-              </small>
-              <span
-                v-if="group.key === currentGroupKey"
-                class="selected-triangle"
-                aria-hidden="true"
-              />
-            </button>
-
-            <button
-              v-if="group.folder"
-              class="project-menu-button"
-              type="button"
-              data-sidebar-menu-trigger="folder"
-              :data-sidebar-menu-id="group.key"
-              aria-haspopup="menu"
-              :aria-expanded="openFolderMenuId === group.key"
-              aria-label="项目菜单"
-              title="项目菜单"
-              @click.stop="toggleFolderMenu(group.key)"
-            >
-              <MoreHorizontal :size="13" />
-            </button>
-            <button
-              class="project-add-button"
-              type="button"
-              :title="group.folder ? `在「${group.folder.name}」中新建会话` : '新建未分组会话'"
-              :aria-label="group.folder ? `在「${group.folder.name}」中新建会话` : '新建未分组会话'"
-              @click.stop="createInFolder(group.folder?.id ?? null)"
-            >
-              <Plus :size="13" />
-            </button>
-
+      <div class="favorites-list">
+        <p v-if="!favoriteSections.length" class="favorites-empty-text">{{ favoriteEmptyText }}</p>
+        <template v-for="section in favoriteSections" :key="section.key">
+          <p v-if="section.heading" class="favorites-heading">{{ section.heading }}</p>
+          <template v-for="entry in section.entries" :key="entry.conversation.id">
+            <p v-if="entry.projectHeading" class="favorites-heading">
+              {{ entry.projectHeading }}
+            </p>
             <div
-              v-if="group.folder && openFolderMenuId === group.key"
-              class="row-menu folder-menu"
-              data-sidebar-menu="folder"
-              :data-sidebar-menu-id="group.key"
-              role="menu"
-            >
-              <button type="button" role="menuitem" @click="startRenameFolder(group.folder)">
-                <Pencil :size="13" />重命名
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                :disabled="chatStore.isChangingFolderWorkspace || chatStore.isSelectingWorkspace"
-                title="跟随项目目录的会话会一并切换"
-                @click="changeProjectDirectory(group.folder.id)"
-              >
-                <FolderOpen :size="13" />
-                {{ group.folder.workspacePath ? '更换项目目录' : '关联项目目录' }}
-              </button>
-              <hr />
-              <button
-                type="button"
-                class="danger"
-                role="menuitem"
-                @click="requestDeleteFolder(group.folder)"
-              >
-                <Trash2 :size="13" />
-                解散项目
-              </button>
-            </div>
-          </div>
-
-          <div v-if="!group.isCollapsed" :id="`project-sessions-${group.key}`" class="session-list">
-            <div
-              v-for="conversation in group.visible"
-              :key="conversation.id"
-              class="session-row"
-              :class="[
-                sessionStatus(conversation.id) ? `status-${sessionStatus(conversation.id)}` : '',
-                {
-                  active: conversation.id === activeConversationId,
-                  dragging: draggingConversationId === conversation.id,
-                  'menu-open': openConversationMenuId === conversation.id
-                }
-              ]"
+              class="favorite-row"
+              :class="{
+                active: ui.favoriteOpenId === entry.conversation.id,
+                'menu-open': openConversationMenuId === entry.conversation.id
+              }"
               role="button"
               tabindex="0"
-              :aria-current="conversation.id === activeConversationId ? 'true' : undefined"
-              :draggable="editingConversationId !== conversation.id"
-              @click="handleSelectConversation(conversation.id)"
-              @keydown="handleSessionKeydown($event, conversation.id)"
-              @contextmenu.prevent="toggleConversationMenu(conversation.id, $event)"
-              @dragstart="handleConversationDragStart($event, conversation)"
-              @dragend="handleConversationDragEnd"
+              :aria-current="ui.favoriteOpenId === entry.conversation.id ? 'true' : undefined"
+              @click="openFavorite(entry.conversation.id)"
+              @keydown="handleFavoriteKeydown($event, entry.conversation.id)"
+              @contextmenu.prevent="toggleConversationMenu(entry.conversation.id, $event)"
             >
-              <span class="status-slot" aria-hidden="true">
-                <i class="status-dot" />
-              </span>
-              <span v-if="sessionStatus(conversation.id)" class="visually-hidden" role="status">{{
-                statusLabel(conversation.id)
-              }}</span>
-              <Pin
-                v-if="preferences.has('pinned', conversation.id)"
-                class="session-pin"
-                :size="13"
-                aria-label="已置顶"
-              />
-              <input
-                v-if="editingConversationId === conversation.id"
-                v-model="editingTitle"
-                class="inline-title-input"
-                :data-rename-input="conversation.id"
-                maxlength="100"
-                @click.stop
-                @blur="commitRenameConversation"
-                @compositionstart="startNamingComposition"
-                @compositionend="endNamingComposition"
-                @keydown.stop="handleRenameConversationKeydown"
-              />
-              <span
-                v-else
-                class="session-title"
-                :title="statusLabel(conversation.id) || conversation.title"
-                @dblclick.stop="startRenameConversation(conversation)"
-                >{{ conversation.title }}</span
-              >
-              <span
-                v-if="editingConversationId !== conversation.id"
-                class="session-actions"
-                @click.stop
-              >
+              <span class="favorite-copy">
+                <span class="favorite-title">{{ entry.conversation.title }}</span>
                 <span
-                  class="session-time"
-                  :title="`最后更新：${new Date(conversation.updatedAt).toLocaleString('zh-CN')}`"
-                  >{{ relativeTime(conversation.updatedAt) }}</span
+                  v-if="favoriteContext(entry)"
+                  class="favorite-context"
+                  :title="favoriteContext(entry) ?? undefined"
+                  >{{ favoriteContext(entry) }}</span
                 >
+              </span>
+              <button
+                type="button"
+                class="session-star starred"
+                aria-label="取消收藏"
+                title="取消收藏"
+                aria-pressed="true"
+                @click.stop="toggleStar(entry.conversation)"
+              >
+                <Star :size="15" fill="currentColor" />
+              </button>
+              <span class="session-actions" @click.stop>
+                <span class="session-time">{{ relativeTime(entry.conversation.updatedAt) }}</span>
                 <button
                   class="session-more"
                   type="button"
                   data-sidebar-menu-trigger="conversation"
-                  :data-sidebar-menu-id="conversation.id"
+                  :data-sidebar-menu-id="entry.conversation.id"
                   aria-haspopup="menu"
-                  :aria-expanded="openConversationMenuId === conversation.id"
+                  :aria-expanded="openConversationMenuId === entry.conversation.id"
                   aria-label="更多会话操作"
                   title="更多会话操作"
-                  @click.stop="toggleConversationMenu(conversation.id, $event)"
+                  @click.stop="toggleConversationMenu(entry.conversation.id, $event)"
                 >
                   <MoreHorizontal :size="14" />
                 </button>
               </span>
             </div>
-
-            <div v-if="group.hiddenCount > 0 || group.extra > 0" class="session-controls">
-              <button v-if="group.hiddenCount > 0" type="button" @click="showMore(group.key)">
-                展开其余 {{ group.hiddenCount }} 个会话
-              </button>
-              <button v-if="group.extra > 0" type="button" @click="collapseExtra(group.key)">
-                收起
-              </button>
-            </div>
-            <div v-if="group.folder && !group.conversations.length" class="session-empty">
-              暂无会话
-            </div>
-          </div>
-        </article>
+          </template>
+        </template>
       </div>
+      <footer class="favorites-footer">
+        <button
+          v-if="favoriteFilter === 'active'"
+          type="button"
+          :aria-label="
+            archivedFavoriteCount ? `查看已归档收藏（${archivedFavoriteCount}）` : '查看已归档收藏'
+          "
+          @click="setFavoriteFilter('archived')"
+        >
+          <Archive :size="14" /><span>已归档</span
+          ><small v-if="archivedFavoriteCount">{{ archivedFavoriteCount }}</small>
+        </button>
+        <button v-else type="button" @click="setFavoriteFilter('active')">
+          <ArrowLeft :size="14" /><span>返回收藏会话</span>
+        </button>
+      </footer>
     </section>
+
+    <template v-else>
+      <div class="project-actions">
+        <div
+          class="mode-switcher-track"
+          :class="`mode-${ui.appMode}`"
+          role="radiogroup"
+          aria-label="工作模式"
+        >
+          <span class="mode-slider" aria-hidden="true" />
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="ui.appMode === 'agent'"
+            title="Agent：读写项目、调用工具完成任务（⌘N 新建任务）"
+            @click="ui.setAppMode('agent')"
+          >
+            <Bot :size="15" />Agent
+          </button>
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="ui.appMode === 'chat'"
+            title="Chat：轻量对话，即将推出"
+            @click="ui.setAppMode('chat')"
+          >
+            <MessageCircle :size="15" />Chat
+          </button>
+        </div>
+        <button
+          class="project-search"
+          aria-label="搜索任务"
+          title="搜索任务"
+          @click="ui.paletteOpen = true"
+        >
+          <Search :size="17" />
+        </button>
+      </div>
+      <p v-if="chatHistoryError" class="sidebar-error" role="alert">{{ chatHistoryError }}</p>
+
+      <section v-if="ui.appMode === 'chat'" class="chat-mode-placeholder" aria-live="polite">
+        <MessageCircle :size="18" aria-hidden="true" />
+        <strong>Chat 模式即将推出</strong>
+        <p>对话记录会显示在这里<br />当前请使用 Agent</p>
+      </section>
+
+      <section v-else class="conversation-section">
+        <div class="project-heading">
+          <span>项目</span>
+          <div class="project-actions-inline">
+            <button
+              type="button"
+              :title="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
+              :aria-label="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
+              :disabled="!folderGroups.length"
+              @click="toggleAllFolders"
+            >
+              <ChevronsUpDown v-if="allFoldersCollapsed" :size="15" />
+              <ChevronsDownUp v-else :size="15" />
+            </button>
+            <button
+              type="button"
+              title="打开本地项目"
+              aria-label="打开本地项目"
+              :disabled="isOpeningProject"
+              @click="importProject"
+            >
+              <FolderOpen :size="15" />
+            </button>
+            <button
+              type="button"
+              title="新建空白项目"
+              aria-label="新建空白项目"
+              :disabled="isOpeningProject"
+              :aria-expanded="isCreatingFolder"
+              @click="isCreatingFolder ? cancelCreateFolder() : startCreateFolder()"
+            >
+              <Plus :size="15" />
+            </button>
+          </div>
+        </div>
+
+        <form v-if="isCreatingFolder" class="folder-create" @submit.prevent="commitCreateFolder">
+          <input
+            v-model="newFolderName"
+            data-new-folder-input="true"
+            aria-label="项目名称"
+            placeholder="项目名称"
+            @compositionstart="startNamingComposition"
+            @compositionend="endNamingComposition"
+            @keydown="handleCreateFolderKeydown"
+          />
+          <button type="submit" :disabled="!newFolderName.trim() || isOpeningProject">创建</button>
+        </form>
+
+        <div class="sidebar-scroll">
+          <article
+            v-for="group in groups"
+            :key="group.key"
+            class="project-block"
+            :class="{
+              ungrouped: !group.folder,
+              'drop-target': draggingConversationId && dragOverFolderId === dropKey(group.key)
+            }"
+            @dragover="handleDropZoneDragOver(dropKey(group.key), $event)"
+            @dragleave="handleDropZoneLeave(dropKey(group.key), $event)"
+            @drop="handleDropConversation(dropKey(group.key), $event)"
+          >
+            <div
+              class="project-row"
+              :class="{
+                'menu-open': openFolderMenuId === group.key,
+                missing: group.folder?.missing
+              }"
+            >
+              <div
+                v-if="group.folder && editingFolderId === group.folder.id"
+                class="project-editing"
+              >
+                <FolderOpen :size="16" class="project-icon" aria-hidden="true" />
+                <input
+                  v-model="editingFolderName"
+                  class="inline-title-input"
+                  :data-folder-rename-input="group.folder.id"
+                  maxlength="50"
+                  @blur="commitRenameFolder"
+                  @compositionstart="startNamingComposition"
+                  @compositionend="endNamingComposition"
+                  @keydown="handleRenameFolderKeydown"
+                />
+              </div>
+
+              <button
+                v-else
+                class="project-button"
+                type="button"
+                :aria-expanded="!group.isCollapsed"
+                :aria-controls="`project-sessions-${group.key}`"
+                :aria-current="group.key === currentGroupKey ? 'true' : undefined"
+                :title="group.folder?.workspacePath || group.folder?.name || '未分组的会话'"
+                @click="selectProject(group.key)"
+              >
+                <Inbox v-if="!group.folder" :size="16" class="project-icon" aria-hidden="true" />
+                <Folder
+                  v-else-if="group.isCollapsed"
+                  :size="16"
+                  class="project-icon"
+                  aria-hidden="true"
+                />
+                <FolderOpen v-else :size="16" class="project-icon" aria-hidden="true" />
+                <span class="project-name">{{ group.folder?.name ?? '未分组' }}</span>
+                <small
+                  v-if="group.folder"
+                  class="project-badge"
+                  :class="{
+                    missing: group.folder.missing || group.folder.accessStatus === 'denied'
+                  }"
+                >
+                  {{ getFolderMeta(group.folder) }}
+                </small>
+                <span
+                  v-if="group.key === currentGroupKey"
+                  class="selected-triangle"
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                v-if="group.folder"
+                class="project-menu-button"
+                type="button"
+                data-sidebar-menu-trigger="folder"
+                :data-sidebar-menu-id="group.key"
+                aria-haspopup="menu"
+                :aria-expanded="openFolderMenuId === group.key"
+                aria-label="项目菜单"
+                title="项目菜单"
+                @click.stop="toggleFolderMenu(group.key)"
+              >
+                <MoreHorizontal :size="13" />
+              </button>
+              <button
+                class="project-add-button"
+                type="button"
+                :title="group.folder ? `在「${group.folder.name}」中新建会话` : '新建未分组会话'"
+                :aria-label="
+                  group.folder ? `在「${group.folder.name}」中新建会话` : '新建未分组会话'
+                "
+                @click.stop="createInFolder(group.folder?.id ?? null)"
+              >
+                <Plus :size="13" />
+              </button>
+
+              <div
+                v-if="group.folder && openFolderMenuId === group.key"
+                class="row-menu folder-menu"
+                data-sidebar-menu="folder"
+                :data-sidebar-menu-id="group.key"
+                role="menu"
+              >
+                <button type="button" role="menuitem" @click="startRenameFolder(group.folder)">
+                  <Pencil :size="13" />重命名
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  :disabled="chatStore.isChangingFolderWorkspace || chatStore.isSelectingWorkspace"
+                  title="跟随项目目录的会话会一并切换"
+                  @click="changeProjectDirectory(group.folder.id)"
+                >
+                  <FolderOpen :size="13" />
+                  {{ group.folder.workspacePath ? '更换项目目录' : '关联项目目录' }}
+                </button>
+                <hr />
+                <button
+                  type="button"
+                  class="danger"
+                  role="menuitem"
+                  @click="requestDeleteFolder(group.folder)"
+                >
+                  <Trash2 :size="13" />
+                  解散项目
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="!group.isCollapsed"
+              :id="`project-sessions-${group.key}`"
+              class="session-list"
+            >
+              <div
+                v-for="conversation in group.visible"
+                :key="conversation.id"
+                class="session-row"
+                :class="[
+                  sessionStatus(conversation.id) ? `status-${sessionStatus(conversation.id)}` : '',
+                  {
+                    active: conversation.id === activeConversationId,
+                    dragging: draggingConversationId === conversation.id,
+                    'menu-open': openConversationMenuId === conversation.id
+                  }
+                ]"
+                role="button"
+                tabindex="0"
+                :aria-current="conversation.id === activeConversationId ? 'true' : undefined"
+                :draggable="editingConversationId !== conversation.id"
+                @click="handleSelectConversation(conversation.id)"
+                @keydown="handleSessionKeydown($event, conversation.id)"
+                @contextmenu.prevent="toggleConversationMenu(conversation.id, $event)"
+                @dragstart="handleConversationDragStart($event, conversation)"
+                @dragend="handleConversationDragEnd"
+              >
+                <span class="status-slot" aria-hidden="true">
+                  <i class="status-dot" />
+                </span>
+                <span v-if="sessionStatus(conversation.id)" class="visually-hidden" role="status">{{
+                  statusLabel(conversation.id)
+                }}</span>
+                <Pin
+                  v-if="preferences.has('pinned', conversation.id)"
+                  class="session-pin"
+                  :size="13"
+                  aria-label="已置顶"
+                />
+                <input
+                  v-if="editingConversationId === conversation.id"
+                  v-model="editingTitle"
+                  class="inline-title-input"
+                  :data-rename-input="conversation.id"
+                  maxlength="100"
+                  @click.stop
+                  @blur="commitRenameConversation"
+                  @compositionstart="startNamingComposition"
+                  @compositionend="endNamingComposition"
+                  @keydown.stop="handleRenameConversationKeydown"
+                />
+                <span
+                  v-else
+                  class="session-title"
+                  :title="statusLabel(conversation.id) || conversation.title"
+                  @dblclick.stop="startRenameConversation(conversation)"
+                  >{{ conversation.title }}</span
+                >
+                <button
+                  v-if="editingConversationId !== conversation.id"
+                  type="button"
+                  class="session-star"
+                  :class="{ starred: preferences.isStarred(conversation.id) }"
+                  :aria-label="preferences.isStarred(conversation.id) ? '取消收藏' : '收藏会话'"
+                  :title="preferences.isStarred(conversation.id) ? '取消收藏' : '收藏会话'"
+                  :aria-pressed="preferences.isStarred(conversation.id)"
+                  @click.stop="toggleStar(conversation)"
+                  @dblclick.stop
+                >
+                  <Star
+                    :size="15"
+                    :fill="preferences.isStarred(conversation.id) ? 'currentColor' : 'none'"
+                  />
+                </button>
+                <span
+                  v-if="editingConversationId !== conversation.id"
+                  class="session-actions"
+                  @click.stop
+                >
+                  <span
+                    class="session-time"
+                    :title="`最后更新：${new Date(conversation.updatedAt).toLocaleString('zh-CN')}`"
+                    >{{ relativeTime(conversation.updatedAt) }}</span
+                  >
+                  <button
+                    class="session-more"
+                    type="button"
+                    data-sidebar-menu-trigger="conversation"
+                    :data-sidebar-menu-id="conversation.id"
+                    aria-haspopup="menu"
+                    :aria-expanded="openConversationMenuId === conversation.id"
+                    aria-label="更多会话操作"
+                    title="更多会话操作"
+                    @click.stop="toggleConversationMenu(conversation.id, $event)"
+                  >
+                    <MoreHorizontal :size="14" />
+                  </button>
+                </span>
+              </div>
+
+              <div v-if="group.hiddenCount > 0 || group.extra > 0" class="session-controls">
+                <button v-if="group.hiddenCount > 0" type="button" @click="showMore(group.key)">
+                  展开其余 {{ group.hiddenCount }} 个会话
+                </button>
+                <button v-if="group.extra > 0" type="button" @click="collapseExtra(group.key)">
+                  收起
+                </button>
+              </div>
+              <div v-if="group.folder && !group.conversations.length" class="session-empty">
+                暂无会话
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+    </template>
 
     <section v-if="pendingDeleteConversation" class="sidebar-confirm" role="dialog">
       <h2>删除会话？</h2>
@@ -1183,11 +1498,20 @@ function clearDragState(): void {
           <Pin v-else :size="13" />
           {{ preferences.has('pinned', menuConversation.id) ? '取消置顶' : '置顶会话' }}
         </button>
+        <button role="menuitem" @click="toggleStar(menuConversation)">
+          <Star
+            :size="13"
+            :fill="preferences.isStarred(menuConversation.id) ? 'currentColor' : 'none'"
+          />
+          {{ preferences.isStarred(menuConversation.id) ? '取消收藏' : '收藏会话' }}
+        </button>
         <button role="menuitem" @click="startRenameConversation(menuConversation)">
           <Pencil :size="13" />重命名
         </button>
         <button role="menuitem" @click="toggleConversationPreference('archived', menuConversation)">
-          <Archive :size="13" />归档
+          <Archive :size="13" />{{
+            preferences.has('archived', menuConversation.id) ? '恢复到侧栏' : '归档'
+          }}
         </button>
         <button role="menuitem" @click="exportMarkdown(menuConversation)">
           <FileDown :size="13" />导出 Markdown
@@ -1225,7 +1549,7 @@ function clearDragState(): void {
         </button>
       </div>
     </Teleport>
-    <footer class="project-footer">
+    <footer v-if="ui.activePage !== 'favorites'" class="project-footer">
       <button @click="ui.showPage('archived')">
         <Archive :size="15" />已归档<small v-if="archivedCount">{{ archivedCount }}</small>
       </button>
@@ -1652,7 +1976,7 @@ function clearDragState(): void {
 }
 .session-title {
   min-width: 0;
-  flex: 1;
+  flex: 0 1 auto;
   overflow: hidden;
   font-size: 14px;
   line-height: 1.43;
@@ -1665,6 +1989,44 @@ function clearDragState(): void {
   min-width: 22px;
   height: 22px;
   flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* 星标紧跟标题：未收藏时悬停才出现，已收藏常显琥珀色。 */
+.session-star {
+  display: inline-flex;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin: -4px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  cursor: pointer;
+  opacity: 0;
+  padding: 0;
+  transition:
+    opacity 100ms ease,
+    background-color 100ms ease,
+    color 100ms ease;
+}
+.session-row:hover .session-star,
+.session-row:focus-within .session-star,
+.session-star:focus-visible {
+  opacity: 1;
+}
+.session-star:hover {
+  background: rgba(var(--ui-text-rgb), 0.055);
+  color: rgba(var(--ui-text-rgb), 0.7);
+}
+.session-star.starred,
+.session-star.starred:hover {
+  background: transparent;
+  color: #f59e0b;
+  opacity: 1;
 }
 .session-time {
   display: block;
@@ -1908,5 +2270,229 @@ function clearDragState(): void {
 }
 .connection-status.online i {
   background: var(--ui-success);
+}
+
+/* 收藏页，尺寸对齐 参考应用 的 favorite-sidebar-panel。 */
+.favorites-panel {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.favorites-title {
+  display: flex;
+  height: 40px;
+  flex-shrink: 0;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--ui-text);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.favorites-hint {
+  margin: 0;
+  padding: 12px 16px 8px;
+  color: rgba(var(--ui-text-rgb), 0.6);
+  font-size: 13px;
+  line-height: 20px;
+}
+.favorites-search {
+  display: flex;
+  height: 36px;
+  align-items: center;
+  gap: 8px;
+  margin: 0 8px 8px;
+  border-radius: 8px;
+  background: rgba(var(--ui-text-rgb), 0.045);
+  color: rgba(var(--ui-text-rgb), 0.4);
+  padding: 0 8px;
+}
+.favorites-search:focus-within {
+  box-shadow: 0 0 0 1px rgba(var(--ui-accent-rgb), 0.3);
+}
+.favorites-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 13px;
+  outline: none;
+}
+.favorites-search input::placeholder {
+  color: rgba(var(--ui-text-rgb), 0.35);
+}
+.favorites-sort {
+  position: relative;
+  padding: 0 8px 8px;
+}
+.favorites-sort-button {
+  display: inline-flex;
+  height: 40px;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.7);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 8px;
+}
+.favorites-sort-button:hover {
+  background: rgba(var(--ui-text-rgb), 0.055);
+  color: var(--ui-text);
+}
+.favorites-sort-menu {
+  position: absolute;
+  top: 42px;
+  left: 8px;
+  z-index: 20;
+  width: 144px;
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.1);
+  border-radius: 8px;
+  background: var(--ui-elevated, var(--ui-surface));
+  box-shadow: var(--ui-shadow);
+  padding: 4px;
+}
+.favorites-sort-menu button {
+  display: flex;
+  width: 100%;
+  height: 40px;
+  align-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.65);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 8px;
+  text-align: left;
+}
+.favorites-sort-menu button:hover {
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-text);
+}
+.favorites-sort-menu button.selected {
+  background: rgba(var(--ui-text-rgb), 0.1);
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.favorites-list {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+.favorites-empty-text {
+  margin: 0;
+  padding: 24px 16px;
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+}
+.favorites-heading {
+  margin: 0;
+  padding: 8px 8px 4px;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  user-select: none;
+}
+.favorite-row {
+  display: grid;
+  min-height: 56px;
+  grid-template-columns: minmax(0, 1fr) 24px auto;
+  align-items: center;
+  column-gap: 8px;
+  border-radius: 8px;
+  color: rgba(var(--ui-text-rgb), 0.9);
+  cursor: pointer;
+  outline: none;
+  padding: 8px;
+  transition: background-color 100ms ease;
+}
+.favorite-row:hover {
+  background: rgba(var(--ui-text-rgb), 0.03);
+}
+.favorite-row.active {
+  background: rgba(var(--ui-text-rgb), 0.08);
+  color: var(--ui-text);
+}
+.favorite-row:focus-visible {
+  box-shadow: inset 0 0 0 1px rgba(var(--ui-accent-rgb), 0.55);
+}
+.favorite-copy {
+  display: flex;
+  min-width: 0;
+  min-height: 40px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+}
+.favorite-title,
+.favorite-context {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.favorite-title {
+  font-size: 14px;
+  line-height: 20px;
+}
+.favorite-context {
+  color: rgba(var(--ui-text-rgb), 0.6);
+  font-size: 13px;
+  line-height: 20px;
+}
+.favorite-row .session-actions {
+  width: 40px;
+}
+.favorite-row:hover .session-time,
+.favorite-row:focus-within .session-time,
+.favorite-row.menu-open .session-time {
+  opacity: 0;
+}
+.favorite-row:hover .session-more,
+.favorite-row:focus-within .session-more,
+.favorite-row.menu-open .session-more {
+  opacity: 1;
+  pointer-events: auto;
+}
+.favorites-footer {
+  flex-shrink: 0;
+  padding: 8px;
+}
+.favorites-footer button {
+  display: flex;
+  width: 100%;
+  height: 40px;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.6);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  padding: 0 8px;
+  text-align: left;
+}
+.favorites-footer button:hover {
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: rgba(var(--ui-text-rgb), 0.75);
+}
+.favorites-footer span {
+  min-width: 0;
+  flex: 1;
+}
+.favorites-footer small {
+  color: rgba(var(--ui-text-rgb), 0.35);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 </style>
