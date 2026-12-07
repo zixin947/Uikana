@@ -2189,9 +2189,16 @@ export const useChatStore = defineStore('chat', () => {
     const kind = String(data.kind)
     if (kind === 'assistant_start') {
       if (activeConversationId.value === conversationId) activeChatRunId = runId
+      // 流式过程中就把回合挂到这次的用户消息上，界面才能把过程放进对应回复。
+      const list = messages.value[conversationId] ?? []
+      const position = list.findIndex((item) => item.id === assistantMessageId)
+      const trigger = list
+        .slice(0, position < 0 ? list.length : position)
+        .findLast((item) => item.role === 'user')
       upsertAgentRun({
         id: runId,
         conversationId,
+        triggerMessageId: trigger?.id ?? null,
         status: 'running',
         createdAt: Date.now(),
         updatedAt: Date.now()
