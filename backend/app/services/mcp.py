@@ -73,8 +73,9 @@ class McpService:
     ) -> None:
         self._store = store
         from app.services.mcp_inventory import McpInventory
+        from app.services.network_proxy import NetworkProxy
 
-        self._inventory = McpInventory()
+        self._inventory = McpInventory(NetworkProxy(store))
         self._secrets = secrets
         self._resolver = resolver or self._resolve_host
 

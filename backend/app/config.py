@@ -21,6 +21,8 @@ class AppConfig(BaseSettings):
     business_port: int = 8000
     kernel_binary: Path | None = None
     vault_host_token: str = Field(default="", repr=False)
+    proxy_resolver_url: str = ""
+    proxy_resolver_token: str = Field(default="", repr=False)
     data_dir: Path = Field(default_factory=default_data_dir)
     keychain_service: str = "Uikana"
     keychain_account: str = "model-api-key"

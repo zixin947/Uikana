@@ -28,6 +28,7 @@ from app.schemas.rag import (
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.chat_history import ChatHistoryService
 from app.services.keychain import ApiKeyStore, KeychainError
+from app.services.network_proxy import NetworkProxy, ProxySettings
 from app.services.rag import (
     RAG_GENERATIONS_EVENTS,
     RAG_GENERATIONS_INDEX,
@@ -464,6 +465,7 @@ async def test_task_generation_replay_activation_and_cas_conflict(
     service = RagService(local_store, ai, keychain)
     await service.initialize()
     await service.update_settings(settings_request())
+    await NetworkProxy(local_store).save(ProxySettings(mode="direct"))
 
     first = await service.reindex(RagReindexIn(scope="global", reason="manual"))
     duplicate = await service.reindex(RagReindexIn(scope="global", reason="manual"))
@@ -487,10 +489,12 @@ async def test_task_generation_replay_activation_and_cas_conflict(
         "model",
         "dimensions",
         "apiKey",
+        "proxyUrl",
         "batchSize",
         "timeoutSeconds",
     }
     assert internal["embedding"]["apiKey"] == "embedding-secret"
+    assert internal["embedding"]["proxyUrl"] == ""
     assert b"embedding-secret" not in store_bytes(local_store)
 
     ai.outputs[first.id] = task_output(

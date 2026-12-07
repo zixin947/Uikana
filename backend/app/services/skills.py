@@ -46,6 +46,7 @@ from app.services.extensions import (
     bump_registry_revision,
     registry_revision,
 )
+from app.services.network_proxy import NetworkProxy
 from app.store import JsonObject, LocalStore, now_ms
 
 SKILL_MD_LIMIT = 256 * 1024
@@ -831,14 +832,17 @@ class SkillService:
     async def _download_remote_skill(self, raw_url: str) -> tuple[bytes, str]:
         current_url = self._validate_remote_url(raw_url)
         headers = {"Accept": "application/zip, text/markdown, text/plain, */*"}
+        network = NetworkProxy(self._store)
         try:
-            async with httpx.AsyncClient(
-                timeout=REMOTE_SKILL_TIMEOUT_SECONDS,
-                follow_redirects=False,
-                trust_env=False,
-                headers=headers,
-            ) as client:
-                for _ in range(REMOTE_SKILL_MAX_REDIRECTS + 1):
+            for _ in range(REMOTE_SKILL_MAX_REDIRECTS + 1):
+                proxy = await network.route(current_url)
+                async with httpx.AsyncClient(
+                    timeout=REMOTE_SKILL_TIMEOUT_SECONDS,
+                    follow_redirects=False,
+                    trust_env=False,
+                    proxy=proxy,
+                    headers=headers,
+                ) as client:
                     response = await client.get(current_url)
                     if response.is_redirect:
                         location = response.headers.get("location")

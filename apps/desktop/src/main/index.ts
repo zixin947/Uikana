@@ -12,6 +12,7 @@ import { registerVaultIpc } from './vault'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
+import { startSystemProxyResolver, type SystemProxyResolver } from './systemProxyResolver'
 import {
   WindowChromeController,
   registerWindowChromeIpc,
@@ -30,6 +31,7 @@ if (!app.isPackaged) {
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 let supervisor: ServiceSupervisor | null = null
+let proxyResolver: SystemProxyResolver | undefined
 let shutdownComplete = false
 const browserHosts = new Map<number, BrowserHost>()
 const windowChromeControllers = new Map<number, WindowChromeController>()
@@ -128,7 +130,7 @@ if (hasSingleInstanceLock) {
     mainWindow.focus()
   })
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     // 与 Renderer 默认深色保持一致，避免首次显示出现浅色原生条带。
     nativeTheme.themeSource = 'dark'
     electronApp.setAppUserModelId(APP_ID)
@@ -165,6 +167,7 @@ if (hasSingleInstanceLock) {
     })
     updater.register(ipcMain)
 
+    proxyResolver = await startSystemProxyResolver().catch(() => undefined)
     supervisor = new ServiceSupervisor({
       isPackaged: app.isPackaged,
       appPath: app.getAppPath(),
@@ -172,7 +175,11 @@ if (hasSingleInstanceLock) {
       userDataPath: app.getPath('userData'),
       logsPath: app.getPath('logs'),
       arch: process.arch,
-      environment: { ...process.env, UIKANA_VAULT_HOST_TOKEN: vaultHostToken },
+      environment: {
+        ...process.env,
+        ...proxyResolver?.environment,
+        UIKANA_VAULT_HOST_TOKEN: vaultHostToken
+      },
       broadcast: (snapshot) => {
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) {
@@ -201,6 +208,7 @@ app.on('before-quit', (event) => {
     app.exit(0)
   })
 })
+app.on('will-quit', () => proxyResolver?.close())
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits

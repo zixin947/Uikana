@@ -54,9 +54,12 @@ class OpenAIEmbeddingProvider:
             "dimensions": self._runtime.dimensions,
         }
         try:
+            proxy = self._runtime.proxy_url
             async with httpx.AsyncClient(
                 timeout=self._runtime.timeout_seconds,
                 transport=self._transport,
+                trust_env=proxy is None,
+                proxy=(proxy.get_secret_value() or None) if proxy is not None else None,
             ) as client:
                 response = await client.post(
                     f"{base_url.rstrip('/')}/embeddings",
@@ -80,7 +83,7 @@ class OpenAIEmbeddingProvider:
                 "无法连接 Embedding 服务。",
                 retryable=True,
             ) from error
-        except (httpx.HTTPStatusError, ValueError) as error:
+        except (httpx.HTTPStatusError, ValueError, ImportError) as error:
             raise RagEmbeddingError(
                 "rag_embedding_failed",
                 "Embedding 服务拒绝了请求。",

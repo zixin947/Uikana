@@ -11,6 +11,7 @@ class EmbeddingRuntimeInternalIn(BaseModel):
     model: str
     dimensions: int = Field(ge=1, le=65_536)
     api_key: SecretStr | None = Field(default=None, alias="apiKey", repr=False)
+    proxy_url: SecretStr | None = Field(default=None, alias="proxyUrl", repr=False)
     batch_size: int = Field(default=64, alias="batchSize", ge=1, le=256)
     timeout_seconds: float = Field(default=30, alias="timeoutSeconds", gt=0, le=300)
 

@@ -36,7 +36,13 @@ class AcpClient:
 
     @classmethod
     async def start(
-        cls, binary: Path, home: Path, mode: str, *, workspace_attachments: bool = False
+        cls,
+        binary: Path,
+        home: Path,
+        mode: str,
+        *,
+        workspace_attachments: bool = False,
+        proxy_environment: dict[str, str] | None = None,
     ) -> "AcpClient":
         env = {
             name: os.environ[name]
@@ -48,6 +54,8 @@ class AcpClient:
             PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             NO_PROXY="localhost,127.0.0.1,::1",
         )
+        if proxy_environment:
+            env.update(proxy_environment)
         process = await asyncio.create_subprocess_exec(
             str(binary),
             "acp",

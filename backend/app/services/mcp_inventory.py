@@ -19,21 +19,27 @@ from app.schemas.mcp import (
 )
 from app.services.ai_client import AiServiceError
 from app.services.kernel_extensions import mcp_server_spec
+from app.services.network_proxy import NetworkProxy
 
 
 class McpInventory:
-    @staticmethod
+    def __init__(self, network: NetworkProxy) -> None:
+        self._network = network
+
     @asynccontextmanager
     async def connect(
+        self,
         payload: McpServerManagementInternalIn,
     ) -> AsyncIterator[ClientSession]:
         spec = mcp_server_spec(payload.server)
         async with asyncio.timeout(15):
             if payload.server.http is not None:
+                proxy = await self._network.route(payload.server.http.url)
                 async with httpx.AsyncClient(
                     headers=payload.server.http.headers,
                     timeout=12,
                     trust_env=False,
+                    proxy=proxy,
                     follow_redirects=False,
                 ) as client:
                     async with streamable_http_client(
@@ -49,7 +55,7 @@ class McpInventory:
                 parameters = StdioServerParameters(
                     command=spec["command"],
                     args=spec["args"],
-                    env=payload.server.stdio.env,
+                    env=self._network.extension_environment(payload.server.stdio.env),
                     cwd=Path(payload.workspace_path),
                 )
                 # 外部 MCP 的 stderr 可能打印凭据或正文，不进入业务服务日志。

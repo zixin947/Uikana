@@ -673,6 +673,8 @@ export class ServiceSupervisor {
       environment['UIKANA_AI_SERVICE_URL'] = 'http://127.0.0.1:8001'
     } else {
       delete environment['UIKANA_VAULT_HOST_TOKEN']
+      delete environment['UIKANA_PROXY_RESOLVER_URL']
+      delete environment['UIKANA_PROXY_RESOLVER_TOKEN']
     }
     if (!this.options.isPackaged) {
       const repositoryRoot = findRepositoryRoot(this.options.appPath)

@@ -50,6 +50,7 @@ from app.services.kernel_extensions import (
 from app.services.kernel_migration import BACKUP_DIR, LEGACY_LOCAL_ID
 from app.services.kernel_vault import VaultPathFilter, focus_resource, vault_source
 from app.services.model_catalog import provider_base_url
+from app.services.network_proxy import NetworkProxy
 from app.services.rag import RagService
 from app.services.settings import SettingsFile, SettingsService
 from app.services.vault import VaultBinding, VaultService, vault_attributions_path
@@ -277,6 +278,7 @@ def _config_text(
     bound_workspace: bool,
     vision: bool,
     vault: VaultBinding | None = None,
+    proxy_mode: str = "auto",
 ) -> str:
     window = settings.context_windows_for(settings.base_url).get(settings.model)
     protected = (
@@ -302,6 +304,8 @@ def _config_text(
 
     lines = [
         'default_model = "uikana"',
+        "[network]",
+        f"proxy_mode = {quoted(proxy_mode)}",
         "[sandbox]",
         f"forbid_read = {quoted(protected)}",
         "[permissions]",
@@ -1004,6 +1008,11 @@ class KernelRuntime:
             home.chmod(0o700)
             skills_path = install_skills(home, extensions.skills)
             is_bound = bool(turn.run.workspace_path)
+            network = NetworkProxy(self.store)
+            proxy_settings = network.load()
+            proxy_mode = {"system": "auto", "direct": "off", "manual": "env"}[
+                proxy_settings.mode
+            ]
             _write_private(
                 home / "config.toml",
                 _config_text(
@@ -1017,13 +1026,22 @@ class KernelRuntime:
                     vision=any(b["type"] == "image" for b in blocks)
                     or self._known_vision_model(settings.model),
                     vault=turn.vault,
+                    proxy_mode=proxy_mode,
                 ),
             )
             relay_file = home / ".env"
             _write_private(relay_file, f"UIKANA_KERNEL_RELAY_TOKEN={relay_token}\n")
             self.leases[relay_token] = lease
             server_specs = [
-                mcp_server_spec(server) for server in extensions.mcp_servers
+                mcp_server_spec(
+                    server,
+                    (
+                        network.extension_environment(server.stdio.env, proxy_settings)
+                        if server.stdio is not None
+                        else None
+                    ),
+                )
+                for server in extensions.mcp_servers
             ]
             if lease.rag is not None:
                 server_specs.append(knowledge_server_spec(origin, relay_token))
@@ -1032,12 +1050,13 @@ class KernelRuntime:
                 ("auto" if ask else "yolo") if is_bound or turn.vault else "read-only"
             )
             with CancelScope(shield=True):
-                if turn.vault:
-                    client = await AcpClient.start(
-                        binary, home, posture, workspace_attachments=True
-                    )
-                else:
-                    client = await AcpClient.start(binary, home, posture)
+                client = await AcpClient.start(
+                    binary,
+                    home,
+                    posture,
+                    workspace_attachments=turn.vault is not None,
+                    proxy_environment=network.kernel_environment(proxy_settings),
+                )
             assert client is not None
             turn.client = client
             resumed = await self._open_session(

@@ -54,6 +54,9 @@ func resolveMCPSpecs(opts Options, cfg *config.Config, root string, specOptions 
 		if extra[i].LaunchManager == nil {
 			extra[i].LaunchManager = specOptions.LaunchManager
 		}
+		if extra[i].OAuthHTTPClient == nil {
+			extra[i].OAuthHTTPClient = specOptions.OAuthHTTPClient
+		}
 		if strings.TrimSpace(extra[i].ConfigSource) == "" {
 			extra[i].ConfigSource = "host_session"
 		}

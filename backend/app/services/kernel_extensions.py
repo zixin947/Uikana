@@ -219,7 +219,9 @@ def install_skills(home: Path, skills: list[SkillRuntimeInternalIn]) -> Path:
     return root
 
 
-def mcp_server_spec(server: McpServerRuntimeInternalIn) -> JsonObject:
+def mcp_server_spec(
+    server: McpServerRuntimeInternalIn, environment: dict[str, str] | None = None
+) -> JsonObject:
     if server.http is not None:
         return {
             "name": server.slug,
@@ -252,7 +254,10 @@ def mcp_server_spec(server: McpServerRuntimeInternalIn) -> JsonObject:
         "name": server.slug,
         "command": command,
         "args": args,
-        "env": [{"name": k, "value": v} for k, v in stdio.env.items()],
+        "env": [
+            {"name": k, "value": v}
+            for k, v in (stdio.env if environment is None else environment).items()
+        ],
     }
 
 

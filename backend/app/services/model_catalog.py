@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.errors import ApiError
+from app.services.network_proxy import NetworkProxy
 
 
 def provider_base_url(value: str) -> str:
@@ -25,14 +26,19 @@ def provider_base_url(value: str) -> str:
     return parsed.geturl().rstrip("/")
 
 
-async def list_provider_models(base_url: str, api_key: str) -> list[str]:
+async def list_provider_models(
+    base_url: str, api_key: str, network: NetworkProxy
+) -> list[str]:
     base = provider_base_url(base_url).removesuffix("/chat/completions")
     candidates = [base + "/models"]
     if not urlsplit(base).path:
         candidates.append(base + "/v1/models")
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
-            for endpoint in candidates:
+        for endpoint in candidates:
+            proxy = await network.route(endpoint)
+            async with httpx.AsyncClient(
+                timeout=20, follow_redirects=False, trust_env=False, proxy=proxy
+            ) as client:
                 response = await client.get(
                     endpoint, headers={"Authorization": f"Bearer {api_key}"}
                 )

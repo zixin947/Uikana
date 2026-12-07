@@ -25,6 +25,7 @@ import ShortcutPanel from './ShortcutPanel.vue'
 import BrowserSettings from '../browser/BrowserSettings.vue'
 import IntegrationPage from '../integrations/IntegrationPage.vue'
 import VaultSettingsPanel from '../vault/VaultSettingsPanel.vue'
+import ProxySettingsPanel from './ProxySettingsPanel.vue'
 import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useInterfaceStore } from '../../stores/interface'
 import { useDialogFocus } from '../../lib/useDialogFocus'
@@ -100,6 +101,7 @@ const activeTab = computed({
             <ShortcutPanel v-else-if="activeTab === 'shortcuts'" />
             <BrowserSettings v-else-if="activeTab === 'browser'" />
             <VaultSettingsPanel v-else-if="activeTab === 'vault'" />
+            <ProxySettingsPanel v-else-if="activeTab === 'proxy'" />
             <IntegrationPage v-else :page-id="activeTab" embedded />
           </div>
         </div>

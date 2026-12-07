@@ -7,6 +7,7 @@ from httpx import ASGITransport, AsyncClient
 from app.dependencies import get_settings_service
 from app.main import app
 from app.services.keychain import ApiKeyStore
+from app.services.network_proxy import NetworkProxy
 from app.services.settings import SettingsFile, SettingsService
 
 
@@ -33,6 +34,7 @@ class FakeAiServiceClient:
         self,
         base_url: str,
         api_key: str,
+        _network: NetworkProxy,
     ) -> list[str]:
         self.model_requests.append({"apiKey": api_key, "baseUrl": base_url})
         return ["deepseek-chat", "deepseek-reasoner"]

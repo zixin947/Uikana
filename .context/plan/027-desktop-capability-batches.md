@@ -30,3 +30,11 @@
 - 桌面以单用户本地工作为基线。列表和事件流按批读取，流、日志和子任务设置可追踪上限，网络探测用短超时。设置变更、并发操作和失败时保留已确认状态，用户授权以界面和实际运行结果为准。
 - 每批跑桌面 typecheck、lint、单测、浏览器 E2E 与 Business API 全量 pytest。内核或检索变更补相应测试。真实 Electron 通过真实 Business API 和当前配置的 `deepseek-v4.1-flash` 验收并截图。系统能力要实际触发并核对原生状态。
 - 每批回传提交 SHA、逐项实机证据、接口和依赖变更、待用户操作及未验证项。系统授权或账号缺失时，将该场景标为待验并继续独立工作。
+
+## B 批代理契约
+
+- 新增 `GET/PUT /api/v1/network/proxy`，类型为 `{ mode: system|direct|manual, address, bypass }`。保存到 `store/v1/network/proxy.json`，老数据默认系统模式。手动档填带端口的 HTTP(S) URL，直连例外用逗号分隔，回环地址始终直连。
+- 新增 `POST /api/v1/network/proxy/check`，接收尚未保存的候选设置，以当前模型的模型列表端点做无凭据连接检查，返回 `{ reachable, proxied, status, elapsedMs }`。成功表示收到 HTTP 响应，状态码单独展示。
+- Electron 给随应用启动的 Business API 提供带会话令牌的本机系统代理解析，内核的 HTTP 请求复用同一解析。单独启动服务时使用系统与进程代理配置。MCP HTTP/SSE 传输继续限制跨来源重定向。
+- 模型转发、模型列表、Embedding、扩展探测和下载共用代理策略，Embedding 内部配置增加可选的 `proxyUrl`。非 HTTP 子进程使用代理环境变量，任意程序可否采用代理取决于它自身的网络库。
+- 本批新增依赖为零。公开 SSE 和 `window.api` 保持原契约。新出站请求使用已保存设置，正在执行的子进程继续使用启动时的网络环境。

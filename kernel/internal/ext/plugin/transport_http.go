@@ -77,16 +77,21 @@ func newHTTPTransport(s Spec) (*httpTransport, error) {
 		headers: headers,
 		roots:   mcpRoots(s.WorkspaceRoot),
 		oauth:   oauth,
-		client: &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) == 0 || sameHTTPOrigin(via[0].URL, req.URL) {
-				return nil
-			}
-			// Do not send configured credentials to another origin. Returning
-			// ErrUseLastResponse exposes the 3xx to the normal status handling
-			// without issuing the redirected request.
-			return http.ErrUseLastResponse
-		}},
+		client:  mcpTransportClient(s.OAuthHTTPClient),
 	}, nil
+}
+
+func mcpTransportClient(base *http.Client) *http.Client {
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) == 0 || sameHTTPOrigin(via[0].URL, req.URL) {
+			return nil
+		}
+		return http.ErrUseLastResponse
+	}}
+	if base != nil {
+		client.Transport = base.Transport
+	}
+	return client
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {

@@ -216,6 +216,9 @@ func environmentProxyFunc() func(*http.Request) (*url.URL, error) {
 // system proxy (Windows IE/PAC/WPAD) so corporate Windows machines work without
 // any manual HTTP_PROXY setup. Non-Windows resolves to env-only.
 func autoProxyFunc() func(*http.Request) (*url.URL, error) {
+	if resolve := desktopSystemProxy(); resolve != nil {
+		return resolve
+	}
 	pf := httpproxy.FromEnvironment().ProxyFunc()
 	return func(req *http.Request) (*url.URL, error) {
 		if u, err := pf(req.URL); err != nil || u != nil {

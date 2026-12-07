@@ -12,6 +12,7 @@ from app.dependencies import get_store
 from app.errors import ApiError
 from app.services.kernel_runtime import _PROVIDER_PATH, get_kernel_runtime
 from app.services.kernel_vault import add_vault_workflow
+from app.services.network_proxy import NetworkProxy
 from app.store import LocalStore
 
 router = APIRouter(include_in_schema=False)
@@ -52,8 +53,12 @@ async def forward_model(
     payload["temperature"] = lease.temperature
     if lease.vault is not None:
         add_vault_workflow(payload, lease.vault)
+    proxy = await NetworkProxy(store).route(lease.endpoint)
     client = httpx.AsyncClient(
-        timeout=httpx.Timeout(120, connect=15), follow_redirects=False
+        timeout=httpx.Timeout(120, connect=15),
+        follow_redirects=False,
+        trust_env=False,
+        proxy=proxy,
     )
     try:
         upstream = await client.send(

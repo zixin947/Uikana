@@ -17,6 +17,7 @@ from app.api.images import router as images_router
 from app.api.kernel import router as kernel_router
 from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
+from app.api.network_proxy import router as network_proxy_router
 from app.api.rag import router as rag_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
@@ -102,6 +103,7 @@ register_error_handlers(app)
 app.include_router(health_router, prefix="/api/v1/system")
 app.include_router(settings_router)
 app.include_router(models_router)
+app.include_router(network_proxy_router)
 app.include_router(rag_router)
 app.include_router(conversations_router)
 app.include_router(agent_runtime_router)

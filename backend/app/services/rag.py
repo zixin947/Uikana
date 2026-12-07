@@ -32,6 +32,7 @@ from app.schemas.rag import (
 )
 from app.services.ai_client import AiServiceClient, AiServiceError
 from app.services.keychain import ApiKeyStore, KeychainError
+from app.services.network_proxy import NetworkProxy
 from app.store import JsonObject, LocalStore
 
 RAG_SETTINGS = "rag/settings.json"
@@ -1065,6 +1066,7 @@ class RagService:
                 "model": runtime_settings["onlineModel"],
                 "dimensions": runtime_settings["embeddingDimensions"],
                 "apiKey": key,
+                "proxyUrl": runtime_settings["resolvedProxy"],
                 "batchSize": 64,
                 "timeoutSeconds": 30,
             },
@@ -1247,7 +1249,8 @@ class RagService:
             raise ApiError(
                 422, "rag_embedding_not_configured", "Embedding 尚未配置完成。"
             )
-        return settings, key
+        proxy = await NetworkProxy(self._store).route(settings["onlineBaseUrl"])
+        return {**settings, "resolvedProxy": proxy or ""}, key
 
     async def _internal_task_payload(
         self,
@@ -1323,6 +1326,7 @@ class RagService:
                 "model": settings["onlineModel"],
                 "dimensions": settings["embeddingDimensions"],
                 "apiKey": key,
+                "proxyUrl": settings["resolvedProxy"],
                 "batchSize": 64,
                 "timeoutSeconds": 30,
             },
