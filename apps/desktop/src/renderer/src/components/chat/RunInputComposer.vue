@@ -42,7 +42,7 @@ async function submit(): Promise<void> {
       placeholder="给本轮追加指引"
     />
     <button type="submit" :disabled="!text.trim() || sending">发送指引</button>
-    <small v-if="sent" role="status">Kernel 已接收。</small>
+    <small v-if="sent" role="status">Agent 已接收。</small>
   </form>
 </template>
 

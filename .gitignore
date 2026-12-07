@@ -1,11 +1,13 @@
 .DS_Store
-.kernel/
+.uikana-kernel/
+# 继续忽略旧版生成的本地会话资料。
+.[r]easonix/
 backend/.data/
 ai_service/.idea/
 .uikana/
-apps/desktop/resources/kernel/darwin-*/
-/third_party/kernel/kernel
-/third_party/kernel/kernel.exe
+apps/desktop/resources/*/darwin-*/
+/kernel/uikana-kernel
+/kernel/uikana-kernel.exe
 .codegraph/
 *.tsbuildinfo
 *.egg-info/

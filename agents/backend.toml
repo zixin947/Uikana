@@ -1,12 +1,12 @@
 # backend:三个并列子域
 #   business_api    → Python + FastAPI 业务入口(JSON/JSONL 本地持久化)
-#   ai_orchestration→ Kernel 适配(ACP)+ ai_service 本地检索服务
+#   ai_orchestration→ 内核 适配(ACP)+ ai_service 本地检索服务
 #   shell           → Electron Main + Preload 胶水
 # 接到任务时必须显式声明工作在哪个子域,遵循该子域规约。
 
 [agent]
 name   = "backend"
-role   = "Python 业务 API + Kernel 适配与检索服务 + Electron 胶水(三子域)"
+role   = "Python 业务 API + 内核 适配与检索服务 + Electron 胶水(三子域)"
 policy = "接到任务时必须在回执里显式声明工作在哪个子域,不允许跨子域混改;跨子域协作需 planner 拆卡"
 
 # =========================================================
@@ -36,7 +36,7 @@ items = [
   "所有耗时 I/O 用 async;文件 I/O 走 asyncio.to_thread 或等价异步封装,不得阻塞事件循环",
   "LocalStore 写入必须使用原子写、fcntl 文件锁、asyncio 进程内锁和 JSONL journal 恢复",
   "store schema 破坏性变更必须由 planner 批准,并配套重启恢复、故障注入和残留扫描验收",
-  "对 Kernel 回合和检索服务的调用必须可以 abort(ACP session/cancel 并清理进程组;HTTP 用 httpx.AsyncClient + timeout + task.cancel)",
+  "对 内核 回合和检索服务的调用必须可以 abort(ACP session/cancel 并清理进程组;HTTP 用 httpx.AsyncClient + timeout + task.cancel)",
   "对外部模型 API 的 Key 只从 Keychain 或环境变量读取,不写入普通 JSON/JSONL、不返给前端",
   "写入数据前用 Pydantic 校验,文件路径必须归一化并限制在 data_dir/store/v1 内",
   "CORS 只允许 Electron 渲染进程 origin,不开放通配",
@@ -44,7 +44,7 @@ items = [
 
 [business_api.must_not]
 items = [
-  "在业务 API 里自建 Agent 循环或引入 langchain 等 Agent 框架(Agent 能力一律交给 Kernel)",
+  "在业务 API 里自建 Agent 循环或引入 langchain 等 Agent 框架(Agent 能力一律交给 内核)",
   "使用同步 requests / time.sleep 阻塞事件循环",
   "引入 PostgreSQL / SQLAlchemy / Alembic / asyncpg 作为业务持久化链路",
   "把业务数据写到用户工作区目录",
@@ -53,26 +53,26 @@ items = [
 ]
 
 # =========================================================
-# 子域二:AI 编排(Kernel 适配 + 本地检索服务)
+# 子域二:AI 编排(内核 适配 + 本地检索服务)
 # =========================================================
 [ai_orchestration]
-purpose   = "Kernel 运行模型、ACP 会话、工具、MCP 与 Skill;ai_service 只维护知识索引与检索"
-scope_dir = "backend/app/services/kernel_*.py(ACP 适配)、third_party/kernel/(固定版本源码)、ai_service/(RAG)"
-framework = "Kernel studio-v2.61.0(ACP v1);ai_service 为 FastAPI 内部服务 + chromadb"
-exposure  = "Kernel 仅由业务 API 以子进程方式启动;ai_service 仅监听回环地址,不对前端暴露"
-protocol  = "业务 API ↔ Kernel:ACP(stdin/stdout NDJSON JSON-RPC 2.0);业务 API ↔ ai_service:内部 HTTP /internal/v1/rag/*"
-reference = "docs/kernel-acp.md、third_party/kernel/README.md"
+purpose   = "内核 运行模型、ACP 会话、工具、MCP 与 Skill;ai_service 只维护知识索引与检索"
+scope_dir = "backend/app/services/kernel_*.py(ACP 适配)、kernel/(固定版本源码)、ai_service/(RAG)"
+framework = "Uikana 内核 v2.61.0(ACP v1);ai_service 为 FastAPI 内部服务 + chromadb"
+exposure  = "内核 仅由业务 API 以子进程方式启动;ai_service 仅监听回环地址,不对前端暴露"
+protocol  = "业务 API ↔ 内核:ACP(stdin/stdout NDJSON JSON-RPC 2.0);业务 API ↔ ai_service:内部 HTTP /internal/v1/rag/*"
+reference = "docs/kernel-acp.md、kernel/README.md"
 
 [ai_orchestration.conventions]
 acp_events   = "ACP session/update 与 session/request_permission 映射为现有 SSE 事件和审批对象"
-knowledge    = "知识库以会话范围的本地 MCP 暴露给 Kernel,检索走 ai_service"
-model_config = "供应商、Base URL、模型名由业务 API 写入 Kernel 配置;API Key 只经 Keychain/环境注入子进程"
-kernel_patch = "改 Kernel 内核时直接改 third_party/kernel 并在其 README 记录补丁"
+knowledge    = "知识库以会话范围的本地 MCP 暴露给 内核,检索走 ai_service"
+model_config = "供应商、Base URL、模型名由业务 API 写入 内核 配置;API Key 只经 Keychain/环境注入子进程"
+kernel_patch = "改 Uikana 内核时直接改 kernel 并在其 README 记录补丁"
 
 [ai_orchestration.must]
 items = [
-  "Kernel 回合可取消,取消与流断开时清理本轮进程组",
-  "Kernel stderr 单独收日志,不与 ACP stdout 混流",
+  "内核 回合可取消,取消与流断开时清理本轮进程组",
+  "内核 stderr 单独收日志,不与 ACP stdout 混流",
   "ai_service 无业务持久化,不读业务 store,不保存 API Key",
   "SSE 外层事件与业务 API 保持一致:message / delta / done / error / abort",
 ]

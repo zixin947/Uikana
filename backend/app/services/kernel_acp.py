@@ -79,9 +79,7 @@ class AcpClient:
             frame = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=False)
             data = frame.encode("utf-8") + b"\n"
             if len(data) > _FRAME_LIMIT:
-                raise AcpError(
-                    "ACP request too large", code="kernel_prompt_too_large"
-                )
+                raise AcpError("ACP request too large", code="kernel_prompt_too_large")
             async with self._write_lock:
                 stdin.write(data)
                 await stdin.drain()

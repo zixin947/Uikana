@@ -12,7 +12,7 @@
 |--------------------|--------------------------------------|---------|
 | **Uikana-Plannner** | `019f5676-5c98-7cb3-995f-0d7ee7ef2f0b` | 需求拆解、契约冻结、迁移路线更新;不改代码 |
 | **Uikana-Fronter**  | `019f5676-5dce-7f22-b880-4ed1cafb8516` | 只改 `apps/desktop/src/renderer/**`;业务走 HTTP/SSE,系统能力走 `window.api` |
-| **Uikana-Backender**| `019f5676-5f66-73e0-b12d-4583b37eb9a3` | 三子域并列:`business_api`(FastAPI)/ `ai_orchestration`(Kernel/RAG)/ `shell`(Electron 胶水) |
+| **Uikana-Backender**| `019f5676-5f66-73e0-b12d-4583b37eb9a3` | 三子域并列:`business_api`(FastAPI)/ `ai_orchestration`(内核/RAG)/ `shell`(Electron 胶水) |
 | **Uikana-Reviewer** | `019f5676-6106-73f1-a60a-660cbf63e415` | 分层门禁 + 契约走查;只审不改,不合格原路退回 |
 
 ### 操作契约(硬规则)
@@ -63,7 +63,7 @@ flowchart LR
   V["Vue Renderer · Pinia"] -->|HTTP / SSE| B["FastAPI · Business API"]
   V -->|window.api| E["Electron Main · 系统胶水"]
   B --> D["LocalStore · JSON / JSONL"]
-  B -->|ACP · stdin / stdout| R["Kernel · Agent 内核"]
+  B -->|ACP · stdin / stdout| R["Uikana 内核"]
   R -->|模型转发 / 知识 MCP| B
   B --> M["已配置模型供应商"]
   B -->|内部 HTTP| K["AI Service · RAG 与 Chroma"]
@@ -74,7 +74,7 @@ flowchart LR
 | Vue 渲染 | UI、会话状态、HTTP/SSE 消费和系统胶水调用 |
 | Electron 胶水 | 窗口、文件选择、系统能力和本地服务管理 |
 | 业务 API | HTTP/SSE、工作区授权、会话持久化、ACP 适配、本地模型转发 |
-| Agent 内核与检索 | Kernel 运行模型、ACP 会话和工具。独立 Python 服务维护知识索引与检索 |
+| Agent 内核与检索 | 内核 运行模型、ACP 会话和工具。独立 Python 服务维护知识索引与检索 |
 
 业务 API 使用原有 Keychain 或环境保存模型凭据。Python 检索服务只接受内部索引和查询请求。
 
@@ -86,7 +86,7 @@ flowchart LR
 - **frontend** — 只改 `apps/desktop/src/renderer/**`;业务请求走 HTTP/SSE,系统能力走 `window.api`。
 - **backend** — 覆盖三个并列子域:
   - `business_api`(Python + FastAPI 业务入口)
-  - `ai_orchestration`(Kernel 适配与独立 Python 检索服务,仅业务 API 可调)
+  - `ai_orchestration`(内核 适配与独立 Python 检索服务,仅业务 API 可调)
   - `shell`(Electron Main + Preload 胶水)
   - 接到任务时**必须显式声明**工作在哪个子域,遵循该子域规约。
 - **reviewer** — 按子域分层跑 typecheck / lint / test,走查契约一致性;只审不改,不合格原路退回。
@@ -172,18 +172,18 @@ flowchart LR
 
 | 能力 | 当前入口 |
 |---|---|
-| 聊天、工具和协作 | `POST /api/v1/chat/stream` 将所有会话送入 Kernel ACP。未绑定工作区的会话使用隔离目录与只读权限 |
+| 聊天、工具和协作 | `POST /api/v1/chat/stream` 将所有会话送入 内核 ACP。未绑定工作区的会话使用隔离目录与只读权限 |
 | 审批和追加指引 | 业务 API 转发到同一 ACP 回合。取消与流断开会清理本轮进程组 |
-| 历史 | Business API 使用 `<data_dir>/store/v1` 的 JSON/JSONL。Kernel 原生记录放在同一数据目录下的独立子目录 |
+| 历史 | Business API 使用 `<data_dir>/store/v1` 的 JSON/JSONL。内核 原生记录放在同一数据目录下的独立子目录 |
 | 设置与模型 | Business API 读取已保存的供应商配置。模型密钥由 Keychain 或环境管理 |
 | 附件 | Electron 返回文件选择信息。Business API 存储文本和图片，ACP 使用原生 embedded resource 与 image 块 |
-| 扩展和知识库 | Uikana 注册已启用的 MCP 与 Skill。Kernel 执行 MCP 与 Skill。Python 检索服务通过会话范围内的本地 MCP 返回资料 |
+| 扩展和知识库 | Uikana 注册已启用的 MCP 与 Skill。内核 执行 MCP 与 Skill。Python 检索服务通过会话范围内的本地 MCP 返回资料 |
 | 文件检查点 | 空闲会话通过原生控制端查看 Git Diff 和文件检查点。用户确认后应用回退 |
-| 桌面发布 | macOS 打包从 `third_party/kernel/` 构建固定版本 CLI，缺少 Go 时使用校验过的官方发行包，应用资源附带许可证 |
+| 桌面发布 | macOS 打包从 `kernel/` 构建 `uikana-kernel`，需要 Go 1.26 或更新版本，应用资源附带许可证 |
 
 025 移除旧 Python Agent Loop、模型框架及其运行路线。旧会话仍通过业务历史读取。已有工作区、全局扩展设置和知识索引继续使用原存储。旧运行记录与审批数据留在原位置，运行逻辑已切换到新内核。
 
-跨层契约以生成的 OpenAPI、`window.api` 类型声明和 [Kernel 接入说明](docs/kernel-acp.md) 为准。JSON/JSONL 写入继续通过原子替换、锁和 journal 恢复。
+跨层契约以生成的 OpenAPI、`window.api` 类型声明和 [内核 接入说明](docs/kernel-acp.md) 为准。JSON/JSONL 写入继续通过原子替换、锁和 journal 恢复。
 
 ---
 

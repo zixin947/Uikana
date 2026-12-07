@@ -38,7 +38,7 @@ const settings = useSettingsStore()
 const services = useServicesStore()
 const favoriteDropActive = ref(false)
 
-// 顺序与 参考应用 一致：日程、Obsidian、收藏、知识库（参考应用 的记忆位）、定时任务、MCP/Skills。
+// 依次展示日程、Obsidian、收藏、知识库、定时任务和 MCP/Skills。
 const tools: RailItem[] = [
   { id: 'calendar', label: '日程', icon: CalendarDays },
   { id: 'vault', label: 'Obsidian', tooltip: 'Obsidian 笔记与文档', icon: ObsidianIcon },
@@ -50,7 +50,7 @@ const tools: RailItem[] = [
 
 // 首页（会话页）上是侧栏开关，其他页面上变成返回首页。
 const onHome = computed(() => ui.activePage === 'chat')
-// 与 参考应用 一致：侧栏收起时，导航栏补上新建任务、项目、搜索，工具收进一个弹出菜单。
+// 侧栏收起时，导航栏补上新建任务、项目、搜索，工具收进一个弹出菜单。
 const sidebarCollapsed = computed(() => onHome.value && !ui.sidebarVisible)
 const popover = ref<{ kind: 'projects' | 'tools'; top: number; left: number } | null>(null)
 const openingProject = ref(false)
@@ -336,7 +336,7 @@ function handleFavoriteDrop(event: DragEvent): void {
   </aside>
 </template>
 <style scoped>
-/* 尺寸与 参考应用 的 sidebar-rail 一致：60px 宽，38px 按钮，间距 4px。 */
+/* 导航栏宽 60px，按钮宽 38px，间距 4px。 */
 .icon-rail {
   position: relative;
   display: flex;

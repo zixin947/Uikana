@@ -86,7 +86,7 @@ function parentPath(path: string): string {
   return index > 0 ? path.slice(0, index) : ''
 }
 
-// Git porcelain 状态码：未跟踪文件按 参考应用 显示为 U。
+// Git porcelain 中的未跟踪状态在界面标为 U。
 function statusLetter(status: string): string {
   if (status === '??') return 'U'
   return status.replace(/\s/g, '').slice(0, 1) || 'M'
@@ -111,10 +111,7 @@ async function request<T>(url: string, options?: Parameters<typeof fetch>[1]): P
   if (!response.ok) {
     const result = await response.json().catch(() => null)
     throw new Error(
-      result?.error?.message ??
-        result?.detail?.message ??
-        result?.message ??
-        'Kernel 文件操作未完成。'
+      result?.error?.message ?? result?.detail?.message ?? result?.message ?? '内核文件操作未完成。'
     )
   }
   return (await response.json()) as T
@@ -203,7 +200,7 @@ async function commit(): Promise<void> {
   try {
     await decide(owner, item.token, true)
     if (owner === props.conversationId) {
-      notice.value = 'Kernel 已回退检查点中的文件。'
+      notice.value = '内核已回退检查点中的文件。'
       emit('restored')
     }
   } catch (cause) {

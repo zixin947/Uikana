@@ -54,7 +54,7 @@ interface SessionGroup {
 }
 
 const UNGROUPED_KEY = '__ungrouped'
-// 与 参考应用 一致：默认只展示最近 3 天内活跃的前 5 个会话，每次展开再多 10 个。
+// 默认只展示最近 3 天内活跃的前 5 个会话，每次展开再多 10 个。
 const DEFAULT_VISIBLE = 5
 const EXPAND_STEP = 10
 const RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000
@@ -97,7 +97,7 @@ const visibleConversations = computed(() =>
 )
 const archivedCount = computed(() => conversations.value.length - visibleConversations.value.length)
 
-// 收藏页：与 参考应用 一致，支持搜索、按收藏时间 / 最新活跃 / 项目排序，以及已归档收藏。
+// 收藏页：支持搜索、按收藏时间 / 最新活跃 / 项目排序，以及已归档收藏。
 const FAVORITE_SORT_LABELS: Record<FavoriteSort, string> = {
   collected: '收藏时间',
   updated: '最新活跃',
@@ -499,7 +499,7 @@ function getFolderMeta(folder: ConversationFolder): string {
   return '本地项目'
 }
 
-// 与 参考应用 一致：侧栏顶部的新建任务，在当前项目中新建会话。
+// 侧栏顶部的新建任务，在当前项目中新建会话。
 function startNewTask(): void {
   closeMenus()
   ui.showPage('chat')
@@ -646,7 +646,7 @@ function latestConversation(group: SessionGroup): Conversation | undefined {
   )
 }
 
-// 与 参考应用 一致：点当前项目切换折叠；点其他项目展开并打开它最近使用的会话，空项目不自动新建会话。
+// 点当前项目切换折叠；点其他项目展开并打开它最近使用的会话，空项目不自动新建会话。
 function selectProject(key: string): void {
   closeMenus()
   const group = groups.value.find((entry) => entry.key === key)
@@ -2246,7 +2246,7 @@ function clearDragState(): void {
   font-size: 12px;
 }
 
-/* 收藏页，尺寸对齐 参考应用 的 favorite-sidebar-panel。 */
+/* 收藏列表使用独立的侧栏宽度和分组间距。 */
 .favorites-panel {
   display: flex;
   min-height: 0;

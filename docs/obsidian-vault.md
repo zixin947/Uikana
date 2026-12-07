@@ -2,15 +2,15 @@
 
 打开「笔记与文档」，在「Vault 设置」选择已发现的 Obsidian Vault 或手动选目录。左侧和聊天右侧的 Vault 标签使用同一编辑器。新笔记默认落在 Inbox，删除后移至库内 .trash。保存执行原子替换并校验原版本，外部编辑冲突时保留当前草稿。
 
-笔记库存放原始 Markdown，实时视图支持双链、Properties 和本地图片。焦点只随当前聊天右侧面板发送库内位置。Kernel 按需用原生工具读取正文，成功读取的笔记显示在回复下方。
+笔记库存放原始 Markdown，实时视图支持双链、Properties 和本地图片。焦点只随当前聊天右侧面板发送库内位置。内核 按需用原生工具读取正文，成功读取的笔记显示在回复下方。
 
 ## Agent 权限
 
-核对的 参考应用 版本为 86d9dfb5。allowAgentWrites 在 Vault 配置中读写，Agent 编排按 Obsidian 启用状态分配附加目录，提示词也按启用状态加入。Uikana 保存该字段，沿用会话的权限模式与规则控制写入。
+Vault 配置保存 `allowAgentWrites` 偏好。启用 Obsidian 时，Agent 编排分配授权的附加目录及工作流提示词。实际写入由会话权限模式和规则控制。
 
-宿主只向 ACP 传入用户显式选中的活动 Vault。工作区与 Vault 重叠时保持原工作目录。源码版 Kernel 使用 --workspace-only --workspace-attachments，仅合并项目根和当前附加根，保留原有 Bash 网络限制。文件读写、搜索与执行继续受计划模式及会话禁止规则约束。
+宿主只向 ACP 传入用户显式选中的活动 Vault。工作区与 Vault 重叠时保持原工作目录。源码版 内核 使用 --workspace-only --workspace-attachments，仅合并项目根和当前附加根，保留原有 Bash 网络限制。文件读写、搜索与执行继续受计划模式及会话禁止规则约束。
 
-Vault Agent 能力使用仓库源码构建的 Kernel。官方备用 CLI 可继续用于普通聊天。
+Vault Agent 能力使用仓库源码构建的 Uikana 内核。
 
 ## 契约
 

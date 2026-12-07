@@ -162,7 +162,8 @@ void app
         preload: join(root, 'out/preload/index.js'),
         session: appSession,
         contextIsolation: true,
-        sandbox: false
+        sandbox: false,
+        backgroundThrottling: false
       }
     })
     const window = owner
@@ -181,8 +182,32 @@ void app
     registerBrowserIpc(ipcMain, new Map([[window.webContents.id, host]]))
     const js = (source: string): Promise<unknown> =>
       window.webContents.executeJavaScript(source, true)
-    const click = (selector: string): Promise<unknown> =>
-      js(`document.querySelector(${JSON.stringify(selector)})?.click()`)
+    const click = async (selector: string): Promise<void> => {
+      const clicked = await js(`(() => {
+        const button = document.querySelector(${JSON.stringify(selector)});
+        if (!button) return false;
+        button.click();
+        return true;
+      })()`)
+      assert.ok(clicked, `操作入口不可用：${selector}`)
+    }
+    const openBrowser = async (): Promise<void> => {
+      if (await js('Boolean(document.querySelector(".collapsed-toggle"))')) {
+        await click('[aria-label="展开右侧工作区"]')
+      }
+      await click('[aria-label="新建右侧工作区标签"]')
+      assert.ok(
+        await js(`(() => {
+          const button = [...document.querySelectorAll('.launcher-card')].find(item =>
+            item.querySelector('strong')?.textContent === '浏览器'
+          );
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`),
+        '右侧工作区缺少浏览器入口'
+      )
+    }
     const visibleViews = (): WebContentsView[] =>
       window.contentView.children.filter(
         (view): view is WebContentsView =>
@@ -239,7 +264,7 @@ void app
         assert.equal(window.getContentBounds().height, window.getBounds().height)
         const metrics = (await js(`(() => {
           const rect = s => { const r = document.querySelector(s).getBoundingClientRect(); return {x:r.x,y:r.y,height:r.height}; };
-          return { shell:rect('.app-shell'), chat:rect('.chat-header'), files:rect('.explorer-header'), collapse:rect('.rail-collapse'), projects:rect('.project-actions'), drag:getComputedStyle(document.querySelector('.window-drag-zone')).getPropertyValue('-webkit-app-region'), button:getComputedStyle(document.querySelector('.header-actions button')).getPropertyValue('-webkit-app-region') };
+          return { shell:rect('.app-shell'), chat:rect('.chat-header'), files:rect('.explorer-header'), collapse:rect('.icon-rail [aria-label="收起侧边栏"]'), projects:rect('.project-actions'), drag:getComputedStyle(document.querySelector('.window-drag-zone')).getPropertyValue('-webkit-app-region'), button:getComputedStyle(document.querySelector('.header-actions button')).getPropertyValue('-webkit-app-region') };
         })()`)) as {
           shell: Electron.Rectangle
           chat: Electron.Rectangle
@@ -259,7 +284,7 @@ void app
         pass('macOS 原生交通灯位置正确、内容顶到窗口上沿，各栏 44px 对齐并保留 drag/no-drag 边界')
       }
       await screenshot('00-window-chrome-dark')
-      await click('[aria-label="折叠工作区文件"]')
+      await click('[aria-label="折叠右侧工作区"]')
       await waitFor(
         async () => Boolean(await js('document.querySelector(".collapsed-toggle")')),
         '右侧文件栏折叠'
@@ -268,13 +293,19 @@ void app
         'document.querySelector(".collapsed-toggle").getBoundingClientRect().top'
       )) as number
       assert.ok(collapsedTop >= 0 && collapsedTop < 44)
-      await click('[aria-label="展开工作区文件"]')
+      await click('[aria-label="展开右侧工作区"]')
       await waitFor(
         async () => Boolean(await js('document.querySelector(".explorer-header")')),
         '右侧文件栏恢复'
       )
       pass('右侧文件栏折叠后的展开按钮保持在顶部，点击可恢复面板')
-      await click('.icon-rail [aria-label="打开设置"]')
+      const openAppearance = async (): Promise<void> => {
+        await click('.icon-rail [aria-label="打开设置"]')
+        await js(
+          `[...document.querySelectorAll('.settings-tabs button')].find(button => button.textContent.trim() === '外观')?.click()`
+        )
+      }
+      await openAppearance()
       await waitFor(
         async () => Boolean(await js('document.querySelector(".theme-options input")')),
         '主题设置'
@@ -287,9 +318,9 @@ void app
         '浅色原生主题同步'
       )
       assert.ok(window.getBackgroundColor().toLowerCase().endsWith('fafafa'))
-      await click('[aria-label="关闭设置"]')
+      await click('.settings-back')
       await screenshot('00-window-chrome-light')
-      await click('.icon-rail [aria-label="打开设置"]')
+      await openAppearance()
       await click('.theme-options label:nth-child(3) input')
       await waitFor(() => nativeTheme.themeSource === 'system', '跟随系统原生主题')
       await click('.theme-options label:nth-child(2) input')
@@ -299,31 +330,35 @@ void app
           Boolean(await js('document.documentElement.dataset.theme === "dark"')),
         '深色原生主题同步'
       )
-      await click('[aria-label="关闭设置"]')
+      await click('.settings-back')
       assert.ok(window.getBackgroundColor().toLowerCase().endsWith('101010'))
       pass('实际外观设置的深色、浅色、跟随系统同步到原生窗口背景')
       if (process.platform === 'darwin') {
-        await click('.rail-collapse')
+        await click('.icon-rail [aria-label="收起侧边栏"]')
         await waitFor(
           async () => Boolean(await js('!document.querySelector(".sidebar-container")')),
           '项目侧栏折叠'
         )
         const titleLeft = (await js(
-          'document.querySelector(".chat-header h2").getBoundingClientRect().left'
+          'document.querySelector(".chat-header .title-button").getBoundingClientRect().left'
         )) as number
         assert.ok(titleLeft >= 88, '折叠后会话标题需要避让交通灯')
         await screenshot('00-window-chrome-collapsed')
-        await click('.rail-collapse')
+        await click('.icon-rail [aria-label="展开侧边栏"]')
         await waitFor(
           async () => Boolean(await js('document.querySelector(".sidebar-container")')),
           '项目侧栏恢复'
         )
         pass('折叠项目侧栏后主栏仍避让原生交通灯')
       }
-      await click('.icon-rail [aria-label="浏览器"]')
+      await openBrowser()
       await waitFor(
         async () =>
-          Boolean(await js('document.querySelector(\'[aria-label="网页地址"]:not(:disabled)\')')),
+          Boolean(
+            await js(
+              'document.querySelector(\'[aria-label="网页地址"]:not(:disabled)\')?.getClientRects().length'
+            )
+          ),
         '浏览器桥接初始化'
       )
       assert.equal(visibleViews().length, 0)
@@ -428,7 +463,7 @@ void app
       await waitFor(() => visibleViews().length === 0, '设置弹窗让位')
       assert.ok(await js('document.querySelector(\'[aria-label="设置"]\')'))
       await screenshot('03-settings-over-browser')
-      await click('[aria-label="关闭设置"]')
+      await click('.settings-back')
       await waitFor(() => visibleViews().length === 1, '设置关闭恢复')
       activeContents().focus()
       activeContents().sendInputEvent({
@@ -444,15 +479,21 @@ void app
       await screenshot('04-command-over-browser')
       await click('[aria-label="关闭搜索"]')
       await waitFor(() => visibleViews().length === 1, '命令面板关闭恢复')
-      await click('.icon-rail [aria-label="任务"]')
+      await click('.icon-rail [aria-label="返回首页"]')
       await waitFor(() => visibleViews().length === 0, '切换聊天让位')
-      await click('.icon-rail [aria-label="浏览器"]')
+      await openBrowser()
       await waitFor(() => visibleViews().length === 1, '返回浏览器')
       pass('真实设置、命令面板、网页焦点快捷键和切页均让位，关闭后恢复同一网页')
 
       window.setSize(760, 680)
       await waitFor(async () => Number(await js('window.innerWidth')) === 760, '窄窗口')
-      await click('.icon-rail [aria-label="展开或收起项目侧栏"]')
+      await waitFor(() => visibleViews().length === 1, '缩放后网页区域恢复')
+      activeContents().focus()
+      activeContents().sendInputEvent({
+        type: 'keyDown',
+        keyCode: 'B',
+        modifiers: [process.platform === 'darwin' ? 'meta' : 'control']
+      })
       await waitFor(() => visibleViews().length === 0, '侧栏抽屉让位')
       await click('[aria-label="关闭侧栏"]')
       await waitFor(() => visibleViews().length === 1, '抽屉恢复')
@@ -477,7 +518,7 @@ void app
         async () => Boolean(await js("document.querySelector('.icon-rail')")),
         'Renderer 重载'
       )
-      await click('.icon-rail [aria-label="浏览器"]')
+      await openBrowser()
       await waitFor(() => visibleViews().length === 1, 'Renderer 重载后重接')
       assert.deepEqual(
         host.snapshot().tabs.map((tab) => tab.id),

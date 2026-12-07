@@ -29,6 +29,7 @@ from app.schemas.agent_runtime import (
     WorkspaceOut,
     session_permission_mode,
 )
+from app.services.kernel_migration import current_error_code, current_owner
 from app.store import JsonObject, LocalStore, now_ms
 
 CONVERSATIONS_INDEX = "conversations/index.json"
@@ -668,9 +669,11 @@ class WorkspaceSettingsService:
             bindingMode=binding_mode,
             missing=status == "missing",
             accessStatus=status,
-            runtimeOwner=(workspace.get("runtime_owner") if workspace else None),
+            runtimeOwner=current_owner(
+                workspace.get("runtime_owner") if workspace else None
+            ),
             accessCheckedAt=(workspace.get("access_checked_at") if workspace else None),
-            accessErrorCode=error_code,
+            accessErrorCode=current_error_code(error_code),
         )
 
     async def _save_workspace_access(

@@ -84,7 +84,7 @@ function onWorkspacePointerDown(event: PointerEvent): void {
   }
 }
 
-// 与 参考应用 一致：左上角显示会话标题，点开菜单可重命名；后面跟项目标签。
+// 左上角显示会话标题，点开菜单可重命名；后面跟项目标签。
 const titleControl = ref<HTMLElement | null>(null)
 const titleInput = ref<HTMLInputElement | null>(null)
 const titleMenuOpen = ref(false)

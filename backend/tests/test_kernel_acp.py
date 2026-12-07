@@ -26,7 +26,7 @@ MODEL = "uikana-test-model"
 ARCH = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
 NATIVE_BINARY = (
     Path(__file__).resolve().parents[2]
-    / f"apps/desktop/resources/kernel/darwin-{ARCH}/kernel"
+    / f"apps/desktop/resources/kernel/darwin-{ARCH}/uikana-kernel"
 )
 
 

@@ -1002,7 +1002,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
   opacity: 0.7;
 }
 
-/* 参考应用 对齐：助手正文不显示角色名，用户消息下方保留时间与复制，其余操作悬停显示。 */
+/* 助手正文不显示角色名，用户消息下方保留时间与复制，其余操作悬停显示。 */
 .message.assistant > .message-role {
   display: none;
 }

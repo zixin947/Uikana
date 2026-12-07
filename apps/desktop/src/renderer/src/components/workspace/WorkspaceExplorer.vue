@@ -107,7 +107,7 @@ const visibleTabs = computed<WorkspaceTab[]>(() =>
     closable: id !== 'files' && id !== 'changes'
   }))
 )
-// “+”打开的启动页，选项与 参考应用 一致；Uikana 没有内置终端，改为提供 Git。
+// “+”打开的启动页，选项；Uikana 没有内置终端，改为提供 Git。
 const launcherItems = [
   {
     id: 'files',
@@ -1223,7 +1223,7 @@ button {
   color: var(--ui-text);
 }
 
-/* 顶部标签栏：与 参考应用 右侧工作区一致。 */
+/* 顶部标签栏，支持在文件、笔记与 Git 面板间切换。 */
 .explorer-header {
   display: flex;
   flex: none;

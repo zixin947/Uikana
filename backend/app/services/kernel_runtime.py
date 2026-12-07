@@ -37,8 +37,6 @@ from app.schemas.skills import AgentExtensionsSnapshotInternalIn
 from app.schemas.vault import VaultAttribution
 from app.services.chat_history import ChatHistoryService
 from app.services.extension_snapshot import ExtensionSnapshotService
-from app.services.model_catalog import provider_base_url
-from app.services.rag import RagService
 from app.services.kernel_acp import AcpClient, AcpError
 from app.services.kernel_control import KernelControl
 from app.services.kernel_extensions import (
@@ -49,7 +47,10 @@ from app.services.kernel_extensions import (
     with_history,
     workspace_root,
 )
+from app.services.kernel_migration import BACKUP_DIR, LEGACY_LOCAL_ID
 from app.services.kernel_vault import VaultPathFilter, focus_resource, vault_source
+from app.services.model_catalog import provider_base_url
+from app.services.rag import RagService
 from app.services.settings import SettingsFile, SettingsService
 from app.services.vault import VaultBinding, VaultService, vault_attributions_path
 from app.services.workspace_settings import ToolAuditLedger, WorkspaceSettingsService
@@ -232,7 +233,7 @@ def _can_grant_for_session(tool_name: str, meta: JsonObject) -> bool:
         return False
     if tool_name != "bash":
         return True
-    # 命令级授权只接受 Kernel 证明为静态的 argv，PowerShell 始终单次确认。
+    # 命令级授权只接受内核证明为静态的 argv，PowerShell 始终单次确认。
     argv = meta.get("argv")
     return (
         meta.get("commandSchemaVersion") == 1
@@ -283,7 +284,14 @@ def _config_text(
         if bound_workspace
         else [
             str(data_dir / name)
-            for name in ("store", "rag", "kernel", "settings.json")
+            for name in (
+                "store",
+                "rag",
+                "kernel",
+                LEGACY_LOCAL_ID,
+                BACKUP_DIR,
+                "settings.json",
+            )
         ]
     )
     if vault is not None:
@@ -438,7 +446,7 @@ class KernelRuntime:
                     raise ApiError(
                         409,
                         "kernel_mode_switch_failed",
-                        "Kernel 未能切换权限模式。",
+                        "内核未能切换权限模式。",
                     ) from error
                 try:
                     settings = await service.save_tool_settings(conversation_id, mode)
@@ -525,7 +533,7 @@ class KernelRuntime:
         turn = self.active.get(run_id)
         if turn is None:
             if self.snapshot(run_id) is not None:
-                raise ApiError(409, "approval_expired", "该 Kernel 回合已结束。")
+                raise ApiError(409, "approval_expired", "该内核回合已结束。")
             return None
         approval = turn.approvals.get(approval_id)
         if approval is None:
@@ -566,9 +574,7 @@ class KernelRuntime:
     async def steer(self, run_id: UUID, text: str) -> JsonObject:
         turn = self.active.get(run_id)
         if not turn or not turn.steer_method or not turn.client or not turn.session_id:
-            raise ApiError(
-                409, "kernel_steer_unavailable", "该回合当前无法接收指引。"
-            )
+            raise ApiError(409, "kernel_steer_unavailable", "该回合当前无法接收指引。")
         try:
             result = await turn.client.call(
                 turn.steer_method,
@@ -579,7 +585,7 @@ class KernelRuntime:
             )
         except (AcpError, TimeoutError) as error:
             raise ApiError(
-                409, "kernel_steer_refused", "Kernel 未接收这条指引。"
+                409, "kernel_steer_refused", "内核未接收这条指引。"
             ) from error
         return {
             "itemId": _text(result.get("itemId")) or None,
@@ -594,17 +600,15 @@ class KernelRuntime:
             or not turn.client
             or not turn.session_id
         ):
-            raise ApiError(
-                409, "kernel_goal_unavailable", "当前没有可暂停的目标回合。"
-            )
+            raise ApiError(409, "kernel_goal_unavailable", "当前没有可暂停的目标回合。")
         try:
             outcome = await turn.client.call(
-                "_kernel.io/session/goal/pause",
+                "_uikana.local/session/goal/pause",
                 {"sessionId": turn.session_id},
             )
         except (AcpError, TimeoutError) as error:
             raise ApiError(
-                409, "kernel_goal_pause_failed", "Kernel 未接受暂停。"
+                409, "kernel_goal_pause_failed", "内核未接受暂停。"
             ) from error
         turn.run.goal = self._goal(_object(outcome.get("goal")))
         return turn.run.goal
@@ -625,12 +629,12 @@ class KernelRuntime:
             conversation_id=conversation_id, selected_skill_ids=request.skill_ids
         )
         if not server or server[0] not in {"127.0.0.1", "::1"}:
-            raise ApiError(
-                503, "kernel_service_address", "Kernel 需要本地回环服务。"
-            )
+            raise ApiError(503, "kernel_service_address", "内核需要本地回环服务。")
         if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
             raise ApiError(
-                503, "kernel_binary_missing", "Kernel 程序缺失，请运行安装脚本。"
+                503,
+                "kernel_binary_missing",
+                "Uikana 内核未构建，请运行 npm run build:kernel。",
             )
 
         selected = [
@@ -698,7 +702,7 @@ class KernelRuntime:
         )
         deny, ask = _native_rules(rules)
         # 旧 MCP 规则按调用对象匹配，ACP 服务器暂无对象约束映射。保守停用外部扩展，
-        # 保留同会话登记的规则与底层 Kernel 权限，不把未映射规则当成放行。
+        # 保留同会话登记的规则与底层内核权限，不把未映射规则当成放行。
         legacy_mcp_rule = any(
             rule.get("decision") in {"ask", "deny"}
             and (
@@ -777,9 +781,7 @@ class KernelRuntime:
         server: tuple[str, int] | None,
     ) -> JsonObject:
         if not server or server[0] not in {"127.0.0.1", "::1"}:
-            raise ApiError(
-                503, "kernel_service_address", "Kernel 需要本地回环服务。"
-            )
+            raise ApiError(503, "kernel_service_address", "内核需要本地回环服务。")
         async with self.control.hold(conversation_id):
             session = await self.control.session(conversation_id)
             settings, key = await asyncio.gather(
@@ -806,9 +808,7 @@ class KernelRuntime:
                         vision=self._known_vision_model(settings.model),
                     ),
                 )
-                _write_private(
-                    relay_file, f"UIKANA_KERNEL_RELAY_TOKEN={relay_token}\n"
-                )
+                _write_private(relay_file, f"UIKANA_KERNEL_RELAY_TOKEN={relay_token}\n")
                 self.leases[relay_token] = ProviderLease(
                     key,
                     _provider_endpoint(settings.base_url),
@@ -824,7 +824,7 @@ class KernelRuntime:
                         raise ApiError(
                             502,
                             "kernel_compaction_unconfirmed",
-                            "Kernel 尚未确认上下文压缩结果。",
+                            "内核尚未确认上下文压缩结果。",
                         )
                     return verdict
             finally:
@@ -859,7 +859,9 @@ class KernelRuntime:
                     "protocolVersion": 1,
                     "clientInfo": {"name": "uikana", "version": "025"},
                     "clientCapabilities": {
-                        "_meta": {"kernel.io": {"statusUpdates": {"supported": True}}}
+                        "_meta": {
+                            "uikana.local": {"statusUpdates": {"supported": True}}
+                        }
                     },
                 },
             )
@@ -868,11 +870,11 @@ class KernelRuntime:
             raise AcpError("Incompatible ACP version")
         capabilities = _object(initialized.get("agentCapabilities"))
         meta = _object(capabilities.get("_meta"))
-        vendor = _object(meta.get("kernel.io"))
+        vendor = _object(meta.get("uikana.local"))
         steer = _text(_object(vendor.get("sessionSteer")).get("method"))
-        if steer.startswith("_kernel.io/"):
+        if steer.startswith("_uikana.local/"):
             turn.steer_method = steer
-        turn.supports_goal_pause = "_kernel.io/session/goal/pause" in meta
+        turn.supports_goal_pause = "_uikana.local/session/goal/pause" in meta
         async with self.store.transaction():
             saved = _object(self.store.read_json(mapping))
         params: JsonObject = {"cwd": str(root), "mcpServers": server_specs}
@@ -922,26 +924,24 @@ class KernelRuntime:
                 else request.collaboration_mode
             )
             if request.resume_goal and mode != "goal":
-                raise AcpError(
-                    "No ACP goal to resume", code="kernel_goal_unavailable"
-                )
+                raise AcpError("No ACP goal to resume", code="kernel_goal_unavailable")
             set_mode = True
             if mode == "goal" and resume:
                 session = {"sessionId": turn.session_id}
                 status = await turn.until_cancelled(
-                    client.call("_kernel.io/session/status", session)
+                    client.call("_uikana.local/session/status", session)
                 )
                 phase = self._goal(_object(status.get("goal")))["status"]
                 if phase in {"running", "failed"}:
                     set_mode = False
                 elif request.resume_goal:
-                    if "_kernel.io/session/goal/resume" not in meta:
+                    if "_uikana.local/session/goal/resume" not in meta:
                         raise AcpError(
                             "Goal resume not supported",
                             code="kernel_goal_unavailable",
                         )
                     await turn.until_cancelled(
-                        client.call("_kernel.io/session/goal/resume", session)
+                        client.call("_uikana.local/session/goal/resume", session)
                     )
                     set_mode = False
             if set_mode:
@@ -1070,7 +1070,7 @@ class KernelRuntime:
                         if event:
                             yield event
                     elif (
-                        method == "_kernel.io/session/status_update"
+                        method == "_uikana.local/session/status_update"
                         and params.get("sessionId") == turn.session_id
                     ):
                         status = _object(params.get("status"))
@@ -1097,7 +1097,7 @@ class KernelRuntime:
                     if delta := turn.vault_filter.finish(channel):
                         yield turn.delta(channel, delta)
             native_reason = _text(result.get("stopReason"))
-            vendor = _object(_object(result.get("_meta")).get("kernel.io"))
+            vendor = _object(_object(result.get("_meta")).get("uikana.local"))
             transcript = _text(vendor.get("transcriptPath"))
             if transcript:
                 native_path = Path(transcript).resolve()
@@ -1113,7 +1113,7 @@ class KernelRuntime:
                         )
             status = await turn.until_cancelled(
                 client.call(
-                    "_kernel.io/session/status", {"sessionId": turn.session_id}
+                    "_uikana.local/session/status", {"sessionId": turn.session_id}
                 )
             )
             if (
@@ -1237,7 +1237,7 @@ class KernelRuntime:
                 "error",
                 {
                     "code": turn.run.failure_reason or "kernel_turn_failed",
-                    "message": "Kernel 回合未完成，请检查模型设置或本地服务日志。",
+                    "message": "内核回合未完成，请检查模型设置或本地服务日志。",
                 },
             )
 
@@ -1361,7 +1361,7 @@ class KernelRuntime:
                     and len(turn.vault_attributions) < 32
                 ):
                     turn.vault_attributions[source.path] = source
-                finished = {"finishedAt": now_ms()}
+                finished: JsonObject = {"finishedAt": now_ms()}
                 if output := _tool_output(update, secret):
                     if turn.vault_filter:
                         output = turn.vault_filter.redact(output)
@@ -1396,7 +1396,7 @@ class KernelRuntime:
         params = _object(packet.get("params"))
         tool = _object(params.get("toolCall"))
         tool_name = _text(tool.get("name") or tool.get("title")) or "kernel"
-        meta = _object(_object(tool.get("_meta")).get("kernel.io"))
+        meta = _object(_object(tool.get("_meta")).get("uikana.local"))
         args = _tool_args(_object(tool.get("rawInput")), root, secret)
         if turn.vault_filter:
             args = {key: turn.vault_filter.redact(value) for key, value in args.items()}

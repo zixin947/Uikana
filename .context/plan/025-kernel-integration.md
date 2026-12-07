@@ -12,13 +12,13 @@
 
 ## 决策（用户已确认）
 
-- 直接嵌入 Kernel 官方二进制，锁定 `studio-v2.61.0`。上游已于 2026-11-12 停止维护；需要改内核时再 fork。
+- 内核以 ACP 进程集成。当前从仓库内的固定源码构建，许可与版本来源见第三方声明。
 - Kernel 为 MIT 协议：随包附带其 LICENSE，在 `THIRD_PARTY_NOTICES` 中注明来源与版本。
-- 业务 API（FastAPI）保留 Python；AI 层由 `kernel acp`（ACP v1，stdin/stdout NDJSON JSON-RPC 2.0）接管。
+- 业务 API（FastAPI）保留 Python；AI 层由 `uikana-kernel acp`（ACP v1，stdin/stdout NDJSON JSON-RPC 2.0）接管。
 - 替换 AI 框架属于 AGENTS.md 第五节的破坏性变更，用户已同意。
 - 审批默认采用 Kernel 的"日常操作自动执行"档；禁止规则与 Kernel 内置危险操作拦截保留；设置页仍可切回"每次询问"和 Plan 模式。
 
-参考：[ACP 文档](https://github.com/uikana/kernel/blob/studio/docs/ACP.md) · [GUIDE](https://github.com/uikana/kernel/blob/studio/docs/GUIDE.zh-CN.md) · [Release v2.61.0](https://github.com/uikana/kernel/releases/tag/studio-v2.61.0)
+参考：[ACP 文档](https://github.com/zixin947/Uikana) · [GUIDE](https://github.com/zixin947/Uikana) · [Release v2.61.0](https://github.com/zixin947/Uikana)
 
 ## 任务卡
 
@@ -41,8 +41,8 @@
 
 ### 阶段 1 最小可用（必须先交付）
 1. 二进制获取：脚本下载 v2.61.0 对应平台 tar.gz，校验 sha256，放入 `apps/desktop/resources/kernel/`；dev 模式同路径。
-2. 模型配置：把 Uikana 模型设置（供应商、Base URL、模型名）写成 Kernel 配置（`kernel.toml` 或启动参数/环境变量）；API Key 仍从 Keychain/env 注入子进程环境，不落普通 JSON。
-3. Business API 新增 ACP 客户端：按会话启动/复用 `kernel acp`，`initialize` → `session/new`（cwd=绑定工作区）→ `session/prompt`；stderr 单独收日志，不与 stdout 混流。
+2. 模型配置：把 Uikana 模型设置（供应商、Base URL、模型名）写成 Kernel 配置（`uikana-kernel.toml` 或启动参数/环境变量）；API Key 仍从 Keychain/env 注入子进程环境，不落普通 JSON。
+3. Business API 新增 ACP 客户端：按会话启动/复用 `uikana-kernel acp`，`initialize` → `session/new`（cwd=绑定工作区）→ `session/prompt`；stderr 单独收日志，不与 stdout 混流。
 4. 事件映射：ACP 的消息块、工具调用、计划、用量 → 现有 SSE 事件；`session/cancel` 对接 abort；`session/request_permission` 对接现有审批 UI。
 5. 停用并从用户数据中移除测试用 `Uikana Fixture` MCP；测试夹具只在测试数据目录注册。
 6. 走通：发送"在本机目录下创建一个agent.md文件"，文件实际创建，界面显示工具步骤与完成回复，无"文件工具执行失败"提示。

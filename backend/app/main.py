@@ -14,10 +14,10 @@ from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
 from app.api.images import router as images_router
+from app.api.kernel import router as kernel_router
 from app.api.mcp import router as mcp_router
 from app.api.models import router as models_router
 from app.api.rag import router as rag_router
-from app.api.kernel import router as kernel_router
 from app.api.settings import router as settings_router
 from app.api.skills import router as skills_router
 from app.api.vault import internal as vault_internal_router
@@ -31,11 +31,11 @@ from app.errors import register_error_handlers
 from app.services.ai_client import AiServiceClient
 from app.services.automations import run_scheduler
 from app.services.extensions import ExtensionRegistryService
+from app.services.kernel_extensions import KNOWLEDGE_MCP_PATH
+from app.services.kernel_knowledge import knowledge, knowledge_app
 from app.services.keychain import MacOSKeychain, MacOSMcpSecretStore
 from app.services.mcp import McpService
 from app.services.rag import RagService
-from app.services.kernel_extensions import KNOWLEDGE_MCP_PATH
-from app.services.kernel_knowledge import knowledge, knowledge_app
 from app.services.skills import SkillService
 
 

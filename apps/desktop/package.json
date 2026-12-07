@@ -12,7 +12,7 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test:services": "node --experimental-strip-types --test src/main/services.test.mjs",
-    "setup:kernel": "python3 scripts/setup-kernel.py",
+    "setup:kernel": "python3 scripts/build-kernel.py",
     "build:kernel": "node scripts/build-kernel.mjs",
     "build:services": "node build/services/build-services.mjs",
     "start": "electron-vite preview",

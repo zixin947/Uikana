@@ -13,7 +13,7 @@ onBeforeUnmount(() => {
   clearCopyResetTimer()
 })
 
-// 按 参考应用 的交互：复制成功后短暂切换成勾选状态。
+// 复制成功后短暂切换成勾选状态。
 async function handleCopy(content: string): Promise<void> {
   if (!content.trim()) {
     return

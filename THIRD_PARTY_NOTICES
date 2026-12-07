@@ -1,9 +1,6 @@
-Reasonix Studio v2.61.0
-MIT License
+Reasonix Studio v2.61.0 · MIT License
 Copyright (c) 2026 Reasonix Contributors
 
-https://github.com/esengine/DeepSeek-Reasonix/releases/tag/studio-v2.61.0
-Upstream commit: cd20bb50be3b1eac5fad0648373a158c35767ae4
-
-CLI 源码与完整 MIT LICENSE 位于 third_party/reasonix/。
-macOS 资源附带从该源码编译的 CLI（缺少 Go 时使用校验过的官方发行包）和完整许可证。
+来源 https://github.com/esengine/DeepSeek-Reasonix/tree/studio-v2.61.0
+提交 cd20bb50be3b1eac5fad0648373a158c35767ae4
+完整许可见 kernel/LICENSE。

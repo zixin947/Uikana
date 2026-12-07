@@ -13,8 +13,8 @@ language     = "zh-CN"          # 注释、UI 文案、错误提示默认简体�
 # 当前架构:四层
 #   frontend    → Vue 3 渲染进程
 #   shell       → Electron Main + Preload,仅胶水
-#   business_api→ Python + FastAPI,唯一业务入口,经 ACP 驱动 Kernel
-#   ai_layer    → Kernel Agent 内核(ACP 子进程)+ Python 本地检索服务(RAG / Chroma)
+#   business_api→ Python + FastAPI,唯一业务入口,经 ACP 驱动 内核
+#   ai_layer    → Uikana 内核(ACP 子进程)+ Python 本地检索服务(RAG / Chroma)
 # ---------------------------------------------------------------
 [architecture]
 model     = "four-layer"
@@ -22,10 +22,10 @@ layers    = [
   "frontend     : Vue 3 + TypeScript + Pinia(桌面渲染进程)",
   "shell        : Electron Main + Preload(窗口/文件/系统胶水)",
   "business_api : Python + FastAPI(业务逻辑 / 持久化 / 会话 / 鉴权)",
-  "ai_layer     : Kernel CLI(ACP · stdin/stdout)+ ai_service 本地检索服务(RAG / Chroma)",
+  "ai_layer     : uikana-kernel(ACP · stdin/stdout)+ ai_service 本地检索服务(RAG / Chroma)",
 ]
 transport = ["HTTP", "SSE(流式)"]
-notes     = "Electron 只做胶水;前端业务请求直连 Python;Kernel 与检索服务不对前端直接暴露,由业务 API 转发"
+notes     = "Electron 只做胶水;前端业务请求直连 Python;内核 与检索服务不对前端直接暴露,由业务 API 转发"
 
 # ---------------------------------------------------------------
 # 技术栈
@@ -45,7 +45,7 @@ bridge  = "contextBridge + ipcRenderer(仅胶水通道)"
 
 [stack.backend_python]
 web      = "fastapi + uvicorn"
-ai       = "Kernel studio-v2.61.0(third_party/kernel 源码构建,经 ACP 调用);检索服务 chromadb"
+ai       = "Uikana 内核 v2.61.0(kernel 源码构建,经 ACP 调用);检索服务 chromadb"
 data     = ["<data_dir>/store/v1 JSON/JSONL", "原子 JSON 写入", "JSONL 追加日志", "fcntl + asyncio 锁", "journal 恢复"]
 data_ext = ["知识索引由 ai_service 使用 Chroma 本地维护,仅业务 API 可调"]
 async    = "async/await(async def endpoints)"
@@ -73,7 +73,7 @@ parallel     = ["frontend", "backend"]   # 契约冻结后两者可并行
 must = [
   "前端业务请求走 HTTP/SSE 直连 Python 业务 API,不再套 Electron IPC",
   "前端调用 Electron 胶水通过 window.api,仅限文件/窗口/托盘/外链等系统能力",
-  "Kernel 与本地检索服务不对前端暴露,一律经业务 API 转发",
+  "内核 与本地检索服务不对前端暴露,一律经业务 API 转发",
   "SSE 事件命名:message、delta、done、error、abort",
   "Python 端全异步(async def),不用同步阻塞 API",
   "注释、UI 文案、错误提示使用简体中文",
@@ -94,7 +94,7 @@ must_not = [
 # ---------------------------------------------------------------
 [communication]
 frontend_to_backend = "HTTP + SSE(默认),必要时可加 WebSocket"
-backend_to_ai       = "Kernel:ACP(stdin/stdout NDJSON JSON-RPC);检索服务:内部 HTTP /internal/v1/rag/*"
+backend_to_ai       = "内核:ACP(stdin/stdout NDJSON JSON-RPC);检索服务:内部 HTTP /internal/v1/rag/*"
 frontend_to_shell   = "window.api.<domain>.<method>(仅胶水)"
 sse_events          = ["message", "delta", "done", "error", "abort"]
 

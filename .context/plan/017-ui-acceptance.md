@@ -61,7 +61,7 @@ C 类页面的后端保存、连接、定时调度、独立 Chat 模式、归档
 - [设置截图](/Users/Zhuanz/.t3/userdata/browser-artifacts/browser-screenshot-localhost-mx4gczrc-7ce0d9f5.png)
 - [待接入页面截图](/Users/Zhuanz/.t3/userdata/browser-artifacts/browser-screenshot-localhost-mx4gbd6f-20d1eed8.png)
 - [可切换截图页](/Users/Zhuanz/.t3/userdata/browser-artifacts/uikana-017-review.html)
-- [实施蓝图](</Users/Zhuanz/code case/code case/Uikana/.context/plan/017-refapp-ui-parity.md>)
+- [实施蓝图](</Users/Zhuanz/code case/code case/Uikana/.context/plan/017-desktop-layout.md>)
 
 命令日志位于 /tmp/uikana-ui-017，分别为 final-typecheck.log、final-lint.log、final-tests.log 和 final-build.log。
 

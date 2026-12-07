@@ -199,7 +199,7 @@ function createMarkdownRenderer(): MarkdownIt {
     return defaultLinkOpen(tokens, index, options, environment, self)
   }
 
-  // 与 参考应用 一致：行内代码是文件名或路径时，显示为带文件图标的可点击标签。
+  // 行内代码是文件名或路径时，显示为带文件图标的可点击标签。
   const defaultCodeInline = renderer.renderer.rules.code_inline
   renderer.renderer.rules.code_inline = (tokens, index, options, environment, self) => {
     const content = tokens[index]?.content ?? ''

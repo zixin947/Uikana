@@ -11,9 +11,9 @@ from app.dependencies import (
 )
 from app.schemas.chat import ChatStreamIn
 from app.services.extension_snapshot import ExtensionSnapshotService
+from app.services.kernel_runtime import get_kernel_runtime
 from app.services.mcp import McpService
 from app.services.rag import RagService
-from app.services.kernel_runtime import get_kernel_runtime
 from app.services.settings import SettingsService
 from app.store import LocalStore
 

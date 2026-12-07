@@ -1017,7 +1017,7 @@ export const useChatStore = defineStore('chat', () => {
       const run = await requestJson<AgentRun>(
         `/api/v1/agent-runs/${encodeURIComponent(runId)}`,
         { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) },
-        '刷新 Kernel 回合失败'
+        '刷新内核 回合失败'
       )
       if (!ownsRuntime(owner) || run.id !== runId || run.conversationId !== owner.conversationId)
         return false
@@ -1025,7 +1025,7 @@ export const useChatStore = defineStore('chat', () => {
       return true
     } catch (error) {
       if (ownsRuntime(owner))
-        agentRunsError.value = getReadableErrorMessage(error, '刷新 Kernel 回合失败')
+        agentRunsError.value = getReadableErrorMessage(error, '刷新内核 回合失败')
       return false
     } finally {
       runtimeReadControllers.delete(controller)
@@ -1742,7 +1742,7 @@ export const useChatStore = defineStore('chat', () => {
       return done.status === 'completed' || done.status === 'paused'
     } catch (error) {
       if (activeConversationId.value === conversationId) {
-        runtimeError.value = getReadableErrorMessage(error, 'Kernel 回合未完成。')
+        runtimeError.value = getReadableErrorMessage(error, '内核回合未完成。')
         if (runId) void refreshAgentRun(runId)
       }
       messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
@@ -1822,9 +1822,7 @@ export const useChatStore = defineStore('chat', () => {
         '压缩会话失败'
       )
       contextNotices.value[conversationId] =
-        result.compacted === false
-          ? 'Kernel 检查后保留了当前上下文。'
-          : 'Kernel 已压缩会话上下文。'
+        result.compacted === false ? '内核检查后保留了当前上下文。' : '内核已压缩会话上下文。'
     } catch (error) {
       contextNotices.value[conversationId] = getReadableErrorMessage(error, '压缩会话失败')
     } finally {
@@ -1859,7 +1857,7 @@ export const useChatStore = defineStore('chat', () => {
       await requestJson(
         `/api/v1/agent-runs/${encodeURIComponent(runId)}/steer`,
         { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ text: text.trim() }) },
-        'Kernel 未接收指引'
+        '内核未接收指引'
       )
       return true
     } catch (error) {
@@ -2054,7 +2052,7 @@ export const useChatStore = defineStore('chat', () => {
             throw new Error('回合返回了无效终态。')
           return done
         }
-        if (part.done) throw new Error('Kernel 连接中断，当前回合未确认结束。')
+        if (part.done) throw new Error('内核连接中断，当前回合未确认结束。')
       }
     } catch (error) {
       if (signal.aborted) return { status: 'cancelled', runId }

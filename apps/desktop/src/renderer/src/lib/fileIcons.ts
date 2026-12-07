@@ -1,4 +1,4 @@
-// 文件树图标：使用 Material Icon Theme（MIT）的清单与 SVG，与 参考应用 一致。
+// 文件树图标：使用 Material Icon Theme（MIT）的清单与 SVG。
 import manifest from 'material-icon-theme/dist/material-icons.json'
 
 type IconMap = Record<string, string>

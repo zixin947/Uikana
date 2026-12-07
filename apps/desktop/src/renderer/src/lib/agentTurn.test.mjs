@@ -62,7 +62,7 @@ test('旧记录没有偏移时思考在前、正文在后，越界偏移被收�
   assert.deepEqual(splitTurn(groupTurnItems(buildTurnBlocks('', '', [step('a')]))).final, '')
 })
 
-test('工具标签与摘要按 参考应用 文案', () => {
+test('工具标签与摘要显示调用内容', () => {
   assert.equal(toolStateLabel(step('a'), 'completed'), '执行了命令')
   assert.equal(toolStateLabel(step('a'), 'running'), '正在执行命令')
   assert.equal(toolStateLabel(step('a'), 'failed'), '命令执行失败')

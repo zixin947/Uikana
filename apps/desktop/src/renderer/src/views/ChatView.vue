@@ -158,7 +158,7 @@ const approvalTitle = computed(() => {
     edit_file: '允许 Agent 编辑文件？'
   }
 
-  if (pendingApproval.value?.tool === 'exit_plan_mode') return '确认 Kernel 计划并开始执行？'
+  if (pendingApproval.value?.tool === 'exit_plan_mode') return '确认计划并开始执行？'
   return pendingApproval.value?.provider === 'mcp'
     ? '允许调用外部 MCP 工具？'
     : pendingFileToolName.value
@@ -529,7 +529,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
           </div>
 
           <p v-if="isMcpApproval" class="approval-risk">
-            <ShieldAlert :size="15" /> 外部 MCP 工具按 Kernel 权限和已登记规则执行。
+            <ShieldAlert :size="15" /> 外部 MCP 工具按内核 权限和已登记规则执行。
           </p>
 
           <div class="approval-dialog-actions">

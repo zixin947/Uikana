@@ -688,7 +688,7 @@ export class ServiceSupervisor {
           repositoryRoot,
           'apps/desktop/resources/kernel',
           'darwin-' + this.options.arch,
-          'kernel'
+          'uikana-kernel'
         )
         environment['UIKANA_KERNEL_BINARY'] ||= kernel
       }
@@ -721,7 +721,7 @@ export class ServiceSupervisor {
       environment['UIKANA_KERNEL_BINARY'] = join(
         this.options.resourcesPath,
         'kernel',
-        'kernel'
+        'uikana-kernel'
       )
     }
     const executable =

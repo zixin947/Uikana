@@ -12,11 +12,13 @@ from app.schemas.skills import SkillRuntimeInternalIn
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
 from app.services.images import ImageAttachments
+from app.services.kernel_migration import LEGACY_LOCAL_ID
 from app.store import JsonObject, LocalStore
 
 KNOWLEDGE_MCP_PATH = "/internal/v1/kernel/knowledge"
 _PROJECT_EXECUTABLE_CONFIG = (
-    "kernel.toml",
+    "uikana-kernel.toml",
+    LEGACY_LOCAL_ID + ".toml",
     ".mcp.json",
     ".claude/settings.json",
     ".claude/settings.local.json",
@@ -26,9 +28,15 @@ _PROJECT_EXECUTABLE_CONFIG = (
 def workspace_root(raw: str | None, data_dir: Path, conversation_key: str) -> Path:
     if raw is None:
         root = data_dir / "kernel-workspaces" / conversation_key
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        previous = data_dir / (LEGACY_LOCAL_ID + "-workspaces") / conversation_key
+        # 原生记录以工作目录识别会话，保留现有隔离目录的路径。
+        if not (root.exists() or root.is_symlink()) and (
+            previous.exists() or previous.is_symlink()
+        ):
+            root = previous
         if root.resolve() != root:
             raise ApiError(409, "kernel_workspace_invalid", "会话目录无效。")
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
     else:
         try:
             root = Path(raw).resolve(strict=True)
@@ -39,22 +47,19 @@ def workspace_root(raw: str | None, data_dir: Path, conversation_key: str) -> Pa
             or root.is_relative_to(data_dir)
             or data_dir.is_relative_to(root)
         ):
-            raise ApiError(
-                409, "kernel_workspace_invalid", "请选择独立的项目工作区。"
-            )
+            raise ApiError(409, "kernel_workspace_invalid", "请选择独立的项目工作区。")
 
-    kernel = root / ".kernel"
-    if kernel.exists() or kernel.is_symlink():
-        if kernel.is_symlink() or not kernel.is_dir():
-            raise ApiError(
-                409, "kernel_workspace_config", "工作区的 .kernel 目录无效。"
-            )
-        for item in kernel.iterdir():
+    for directory in (root / ".uikana-kernel", root / ("." + LEGACY_LOCAL_ID)):
+        if not (directory.exists() or directory.is_symlink()):
+            continue
+        if directory.is_symlink() or not directory.is_dir():
+            raise ApiError(409, "kernel_workspace_config", "工作区的内核配置目录无效。")
+        for item in directory.iterdir():
             if item.name != "attachments" or item.is_symlink() or not item.is_dir():
                 raise ApiError(
                     409,
                     "kernel_workspace_config",
-                    "请通过 Uikana 管理当前工作区的 Kernel 扩展。",
+                    "请通过 Uikana 管理当前工作区的内核扩展。",
                 )
     if any(
         (root / name).exists() or (root / name).is_symlink()
@@ -95,7 +100,7 @@ async def prompt_blocks(
     if len(text.encode("utf-8")) > 1024 * 1024:
         raise ApiError(413, "kernel_prompt_too_large", "消息过长，请缩短后重试。")
 
-    # Slash 入口和 run_skill 由 Kernel 自身解析并执行。
+    # Slash 入口和 run_skill 由内核自身解析并执行。
     if len(selected_skills) == 1:
         text = f"/{selected_skills[0]} {text}"
     elif selected_skills:
@@ -182,9 +187,7 @@ def install_skills(home: Path, skills: list[SkillRuntimeInternalIn]) -> Path:
         for skill in skills:
             name = Path(skill.name)
             if len(name.parts) != 1 or name.name in {"", ".", ".."}:
-                raise ApiError(
-                    400, "skill_invalid", "Skill 名称不符合 Kernel 目录要求。"
-                )
+                raise ApiError(400, "skill_invalid", "Skill 名称不符合内核目录要求。")
             package = root / skill.name
             package.mkdir(mode=0o700)
             base = Path(skill.base_path).resolve(strict=True)

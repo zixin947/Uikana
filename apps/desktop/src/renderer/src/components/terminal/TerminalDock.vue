@@ -26,7 +26,7 @@ async function copy(): Promise<void> {
 </script>
 
 <template>
-  <aside v-if="ui.commandActivityOpen" class="command-dock" aria-label="Kernel 命令记录">
+  <aside v-if="ui.commandActivityOpen" class="command-dock" aria-label="Agent 命令记录">
     <header>
       <strong>命令记录</strong>
       <input v-model="filter" type="search" placeholder="搜索命令" aria-label="搜索命令" />

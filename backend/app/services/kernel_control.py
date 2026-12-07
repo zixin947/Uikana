@@ -1,4 +1,4 @@
-"""Kernel 原生检查点与压缩，仅在会话空闲时打开私有控制进程。"""
+"""内核原生检查点与压缩，仅在会话空闲时打开私有控制进程。"""
 
 import asyncio
 import hashlib
@@ -64,18 +64,14 @@ class KernelControl:
             or not isinstance(transcript, str)
             or not isinstance(session_id, str)
         ):
-            raise ApiError(
-                404, "kernel_session_missing", "此会话尚无 Kernel 检查点。"
-            )
+            raise ApiError(404, "kernel_session_missing", "此会话尚无内核检查点。")
         path = (home / transcript).resolve()
         if (
             home.resolve() != home
             or not path.is_relative_to(home / "sessions")
             or not path.is_file()
         ):
-            raise ApiError(
-                404, "kernel_session_missing", "此会话的 Kernel 记录不可用。"
-            )
+            raise ApiError(404, "kernel_session_missing", "此会话的内核记录不可用。")
         return NativeSession(
             home, root, path, session_id, bool(workspace.workspace_path)
         )
@@ -96,7 +92,11 @@ class KernelControl:
         binary: Path | None, session: NativeSession
     ) -> AsyncIterator[httpx.AsyncClient]:
         if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
-            raise ApiError(503, "kernel_binary_missing", "Kernel 程序缺失。")
+            raise ApiError(
+                503,
+                "kernel_binary_missing",
+                "Uikana 内核未构建，请运行 npm run build:kernel。",
+            )
         with TemporaryDirectory(
             prefix="uikana-kernel-control-", dir=session.home
         ) as temp:
@@ -149,7 +149,7 @@ class KernelControl:
                             raise ApiError(
                                 502,
                                 "kernel_control_failed",
-                                "Kernel 检查点进程未启动。",
+                                "内核检查点进程未启动。",
                             )
                         await asyncio.sleep(0.03)
                 host, _, port = address_file.read_text().strip().partition(":")
@@ -159,9 +159,7 @@ class KernelControl:
                     or not port.isdecimal()
                     or not 1 <= int(port) <= 65535
                 ):
-                    raise ApiError(
-                        502, "kernel_control_failed", "Kernel 控制地址无效。"
-                    )
+                    raise ApiError(502, "kernel_control_failed", "内核控制地址无效。")
                 async with httpx.AsyncClient(
                     base_url=f"http://127.0.0.1:{port}",
                     trust_env=False,
@@ -175,12 +173,12 @@ class KernelControl:
                         raise ApiError(
                             409,
                             "kernel_workspace_changed",
-                            "Kernel 检查点的工作区已变化。",
+                            "内核检查点的工作区已变化。",
                         )
                     yield client
             except (TimeoutError, OSError):
                 raise ApiError(
-                    502, "kernel_control_failed", "Kernel 控制进程不可用。"
+                    502, "kernel_control_failed", "内核控制进程不可用。"
                 ) from None
             finally:
                 with CancelScope(shield=True):
@@ -209,13 +207,13 @@ class KernelControl:
                 raise ApiError(
                     409,
                     "kernel_rewind_conflict",
-                    "Kernel 未应用回退，请刷新检查点后重试。",
+                    "内核未应用回退，请刷新检查点后重试。",
                 )
             result.raise_for_status()
             return result.json()
         except (httpx.HTTPError, ValueError):
             raise ApiError(
-                502, "kernel_control_failed", "Kernel 原生操作未完成。"
+                502, "kernel_control_failed", "内核原生操作未完成。"
             ) from None
 
     @staticmethod
@@ -260,7 +258,7 @@ class KernelControl:
                     )
                     if not isinstance(diff, dict):
                         raise ApiError(
-                            502, "kernel_control_failed", "Kernel 未返回有效 Diff。"
+                            502, "kernel_control_failed", "内核未返回有效 Diff。"
                         )
                     return diff
                 changes = (
@@ -271,7 +269,7 @@ class KernelControl:
                 checkpoints = await self.request(client, "GET", "/checkpoints")
                 if not isinstance(changes, dict) or not isinstance(checkpoints, list):
                     raise ApiError(
-                        502, "kernel_control_failed", "Kernel 未返回有效检查点。"
+                        502, "kernel_control_failed", "内核未返回有效检查点。"
                     )
                 return {**changes, "checkpoints": checkpoints}
 
@@ -293,9 +291,7 @@ class KernelControl:
                 client, "POST", "/rewind/prepare", json={"turn": turn, "scope": "code"}
             )
             if not isinstance(plan, dict) or not isinstance(plan.get("planId"), str):
-                raise ApiError(
-                    502, "kernel_control_failed", "Kernel 未返回有效回退计划。"
-                )
+                raise ApiError(502, "kernel_control_failed", "内核未返回有效回退计划。")
             if not plan.get("canFiles") or not plan.get("files"):
                 raise ApiError(
                     409, "kernel_rewind_empty", "这个检查点没有可回退的文件。"
@@ -345,9 +341,7 @@ class KernelControl:
     async def commit(self, conversation_id: str, token: str) -> JsonObject:
         preview = self.take_preview(conversation_id, token)
         if preview is None:
-            raise ApiError(
-                409, "kernel_rewind_expired", "回退确认已过期，请重新预览。"
-            )
+            raise ApiError(409, "kernel_rewind_expired", "回退确认已过期，请重新预览。")
         with CancelScope(shield=True):
             try:
                 if await self.session(conversation_id) != preview.session:
@@ -366,12 +360,12 @@ class KernelControl:
                     raise ApiError(
                         409,
                         "kernel_rewind_conflict",
-                        "Kernel 未应用回退，文件可能已发生变化。",
+                        "内核未应用回退，文件可能已发生变化。",
                     )
                 return result
             finally:
                 await preview.stack.aclose()
-        raise ApiError(502, "kernel_control_failed", "Kernel 回退已中断。")
+        raise ApiError(502, "kernel_control_failed", "内核回退已中断。")
 
     async def close(self) -> None:
         for conversation_id, preview in list(self.previews.items()):

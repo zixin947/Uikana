@@ -773,7 +773,7 @@ Reviewer 重点: 敏感信息不落 JSON/JSONL
 - ai_orchestration:`cd ai_service && uv run ruff check . && uv run black --check . && uv run mypy . && uv run pytest -q`
 - shell:`cd apps/desktop && npm run lint && npm run typecheck:node`
 - 残留扫描:`rg -n "postgres|postgresql|sqlalchemy|alembic|asyncpg|DATABASE_URL|database_url" AGENTS.md config.toml agents backend ai_service apps docs .context`
-- AGPL 污染扫描:`rg -n "参考应用|AGPL|@pierre/diffs|radix|jotai|tailwind|claude-agent-sdk|com.refapp|refapp" apps backend ai_service package.json pnpm-lock.yaml bun.lockb`
+- AGPL 污染扫描:`rg -n "参考应用|AGPL|@pierre/diffs|radix|jotai|tailwind|claude-agent-sdk|com.reference-app|reference-app" apps backend ai_service package.json pnpm-lock.yaml bun.lockb`
 - 高相似风险扫描:Reviewer 对新增 diff/file-browser/git/permission/terminal 代码做抽样比对,确认无 参考应用 代码结构、文案、样式 token、测试用例或资产移植。
 
 ## I. 不在 007 内的范围与 DMG Release Gate

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from app.services.kernel_migration import migrate_kernel_state
+
 if TYPE_CHECKING:
     from app.services.kernel_runtime import KernelRuntime
 
@@ -82,6 +84,7 @@ class LocalStore:
     async def initialize(self) -> None:
         async with self.transaction():
             self._ensure_layout()
+            await migrate_kernel_state(self)
             manifest_path = self.path("manifest.json")
             if not manifest_path.exists():
                 self.write_json(

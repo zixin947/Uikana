@@ -185,7 +185,7 @@ export const useInterfaceStore = defineStore('interface', () => {
     else if (page === 'chat-mode') appMode.value = 'chat'
   }
 
-  // 与 参考应用 一致：进入收藏页会展开侧栏；当前会话已收藏时继续显示它。
+  // 进入收藏页会展开侧栏；当前会话已收藏时继续显示它。
   function openFavorites(openId: string | null): void {
     favoriteOpenId.value = openId
     showPage('favorites')

@@ -519,7 +519,7 @@ function stopGenerationTimer(): void {
           </button>
         </div>
 
-        <div v-if="nativeGoal?.objective" class="goal-state-panel" aria-label="Kernel 目标">
+        <div v-if="nativeGoal?.objective" class="goal-state-panel" aria-label="Agent 目标">
           <strong
             >目标 ·
             {{
@@ -881,7 +881,7 @@ function stopGenerationTimer(): void {
 
                   <div class="context-section-divider" />
                   <div class="context-title compression-title">
-                    <span><Layers3 :size="14" />Kernel 上下文</span>
+                    <span><Layers3 :size="14" />会话上下文</span>
                   </div>
                   <p v-if="nativeContextUsage" class="compression-state">
                     {{ nativeContextUsage.used.toLocaleString() }} /
@@ -2171,7 +2171,7 @@ function stopGenerationTimer(): void {
   min-width: 0;
   width: auto;
 }
-/* 参考应用 对齐：三行高输入区、6px 圆角、与正文同宽。 */
+/* 三行高输入区、6px 圆角、与正文同宽。 */
 .composer-panel {
   max-width: 948px;
   border-radius: 6px;

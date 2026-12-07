@@ -58,7 +58,7 @@ const activeTab = computed({
 
 <template>
   <Teleport to="body">
-    <!-- 与 参考应用 一致：设置占满窗口，左侧导航，底部返回。 -->
+    <!-- 设置占满窗口，左侧导航，底部返回。 -->
     <div v-if="isSettingsOpen" class="settings-layer">
       <div class="settings-drag" aria-hidden="true" />
       <section

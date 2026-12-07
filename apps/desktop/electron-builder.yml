@@ -4,7 +4,7 @@ directories:
   buildResources: build
 files:
   - '!**/.vscode/*'
-  - '!resources/kernel/**'
+  - '!resources/*/darwin-*/**'
   - '!src/*'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
@@ -30,9 +30,9 @@ mac:
   extraResources:
     - from: build/services/dist/darwin-${arch}
       to: services/${arch}
-    - from: resources/kernel/darwin-${arch}/kernel
-      to: kernel/kernel
-    - from: ../../third_party/kernel/LICENSE
+    - from: resources/kernel/darwin-${arch}/uikana-kernel
+      to: kernel/uikana-kernel
+    - from: ../../kernel/LICENSE
       to: kernel/LICENSE
     - from: ../../THIRD_PARTY_NOTICES
       to: kernel/THIRD_PARTY_NOTICES

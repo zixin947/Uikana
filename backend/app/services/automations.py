@@ -1,6 +1,6 @@
 """定时任务：本地存储、调度与无人值守运行。
 
-一次运行在所选项目下新建结果会话，写入任务描述作为用户消息，经 Kernel 运行时跑一轮，
+一次运行在所选项目下新建结果会话，写入任务描述作为用户消息，经内核 运行时跑一轮，
 再把回复与思考写回会话。调度器随 Business API 生命周期运行，应用未启动时不会触发。
 """
 
@@ -61,7 +61,7 @@ class AutomationTurnRunner(Protocol):
 
 
 class KernelTurnRunner:
-    """直接驱动 Kernel 运行时，并从 SSE 事件中收集回复。"""
+    """直接驱动内核 运行时，并从 SSE 事件中收集回复。"""
 
     def __init__(self, store: LocalStore) -> None:
         self._store = store
@@ -103,7 +103,7 @@ class KernelTurnRunner:
         content: list[str] = []
         thinking: list[str] = []
         status = "failed"
-        error: str | None = "Kernel 回合没有结束事件。"
+        error: str | None = "内核回合没有结束事件。"
         body: Any = response.body_iterator
         try:
             async for event, payload in iter_sse_events(body, skip_invalid=True):
