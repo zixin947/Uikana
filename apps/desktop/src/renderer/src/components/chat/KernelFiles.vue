@@ -59,11 +59,14 @@ const workspaceName = computed(() => {
   const path = props.workspacePath ?? ''
   return path.split(/[/\\]/).filter(Boolean).pop() || '工作区'
 })
-const changes = computed(() => {
+// 未跟踪目录可能展开成上万个文件，列表只渲染前一部分。
+const RENDER_LIMIT = 500
+const matched = computed(() => {
   const needle = query.value.trim().toLowerCase()
   const items = overview.value?.changes ?? []
   return needle ? items.filter((item) => item.path.toLowerCase().includes(needle)) : items
 })
+const changes = computed(() => matched.value.slice(0, RENDER_LIMIT))
 const totals = computed(() =>
   (overview.value?.changes ?? []).reduce(
     (sum, item) => ({
@@ -279,7 +282,7 @@ onBeforeUnmount(() => {
     <p v-if="busy" role="status" class="note">回合结束后可查看改动和检查点。</p>
     <p v-else-if="loading && !overview" role="status" class="note">正在读取文件改动…</p>
     <p v-else-if="overview && !overview.repo" class="empty">
-      当前工作目录不是 Git 仓库，无法逐文件查看改动。
+      在 Git 仓库根目录中运行过回合后，可逐文件查看改动。
     </p>
     <p v-else-if="overview && !overview.changes.length" class="empty">暂无文件改动</p>
 
@@ -324,6 +327,9 @@ onBeforeUnmount(() => {
           </template>
         </li>
         <li v-if="!changes.length" class="empty">没有匹配的改动文件</li>
+        <li v-if="matched.length > changes.length" class="note">
+          仅显示前 {{ RENDER_LIMIT }} 个改动，共 {{ matched.length }} 个，可用搜索定位。
+        </li>
       </ul>
     </template>
 
