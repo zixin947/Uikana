@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 TASKS_INDEX = "automations/tasks.json"
 RUN_HISTORY_LIMIT = 50
 TICK_SECONDS = 20.0
+INTERRUPTED = "应用在运行期间退出，本次运行未完成。"
 
 
 def _runs_path(task_id: str) -> str:
@@ -254,6 +255,65 @@ class AutomationService:
     async def wait_idle(self) -> None:
         while self._running:
             await asyncio.gather(*self._running.values(), return_exceptions=True)
+
+    async def recover(self) -> None:
+        """把上次进程遗留的“运行中”收尾。须在开始接收请求和调度之前调用。"""
+        for record in self._store.read_items(TASKS_INDEX):
+            try:
+                await self._recover_task(record["id"])
+            except Exception:  # noqa: BLE001 - 单个任务的坏记录不阻止应用启动
+                logger.exception("定时任务 %s 的遗留状态未能恢复", record.get("id"))
+
+    async def _recover_task(self, task_id: str) -> None:
+        stale = [
+            run for run in self._read_runs(task_id) if run.get("status") == "running"
+        ]
+        for run in stale:
+            await self._note_interrupted(run["conversationId"])
+        async with self._store.transaction():
+            runs = self._read_runs(task_id)
+            if stale:
+                for run in runs:
+                    if run.get("status") == "running":
+                        run.update(
+                            status="cancelled", error=INTERRUPTED, finishedAt=now_ms()
+                        )
+                self._store.write_json(_runs_path(task_id), {"items": runs})
+            items = self._store.read_items(TASKS_INDEX)
+            record = self._find(items, task_id)
+            if record.get("lastStatus") == "running":
+                # 进程可能在写入任务状态后、写入运行记录前退出，此时没有对应的运行。
+                latest = runs[-1] if runs else None
+                record["lastStatus"] = (
+                    latest["status"]
+                    if latest and latest.get("startedAt") == record.get("lastRunAt")
+                    else "cancelled"
+                )
+                self._store.write_items(TASKS_INDEX, items)
+
+    async def _note_interrupted(self, conversation_id: str) -> None:
+        history = ChatHistoryService(self._store)
+        try:
+            saved = await history.list_messages(conversation_id)
+            if any(message.role == "assistant" for message in saved.messages):
+                return
+            await history.create_message(
+                conversation_id,
+                MessageCreateIn(
+                    id=f"msg_{uuid4().hex}",
+                    role="assistant",
+                    content=f"定时任务未完成：{INTERRUPTED}",
+                ),
+            )
+        except ApiError:
+            logger.warning("定时任务的结果会话 %s 已不可写", conversation_id)
+
+    async def close(self) -> None:
+        """应用退出时停止运行中的任务，由 _execute 写入停止状态。"""
+        tasks = list(self._running.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _start(self, task_id: str, *, scheduled: bool) -> AutomationRunOut:
         started = now_ms()

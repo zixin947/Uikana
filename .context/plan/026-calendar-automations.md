@@ -66,6 +66,9 @@ customDays  : [0..6]，days=custom 时用
 `AutomationRunOut`：`id, taskId, conversationId, status(running|completed|failed|cancelled),
 error|null, startedAt, finishedAt|null`。
 
+运行中断：应用正常退出时停止运行中的任务并记为 `cancelled`。进程异常退出后，下次启动会在
+接收请求前把遗留的 `running` 记为 `cancelled`，并在结果会话写明未完成。中断的运行不会自动重跑。
+
 SSE 与 `window.api`：不变。
 
 ## 数据结构（新增文件，无迁移）

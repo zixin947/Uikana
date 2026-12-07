@@ -34,7 +34,7 @@ from app.config import get_config
 from app.dependencies import get_store
 from app.errors import register_error_handlers
 from app.services.ai_client import AiServiceClient
-from app.services.automations import run_scheduler
+from app.services.automations import get_automation_service, run_scheduler
 from app.services.extensions import ExtensionRegistryService
 from app.services.kernel_extensions import KNOWLEDGE_MCP_PATH
 from app.services.kernel_knowledge import knowledge, knowledge_app
@@ -63,6 +63,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await SkillService(store).initialize()
     await McpService(store, mcp_secrets).initialize()
     await rag_service.initialize()
+    automations = get_automation_service(store)
+    await automations.recover()
     async with knowledge.session_manager.run(), organizer.session_manager.run():
         scheduler = asyncio.create_task(run_scheduler(store))
         try:
@@ -70,6 +72,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         finally:
             scheduler.cancel()
             await asyncio.gather(scheduler, return_exceptions=True)
+            await automations.close()
             await ChatGPTSignIn(store).forget(logout=False)
             await CopilotSignIn(store).forget(logout=False)
             if store.kernel_runtime is not None:

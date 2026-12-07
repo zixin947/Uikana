@@ -1,9 +1,10 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from httpx import AsyncClient
 
-from app.schemas.automations import AutomationSchedule
+from app.schemas.automations import AutomationIn, AutomationSchedule
 from app.services import automations as automations_module
 from app.services.automation_schedule import next_run
 from app.services.automations import AutomationService, TurnResult
@@ -281,3 +282,87 @@ async def test_run_now_requires_prompt(
         run = await client.post(f"/api/v1/automations/{created.json()['id']}/run")
     assert run.status_code == 400
     assert run.json()["code"] == "automation_prompt_required"
+
+
+class HangingRunner(FakeRunner):
+    """模拟一直没有结束的内核回合。"""
+
+    def __init__(self) -> None:
+        super().__init__(TurnResult("", "", "completed"))
+        self.entered = asyncio.Event()
+
+    async def __call__(self, *args: str) -> TurnResult:
+        self.entered.set()
+        await asyncio.Event().wait()
+        return self.result
+
+
+async def test_restart_closes_runs_left_running(
+    api_client: AsyncClient, local_store: LocalStore
+) -> None:
+    runner = HangingRunner()
+    service = install(local_store, runner)
+    async with api_client as client:
+        created = await client.post(
+            "/api/v1/automations", json={"title": "日报", "prompt": "汇总提交"}
+        )
+        task_id = created.json()["id"]
+        run = (await client.post(f"/api/v1/automations/{task_id}/run")).json()
+        await runner.entered.wait()
+
+        # 新进程只看得到磁盘上的记录。
+        restarted = install(local_store, FakeRunner(TurnResult("好", "", "completed")))
+        await restarted.recover()
+        await restarted.recover()
+        task = await restarted.get_task(task_id)
+        runs = await restarted.list_runs(task_id)
+        messages = await ChatHistoryService(local_store).list_messages(
+            run["conversationId"]
+        )
+        assert task.last_status == "cancelled" and task.running is False
+        assert [item.status for item in runs.items] == ["cancelled"]
+        assert runs.items[0].error == automations_module.INTERRUPTED
+        assert runs.items[0].finished_at is not None
+        assert [item.content for item in messages.messages] == [
+            "汇总提交",
+            f"定时任务未完成：{automations_module.INTERRUPTED}",
+        ]
+
+        again = await client.post(f"/api/v1/automations/{task_id}/run")
+        await restarted.wait_idle()
+        assert again.status_code == 200
+        assert (await restarted.get_task(task_id)).last_status == "completed"
+    await service.close()
+
+
+@pytest.mark.parametrize("saved", [None, "completed"])
+async def test_restart_repairs_task_status_without_a_running_run(
+    local_store: LocalStore, saved: str | None
+) -> None:
+    service = install(local_store, FakeRunner(TurnResult("好", "", "completed")))
+    task = await service.create_task(AutomationIn(title="日报", prompt="汇总提交"))
+    if saved:
+        await service.run_now(task.id)
+        await service.wait_idle()
+    async with local_store.transaction():
+        items = local_store.read_items(automations_module.TASKS_INDEX)
+        items[0]["lastStatus"] = "running"
+        local_store.write_items(automations_module.TASKS_INDEX, items)
+
+    await service.recover()
+
+    assert (await service.get_task(task.id)).last_status == (saved or "cancelled")
+
+
+async def test_close_saves_stopped_status(local_store: LocalStore) -> None:
+    runner = HangingRunner()
+    service = install(local_store, runner)
+    task = await service.create_task(AutomationIn(title="日报", prompt="汇总提交"))
+    await service.run_now(task.id)
+    await runner.entered.wait()
+
+    await service.close()
+
+    saved = await service.get_task(task.id)
+    assert saved.last_status == "cancelled" and saved.running is False
+    assert (await service.list_runs(task.id)).items[0].status == "cancelled"
