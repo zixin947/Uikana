@@ -1,18 +1,23 @@
 <script setup lang="ts">
-import { computed, ref, type Component } from 'vue'
+import { computed, onBeforeUnmount, ref, watch, type Component } from 'vue'
 import {
   Blocks,
   Bookmark,
   CalendarDays,
   Check,
   Clock,
+  Folder,
+  FolderOpen,
   House,
+  LayoutGrid,
   LibraryBig,
   PanelLeft,
+  Search,
+  SquarePen,
   UserRound
 } from '@lucide/vue'
 import ObsidianIcon from './ObsidianIcon.vue'
-import { useChatStore } from '../../stores/chat'
+import { useChatStore, type ConversationFolder } from '../../stores/chat'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
@@ -45,6 +50,76 @@ const tools: RailItem[] = [
 
 // 首页（会话页）上是侧栏开关，其他页面上变成返回首页。
 const onHome = computed(() => ui.activePage === 'chat')
+// 与 参考应用 一致：侧栏收起时，导航栏补上新建任务、项目、搜索，工具收进一个弹出菜单。
+const sidebarCollapsed = computed(() => onHome.value && !ui.sidebarVisible)
+const popover = ref<{ kind: 'projects' | 'tools'; top: number; left: number } | null>(null)
+const openingProject = ref(false)
+
+const projects = computed(() =>
+  [...chatStore.folders].sort((first, second) => second.updatedAt - first.updatedAt)
+)
+
+function togglePopover(kind: 'projects' | 'tools', event: MouseEvent): void {
+  if (popover.value?.kind === kind) {
+    popover.value = null
+    return
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const top = Math.max(8, Math.min(rect.top, window.innerHeight - 380))
+  popover.value = { kind, top, left: rect.right + 10 }
+}
+
+function closeOnEscape(event: KeyboardEvent): void {
+  if (event.key === 'Escape') popover.value = null
+}
+watch(popover, (value) => {
+  if (value) window.addEventListener('keydown', closeOnEscape)
+  else window.removeEventListener('keydown', closeOnEscape)
+})
+watch(sidebarCollapsed, () => (popover.value = null))
+onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
+
+function newTask(): void {
+  popover.value = null
+  ui.showPage('chat')
+  chatStore.createConversation()
+}
+
+function openSearch(): void {
+  popover.value = null
+  ui.paletteOpen = true
+}
+
+function projectMeta(folder: ConversationFolder): string {
+  if (!folder.workspacePath) return '空白项目'
+  if (folder.missing) return '目录缺失'
+  return '本地项目'
+}
+
+// 打开项目里最近的会话；空项目新建一个会话。
+function enterProject(folderId: string): void {
+  popover.value = null
+  const latest = chatStore.conversations
+    .filter((item) => item.folderId === folderId && !preferences.has('archived', item.id))
+    .reduce<(typeof chatStore.conversations)[number] | undefined>(
+      (best, item) => (!best || best.updatedAt < item.updatedAt ? item : best),
+      undefined
+    )
+  ui.showPage('chat')
+  if (latest) chatStore.selectConversation(latest.id)
+  else chatStore.createConversation(folderId)
+}
+
+async function importProject(): Promise<void> {
+  if (openingProject.value) return
+  openingProject.value = true
+  try {
+    const folder = await chatStore.importWorkspaceFolder()
+    if (folder) enterProject(folder.id)
+  } finally {
+    openingProject.value = false
+  }
+}
 
 function isActive(item: RailItem): boolean {
   if (item.settings) return settings.isSettingsOpen && ui.settingsPage === item.id
@@ -59,6 +134,7 @@ function openFavorites(): void {
 }
 
 function open(item: RailItem): void {
+  popover.value = null
   if (item.settings) {
     ui.settingsPage = item.id
     settings.openSettings()
@@ -108,8 +184,8 @@ function handleFavoriteDrop(event: DragEvent): void {
       <button
         v-if="onHome"
         class="rail-entry"
-        title="展开或收起侧边栏"
-        aria-label="展开或收起侧边栏"
+        :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+        :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
         @click="ui.toggleSidebar"
       >
         <span class="rail-icon"><PanelLeft /></span>
@@ -124,7 +200,35 @@ function handleFavoriteDrop(event: DragEvent): void {
         <span class="rail-icon"><House /></span>
       </button>
     </div>
-    <nav class="rail-group">
+    <nav v-if="sidebarCollapsed" class="rail-group">
+      <button class="rail-entry" title="新建任务" aria-label="新建任务" @click="newTask">
+        <span class="rail-icon"><SquarePen /></span>
+      </button>
+      <button
+        class="rail-entry"
+        title="查看项目"
+        aria-label="查看项目"
+        :aria-expanded="popover?.kind === 'projects'"
+        :data-active="popover?.kind === 'projects' ? 'true' : undefined"
+        @click="togglePopover('projects', $event)"
+      >
+        <span class="rail-icon"><Folder /></span>
+      </button>
+      <button class="rail-entry" title="搜索" aria-label="搜索" @click="openSearch">
+        <span class="rail-icon"><Search /></span>
+      </button>
+      <button
+        class="rail-entry"
+        title="工作区工具"
+        aria-label="工作区工具"
+        :aria-expanded="popover?.kind === 'tools'"
+        :data-active="popover?.kind === 'tools' || tools.some(isActive) ? 'true' : undefined"
+        @click="togglePopover('tools', $event)"
+      >
+        <span class="rail-icon"><LayoutGrid /></span>
+      </button>
+    </nav>
+    <nav v-else class="rail-group">
       <button
         v-for="item in tools"
         :key="item.id"
@@ -171,6 +275,64 @@ function handleFavoriteDrop(event: DragEvent): void {
         <UserRound :size="16" />
       </button>
     </footer>
+    <Teleport to="body">
+      <div v-if="popover" class="rail-popover-scrim" @click.self="popover = null">
+        <section
+          class="rail-popover"
+          :class="popover.kind"
+          :style="{ top: `${popover.top}px`, left: `${popover.left}px` }"
+          role="menu"
+          :aria-label="popover.kind === 'projects' ? '项目' : '工作区工具'"
+        >
+          <template v-if="popover.kind === 'projects'">
+            <header>
+              <span>AGENT 模式 · 项目</span>
+              <button
+                type="button"
+                title="打开本地项目"
+                aria-label="打开本地项目"
+                :disabled="openingProject"
+                @click="importProject"
+              >
+                <FolderOpen :size="15" />
+              </button>
+            </header>
+            <div class="popover-list">
+              <button
+                v-for="folder in projects"
+                :key="folder.id"
+                type="button"
+                role="menuitem"
+                class="project-item"
+                :title="folder.workspacePath || folder.name"
+                @click="enterProject(folder.id)"
+              >
+                <Folder :size="16" />
+                <span class="project-name">{{ folder.name }}</span>
+                <small>{{ projectMeta(folder) }}</small>
+              </button>
+              <p v-if="!projects.length" class="popover-empty">还没有项目</p>
+            </div>
+          </template>
+          <template v-else>
+            <button
+              v-for="item in tools"
+              :key="item.id"
+              type="button"
+              role="menuitem"
+              class="tool-item"
+              :data-active="isActive(item) ? 'true' : undefined"
+              @click="open(item)"
+            >
+              <span class="rail-icon" :class="{ 'obsidian-icon': item.id === 'vault' }">
+                <component :is="item.icon" />
+              </span>
+              <span>{{ item.label }}</span>
+            </button>
+          </template>
+        </section>
+      </div>
+    </Teleport>
   </aside>
 </template>
 <style scoped>
@@ -281,6 +443,113 @@ footer.rail-group {
   border-radius: 999px;
   background: var(--ui-accent-soft);
   color: var(--ui-text);
+}
+.rail-popover-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+}
+.rail-popover {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+  color: var(--ui-text);
+}
+.rail-popover.projects {
+  width: 280px;
+  max-height: 360px;
+}
+.rail-popover.tools {
+  width: 180px;
+}
+.rail-popover header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 4px 6px 8px;
+  color: var(--ui-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.rail-popover header button {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.6);
+}
+.rail-popover header button:hover:enabled {
+  background: rgba(var(--ui-text-rgb), 0.07);
+  color: var(--ui-text);
+}
+.popover-list {
+  min-height: 0;
+  overflow-y: auto;
+}
+.project-item,
+.tool-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+}
+.project-item:hover,
+.tool-item:hover,
+.tool-item[data-active='true'] {
+  background: rgba(var(--ui-text-rgb), 0.06);
+}
+.project-item > svg {
+  flex: none;
+  color: rgba(var(--ui-text-rgb), 0.55);
+}
+.project-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-item small {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-subtle);
+  font-size: 11px;
+}
+.tool-item .rail-icon {
+  width: 18px;
+  height: 18px;
+  color: rgba(var(--ui-text-rgb), 0.65);
+}
+.tool-item .rail-icon > :deep(svg) {
+  width: 17px;
+  height: 17px;
+}
+.popover-empty {
+  margin: 0;
+  padding: 16px 8px;
+  color: var(--ui-subtle);
+  font-size: 12px;
+  text-align: center;
 }
 @media (max-height: 640px) {
   .rail-group {

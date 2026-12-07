@@ -67,7 +67,10 @@ const api = {
   },
   workspace: {
     // 通过系统目录选择器返回工作区路径和显示名称。
-    selectDirectory: () => ipcRenderer.invoke('workspace:select-directory')
+    selectDirectory: () => ipcRenderer.invoke('workspace:select-directory'),
+    // 在系统文件管理器中显示工作区里的文件或目录。
+    revealPath: (path: string): Promise<boolean> =>
+      ipcRenderer.invoke('workspace:reveal-path', path)
   },
   knowledge: {
     // 仅返回原生文件选择器确认过的知识来源元数据。

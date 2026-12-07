@@ -124,6 +124,7 @@ export interface UikanaAPI {
   }
   workspace: {
     selectDirectory: () => Promise<WorkspaceSelection | null>
+    revealPath: (path: string) => Promise<boolean>
   }
   knowledge: {
     selectFiles: () => Promise<KnowledgeSourceSelection[]>

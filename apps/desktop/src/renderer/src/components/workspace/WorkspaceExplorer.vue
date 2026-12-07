@@ -2,19 +2,21 @@
 import {
   AlertTriangle,
   AtSign,
-  ChevronDown,
   ChevronRight,
   Copy,
-  FileDiff,
+  Ellipsis,
   Eye,
   EyeOff,
-  File,
+  FileDiff,
   FilePlus2,
-  Folder,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   GitBranch,
+  Globe,
+  LayoutGrid,
   LoaderCircle,
+  PanelRight,
   Pencil,
   Plus,
   RefreshCcw,
@@ -22,13 +24,16 @@ import {
   Trash2,
   X
 } from '@lucide/vue'
+import type { Component } from 'vue'
+import ObsidianIcon from '../layout/ObsidianIcon.vue'
+import FileIcon from './FileIcon.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import KernelFiles from '../chat/KernelFiles.vue'
 import GitWorkspacePanel from './GitWorkspacePanel.vue'
 import VaultWorkspace from '../vault/VaultWorkspace.vue'
 import ResizeHandle from '../layout/ResizeHandle.vue'
-import { useInterfaceStore } from '../../stores/interface'
+import { useInterfaceStore, type ExplorerExtraTab, type ExplorerTab } from '../../stores/interface'
 import { workspaceReferenceType } from '../../lib/workspaceDrag'
 import { useChatStore } from '../../stores/chat'
 import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
@@ -82,39 +87,112 @@ const isOpen = computed({
     ui.explorerOpen = value
   }
 })
+interface WorkspaceTab {
+  id: ExplorerTab
+  label: string
+  icon: Component
+  closable: boolean
+}
+const tabMeta: Record<ExplorerTab, Omit<WorkspaceTab, 'id' | 'closable'>> = {
+  files: { label: '文件', icon: FolderOpen },
+  changes: { label: '文件改动', icon: FileDiff },
+  git: { label: 'Git', icon: GitBranch },
+  vault: { label: 'Obsidian', icon: ObsidianIcon },
+  launcher: { label: '新标签页', icon: LayoutGrid }
+}
+const visibleTabs = computed<WorkspaceTab[]>(() =>
+  (['files', 'changes', ...ui.explorerExtraTabs] as ExplorerTab[]).map((id) => ({
+    id,
+    ...tabMeta[id],
+    closable: id !== 'files' && id !== 'changes'
+  }))
+)
+// “+”打开的启动页，选项与 参考应用 一致；Uikana 没有内置终端，改为提供 Git。
+const launcherItems = [
+  {
+    id: 'files',
+    title: '文件',
+    description: '浏览项目与会话中的文件',
+    icon: FolderOpen,
+    tone: 'amber',
+    open: () => ui.openExplorerTab('files')
+  },
+  {
+    id: 'git',
+    title: 'Git',
+    description: '查看分支、暂存与提交改动',
+    icon: GitBranch,
+    tone: 'orange',
+    open: () => ui.openExplorerTab('git')
+  },
+  {
+    id: 'browser',
+    title: '浏览器',
+    description: '打开内置浏览器页面',
+    icon: Globe,
+    tone: 'blue',
+    open: () => {
+      ui.closeExplorerTab('launcher')
+      ui.showPage('browser')
+    }
+  },
+  {
+    id: 'vault',
+    title: 'Obsidian',
+    description: '浏览与编辑 Obsidian 笔记',
+    icon: ObsidianIcon,
+    tone: 'violet',
+    open: () => ui.openExplorerTab('vault')
+  }
+]
 const maxDockedWidth = computed(() => Math.min(640, ui.workbenchWidth - 360))
 const explorerWidth = computed(() => {
   if (!isOpen.value) return 44
   const savedWidth = ui.preferences.explorerWidth
   return ui.explorerDocked ? Math.min(savedWidth, maxDockedWidth.value) : savedWidth
 })
-const menu = ref<{ x: number; y: number; entry: WorkspaceEntry } | null>(null)
+const menu = ref<{ x: number; y: number; entry: WorkspaceEntry | null } | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
 const menuNotice = ref('')
-function openMenu(event: MouseEvent | KeyboardEvent, entry: WorkspaceEntry): void {
+// entry 为空表示在列表空白处打开的根目录菜单。
+function openMenu(event: MouseEvent | KeyboardEvent, entry: WorkspaceEntry | null): void {
   event.preventDefault()
   selectedEntry.value = entry
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  const x = event instanceof MouseEvent ? event.clientX : rect.left + 20
-  const y = event instanceof MouseEvent ? event.clientY : rect.bottom
+  const fromButton = event.currentTarget instanceof HTMLButtonElement
+  const x = event instanceof MouseEvent && !fromButton ? event.clientX : rect.left
+  const y = event instanceof MouseEvent && !fromButton ? event.clientY : rect.bottom + 4
   menu.value = {
-    x: Math.max(8, Math.min(x, window.innerWidth - 224)),
-    y: Math.max(8, Math.min(y, window.innerHeight - 310)),
+    x: Math.max(8, Math.min(x, window.innerWidth - 184)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 300)),
     entry
   }
   void nextTick(() => menuRef.value?.querySelector<HTMLButtonElement>('button')?.focus())
 }
 function runMenu(
-  action: 'reference' | 'file' | 'directory' | 'rename' | 'refresh' | 'delete'
+  action: 'reference' | 'reveal' | 'file' | 'directory' | 'rename' | 'refresh' | 'delete' | 'hidden'
 ): void {
-  const entry = menu.value?.entry
-  if (!entry) return
+  const entry = menu.value?.entry ?? null
   closeMenu()
-  if (action === 'reference') handleInsertReference(entry)
-  else if (action === 'file' || action === 'directory') openCreateForm(action)
-  else if (action === 'rename') openRenameForm()
+  if (action === 'file' || action === 'directory') openCreateForm(action)
   else if (action === 'refresh') void refreshWorkspaceFiles()
+  else if (action === 'hidden') workspaceFilesStore.setIncludeHidden(!includeHidden.value)
+  else if (!entry) return
+  else if (action === 'reference') handleInsertReference(entry)
+  else if (action === 'reveal') void revealEntry(entry)
+  else if (action === 'rename') openRenameForm()
   else requestDelete(entry)
+}
+async function revealEntry(entry: WorkspaceEntry): Promise<void> {
+  const root = activeWorkspace.value.workspacePath
+  if (!root) return
+  const target = `${root.replace(/\/+$/, '')}/${entry.path}`
+  try {
+    if (!(await window.api.workspace.revealPath(target)))
+      menuNotice.value = '文件不存在或无法打开。'
+  } catch {
+    menuNotice.value = '无法在文件夹中显示。'
+  }
 }
 function closeMenu(): void {
   menu.value = null
@@ -349,7 +427,11 @@ function clearSearch(): void {
 }
 
 function rowPadding(row: WorkspaceTreeRow): string {
-  return `${8 + Math.min(row.depth, 12) * 14}px`
+  return `${16 + Math.min(row.depth, 12) * 16}px`
+}
+
+function formatSize(size: number): string {
+  return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`
 }
 
 function parentPath(path: string): string {
@@ -383,69 +465,132 @@ function parentPath(path: string): string {
     />
     <button
       v-if="!isOpen"
-      class="panel-toggle collapsed-toggle"
+      class="collapsed-toggle"
       type="button"
-      title="展开工作区文件"
-      aria-label="展开工作区文件"
+      title="展开右侧工作区"
+      aria-label="展开右侧工作区"
       @click="togglePanel"
     >
-      <FolderOpen :size="18" />
+      <PanelRight :size="16" />
     </button>
 
     <template v-else>
       <header class="explorer-header" data-window-drag>
-        <nav class="file-view-tabs" aria-label="工作区面板">
-          <button :class="{ active: ui.explorerTab === 'files' }" @click="ui.explorerTab = 'files'">
-            <FolderOpen :size="14" />文件</button
-          ><button
-            :class="{ active: ui.explorerTab === 'changes' }"
-            @click="ui.explorerTab = 'changes'"
+        <nav class="workspace-tabs" role="tablist" aria-label="右侧工作区">
+          <button
+            v-for="tab in visibleTabs"
+            :key="tab.id"
+            type="button"
+            role="tab"
+            class="workspace-tab"
+            :class="{ active: ui.explorerTab === tab.id, closable: tab.closable }"
+            :aria-selected="ui.explorerTab === tab.id"
+            @click="ui.explorerTab = tab.id"
           >
-            文件改动
-          </button>
-          <button :class="{ active: ui.explorerTab === 'git' }" @click="ui.explorerTab = 'git'">
-            <GitBranch :size="14" />Git
-          </button>
-          <button :class="{ active: ui.explorerTab === 'vault' }" @click="ui.explorerTab = 'vault'">
-            Vault
+            <component :is="tab.icon" class="tab-icon" />
+            <span class="tab-label">{{ tab.label }}</span>
+            <span
+              v-if="tab.closable"
+              class="tab-close"
+              role="button"
+              tabindex="-1"
+              :aria-label="`关闭${tab.label}标签`"
+              @click.stop="ui.closeExplorerTab(tab.id as ExplorerExtraTab)"
+            >
+              <X :size="12" />
+            </span>
           </button>
         </nav>
         <button
-          v-if="ui.explorerTab === 'files'"
-          title="新建文件"
-          aria-label="新建文件"
-          :disabled="!canEditWorkspace"
-          @click="openCreateForm('file')"
+          class="header-action"
+          type="button"
+          title="新建右侧工作区标签"
+          aria-label="新建右侧工作区标签"
+          @click="ui.explorerTab = 'launcher'"
         >
-          <Plus :size="15" />
+          <Plus :size="16" />
         </button>
         <button
-          class="panel-toggle"
-          title="折叠工作区文件"
-          aria-label="折叠工作区文件"
+          class="header-action"
+          type="button"
+          title="折叠右侧工作区"
+          aria-label="折叠右侧工作区"
           @click="togglePanel"
         >
-          <ChevronRight :size="16" />
+          <PanelRight :size="16" />
         </button>
       </header>
-      <template v-if="ui.explorerTab === 'files'">
-        <nav class="file-scope-tabs" aria-label="文件范围">
-          <button :class="{ active: fileScope === 'project' }" @click="fileScope = 'project'">
+
+      <section
+        v-if="ui.explorerTab === 'launcher'"
+        class="workspace-launcher"
+        aria-label="新建标签页"
+      >
+        <LayoutGrid class="launcher-mark" :size="56" :stroke-width="1.25" aria-hidden="true" />
+        <button
+          v-for="item in launcherItems"
+          :key="item.id"
+          type="button"
+          class="launcher-card"
+          @click="item.open()"
+        >
+          <span class="launcher-icon" :class="item.tone"><component :is="item.icon" /></span>
+          <span class="launcher-copy">
+            <strong>{{ item.title }}</strong>
+            <small>{{ item.description }}</small>
+          </span>
+        </button>
+      </section>
+
+      <div v-if="ui.explorerTab === 'files'" class="files-pane">
+        <div class="file-search">
+          <Search :size="15" />
+          <input
+            v-model="searchQuery"
+            type="search"
+            placeholder="搜索文件..."
+            aria-label="搜索文件"
+            :disabled="fileScope === 'session' || !hasWorkspace"
+          />
+          <button v-if="searchQuery" type="button" aria-label="清除搜索" @click="clearSearch">
+            <X :size="13" />
+          </button>
+        </div>
+        <nav class="file-scope-tabs" role="tablist" aria-label="文件来源">
+          <button
+            type="button"
+            role="tab"
+            :class="{ active: fileScope === 'project' }"
+            :aria-selected="fileScope === 'project'"
+            @click="fileScope = 'project'"
+          >
             {{
               activeWorkspace.bindingMode === 'project' && hasWorkspace ? '项目文件' : '工作文件夹'
             }}
           </button>
-          <button :class="{ active: fileScope === 'session' }" @click="fileScope = 'session'">
+          <button
+            type="button"
+            role="tab"
+            :class="{ active: fileScope === 'session' }"
+            :aria-selected="fileScope === 'session'"
+            @click="fileScope = 'session'"
+          >
             会话文件
           </button>
         </nav>
+
         <section v-if="fileScope === 'session'" class="session-attachments">
-          <p v-if="!sessionAttachments.length">当前会话没有附件</p>
-          <div v-for="attachment in sessionAttachments" :key="attachment.id || attachment.name">
-            <File :size="14" /><span>{{ attachment.name }}</span
-            ><small>{{ attachment.size }} B</small>
+          <p v-if="!sessionAttachments.length" class="files-empty">当前会话没有附件</p>
+          <div
+            v-for="attachment in sessionAttachments"
+            :key="attachment.id || attachment.name"
+            class="tree-row static"
+          >
+            <span class="row-chevron-spacer" />
+            <FileIcon :name="attachment.name" />
+            <span class="row-name">{{ attachment.name }}</span>
+            <small class="row-meta">{{ formatSize(attachment.size) }}</small>
           </div>
-          <p v-if="sessionAttachments.length">附件正文预览待后端接口接入。</p>
         </section>
         <div v-else-if="!hasWorkspace" class="explorer-state">
           <FolderOpen :size="28" />
@@ -492,68 +637,9 @@ function parentPath(path: string): string {
             工作文件夹当前为只读。
           </p>
 
-          <div class="explorer-toolbar">
-            <button
-              type="button"
-              title="刷新文件树"
-              aria-label="刷新文件树"
-              :disabled="isTreeLoading"
-              @click="refreshWorkspaceFiles"
-            >
-              <LoaderCircle v-if="isTreeLoading" class="spin" :size="15" />
-              <RefreshCcw v-else :size="15" />
-            </button>
-            <button
-              type="button"
-              :title="includeHidden ? '隐藏点文件' : '显示隐藏文件'"
-              :aria-label="includeHidden ? '隐藏点文件' : '显示隐藏文件'"
-              :aria-pressed="includeHidden"
-              @click="workspaceFilesStore.setIncludeHidden(!includeHidden)"
-            >
-              <EyeOff v-if="includeHidden" :size="15" />
-              <Eye v-else :size="15" />
-            </button>
-            <button
-              type="button"
-              title="新建文件"
-              aria-label="新建文件"
-              :disabled="!canEditWorkspace"
-              @click="openCreateForm('file')"
-            >
-              <FilePlus2 :size="15" />
-            </button>
-            <button
-              type="button"
-              title="新建目录"
-              aria-label="新建目录"
-              :disabled="!canEditWorkspace"
-              @click="openCreateForm('directory')"
-            >
-              <FolderPlus :size="15" />
-            </button>
-          </div>
-
-          <div class="search-row">
-            <Search :size="14" />
-            <input
-              v-model="searchQuery"
-              type="search"
-              placeholder="搜索文件或目录..."
-              aria-label="搜索工作区"
-            />
-            <button v-if="searchQuery" type="button" aria-label="清除搜索" @click="clearSearch">
-              <X :size="13" />
-            </button>
-            <select v-model="searchKind" aria-label="搜索类型">
-              <option value="all">全部</option>
-              <option value="file">文件</option>
-              <option value="directory">目录</option>
-            </select>
-          </div>
-
-          <p class="reference-hint">拖动文件或文件夹到输入框以添加引用</p>
           <form v-if="isCreateFormOpen" class="inline-form" @submit.prevent="submitCreate">
-            <Plus :size="14" />
+            <FilePlus2 v-if="createKind === 'file'" :size="14" />
+            <FolderPlus v-else :size="14" />
             <input
               v-model="newEntryName"
               :placeholder="createKind === 'file' ? '文件名' : '目录名'"
@@ -593,7 +679,13 @@ function parentPath(path: string): string {
             {{ treeError || searchError || mutationError }}
           </p>
 
-          <section class="browser-panel" aria-label="工作区文件列表">
+          <section
+            class="browser-panel"
+            aria-label="工作区文件列表"
+            role="tree"
+            @contextmenu.self="openMenu($event, null)"
+          >
+            <p class="reference-hint">支持拖拽文件或文件夹到输入框，实现引用</p>
             <div v-if="isSearching" class="explorer-state compact">
               <LoaderCircle class="spin" :size="22" />
               <p>正在搜索...</p>
@@ -603,27 +695,30 @@ function parentPath(path: string): string {
               <div
                 v-for="entry in searchResults"
                 :key="`search:${entry.path}`"
-                class="entry-row search-result"
-                role="button"
+                class="tree-row search-result"
+                :class="{ selected: selectedEntry?.path === entry.path }"
+                draggable="true"
+                role="treeitem"
                 tabindex="0"
+                @dragstart="dragReference($event, entry)"
                 @contextmenu="openMenu($event, entry)"
                 @keydown.shift.f10="openMenu($event, entry)"
                 @click="handleTreeEntry(entry)"
                 @keydown.enter.prevent="handleTreeEntry(entry)"
                 @keydown.space.prevent="handleTreeEntry(entry)"
               >
-                <Folder v-if="entry.kind === 'directory'" :size="15" />
-                <File v-else :size="15" />
-                <span
-                  ><strong>{{ entry.name }}</strong
-                  ><small>{{ entry.path }}</small></span
-                >
+                <span class="row-hover" aria-hidden="true" />
+                <FileIcon :name="entry.name" :directory="entry.kind === 'directory'" />
+                <span class="row-name" :title="entry.path">{{ entry.name }}</span>
+                <small class="row-meta" :title="entry.path">{{ parentPath(entry.path) }}</small>
                 <button
                   type="button"
-                  :aria-label="`引用 ${entry.path}`"
-                  @click.stop="handleInsertReference(entry)"
+                  class="row-more"
+                  title="更多操作"
+                  aria-label="更多操作"
+                  @click.stop="openMenu($event, entry)"
                 >
-                  <AtSign :size="13" />
+                  <Ellipsis :size="14" />
                 </button>
               </div>
               <div v-if="!searchResults.length" class="explorer-state compact">
@@ -643,7 +738,7 @@ function parentPath(path: string): string {
                 v-for="row in treeRows"
                 v-else
                 :key="row.path"
-                class="entry-row"
+                class="tree-row"
                 :class="{ selected: selectedEntry?.path === row.path }"
                 draggable="true"
                 role="treeitem"
@@ -657,20 +752,29 @@ function parentPath(path: string): string {
                 @keydown.enter.prevent="handleTreeEntry(row)"
                 @keydown.space.prevent="handleTreeEntry(row)"
               >
-                <LoaderCircle v-if="row.loading" class="spin" :size="14" />
-                <ChevronDown v-else-if="row.kind === 'directory' && row.expanded" :size="14" />
-                <ChevronRight v-else-if="row.kind === 'directory'" :size="14" />
-                <span v-else class="tree-spacer" />
-                <FolderOpen v-if="row.kind === 'directory' && row.expanded" :size="15" />
-                <Folder v-else-if="row.kind === 'directory'" :size="15" />
-                <File v-else :size="15" />
-                <span class="entry-name" :title="row.path">{{ row.name }}</span>
+                <span class="row-hover" aria-hidden="true" />
+                <LoaderCircle v-if="row.loading" class="row-chevron spin" :size="14" />
+                <ChevronRight
+                  v-else-if="row.kind === 'directory'"
+                  class="row-chevron"
+                  :class="{ open: row.expanded }"
+                  :size="14"
+                />
+                <span v-else class="row-chevron-spacer" />
+                <FileIcon
+                  :name="row.name"
+                  :directory="row.kind === 'directory'"
+                  :open="row.kind === 'directory' && row.expanded"
+                />
+                <span class="row-name" :title="row.path">{{ row.name }}</span>
                 <button
                   type="button"
-                  :aria-label="`引用 ${row.path}`"
-                  @click.stop="handleInsertReference(row)"
+                  class="row-more"
+                  title="更多操作"
+                  aria-label="更多操作"
+                  @click.stop="openMenu($event, row)"
                 >
-                  <AtSign :size="13" />
+                  <Ellipsis :size="14" />
                 </button>
               </div>
               <div v-if="!isTreeLoading && !treeRows.length" class="explorer-state compact">
@@ -681,39 +785,8 @@ function parentPath(path: string): string {
               </p>
             </template>
           </section>
-
-          <footer v-if="selectedEntry" class="selection-actions">
-            <span :title="selectedEntry.path">{{ selectedEntry.name }}</span>
-            <button
-              type="button"
-              title="添加 @引用"
-              aria-label="添加 @引用"
-              @click="handleInsertReference(selectedEntry)"
-            >
-              <AtSign :size="14" />
-            </button>
-            <button
-              type="button"
-              title="重命名"
-              aria-label="重命名"
-              :disabled="!canEditWorkspace"
-              @click="openRenameForm"
-            >
-              <Pencil :size="14" />
-            </button>
-            <button
-              type="button"
-              class="danger"
-              title="删除"
-              aria-label="删除"
-              :disabled="!canEditWorkspace"
-              @click="requestDelete(selectedEntry)"
-            >
-              <Trash2 :size="14" />
-            </button>
-          </footer>
         </template>
-      </template>
+      </div>
     </template>
 
     <p v-if="menuNotice" class="menu-notice" role="status">{{ menuNotice }}</p>
@@ -732,58 +805,87 @@ function parentPath(path: string): string {
           :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
           @keydown="menuKey"
         >
-          <header :title="menu.entry.path">{{ menu.entry.name }}</header>
-          <button type="button" role="menuitem" @click="copyRelativePath(menu.entry)">
-            <Copy :size="14" />复制相对路径
-          </button>
-          <button type="button" role="menuitem" @click="runMenu('reference')">
-            <AtSign :size="14" />引用到输入框
-          </button>
-          <button
-            v-if="menu.entry.kind === 'file'"
-            type="button"
-            role="menuitem"
-            @click="locateDiff(menu.entry.path)"
-          >
-            <FileDiff :size="14" />查看文件改动
-          </button>
-          <hr />
-          <button
-            type="button"
-            role="menuitem"
-            :disabled="!canEditWorkspace"
-            @click="runMenu('file')"
-          >
-            <FilePlus2 :size="14" />新建文件
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            :disabled="!canEditWorkspace"
-            @click="runMenu('directory')"
-          >
-            <FolderPlus :size="14" />新建文件夹
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            :disabled="!canEditWorkspace"
-            @click="runMenu('rename')"
-          >
-            <Pencil :size="14" />重命名
-          </button>
-          <button type="button" role="menuitem" @click="runMenu('refresh')">
-            <RefreshCcw :size="14" />刷新文件树
-          </button>
-          <button
-            class="danger"
-            type="button"
-            role="menuitem"
-            :disabled="!canEditWorkspace"
-            @click="runMenu('delete')"
-          >
-            <Trash2 :size="14" />删除…
-          </button>
+          <template v-if="menu.entry">
+            <button type="button" role="menuitem" @click="runMenu('reference')">
+              <AtSign :size="14" />引用到 Agent
+            </button>
+            <button type="button" role="menuitem" @click="runMenu('reveal')">
+              <FolderSearch :size="14" />在文件夹中显示
+            </button>
+            <button type="button" role="menuitem" @click="copyRelativePath(menu.entry)">
+              <Copy :size="14" />复制相对路径
+            </button>
+            <button
+              v-if="menu.entry.kind === 'file'"
+              type="button"
+              role="menuitem"
+              @click="locateDiff(menu.entry.path)"
+            >
+              <FileDiff :size="14" />查看文件改动
+            </button>
+            <hr />
+            <template v-if="menu.entry.kind === 'directory'">
+              <button
+                type="button"
+                role="menuitem"
+                :disabled="!canEditWorkspace"
+                @click="runMenu('file')"
+              >
+                <FilePlus2 :size="14" />新建文件
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                :disabled="!canEditWorkspace"
+                @click="runMenu('directory')"
+              >
+                <FolderPlus :size="14" />新建文件夹
+              </button>
+            </template>
+            <button
+              type="button"
+              role="menuitem"
+              :disabled="!canEditWorkspace"
+              @click="runMenu('rename')"
+            >
+              <Pencil :size="14" />重命名
+            </button>
+            <button
+              class="danger"
+              type="button"
+              role="menuitem"
+              :disabled="!canEditWorkspace"
+              @click="runMenu('delete')"
+            >
+              <Trash2 :size="14" />删除…
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              role="menuitem"
+              :disabled="!canEditWorkspace"
+              @click="runMenu('file')"
+            >
+              <FilePlus2 :size="14" />新建文件
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              :disabled="!canEditWorkspace"
+              @click="runMenu('directory')"
+            >
+              <FolderPlus :size="14" />新建文件夹
+            </button>
+            <button type="button" role="menuitem" @click="runMenu('hidden')">
+              <EyeOff v-if="includeHidden" :size="14" /><Eye v-else :size="14" />{{
+                includeHidden ? '隐藏点文件' : '显示隐藏文件'
+              }}
+            </button>
+            <button type="button" role="menuitem" @click="runMenu('refresh')">
+              <RefreshCcw :size="14" />刷新文件树
+            </button>
+          </template>
         </div>
       </div>
       <div v-if="pendingDeleteEntry" class="confirm-backdrop">
@@ -821,6 +923,7 @@ function parentPath(path: string): string {
         :requested-path="diffPath"
         :revision="chatStore.activeAgentRuns[0]?.finishedAt ?? 0"
         :busy="chatStore.isGenerating || chatStore.hasPendingAgentRun"
+        :workspace-path="activeWorkspace.workspacePath"
       />
     </section>
     <GitWorkspacePanel
@@ -894,107 +997,6 @@ function parentPath(path: string): string {
   color: var(--ui-muted);
   font-size: 11px;
 }
-
-.workspace-explorer {
-  display: grid;
-  width: 300px;
-  min-width: 0;
-  min-height: 0;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
-  border-left: 1px solid rgba(var(--ui-accent-rgb), 0.18);
-  background: var(--ui-bg);
-  overflow: hidden;
-}
-.workspace-explorer.collapsed {
-  width: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  padding-top: 7px;
-}
-.explorer-header {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
-  padding: 12px;
-}
-.explorer-header > div {
-  display: grid;
-  min-width: 0;
-  gap: 2px;
-}
-.explorer-header strong,
-.explorer-header span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.explorer-header strong {
-  color: var(--ui-text);
-  font-size: 14px;
-}
-.explorer-header span {
-  color: var(--ui-subtle);
-  font-size: 11px;
-}
-button {
-  font: inherit;
-}
-.panel-toggle,
-.explorer-toolbar button,
-.search-row button,
-.entry-row > button,
-.selection-actions button {
-  display: grid;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 auto;
-  place-items: center;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ui-muted);
-  cursor: pointer;
-  padding: 0;
-}
-.panel-toggle:hover,
-.explorer-toolbar button:hover,
-.search-row button:hover,
-.entry-row > button:hover,
-.selection-actions button:hover {
-  border-color: rgba(var(--ui-accent-rgb), 0.28);
-  background: rgba(var(--ui-accent-rgb), 0.1);
-  color: var(--ui-accent);
-}
-.collapsed-toggle {
-  margin-top: 0;
-}
-.explorer-toolbar {
-  display: flex;
-  gap: 5px;
-  padding: 8px 10px 0;
-}
-.explorer-toolbar button:disabled {
-  cursor: wait;
-  opacity: 0.48;
-}
-.search-row {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 5px;
-  margin: 8px 10px;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.18);
-  border-radius: 8px;
-  background: rgba(var(--ui-text-rgb), 0.025);
-  color: var(--ui-subtle);
-  padding: 3px 4px 3px 8px;
-}
-.search-row input,
-.search-row select,
 .inline-form input {
   min-width: 0;
   border: 0;
@@ -1002,10 +1004,6 @@ button {
   color: var(--ui-text);
   outline: none;
   font-size: 12px;
-}
-.search-row select {
-  max-width: 62px;
-  color: var(--ui-muted);
 }
 .inline-form {
   display: grid;
@@ -1033,66 +1031,6 @@ button {
   width: 28px;
   place-items: center;
   padding: 0;
-}
-.browser-panel {
-  min-height: 0;
-  overflow: auto;
-  padding: 0 8px 8px;
-}
-.entry-row {
-  display: grid;
-  width: 100%;
-  min-width: 0;
-  min-height: 32px;
-  grid-template-columns: 16px 16px minmax(0, 1fr) 28px;
-  align-items: center;
-  gap: 5px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-text);
-  cursor: pointer;
-  padding: 0 4px;
-  text-align: left;
-}
-.entry-row:hover,
-.entry-row.selected {
-  background: rgba(var(--ui-accent-rgb), 0.09);
-}
-.entry-row.selected {
-  color: var(--ui-text);
-}
-.entry-name,
-.search-result span {
-  overflow: hidden;
-  min-width: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tree-spacer {
-  width: 14px;
-}
-.search-result {
-  grid-template-columns: 18px minmax(0, 1fr) 28px;
-  min-height: 44px;
-  padding: 4px 6px;
-}
-.search-result span {
-  display: grid;
-  gap: 2px;
-}
-.search-result strong,
-.search-result small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.search-result strong {
-  font-size: 12px;
-}
-.search-result small {
-  color: var(--ui-subtle);
-  font-size: 10px;
 }
 .explorer-state {
   display: grid;
@@ -1166,24 +1104,6 @@ button {
   background: rgba(var(--ui-danger-rgb), 0.1);
   color: var(--ui-danger);
 }
-.selection-actions .danger {
-  color: var(--ui-danger);
-}
-.selection-actions {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) repeat(3, 30px);
-  align-items: center;
-  gap: 4px;
-  border-top: 1px solid rgba(var(--ui-accent-rgb), 0.14);
-  padding: 8px 10px;
-}
-.selection-actions > span {
-  overflow: hidden;
-  color: var(--ui-muted);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .confirm-backdrop {
   position: fixed;
   z-index: 1200;
@@ -1241,9 +1161,24 @@ button {
 .workspace-explorer {
   container-type: inline-size;
   position: relative;
+  display: flex;
+  flex-direction: column;
   flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--ui-border);
   background: var(--ui-surface);
-  border-color: var(--ui-border);
+  overflow: hidden;
+}
+.workspace-explorer
+  > :not(.explorer-header):not(.explorer-resizer):not(.menu-notice):not(.collapsed-toggle) {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.workspace-explorer.collapsed {
+  width: 44px !important;
+  align-items: center;
+  padding-top: 7px;
 }
 .workspace-explorer.floating {
   position: absolute;
@@ -1265,159 +1200,374 @@ button {
   top: 0;
   bottom: 0;
 }
-
-.explorer-header {
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  height: var(--ui-header-height);
-  min-height: var(--ui-header-height);
-  gap: 4px;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-sidebar);
+button {
+  font: inherit;
 }
-.file-view-tabs {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 1;
-  height: 100%;
-  min-width: 0;
-}
-.file-view-tabs button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 8px;
-  color: var(--ui-muted);
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 12px;
-  white-space: nowrap;
-}
-.file-view-tabs button.active {
-  color: var(--ui-text);
-  background: var(--ui-bg);
-}
-@container (max-width: 280px) {
-  .file-view-tabs button {
-    padding-inline: 5px;
-    font-size: 11px;
-  }
-  .file-view-tabs button svg {
-    display: none;
-  }
-}
-.explorer-header > button {
+.collapsed-toggle,
+.header-action {
   display: grid;
-  place-items: center;
+  flex: none;
   width: 28px;
   height: 28px;
-  flex-shrink: 0;
-  border-radius: 6px;
+  place-items: center;
+  padding: 0;
   border: 0;
+  border-radius: 8px;
   background: transparent;
-  color: var(--ui-muted);
-  padding: 5px;
+  color: rgba(var(--ui-text-rgb), 0.6);
+  cursor: pointer;
 }
-.explorer-header > button:hover:not(:disabled),
-.file-view-tabs button:hover {
-  background: var(--ui-hover);
+.collapsed-toggle:hover,
+.header-action:hover {
+  background: rgba(var(--ui-text-rgb), 0.07);
   color: var(--ui-text);
-}
-.explorer-toolbar {
-  padding: 6px 10px;
-  gap: 8px;
-  justify-content: flex-end;
-}
-.explorer-toolbar button {
-  width: 24px;
-  height: 24px;
-  border: 0;
-  background: transparent;
-}
-.search-row {
-  margin: 0 10px 6px;
-  background: var(--ui-sidebar);
-  border-color: var(--ui-border);
-}
-.file-scope-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  padding: 0 14px;
-}
-.file-scope-tabs button {
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ui-muted);
-  padding: 9px 3px;
-  font-size: 12px;
-}
-.file-scope-tabs button.active {
-  border-bottom-color: var(--ui-text);
-  color: var(--ui-text);
-}
-.reference-hint {
-  margin: 7px 14px;
-  padding-left: 7px;
-  border-left: 2px solid var(--ui-subtle);
-  color: var(--ui-muted);
-  font-size: 10px;
-}
-.entry-row {
-  min-height: 31px;
-  font-size: 12px;
-}
-.entry-row > button {
-  opacity: 0;
-}
-.entry-row:hover > button,
-.entry-row > button:focus-visible {
-  opacity: 1;
-}
-.file-changes-panel {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 12px;
-}
-.changes-empty,
-.session-attachments p {
-  text-align: center;
-  color: var(--ui-muted);
-  font-size: 12px;
-  padding: 24px 10px;
-}
-.session-attachments div {
-  display: flex;
-  gap: 8px;
-  padding: 10px 14px;
-  font-size: 12px;
-}
-.session-attachments small {
-  margin-left: auto;
-  color: var(--ui-subtle);
 }
 
-.workspace-explorer {
+/* 顶部标签栏：与 参考应用 右侧工作区一致。 */
+.explorer-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 8px 8px 6px 10px;
+}
+.workspace-tabs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.workspace-tab {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.8);
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.workspace-tab:hover {
+  background: rgba(var(--ui-text-rgb), 0.05);
+  color: var(--ui-text);
+}
+.workspace-tab.active {
+  background: rgba(var(--ui-text-rgb), 0.08);
+  color: var(--ui-text);
+}
+.tab-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.workspace-tab.closable {
+  padding-right: 6px;
+}
+.tab-close {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  border-radius: 5px;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  opacity: 0;
+}
+.workspace-tab:hover .tab-close,
+.workspace-tab.active .tab-close {
+  opacity: 1;
+}
+.tab-close:hover {
+  background: rgba(var(--ui-text-rgb), 0.1);
+  color: var(--ui-text);
+}
+
+/* 新建标签页 */
+.workspace-launcher {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  overflow: auto;
+  padding: 48px 20px 24px;
+}
+.launcher-mark {
+  margin-bottom: 14px;
+  color: rgba(var(--ui-text-rgb), 0.18);
+}
+.launcher-card {
+  display: flex;
+  width: 100%;
+  max-width: 420px;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 16px;
+  background: rgba(var(--ui-text-rgb), 0.025);
+  box-shadow: inset 0 0 0 1px var(--ui-border);
+  color: var(--ui-text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.launcher-card:hover {
+  background: rgba(var(--ui-text-rgb), 0.06);
+}
+.launcher-icon {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  place-items: center;
+  border-radius: 12px;
+}
+.launcher-icon :deep(svg) {
+  width: 22px;
+  height: 22px;
+}
+.launcher-icon.amber {
+  background: rgba(245, 158, 11, 0.12);
+  color: #d97706;
+}
+.launcher-icon.orange {
+  background: rgba(249, 115, 22, 0.12);
+  color: #ea580c;
+}
+.launcher-icon.blue {
+  background: rgba(59, 130, 246, 0.12);
+  color: #2563eb;
+}
+.launcher-icon.violet {
+  background: rgba(139, 92, 246, 0.12);
+  color: #7c3aed;
+}
+.launcher-copy {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.launcher-copy strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.launcher-copy small {
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+
+/* 文件标签页 */
+.files-pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
-.workspace-explorer > :not(.browser-panel):not(.file-changes-panel):not(.explorer-resizer) {
-  flex-shrink: 0;
+.files-pane > * {
+  flex: none;
 }
-.browser-panel {
-  flex: 1;
+.files-pane > .browser-panel,
+.files-pane > .session-attachments {
+  flex: 1 1 0;
   min-height: 0;
   overflow: auto;
-  padding: 4px 10px;
+}
+.file-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 2px 12px 6px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: rgba(var(--ui-text-rgb), 0.45);
+}
+.file-search:focus-within {
+  border-color: rgba(var(--ui-accent-rgb), 0.4);
+}
+.file-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 14px;
+  outline: none;
+}
+.file-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.file-search input:disabled {
+  cursor: not-allowed;
+}
+.file-search button {
+  display: grid;
+  place-items: center;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.file-scope-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--ui-border);
+}
+.file-scope-tabs button {
+  position: relative;
+  flex: 1;
+  height: 32px;
+  border: 0;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.55);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.file-scope-tabs button:hover {
+  color: var(--ui-text);
+}
+.file-scope-tabs button.active {
+  color: var(--ui-text);
+}
+.file-scope-tabs button.active::after {
+  position: absolute;
+  right: 20%;
+  bottom: -1px;
+  left: 20%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ui-text);
+  content: '';
 }
 .reference-hint {
-  line-height: 1.6;
+  margin: 10px 16px 6px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(var(--ui-accent-rgb), 0.4);
+  color: rgba(var(--ui-text-rgb), 0.75);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.browser-panel,
+.session-attachments {
+  padding: 0 0 10px;
+}
+.session-attachments {
+  padding-top: 6px;
+}
+.files-empty {
+  margin: 0;
+  padding: 28px 16px;
+  color: var(--ui-subtle);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* 文件树行：悬停时显示圆角胶囊背景。 */
+.tree-row {
+  position: relative;
+  display: flex;
+  height: 32px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 14px 0 16px;
+  color: var(--ui-text);
+  font-size: 14px;
+  outline: none;
+  cursor: pointer;
+  user-select: none;
+}
+.tree-row > :not(.row-hover) {
+  position: relative;
+}
+.row-hover {
+  position: absolute;
+  inset: 0 8px;
+  border-radius: 17px;
+  pointer-events: none;
+}
+.tree-row:hover .row-hover,
+.tree-row:focus-visible .row-hover {
+  background: rgba(var(--ui-text-rgb), 0.05);
+}
+.tree-row.selected .row-hover {
+  background: rgba(var(--ui-text-rgb), 0.09);
+}
+.tree-row.static {
+  cursor: default;
+}
+.row-chevron {
+  flex: none;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  transition: transform 120ms ease;
+}
+.row-chevron.open {
+  transform: rotate(90deg);
+}
+.row-chevron.spin {
+  transition: none;
+}
+.row-chevron-spacer {
+  width: 14px;
+  flex: none;
+}
+.tree-row :deep(.file-icon) {
+  margin-right: 2px;
+}
+.row-name {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-meta {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  margin-left: 6px;
+  color: var(--ui-subtle);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-more {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  place-items: center;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.55);
+  cursor: pointer;
+  opacity: 0;
+}
+.tree-row:hover .row-more,
+.tree-row:focus-within .row-more,
+.tree-row.selected .row-more {
+  opacity: 1;
+}
+.row-more:hover {
+  background: rgba(var(--ui-text-rgb), 0.08);
+  color: var(--ui-text);
+}
+
+.file-changes-panel {
+  overflow: auto;
 }
 </style>

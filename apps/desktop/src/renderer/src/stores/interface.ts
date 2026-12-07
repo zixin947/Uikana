@@ -5,6 +5,9 @@ import type { WindowChromeState } from '../../../preload/windowChromeTypes'
 
 const STORAGE_KEY = 'uikana.interface.v2'
 
+export type ExplorerExtraTab = 'git' | 'vault' | 'launcher'
+export type ExplorerTab = 'files' | 'changes' | ExplorerExtraTab
+
 export const useInterfaceStore = defineStore('interface', () => {
   const preferences = ref(parseInterfacePreferences(null))
   const viewportWidth = ref(1280)
@@ -18,7 +21,30 @@ export const useInterfaceStore = defineStore('interface', () => {
   const sidebarOpen = ref(false)
   const explorerOpen = ref(false)
   const commandActivityOpen = ref(false)
-  const explorerTab = ref<'files' | 'changes' | 'git' | 'vault'>('files')
+  const explorerTab = ref<ExplorerTab>('files')
+  // 右侧工作区里“文件”“文件改动”固定显示，其余标签从“+”打开，可关闭。
+  const explorerExtraTabs = ref<ExplorerExtraTab[]>([])
+  watch(
+    explorerTab,
+    (tab) => {
+      if (tab !== 'files' && tab !== 'changes' && !explorerExtraTabs.value.includes(tab))
+        explorerExtraTabs.value = [...explorerExtraTabs.value, tab]
+    },
+    { flush: 'sync' }
+  )
+  function closeExplorerTab(tab: ExplorerExtraTab): void {
+    const tabs = explorerExtraTabs.value
+    const index = tabs.indexOf(tab)
+    if (index < 0) return
+    explorerExtraTabs.value = tabs.filter((item) => item !== tab)
+    if (explorerTab.value === tab)
+      explorerTab.value = explorerExtraTabs.value[Math.max(0, index - 1)] ?? 'files'
+  }
+  // 启动页选中某项后，用该标签替换启动页。
+  function openExplorerTab(tab: ExplorerTab): void {
+    explorerExtraTabs.value = explorerExtraTabs.value.filter((item) => item !== 'launcher')
+    explorerTab.value = tab
+  }
   const paletteOpen = ref(false)
   const toasts = ref<{ id: number; text: string; kind: 'info' | 'error' }[]>([])
   const messageTarget = ref<{ conversationId: string; messageId: string } | null>(null)
@@ -202,6 +228,9 @@ export const useInterfaceStore = defineStore('interface', () => {
     sidebarVisible,
     explorerOpen,
     explorerTab,
+    explorerExtraTabs,
+    closeExplorerTab,
+    openExplorerTab,
     commandActivityOpen,
     paletteOpen,
     messageTarget,

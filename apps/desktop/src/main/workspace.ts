@@ -1,7 +1,7 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { OpenDialogOptions } from 'electron'
 import { lstat } from 'fs/promises'
-import { basename } from 'path'
+import { basename, isAbsolute, normalize } from 'path'
 
 export interface WorkspaceSelection {
   path: string
@@ -68,6 +68,18 @@ async function selectSkillPackage(
 export function registerWorkspaceIpc(): void {
   ipcMain.handle('workspace:select-directory', async (event) => {
     return selectDirectory(BrowserWindow.fromWebContents(event.sender))
+  })
+  // 在访达中选中工作区里的文件；只接受存在的绝对路径。
+  ipcMain.handle('workspace:reveal-path', async (_event, target: unknown) => {
+    if (typeof target !== 'string' || !isAbsolute(target) || target.includes('\0')) return false
+    const path = normalize(target)
+    try {
+      await lstat(path)
+    } catch {
+      return false
+    }
+    shell.showItemInFolder(path)
+    return true
   })
   ipcMain.handle('extensions:select-skill-package', async (event) => {
     return selectSkillPackage(BrowserWindow.fromWebContents(event.sender))

@@ -1,0 +1,71 @@
+// 文件树图标：使用 Material Icon Theme（MIT）的清单与 SVG，与 参考应用 一致。
+import manifest from 'material-icon-theme/dist/material-icons.json'
+
+type IconMap = Record<string, string>
+interface IconManifest {
+  iconDefinitions: Record<string, { iconPath: string }>
+  file: string
+  folder: string
+  folderExpanded: string
+  fileNames: IconMap
+  fileExtensions: IconMap
+  folderNames: IconMap
+  folderNamesExpanded: IconMap
+  light?: Partial<
+    Pick<IconManifest, 'fileNames' | 'fileExtensions' | 'folderNames' | 'folderNamesExpanded'>
+  >
+}
+
+const icons = manifest as unknown as IconManifest
+const urls = import.meta.glob<string>('../../../../node_modules/material-icon-theme/icons/*.svg', {
+  query: '?url',
+  import: 'default',
+  eager: true
+})
+const byName = new Map(
+  Object.entries(urls).map(([path, url]) => [path.slice(path.lastIndexOf('/') + 1, -4), url])
+)
+
+function lookup(map: IconMap | undefined, key: string): string | undefined {
+  return map && Object.hasOwn(map, key) ? map[key] : undefined
+}
+
+export function fileIconName(
+  name: string,
+  isDirectory: boolean,
+  isOpen = false,
+  theme: 'light' | 'dark' = 'dark'
+): string {
+  const key = name.toLowerCase()
+  const light = theme === 'light' ? icons.light : undefined
+  if (isDirectory) {
+    const field = isOpen ? 'folderNamesExpanded' : 'folderNames'
+    return (
+      lookup(light?.[field], key) ??
+      lookup(icons[field], key) ??
+      (isOpen ? icons.folderExpanded : icons.folder)
+    )
+  }
+  const named = lookup(light?.fileNames, key) ?? lookup(icons.fileNames, key)
+  if (named) return named
+  // 从最长的扩展名开始匹配，例如 a.d.ts 先试 d.ts 再试 ts。
+  for (let index = key.indexOf('.'); index !== -1; index = key.indexOf('.', index + 1)) {
+    const extension = key.slice(index + 1)
+    const icon = lookup(light?.fileExtensions, extension) ?? lookup(icons.fileExtensions, extension)
+    if (icon) return icon
+  }
+  return icons.file
+}
+
+export function fileIconUrl(
+  name: string,
+  isDirectory: boolean,
+  isOpen = false,
+  theme: 'light' | 'dark' = 'dark'
+): string {
+  const icon = fileIconName(name, isDirectory, isOpen, theme)
+  // 少数图标的定义名与文件名不同，按清单里的路径取文件。
+  const path = icons.iconDefinitions[icon]?.iconPath ?? icon
+  const file = path.slice(path.lastIndexOf('/') + 1).replace(/\.svg$/, '')
+  return byName.get(file) ?? byName.get(isDirectory ? 'folder' : 'file') ?? ''
+}

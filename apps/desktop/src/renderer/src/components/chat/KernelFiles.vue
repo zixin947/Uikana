@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { FileDiff, History, RefreshCw } from '@lucide/vue'
+import { ChevronRight, FolderGit2, GitBranch, History, RefreshCw, Search, X } from '@lucide/vue'
 import { useDialogFocus } from '../../lib/useDialogFocus'
+import FileIcon from '../workspace/FileIcon.vue'
 
 interface Change {
   path: string
@@ -31,6 +32,7 @@ const props = defineProps<{
   requestedPath?: string
   revision?: number
   busy: boolean
+  workspacePath?: string | null
 }>()
 const emit = defineEmits<{ restored: [] }>()
 const overview = ref<FileOverview>()
@@ -49,6 +51,52 @@ let disposed = false
 let read: AbortController | undefined
 
 useDialogFocus(dialog, dialogOpen, () => void discard())
+
+const query = ref('')
+const groupOpen = ref(true)
+const workspaceName = computed(() => {
+  const path = props.workspacePath ?? ''
+  return path.split(/[/\\]/).filter(Boolean).pop() || '工作区'
+})
+const changes = computed(() => {
+  const needle = query.value.trim().toLowerCase()
+  const items = overview.value?.changes ?? []
+  return needle ? items.filter((item) => item.path.toLowerCase().includes(needle)) : items
+})
+const totals = computed(() =>
+  (overview.value?.changes ?? []).reduce(
+    (sum, item) => ({
+      insertions: sum.insertions + (item.insertions ?? 0),
+      deletions: sum.deletions + (item.deletions ?? 0)
+    }),
+    { insertions: 0, deletions: 0 }
+  )
+)
+
+function baseName(path: string): string {
+  return path.split('/').pop() || path
+}
+
+function parentPath(path: string): string {
+  const index = path.lastIndexOf('/')
+  return index > 0 ? path.slice(0, index) : ''
+}
+
+// Git porcelain 状态码：未跟踪文件按 参考应用 显示为 U。
+function statusLetter(status: string): string {
+  if (status === '??') return 'U'
+  return status.replace(/\s/g, '').slice(0, 1) || 'M'
+}
+
+function toggle(path: string): void {
+  if (selection.value === path) {
+    selection.value = ''
+    diff.value = ''
+    truncated.value = false
+    return
+  }
+  void reload(path)
+}
 
 function endpoint(conversationId: string, action: string): string {
   return `http://127.0.0.1:8000/api/v1/conversations/${encodeURIComponent(conversationId)}/kernel/${action}`
@@ -195,47 +243,91 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="kernel-files">
-    <header>
-      <strong>文件改动</strong>
+    <header class="changes-head">
+      <span class="changes-title"><GitBranch :size="15" />工作目录</span>
       <button
         type="button"
+        class="icon-button"
+        title="刷新文件改动"
         aria-label="刷新文件改动"
         :disabled="loading || busy"
         @click="reload(selection)"
       >
-        <RefreshCw :size="14" />
+        <RefreshCw :size="14" :class="{ spin: loading }" />
       </button>
     </header>
-    <p v-if="error" role="alert" class="error">{{ error }}</p>
-    <p v-if="notice" role="status">{{ notice }}</p>
-    <p v-if="busy" role="status">回合结束后可查看改动和检查点。</p>
-    <p v-else-if="loading" role="status">正在读取 Kernel…</p>
-    <p v-else-if="overview && !overview.repo">Git 工作区可查看逐文件 Diff。</p>
-    <p v-else-if="overview && !overview.changes.length">暂无 Git 文件改动。</p>
-    <ul v-if="overview?.changes.length">
-      <li v-for="item in overview.changes" :key="item.path">
-        <button
-          class="file"
-          type="button"
-          :aria-pressed="selection === item.path"
-          @click="reload(item.path)"
-        >
-          <FileDiff :size="15" />
-          <span :title="item.path">{{ item.path }}</span>
-          <small v-if="item.insertions != null" class="added">+{{ item.insertions }}</small>
-          <small v-if="item.deletions != null" class="removed">−{{ item.deletions }}</small>
-          <small>{{ item.status }}</small>
-        </button>
-      </li>
-    </ul>
-    <pre v-if="diff" tabindex="0" aria-label="文件 Diff"><code><span
-      v-for="(line, index) in diff.split('\n')"
-      :key="index"
-      :class="{ added: line.startsWith('+'), removed: line.startsWith('-') }"
-    >{{ line }}{{ '\n' }}</span></code></pre>
-    <p v-if="truncated">此 Diff 已截断。</p>
-    <section v-if="overview?.checkpoints.some((point) => point.files)">
-      <h3><History :size="15" /> 文件检查点</h3>
+    <div v-if="workspacePath" class="workspace-chip" :title="workspacePath">
+      <FolderGit2 :size="15" />
+      <span class="chip-name">{{ workspaceName }}</span>
+      <span class="chip-path">{{ workspacePath }}</span>
+    </div>
+    <div class="change-search">
+      <Search :size="15" />
+      <input
+        v-model="query"
+        type="search"
+        placeholder="搜索改动文件..."
+        aria-label="搜索改动文件"
+      />
+      <button v-if="query" type="button" aria-label="清除搜索" @click="query = ''">
+        <X :size="13" />
+      </button>
+    </div>
+    <p v-if="error" role="alert" class="note error">{{ error }}</p>
+    <p v-if="notice" role="status" class="note">{{ notice }}</p>
+    <p v-if="busy" role="status" class="note">回合结束后可查看改动和检查点。</p>
+    <p v-else-if="loading && !overview" role="status" class="note">正在读取文件改动…</p>
+    <p v-else-if="overview && !overview.repo" class="empty">
+      当前工作目录不是 Git 仓库，无法逐文件查看改动。
+    </p>
+    <p v-else-if="overview && !overview.changes.length" class="empty">暂无文件改动</p>
+
+    <template v-if="overview?.changes.length">
+      <button
+        type="button"
+        class="group-row"
+        :aria-expanded="groupOpen"
+        @click="groupOpen = !groupOpen"
+      >
+        <ChevronRight class="chevron" :class="{ open: groupOpen }" :size="14" />
+        <span class="group-name">{{ workspaceName }}</span>
+        <span class="group-meta">· {{ overview.changes.length }} 个文件改动</span>
+        <small v-if="totals.insertions" class="added">+{{ totals.insertions }}</small>
+        <small v-if="totals.deletions" class="removed">−{{ totals.deletions }}</small>
+      </button>
+      <ul v-if="groupOpen" class="change-list">
+        <li v-for="item in changes" :key="item.path">
+          <button
+            class="change-row"
+            type="button"
+            :aria-pressed="selection === item.path"
+            :title="item.path"
+            @click="toggle(item.path)"
+          >
+            <FileIcon :name="baseName(item.path)" :size="16" />
+            <span class="change-name">{{ baseName(item.path) }}</span>
+            <span class="change-dir">{{ parentPath(item.path) }}</span>
+            <small v-if="item.insertions" class="added">+{{ item.insertions }}</small>
+            <small v-if="item.deletions" class="removed">−{{ item.deletions }}</small>
+            <span class="status" :class="`status-${statusLetter(item.status)}`">{{
+              statusLetter(item.status)
+            }}</span>
+          </button>
+          <template v-if="selection === item.path && diff">
+            <pre tabindex="0" aria-label="文件 Diff"><code><span
+              v-for="(line, index) in diff.split('\n')"
+              :key="index"
+              :class="{ added: line.startsWith('+'), removed: line.startsWith('-') }"
+            >{{ line }}{{ '\n' }}</span></code></pre>
+            <p v-if="truncated" class="note">此 Diff 已截断。</p>
+          </template>
+        </li>
+        <li v-if="!changes.length" class="empty">没有匹配的改动文件</li>
+      </ul>
+    </template>
+
+    <section v-if="overview?.checkpoints.some((point) => point.files)" class="checkpoints">
+      <h3><History :size="14" />文件检查点</h3>
       <ul>
         <li
           v-for="point in overview.checkpoints
@@ -245,13 +337,13 @@ onBeforeUnmount(() => {
           :key="point.turn"
         >
           <button
-            class="file"
+            class="change-row"
             type="button"
             :disabled="loading || busy"
             @click="createPreview(point.turn)"
           >
-            <span :title="point.prompt">{{ point.prompt }}</span>
-            <small>{{ point.files }} 个文件</small>
+            <span class="change-name" :title="point.prompt">{{ point.prompt }}</span>
+            <small class="change-dir">{{ point.files }} 个文件</small>
           </button>
         </li>
       </ul>
@@ -287,72 +379,212 @@ onBeforeUnmount(() => {
 <style scoped>
 .kernel-files {
   min-width: 0;
-  padding: 12px 14px;
+  padding: 4px 0 12px;
   overflow: auto;
-  color: var(--text);
-}
-header,
-h3,
-footer,
-.file {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-header,
-.file {
-  justify-content: space-between;
-}
-h3 {
-  font-size: 13px;
-  margin-top: 16px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 8px 0;
-}
-.file {
-  width: 100%;
-  text-align: left;
-}
-.file span {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--ui-text);
+  font-size: 14px;
 }
 button {
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  font: inherit;
   color: inherit;
-  background: var(--surface);
   cursor: pointer;
 }
 button:disabled {
   opacity: 0.5;
   cursor: default;
 }
-button[aria-pressed='true'] {
-  background: var(--surface-hover);
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
-li + li {
-  margin-top: 4px;
+.changes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 32px;
+  padding: 0 12px 0 16px;
 }
-small,
-p {
-  color: var(--muted);
+.changes-title,
+.checkpoints h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: rgba(var(--ui-text-rgb), 0.8);
+  font-size: 13px;
+  font-weight: 500;
+}
+.icon-button {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--ui-text-rgb), 0.6);
+}
+.icon-button:hover:enabled {
+  background: rgba(var(--ui-text-rgb), 0.07);
+  color: var(--ui-text);
+}
+.workspace-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 12px 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: rgba(var(--ui-text-rgb), 0.6);
+  font-size: 13px;
+}
+.chip-name {
+  flex: none;
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.chip-path {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-subtle);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.change-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin: 0 12px 8px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: rgba(var(--ui-text-rgb), 0.45);
+}
+.change-search:focus-within {
+  border-color: rgba(var(--ui-accent-rgb), 0.4);
+}
+.change-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text);
+  font-size: 14px;
+  outline: none;
+}
+.change-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.change-search button {
+  display: grid;
+  place-items: center;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+}
+.note,
+.empty {
+  margin: 6px 16px;
+  color: var(--ui-muted);
   font-size: 12px;
 }
-pre {
-  max-height: 380px;
-  overflow: auto;
-  margin: 12px 0;
-  padding: 8px;
-  border: 1px solid var(--border);
-  font-size: 11px;
+.empty {
+  padding: 22px 0;
+  color: var(--ui-subtle);
+  font-size: 13px;
+  text-align: center;
+}
+.group-row,
+.change-row {
+  display: flex;
+  width: calc(100% - 16px);
+  height: 32px;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 17px;
+  background: transparent;
+  text-align: left;
+}
+.group-row:hover,
+.change-row:hover:enabled {
+  background: rgba(var(--ui-text-rgb), 0.05);
+}
+.change-row[aria-pressed='true'] {
+  background: rgba(var(--ui-text-rgb), 0.09);
+}
+.chevron {
+  flex: none;
+  color: rgba(var(--ui-text-rgb), 0.45);
+  transition: transform 120ms ease;
+}
+.chevron.open {
+  transform: rotate(90deg);
+}
+.group-name {
+  flex: none;
+  font-weight: 500;
+}
+.group-meta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.change-row {
+  padding-left: 30px;
+}
+.change-name {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.change-dir {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  color: var(--ui-subtle);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+small {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.status {
+  width: 14px;
+  flex: none;
+  color: var(--ui-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+.status-U,
+.status-A {
+  color: #519c73;
+}
+.status-M {
+  color: #c5933a;
+}
+.status-D {
+  color: #ce636b;
 }
 .added {
   color: #519c73;
@@ -361,33 +593,79 @@ pre {
 .error {
   color: #ce636b;
 }
+pre {
+  max-height: 380px;
+  overflow: auto;
+  margin: 4px 12px 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.checkpoints {
+  margin-top: 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ui-border);
+}
+.checkpoints h3 {
+  margin: 0;
+  padding: 6px 16px;
+}
+.checkpoints .change-row {
+  padding-left: 16px;
+}
+.spin {
+  animation: spin 900ms linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .rewind-backdrop {
   position: fixed;
   inset: 0;
   z-index: 80;
   display: grid;
   place-items: center;
-  background: #0008;
+  background: var(--ui-overlay);
 }
 .rewind-dialog {
   width: min(420px, calc(100vw - 32px));
   max-height: 75vh;
   overflow: auto;
   padding: 18px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--ui-border);
   border-radius: 12px;
-  background: var(--surface, #242424);
-  color: var(--text);
+  background: var(--ui-elevated);
+  color: var(--ui-text);
 }
 .rewind-dialog h2 {
   margin: 0;
   font-size: 16px;
 }
+.rewind-dialog p {
+  color: var(--ui-muted);
+  font-size: 13px;
+}
+.rewind-dialog ul {
+  margin: 8px 0;
+}
 .rewind-dialog li {
   overflow-wrap: anywhere;
+  font-size: 12px;
 }
-footer {
+.rewind-dialog footer {
+  display: flex;
   justify-content: flex-end;
+  gap: 8px;
   margin-top: 14px;
+}
+.rewind-dialog footer button {
+  padding: 6px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 7px;
+  background: var(--ui-surface);
 }
 </style>
