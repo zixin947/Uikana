@@ -136,6 +136,10 @@ class KernelTurn:
     vault_filter: VaultPathFilter | None = None
     vault_reads: dict[str, VaultAttribution] = field(default_factory=dict)
     vault_attributions: dict[str, VaultAttribution] = field(default_factory=dict)
+    # 已发出的正文与思考长度（UTF-16 单位，与前端字符串长度一致），
+    # 用来标记每个工具调用落在思维链和正文的哪个位置。
+    content_units: int = 0
+    thinking_units: int = 0
 
     def set_mode(self, mode: str) -> None:
         self.collaboration_mode = mode
@@ -162,6 +166,14 @@ class KernelTurn:
                     pending.cancel()
             with CancelScope(shield=True):
                 await asyncio.gather(work, stopped, return_exceptions=True)
+
+    def delta(self, kind: str, delta: str) -> bytes:
+        units = len(delta.encode("utf-16-le")) // 2
+        if kind == "agent_message_chunk":
+            self.content_units += units
+            return encode_sse("delta", {"delta": delta})
+        self.thinking_units += units
+        return self.message("thinking_delta", delta=delta)
 
     def message(self, kind: str, **fields: Any) -> bytes:
         return encode_sse(
@@ -310,6 +322,27 @@ def _config_text(
     if window is not None:
         lines.append(f"context_window = {window}")
     return "\n".join(lines) + "\n"
+
+
+_TOOL_OUTPUT_LIMIT = 4000
+
+
+def _tool_output(update: JsonObject, secret: str) -> str:
+    """取工具结果的文本，供界面展开查看；超长时截断。"""
+    parts: list[str] = []
+    content = update.get("content")
+    for item in content if isinstance(content, list) else []:
+        block = _object(_object(item).get("content"))
+        if block.get("type") == "text":
+            parts.append(_text(block.get("text")))
+    text = "\n".join(part for part in parts if part)
+    if not text and isinstance(update.get("rawOutput"), str):
+        text = update["rawOutput"]
+    if secret:
+        text = text.replace(secret, "[redacted]")
+    if len(text) > _TOOL_OUTPUT_LIMIT:
+        text = text[:_TOOL_OUTPUT_LIMIT] + "\n…（输出过长，已截断）"
+    return text
 
 
 def _tool_args(raw: JsonObject, root: Path, secret: str) -> JsonObject:
@@ -1060,10 +1093,9 @@ class KernelRuntime:
                         await client.reject(packet)
             result = await turn.until_cancelled(prompt_task)
             if turn.vault_filter:
-                if delta := turn.vault_filter.finish("agent_message_chunk"):
-                    yield encode_sse("delta", {"delta": delta})
-                if delta := turn.vault_filter.finish("agent_thought_chunk"):
-                    yield turn.message("thinking_delta", delta=delta)
+                for channel in ("agent_message_chunk", "agent_thought_chunk"):
+                    if delta := turn.vault_filter.finish(channel):
+                        yield turn.delta(channel, delta)
             native_reason = _text(result.get("stopReason"))
             vendor = _object(_object(result.get("_meta")).get("kernel.io"))
             transcript = _text(vendor.get("transcriptPath"))
@@ -1228,7 +1260,7 @@ class KernelRuntime:
             ledger.append(
                 {
                     **fact,
-                    "id": f'{step["toolCallId"]}:started',
+                    "id": f"{step['toolCallId']}:started",
                     "event": "started",
                     "status": "started",
                     "created_at": turn.run.created_at,
@@ -1238,7 +1270,7 @@ class KernelRuntime:
                 ledger.append(
                     {
                         **fact,
-                        "id": f'{step["toolCallId"]}:done',
+                        "id": f"{step['toolCallId']}:done",
                         "event": "done",
                         "status": (
                             "succeeded" if step["status"] == "completed" else "failed"
@@ -1287,9 +1319,7 @@ class KernelRuntime:
             if turn.vault_filter:
                 delta = turn.vault_filter.feed(kind, delta)
             if delta:
-                if kind == "agent_message_chunk":
-                    return encode_sse("delta", {"delta": delta})
-                return turn.message("thinking_delta", delta=delta)
+                return turn.delta(kind, delta)
         tool_id = _text(update.get("toolCallId"))
         if kind == "tool_call" and tool_id:
             tool_name = _text(update.get("name") or update.get("title"))
@@ -1308,6 +1338,9 @@ class KernelRuntime:
                 "toolName": tool_name,
                 "toolCallId": f"{turn.run.id}:{tool_id}",
                 "args": args,
+                "startedAt": now_ms(),
+                "contentOffset": turn.content_units,
+                "thinkingOffset": turn.thinking_units,
             }
             if len(turn.run.steps) < 200:
                 turn.run.steps.append(
@@ -1328,13 +1361,19 @@ class KernelRuntime:
                     and len(turn.vault_attributions) < 32
                 ):
                     turn.vault_attributions[source.path] = source
+                finished = {"finishedAt": now_ms()}
+                if output := _tool_output(update, secret):
+                    if turn.vault_filter:
+                        output = turn.vault_filter.redact(output)
+                    finished["output"] = output
                 for step in reversed(turn.run.steps):
                     if step["toolCallId"] == turn.tools[tool_id]["toolCallId"]:
-                        step["status"] = status
+                        step.update(finished, status=status)
                         break
                 return turn.message(
                     "tool_call_done",
                     **turn.tools.pop(tool_id),
+                    **finished,
                     result={"ok": status == "completed"},
                 )
             return turn.message("tool_call_progress", **turn.tools[tool_id])

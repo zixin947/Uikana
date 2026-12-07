@@ -16,7 +16,9 @@ import MessageNavigator from '../components/chat/MessageNavigator.vue'
 import TerminalDock from '../components/terminal/TerminalDock.vue'
 import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
-import ExecutionTimeline from '../components/chat/ExecutionTimeline.vue'
+import AgentTurn from '../components/chat/AgentTurn.vue'
+import RunInputComposer from '../components/chat/RunInputComposer.vue'
+import { buildTurnBlocks, countSteps, groupTurnItems } from '../lib/agentTurn'
 import { useDialogFocus } from '../lib/useDialogFocus'
 import { sanitizeExtensionText } from '../stores/extensions'
 import { permissionModes } from '../lib/agentPermissionMode'
@@ -56,29 +58,55 @@ watch(
   { immediate: true }
 )
 
-// 回合摘要跟随触发它的用户消息显示，位于对应回复之前；找不到触发消息的回合排在末尾。
-const visibleRuns = computed(() =>
+// 每个回合挂到它产生的助手回复上，过程与正文一起显示；还没有回复的回合跟在触发消息后，
+// 找不到触发消息的排在末尾。
+const sortedRuns = computed(() =>
   activeAgentRuns.value
-    .filter(
-      (run) => run.steps?.length || run.status === 'running' || run.status === 'waiting_approval'
-    )
     .slice()
     .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0))
 )
 const runPlacement = computed(() => {
-  const messageIds = new Set(activeMessages.value.map((message) => message.id))
+  const messages = activeMessages.value
+  const index = new Map(messages.map((message, position) => [message.id, position]))
+  const byAssistant = new Map<string, AgentRun>()
   const byMessage = new Map<string, AgentRun[]>()
   const orphans: AgentRun[] = []
-  for (const run of visibleRuns.value) {
-    const trigger = run.triggerMessageId
-    if (trigger && messageIds.has(trigger)) {
-      byMessage.set(trigger, [...(byMessage.get(trigger) ?? []), run])
+  for (const run of sortedRuns.value) {
+    const linked = messages.find((message) => message.completedRunId === run.id)
+    let assistant = linked?.id
+    const trigger = run.triggerMessageId ? index.get(run.triggerMessageId) : undefined
+    if (!assistant && trigger !== undefined) {
+      for (const message of messages.slice(trigger + 1)) {
+        if (message.role === 'user') break
+        if (message.role === 'assistant') {
+          assistant = message.id
+          break
+        }
+      }
+    }
+    if (assistant) {
+      byAssistant.set(assistant, run)
+      continue
+    }
+    if (!run.steps?.length && !isLiveRun(run)) continue
+    if (trigger !== undefined) {
+      const id = messages[trigger].id
+      byMessage.set(id, [...(byMessage.get(id) ?? []), run])
     } else {
       orphans.push(run)
     }
   }
-  return { byMessage, orphans }
+  return { byAssistant, byMessage, orphans }
 })
+
+function isLiveRun(run: AgentRun | undefined | null): boolean {
+  return run?.status === 'running' || run?.status === 'waiting_approval'
+}
+
+function runOnlyTurn(run: AgentRun): { process: ReturnType<typeof groupTurnItems>; steps: number } {
+  const process = groupTurnItems(buildTurnBlocks('', '', run.steps ?? []))
+  return { process, steps: countSteps(process) }
+}
 
 function showFileDecisions(): void {
   ui.explorerOpen = true
@@ -391,18 +419,28 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 "
                 :can-delete="!isGenerating"
                 :can-branch="!isGenerating && !isBranchingConversation"
+                :run="runPlacement.byAssistant.get(message.id) ?? null"
+                :live="isLiveRun(runPlacement.byAssistant.get(message.id))"
                 @branch="handleBranchMessage"
                 @delete="handleDeleteMessage"
                 @edit="handleEditMessage"
                 @retry="handleRetryMessage"
-              />
-
-              <ExecutionTimeline
-                v-for="run in runPlacement.byMessage.get(message.id) ?? []"
-                :key="run.id"
-                :run="run"
                 @changes="showFileDecisions"
               />
+
+              <div
+                v-for="run in runPlacement.byMessage.get(message.id) ?? []"
+                :key="run.id"
+                class="standalone-turn"
+              >
+                <AgentTurn
+                  :run="run"
+                  v-bind="runOnlyTurn(run)"
+                  :live="isLiveRun(run)"
+                  @changes="showFileDecisions"
+                />
+                <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
+              </div>
 
               <ContextDivider
                 v-if="contextDividerSet.has(message.id)"
@@ -411,12 +449,15 @@ function getRelativePath(args?: Record<string, unknown>): string {
               />
             </template>
 
-            <ExecutionTimeline
-              v-for="run in runPlacement.orphans"
-              :key="run.id"
-              :run="run"
-              @changes="showFileDecisions"
-            />
+            <div v-for="run in runPlacement.orphans" :key="run.id" class="standalone-turn">
+              <AgentTurn
+                :run="run"
+                v-bind="runOnlyTurn(run)"
+                :live="isLiveRun(run)"
+                @changes="showFileDecisions"
+              />
+              <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
+            </div>
           </main>
 
           <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
@@ -526,6 +567,11 @@ function getRelativePath(args?: Record<string, unknown>): string {
 </template>
 
 <style scoped>
+.standalone-turn {
+  align-self: center;
+  width: min(100%, 900px);
+  padding: 10px 4px 0;
+}
 .approval-native-plan {
   max-height: 240px;
   overflow: auto;

@@ -13,7 +13,10 @@ import {
 import { computed, ref } from 'vue'
 import { contextMessage, parseMessageContext } from '../../lib/composerContext'
 import { useDialogFocus } from '../../lib/useDialogFocus'
-import type { ChatMessage } from '../../stores/chat'
+import type { AgentRun, ChatMessage } from '../../stores/chat'
+import { buildTurnBlocks, countSteps, groupTurnItems, splitTurn } from '../../lib/agentTurn'
+import AgentTurn from './AgentTurn.vue'
+import RunInputComposer from './RunInputComposer.vue'
 import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
@@ -29,6 +32,8 @@ const props = defineProps<{
   canEdit: boolean
   canDelete: boolean
   canBranch: boolean
+  run?: AgentRun | null
+  live?: boolean
 }>()
 
 const vault = useVaultStore()
@@ -46,7 +51,19 @@ const emit = defineEmits<{
   edit: [messageId: string, content: string]
   retry: [messageId: string]
   branch: [messageId: string]
+  changes: []
 }>()
+
+// 助手回复按发生顺序拆成过程与最后一段正文，过程交给 AgentTurn 展示。
+const turn = computed(() => {
+  if (props.message.role !== 'assistant') return null
+  const items = groupTurnItems(
+    buildTurnBlocks(props.message.thinking ?? '', props.message.content, props.run?.steps ?? [])
+  )
+  const { process, final } = splitTurn(items)
+  if (!process.length && !props.live) return null
+  return { process, final, steps: countSteps(items) }
+})
 
 const messageContext = computed(() =>
   props.message.role === 'user'
@@ -160,18 +177,14 @@ function getRoleLabel(role: ChatMessage['role']): string {
       {{ getRoleLabel(message.role) }}
     </div>
 
-    <details
-      v-if="message.thinking"
-      class="message-thinking"
-      :open="!message.content.trim()"
-      aria-label="思考过程"
-    >
-      <summary>
-        <span class="thinking-dot" aria-hidden="true" />
-        {{ message.content.trim() ? '思考记录' : '正在思考' }}
-      </summary>
-      <MarkdownRenderer :content="message.thinking" />
-    </details>
+    <AgentTurn
+      v-if="turn"
+      :run="run"
+      :process="turn.process"
+      :steps="turn.steps"
+      :live="!!live"
+      @changes="emit('changes')"
+    />
 
     <form v-if="isEditing" class="edit-form" @submit.prevent="submitEdit">
       <textarea v-model="editDraft" aria-label="编辑用户消息" />
@@ -188,6 +201,9 @@ function getRoleLabel(role: ChatMessage['role']): string {
       </div>
     </form>
 
+    <template v-else-if="turn">
+      <MarkdownRenderer v-if="turn.final" :content="turn.final" />
+    </template>
     <MarkdownRenderer v-else-if="messageContext.text" :content="messageContext.text" />
     <p
       v-else-if="
@@ -199,6 +215,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     >
       思考中…
     </p>
+    <RunInputComposer v-if="run?.status === 'running'" :run-id="run.id" />
     <div v-if="messageContext.tools.length" class="message-references">
       <span
         v-for="tool in messageContext.tools"
@@ -526,42 +543,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
   margin: 0;
   line-height: 1.65;
   white-space: pre-wrap;
-}
-
-.message-thinking {
-  margin-top: 10px;
-  border-top: 1px solid rgba(var(--ui-text-rgb), 0.2);
-  color: var(--ui-muted);
-  padding-top: 8px;
-}
-
-.message-thinking summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--ui-muted);
-  cursor: pointer;
-  font-size: 11px;
-  font-weight: 700;
-  list-style: none;
-}
-
-.message-thinking summary::-webkit-details-marker {
-  display: none;
-}
-
-.thinking-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ui-accent);
-  box-shadow: 0 0 0 3px rgba(var(--ui-accent-rgb), 0.12);
-}
-
-.message-thinking :deep(.markdown-body) {
-  margin-top: 8px;
-  color: var(--ui-muted);
-  font-size: 12px;
 }
 
 .message.empty .message-placeholder {
@@ -962,11 +943,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
   color: var(--ui-muted);
   margin-bottom: 9px;
 }
-.message-thinking {
-  padding: 8px 0;
-  border-top: 0;
-  color: var(--ui-muted);
-}
 .message-actions {
   gap: 14px;
 }
@@ -1066,9 +1042,5 @@ function getRoleLabel(role: ChatMessage['role']): string {
 }
 .message.user .copy-action {
   order: 99;
-}
-.message-thinking summary {
-  font-size: 13px;
-  color: rgba(var(--ui-text-rgb), 0.45);
 }
 </style>

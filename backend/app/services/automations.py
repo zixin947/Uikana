@@ -234,7 +234,8 @@ class AutomationService:
 
     async def tick(self) -> list[AutomationRunOut]:
         """启动所有到期任务，返回本次启动的运行。"""
-        now = now_ms()
+        # 与计算 nextRunAt 用同一个时钟，避免两边时间基准不一致。
+        now = int(self._clock().timestamp() * 1000)
         started: list[AutomationRunOut] = []
         for record in self._store.read_items(TASKS_INDEX):
             due = record.get("nextRunAt")

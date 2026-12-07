@@ -17,6 +17,7 @@ import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 import { ChatStreamError, formatChatStreamError } from './chatErrors'
 import { vaultAttributions, vaultAuthorization } from '../lib/vault'
 import type { VaultAttribution, VaultFocus } from '../lib/vault'
+import type { TurnStep } from '../lib/agentTurn'
 import { useInterfaceStore } from './interface'
 import { useVaultStore } from './vault'
 
@@ -241,12 +242,7 @@ export interface KernelGoal {
   stopCause?: string
 }
 
-export interface KernelStep {
-  toolCallId: string
-  toolName: string
-  args: Record<string, unknown>
-  status: string
-}
+export type KernelStep = TurnStep
 
 export interface AgentRun {
   goal?: KernelGoal
@@ -2240,10 +2236,15 @@ export const useChatStore = defineStore('chat', () => {
     if (kind === 'tool_call_started' || kind === 'tool_call_done') {
       const run = agentRuns.value[runId]
       if (!run || typeof data.toolCallId !== 'string') return
+      const steps = run.steps ?? []
+      const previous = steps.find((item) => item.toolCallId === data.toolCallId)
+      const number = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isFinite(value) ? value : undefined
       const step: KernelStep = {
+        ...previous,
         toolCallId: data.toolCallId,
-        toolName: String(data.toolName ?? ''),
-        args: isPlainRecord(data.args) ? data.args : {},
+        toolName: String(data.toolName ?? previous?.toolName ?? ''),
+        args: isPlainRecord(data.args) ? data.args : (previous?.args ?? {}),
         status:
           kind === 'tool_call_started'
             ? 'running'
@@ -2251,8 +2252,15 @@ export const useChatStore = defineStore('chat', () => {
               ? 'completed'
               : 'failed'
       }
-      const steps = run.steps ?? []
-      run.steps = [...steps.filter((item) => item.toolCallId !== step.toolCallId), step]
+      for (const key of ['startedAt', 'finishedAt', 'thinkingOffset', 'contentOffset'] as const) {
+        const value = number(data[key])
+        if (value !== undefined) step[key] = value
+      }
+      if (typeof data.output === 'string') step.output = data.output
+      // 原位更新，保持调用顺序。
+      run.steps = previous
+        ? steps.map((item) => (item.toolCallId === step.toolCallId ? step : item))
+        : [...steps, step]
       return
     }
     if (kind === 'approval_requested' || kind === 'approval_resolved') {

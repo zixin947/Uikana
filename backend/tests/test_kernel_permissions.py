@@ -1,3 +1,4 @@
+import json
 import tomllib
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +9,7 @@ from httpx import AsyncClient
 from app.schemas.agent_runtime import AgentRunOut
 from app.services.kernel_acp import AcpError
 from app.services.kernel_runtime import (
+    KernelRuntime,
     KernelTurn,
     _can_grant_for_session,
     _config_text,
@@ -139,3 +141,77 @@ def test_native_ask_tool_disabled(tmp_path: Path, bound_workspace: bool) -> None
     tools = tomllib.loads(text)["tools"]
     assert tools["disabled"] == ["ask"]
     assert "ask" not in tools["enabled"]
+
+
+def test_tool_steps_record_position_timing_and_output(tmp_path: Path) -> None:
+    timestamp = now_ms()
+    turn = KernelTurn(
+        AgentRunOut(
+            id=uuid4(),
+            conversationId="conv_steps",
+            triggerMessageId=None,
+            status="running",
+            workspacePath=str(tmp_path),
+            workspacePlatform="macos",
+            toolApprovalMode="auto",
+            model="test",
+            failureReason=None,
+            interruptedReason=None,
+            createdAt=timestamp,
+            updatedAt=timestamp,
+            startedAt=timestamp,
+            finishedAt=None,
+        )
+    )
+
+    def send(update: dict) -> dict:
+        event = KernelRuntime.update(turn, tmp_path, update, "sk-secret")
+        assert event is not None
+        return json.loads(event.decode().split("data: ", 1)[1])
+
+    send(
+        {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "先看看😀"},
+        }
+    )
+    send(
+        {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "好"},
+        }
+    )
+    started = send(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "name": "bash",
+            "rawInput": {"command": "ls"},
+        }
+    )
+    # 偏移按 UTF-16 计数，emoji 占两个单位。
+    assert started["thinkingOffset"] == 5 and started["contentOffset"] == 1
+    assert started["startedAt"] >= timestamp
+    done = send(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": "a.md\nkey=sk-secret\n" + "x" * 5000,
+                    },
+                }
+            ],
+        }
+    )
+    assert done["result"] == {"ok": True}
+    assert done["finishedAt"] >= started["startedAt"]
+    assert done["output"].startswith("a.md\nkey=[redacted]\n")
+    assert done["output"].endswith("（输出过长，已截断）")
+    step = turn.run.steps[0]
+    assert step["status"] == "completed" and step["thinkingOffset"] == 5
+    assert step["output"] == done["output"]
