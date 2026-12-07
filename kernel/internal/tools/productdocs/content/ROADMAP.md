@@ -27,7 +27,7 @@ This page tracks what Kernel 2.x still has to deliver, how it ships, and which d
 | --- | --- |
 | R1 | A `studio-v2.*` tag builds Studio for macOS, Windows and Linux, and `uikana-kernel` CLI archives for `darwin`, `linux` and `windows` on `amd64` and `arm64` (`.github/workflows/release-studio.yml`). |
 | R2 | Studio updates itself in place from the release it was installed from ([Studio release runbook](./STUDIO_RELEASE.md)). |
-| R3 | The same release publishes the CLI to npm and to the `uikana-maintainers/kernel` Homebrew tap. A stable version such as `2.21.0` moves npm `latest`; a candidate skips Homebrew. |
+| R3 | The same release publishes the CLI to npm and to the `uikana/kernel` Homebrew tap. A stable version such as `2.21.0` moves npm `latest`; a candidate skips Homebrew. |
 | R4 | 1.x no longer publishes the CLI to npm, Homebrew or the CLI update pointers. |
 | R5 | The next stable `studio-v2.*` release MUST NOT be tagged until every gate in [General availability](#general-availability) is met, because R3 makes it the release that moves `npm i -g kernel` and `brew install` from 1.x to 2.x. |
 | R6 | Planned, not in place: stable releases follow a weekly train. Builds publish to npm `next` as they land, and one fixed day each week promotes the previous week's `next` to `latest` unless a P0 or P1 regression is open. Today every stable tag moves `latest` at once. |
