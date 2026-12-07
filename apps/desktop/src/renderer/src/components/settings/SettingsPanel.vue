@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import {
+  ArrowLeft,
   Palette,
   Keyboard,
   Plug,
-  X,
   Database,
   Puzzle,
   RefreshCw,
@@ -58,8 +58,10 @@ const activeTab = computed({
 
 <template>
   <Teleport to="body">
-    <div v-if="isSettingsOpen" class="settings-layer" @click.self="settingsStore.closeSettings">
-      <aside
+    <!-- 与 参考应用 一致：设置占满窗口，左侧导航，底部返回。 -->
+    <div v-if="isSettingsOpen" class="settings-layer">
+      <div class="settings-drag" aria-hidden="true" />
+      <section
         ref="panelRef"
         class="settings-panel"
         role="dialog"
@@ -67,38 +69,27 @@ const activeTab = computed({
         aria-label="设置"
         tabindex="-1"
       >
-        <header class="settings-header">
-          <div>
-            <h2>设置</h2>
-            <p>{{ settingsNavigation.find((item) => item.id === activeTab)?.title }}</p>
-          </div>
-
-          <button
-            type="button"
-            class="icon-button"
-            aria-label="关闭设置"
-            @click="settingsStore.closeSettings"
-          >
-            <X :size="18" />
-          </button>
-        </header>
-
-        <div class="settings-layout">
-          <nav class="settings-tabs" aria-label="设置分类">
+        <nav class="settings-tabs" aria-label="设置分类">
+          <div class="settings-tab-list">
             <template v-for="group in navigationGroups" :key="group">
-              <p class="settings-group">{{ group }}</p>
               <button
                 v-for="item in settingsNavigation.filter((item) => item.group === group)"
                 :key="item.id"
+                type="button"
                 :class="{ active: activeTab === item.id }"
                 :aria-current="activeTab === item.id ? 'page' : undefined"
                 @click="activeTab = item.id"
               >
-                <component :is="item.icon" :size="15" /><span>{{ item.title }}</span>
+                <component :is="item.icon" :size="16" /><span>{{ item.title }}</span>
               </button>
             </template>
-          </nav>
-          <div class="settings-content" :class="{ 'model-content': activeTab === 'model' }">
+          </div>
+          <button type="button" class="settings-back" @click="settingsStore.closeSettings">
+            <ArrowLeft :size="16" /><span>返回</span><kbd>Esc</kbd>
+          </button>
+        </nav>
+        <div class="settings-content" :class="{ 'model-content': activeTab === 'model' }">
+          <div class="settings-content-inner">
             <ModelSettingsPanel v-if="activeTab === 'model'" />
             <PermissionAuditPanel v-else-if="activeTab === 'permissions'" />
             <RagSettingsPanel v-else-if="activeTab === 'rag'" />
@@ -111,7 +102,7 @@ const activeTab = computed({
             <IntegrationPage v-else :page-id="activeTab" embedded />
           </div>
         </div>
-      </aside>
+      </section>
     </div>
   </Teleport>
 </template>
@@ -120,269 +111,138 @@ const activeTab = computed({
 .settings-layer {
   position: fixed;
   inset: 0;
-  z-index: 20;
-  display: flex;
-  justify-content: flex-end;
-  background: var(--ui-overlay);
-  backdrop-filter: blur(10px);
-}
-
-.settings-panel {
-  position: relative;
-  box-sizing: border-box;
-  display: grid;
-  width: min(420px, 100%);
-  height: 100%;
-  min-width: 0;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
-  border-left: 1px solid rgba(var(--ui-accent-rgb), 0.22);
-  background:
-    linear-gradient(180deg, rgba(var(--ui-accent-rgb), 0.1), transparent 260px), var(--ui-bg);
-  color: var(--ui-text);
-  box-shadow: -24px 0 60px rgba(0, 0, 0, 0.32);
-}
-
-.settings-panel.wide {
-  width: min(760px, 100%);
-}
-
-.settings-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.16);
-  padding: 22px;
-}
-
-.settings-header h2 {
-  margin: 0;
-  font-size: 18px;
-  letter-spacing: 0;
-}
-
-.settings-header p {
-  margin: 6px 0 0;
-  color: var(--ui-subtle);
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.icon-button {
-  display: grid;
-  width: 34px;
-  height: 34px;
-  flex: 0 0 auto;
-  place-items: center;
-  border: 1px solid rgba(var(--ui-accent-rgb), 0.24);
-  border-radius: 8px;
-  background: rgba(var(--ui-accent-rgb), 0.08);
-  color: var(--ui-text);
-  cursor: pointer;
-  font-size: 20px;
-}
-
-.settings-tabs {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 6px;
-  border-bottom: 1px solid rgba(var(--ui-accent-rgb), 0.14);
-  padding: 10px 22px;
-}
-
-.settings-tabs button {
-  display: inline-flex;
-  min-width: 0;
-  min-height: 36px;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ui-subtle);
-  cursor: pointer;
-  font-weight: 700;
-  font-size: 12px;
-}
-
-.settings-tabs button.active {
-  border-color: rgba(var(--ui-accent-rgb), 0.26);
-  background: rgba(var(--ui-accent-rgb), 0.11);
-  color: var(--ui-accent);
-}
-
-@media (max-width: 560px) {
-  .settings-panel {
-    width: 100%;
-  }
-
-  .settings-header {
-    padding-right: 16px;
-    padding-left: 16px;
-  }
-
-  .settings-tabs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.settings-layer {
-  position: fixed;
-  inset: 0;
   z-index: 240;
-  display: grid;
-  place-items: center;
-  justify-content: center;
-  grid-template-columns: minmax(0, 1fr);
-  padding: 24px;
-  background: var(--ui-overlay);
-  backdrop-filter: blur(3px);
-}
-.settings-panel,
-.settings-panel.wide {
-  width: min(1040px, 100%);
-  height: min(800px, 90dvh);
-  max-height: calc(100dvh - 32px);
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--ui-border);
-  border-radius: 14px;
-  overflow: hidden;
   background: var(--ui-bg);
-  box-shadow: var(--ui-shadow);
 }
-.settings-header {
-  padding: 17px 22px;
-  border-bottom: 1px solid var(--ui-border);
-  flex-shrink: 0;
+/* 顶部留出 36px 作为窗口拖动区，避开 macOS 红绿灯。 */
+.settings-drag {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 1;
+  height: 36px;
+  -webkit-app-region: drag;
 }
-.settings-header h2 {
-  font-size: 16px;
-}
-.settings-header p {
-  margin: 3px 0 0;
-  font-size: 11px;
-}
-.settings-layout {
+.settings-panel {
   display: grid;
-  grid-template-columns: 186px minmax(0, 1fr);
-  flex: 1;
-  min-height: 0;
+  width: 100%;
+  height: 100%;
+  grid-template-columns: 277px minmax(0, 1fr);
+  color: var(--ui-text);
+  outline: none;
 }
 .settings-tabs {
   display: flex;
+  min-height: 0;
   flex-direction: column;
-  gap: 3px;
-  overflow: auto;
-  padding: 12px 10px;
+  padding: 36px 12px 12px;
   border-right: 1px solid var(--ui-border);
-  border-bottom: 0;
   background: var(--ui-sidebar);
 }
-.settings-tabs button {
-  flex-shrink: 0;
+.settings-tab-list {
   display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 9px;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+}
+.settings-tabs button {
+  display: flex;
   width: 100%;
-  padding: 9px 10px;
-  min-height: 34px;
+  min-height: 40px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
   border: 0;
+  border-radius: 4px;
   background: transparent;
   color: var(--ui-muted);
+  font: inherit;
+  font-size: 14px;
   text-align: left;
   white-space: nowrap;
+  cursor: pointer;
+}
+.settings-tabs button:hover {
+  background: rgba(var(--ui-text-rgb), 0.04);
+  color: var(--ui-text);
 }
 .settings-tabs button.active {
-  background: var(--ui-accent-soft);
-  color: var(--ui-accent);
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-text);
+  font-weight: 500;
+}
+.settings-tabs button svg {
+  flex: none;
 }
 .settings-tabs button span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.settings-group {
-  color: var(--ui-subtle);
-  font-size: 10px;
-  margin: 14px 10px 5px;
+.settings-tabs .settings-back {
+  min-height: 44px;
+  margin-top: 8px;
 }
-.settings-group:first-child {
-  margin-top: 3px;
+.settings-back kbd {
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-subtle);
+  font-family: system-ui;
+  font-size: 11px;
 }
 .settings-content {
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 26px;
+  padding-top: 36px;
+}
+.settings-content-inner {
   display: flex;
+  max-width: 1080px;
+  min-height: 100%;
   flex-direction: column;
+  margin: 0 auto;
+  padding: 32px;
 }
 .settings-content.model-content {
-  padding: 0;
   overflow: hidden;
 }
-.settings-content > :deep(.rag-panel),
-.settings-content > :deep(.extensions-panel),
-.settings-content > :deep(.permission-panel) {
+.settings-content.model-content .settings-content-inner {
+  height: 100%;
+  padding: 0;
+}
+.settings-content-inner > :deep(.rag-panel),
+.settings-content-inner > :deep(.extensions-panel),
+.settings-content-inner > :deep(.permission-panel) {
   padding: 0;
   width: 100%;
   max-width: none;
 }
-@media (max-width: 680px) {
-  .settings-layer {
-    padding: 8px;
-  }
+@media (max-width: 760px) {
   .settings-panel {
-    height: calc(100dvh - 16px);
-    max-height: none;
+    grid-template-columns: 180px minmax(0, 1fr);
   }
-  .settings-header {
-    padding: 13px;
-  }
-  .settings-layout {
-    grid-template-columns: 120px minmax(0, 1fr);
-  }
-  .settings-tabs {
-    padding: 8px 5px;
-  }
-  .settings-tabs button {
-    padding: 8px 6px;
-    font-size: 11px;
-    gap: 5px;
-  }
-  .settings-tabs button svg {
-    display: none;
-  }
-  .settings-group {
-    margin-left: 6px;
-  }
-  .settings-content {
-    padding: 16px 12px;
+  .settings-content-inner {
+    padding: 20px 16px;
   }
 }
-@media (max-width: 450px) {
-  .settings-layout {
-    display: flex;
-    flex-direction: column;
+@media (max-width: 480px) {
+  .settings-panel {
+    grid-template-columns: 52px minmax(0, 1fr);
   }
   .settings-tabs {
-    flex-direction: row;
-    gap: 5px;
-    padding: 8px;
-    flex-shrink: 0;
-    border-right: 0;
-    border-bottom: 1px solid var(--ui-border);
+    padding-right: 6px;
+    padding-left: 6px;
   }
-  .settings-tabs button {
-    width: auto;
-  }
-  .settings-group {
+  .settings-tabs button span,
+  .settings-back kbd {
     display: none;
-  }
-  .settings-content {
-    flex: 1;
   }
 }
 </style>

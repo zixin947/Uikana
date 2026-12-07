@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   ArrowLeft,
-  Bot,
   ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -498,6 +497,13 @@ function getFolderMeta(folder: ConversationFolder): string {
   if (folder.accessStatus === 'denied') return '无访问权限'
   if (folder.accessStatus === 'partial') return '只读'
   return '本地项目'
+}
+
+// 与 参考应用 一致：侧栏顶部的新建任务，在当前项目中新建会话。
+function startNewTask(): void {
+  closeMenus()
+  ui.showPage('chat')
+  chatStore.createConversation()
 }
 
 function createInFolder(id: string | null): void {
@@ -1126,32 +1132,11 @@ function clearDragState(): void {
 
     <template v-else>
       <div class="project-actions">
-        <div
-          class="mode-switcher-track"
-          :class="`mode-${ui.appMode}`"
-          role="radiogroup"
-          aria-label="工作模式"
-        >
-          <span class="mode-slider" aria-hidden="true" />
-          <button
-            type="button"
-            role="radio"
-            :aria-checked="ui.appMode === 'agent'"
-            title="Agent：读写项目、调用工具完成任务（⌘N 新建任务）"
-            @click="ui.setAppMode('agent')"
-          >
-            <Bot :size="15" />Agent
-          </button>
-          <button
-            type="button"
-            role="radio"
-            :aria-checked="ui.appMode === 'chat'"
-            title="Chat：轻量对话，即将推出"
-            @click="ui.setAppMode('chat')"
-          >
-            <MessageCircle :size="15" />Chat
-          </button>
-        </div>
+        <button class="new-task-button" type="button" title="新建任务（⌘N）" @click="startNewTask">
+          <span class="new-task-icon"><Plus :size="17" :stroke-width="1.75" /></span>
+          <span class="new-task-label">新建任务</span>
+          <span class="shortcut" aria-label="⌘N"><kbd>⌘</kbd><kbd>N</kbd></span>
+        </button>
         <button
           class="project-search"
           aria-label="搜索任务"
@@ -1175,8 +1160,8 @@ function clearDragState(): void {
           <div class="project-actions-inline">
             <button
               type="button"
-              :title="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
-              :aria-label="allFoldersCollapsed ? '展开全部项目' : '折叠全部项目'"
+              :title="allFoldersCollapsed ? '展开所有项目' : '折叠所有项目'"
+              :aria-label="allFoldersCollapsed ? '展开所有项目' : '折叠所有项目'"
               :disabled="!folderGroups.length"
               @click="toggleAllFolders"
             >
@@ -1185,8 +1170,8 @@ function clearDragState(): void {
             </button>
             <button
               type="button"
-              title="打开本地项目"
-              aria-label="打开本地项目"
+              title="从本地文件夹创建项目"
+              aria-label="从本地文件夹创建项目"
               :disabled="isOpeningProject"
               @click="importProject"
             >
@@ -1552,16 +1537,12 @@ function clearDragState(): void {
       </div>
     </Teleport>
     <footer v-if="ui.activePage !== 'favorites'" class="project-footer">
-      <button @click="ui.showPage('archived')">
+      <button
+        :aria-label="archivedCount ? `查看已归档会话（${archivedCount}）` : '查看已归档会话'"
+        @click="ui.showPage('archived')"
+      >
         <Archive :size="15" />已归档<small v-if="archivedCount">{{ archivedCount }}</small>
       </button>
-      <span
-        class="connection-status"
-        :class="{ online: services.canUseAi }"
-        :title="services.canUseAi ? '本地服务已连接' : 'AI 服务连接中断'"
-      >
-        <i />{{ services.canUseAi ? '已连接' : 'AI 未就绪' }}
-      </span>
     </footer>
   </aside>
 </template>
@@ -1602,6 +1583,69 @@ function clearDragState(): void {
 }
 
 /* 新建任务与搜索 */
+.new-task-button {
+  display: flex;
+  min-width: 0;
+  height: 40px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border: 0.5px solid rgba(var(--ui-text-rgb), 0.08);
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.04);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 150ms ease;
+}
+.new-task-button:hover {
+  border-color: rgba(var(--ui-text-rgb), 0.13);
+  background: rgba(var(--ui-text-rgb), 0.07);
+}
+.new-task-button:active {
+  transform: scale(0.985);
+}
+.new-task-icon {
+  display: flex;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: rgba(var(--ui-text-rgb), 0.6);
+}
+.new-task-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shortcut {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+}
+.shortcut kbd {
+  display: inline-flex;
+  height: 20px;
+  min-width: 16px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(var(--ui-text-rgb), 0.06);
+  color: var(--ui-muted);
+  font-family: system-ui;
+  font-size: 11px;
+}
 .project-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 40px;
@@ -1622,63 +1666,7 @@ function clearDragState(): void {
 .project-search:hover {
   background: rgba(var(--ui-text-rgb), 0.07);
 }
-
-/* Agent / Chat 模式切换：滑块随选中项平移。 */
-.mode-switcher-track {
-  position: relative;
-  display: grid;
-  min-width: 0;
-  height: 40px;
-  grid-template-columns: 1fr 1fr;
-  border: 0.5px solid rgba(var(--ui-text-rgb), 0.08);
-  border-radius: 8px;
-  background: rgba(var(--ui-text-rgb), 0.04);
-  padding: 3px;
-}
-.mode-slider {
-  position: absolute;
-  top: 3px;
-  bottom: 3px;
-  left: 3px;
-  width: calc(50% - 3px);
-  border: 0.5px solid rgba(var(--ui-text-rgb), 0.1);
-  border-radius: 6px;
-  background: rgba(var(--ui-text-rgb), 0.1);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
-  transition: transform 180ms ease;
-}
-.mode-chat .mode-slider {
-  transform: translateX(100%);
-}
-.mode-switcher-track button {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.5);
-  cursor: pointer;
-  font-size: 14px;
-  font-weight: 500;
-  transition: color 150ms ease;
-}
-.mode-switcher-track button:hover,
-.mode-switcher-track button[aria-checked='true'] {
-  color: var(--ui-text);
-}
-.mode-switcher-track button:focus-visible {
-  outline: 1px solid rgba(var(--ui-accent-rgb), 0.6);
-  outline-offset: -1px;
-}
 @media (prefers-reduced-motion: reduce) {
-  .mode-slider {
-    transition: none;
-  }
 }
 
 /* Chat 模式占位 */
@@ -1728,9 +1716,11 @@ function clearDragState(): void {
 }
 .project-heading button {
   display: grid;
+  width: 28px;
+  height: 28px;
   place-items: center;
   border: 0;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--ui-muted);
   cursor: pointer;
@@ -2254,24 +2244,6 @@ function clearDragState(): void {
 .project-footer button small {
   color: var(--ui-subtle);
   font-size: 12px;
-}
-.connection-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  color: var(--ui-muted);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.connection-status i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ui-warning);
-}
-.connection-status.online i {
-  background: var(--ui-success);
 }
 
 /* 收藏页，尺寸对齐 参考应用 的 favorite-sidebar-panel。 */
