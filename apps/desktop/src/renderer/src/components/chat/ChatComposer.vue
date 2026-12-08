@@ -12,19 +12,16 @@ import {
   List,
   Layers3,
   LoaderCircle,
-  Map as MapIcon,
   Paperclip,
   SearchX,
   Sparkles,
   Square,
   Target,
-  X,
-  Zap
+  X
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
-import { permissionModes } from '../../lib/agentPermissionMode'
 import { useServicesStore } from '../../stores/services'
 import { useSettingsStore } from '../../stores/settings'
 import { useRagStore } from '../../stores/rag'
@@ -32,6 +29,7 @@ import { useExtensionsStore } from '../../stores/extensions'
 
 import FloatingPanel from '../layout/FloatingPanel.vue'
 import ComposerInput from './ComposerInput.vue'
+import PermissionModeSwitch from './PermissionModeSwitch.vue'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 
 const emit = defineEmits<{ rewind: [] }>()
@@ -122,7 +120,6 @@ const skillMenuRef = ref<HTMLElement | null>(null)
 const generationNow = ref(Date.now())
 let generationTimer: number | null = null
 
-const permissionMode = computed(() => permissionModes[activeToolApprovalMode.value])
 watch(activeConversationId, () => {
   isGoalModeEnabled.value = false
 })
@@ -350,11 +347,6 @@ function formatFileSize(size: number): string {
 // 停止当前正在进行的流式生成。
 function handleStopGeneration(): void {
   chatStore.stopGeneration()
-}
-
-function cyclePermissionMode(): void {
-  const next = activeToolApprovalMode.value === 'plan' ? 'auto' : 'plan'
-  void chatStore.updateToolApprovalMode(next)
 }
 
 // 打开或关闭上下文设置浮层。
@@ -825,19 +817,12 @@ function stopGenerationTimer(): void {
         </div>
 
         <div class="toolbar-right">
-          <button
-            class="tool-button icon-only permission-button"
-            type="button"
-            :aria-label="`权限模式：${permissionMode.label}，点击切换`"
-            :aria-pressed="activeToolApprovalMode === 'plan'"
-            :title="`${permissionMode.label} · ${permissionMode.description}`"
-            :class="{ active: activeToolApprovalMode === 'plan' }"
-            :disabled="!businessReady || !activePersistedConversationId || isSavingToolSettings"
-            @click="cyclePermissionMode"
-          >
-            <MapIcon v-if="activeToolApprovalMode === 'plan'" :size="15" />
-            <Zap v-else :size="15" />
-          </button>
+          <PermissionModeSwitch
+            :mode="activeToolApprovalMode"
+            :disabled="!businessReady || !activePersistedConversationId"
+            :pending="isSavingToolSettings"
+            @change="chatStore.updateToolApprovalMode"
+          />
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
               ref="modelTrigger"
@@ -2284,22 +2269,6 @@ function stopGenerationTimer(): void {
 .composer-panel :deep(textarea) {
   min-height: calc(3 * 25px + 2 * var(--composer-input-padding) + 8px);
   padding-top: 12px;
-}
-.toolbar-right .permission-button {
-  display: grid;
-  width: 30px;
-  height: 30px;
-  place-items: center;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-muted);
-  cursor: pointer;
-}
-.toolbar-right .permission-button:hover:enabled,
-.toolbar-right .permission-button.active {
-  background: var(--ui-hover);
-  color: var(--ui-text);
 }
 .attach-options {
   display: grid;
