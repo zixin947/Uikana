@@ -3,7 +3,11 @@
 from ipaddress import IPv6Address, ip_address
 from typing import Literal
 from urllib.parse import urlsplit
-from urllib.request import getproxies, proxy_bypass, proxy_bypass_environment
+from urllib.request import (  # type: ignore[attr-defined]  # 存根缺少末项
+    getproxies,
+    proxy_bypass,
+    proxy_bypass_environment,
+)
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field

@@ -392,10 +392,14 @@ class ChatHistoryService:
         folder_record: JsonObject | None = None
         if source.get("mode") == "chat":
             folder_id = None
-        elif folder_id is None and not source.get("parent_id"):
+        elif folder_id is not None:
+            folder_record = self._find_active(
+                folders, folder_id, "folder_not_found", "文件夹不存在。"
+            )
+        elif not source.get("parent_id"):
             now = now_ms()
             folder_id = f"folder_{uuid4().hex}"
-            folder_record: JsonObject = {
+            folder_record = {
                 "id": folder_id,
                 "name": normalize_title(cast(str, source.get("title"))),
                 "kind": "manual",
@@ -407,10 +411,6 @@ class ChatHistoryService:
             }
             folders.append(folder_record)
             source["folder_id"] = folder_id
-        else:
-            folder_record = self._find_active(
-                folders, folder_id, "folder_not_found", "文件夹不存在。"
-            )
 
         now = now_ms()
         branch_id = f"conv_{uuid4().hex}"

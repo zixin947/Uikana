@@ -59,3 +59,39 @@ async def test_branch_rejects_foreign_message(api_client: AsyncClient) -> None:
         )
     assert response.status_code == 404
     assert response.json()["code"] == "message_not_found"
+
+
+async def test_branch_ungrouped_child_stays_ungrouped(api_client: AsyncClient) -> None:
+    async with api_client as client:
+        parent = (
+            (await client.post("/api/v1/conversations", json={"title": "未分组"}))
+            .raise_for_status()
+            .json()
+        )
+        child = (
+            (
+                await client.post(
+                    f"/api/v1/conversations/{parent['id']}/children",
+                    json={"title": "子会话"},
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        child_url = f"/api/v1/conversations/{child['id']}"
+        message = (
+            (
+                await client.post(
+                    child_url + "/messages", json={"role": "user", "content": "问题"}
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        response = await client.post(
+            child_url + "/branches", json={"messageId": message["id"]}
+        )
+        branch = response.raise_for_status().json()
+        assert branch["folder"] is None
+        assert branch["conversation"]["folderId"] is None
+        assert branch["conversation"]["parentId"] == parent["id"]
