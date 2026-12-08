@@ -7,7 +7,7 @@ import {
   composerTextMaterials,
   textAttachmentSize
 } from '../lib/composerContext'
-import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useDesktopFeaturesStore } from './desktopFeatures'
@@ -431,6 +431,11 @@ export const useChatStore = defineStore('chat', () => {
 
   // 标记助手当前是否正在生成回复。
   const isGenerating = ref(false)
+
+  const waitingReplyByConversation = reactive(new Map<string, string>())
+  const activeWaitingReplyId = computed(() =>
+    waitingReplyByConversation.get(activeConversationId.value)
+  )
 
   // 前端发起且仍在接收的回复流；切换会话后旧流继续在后台接收，侧栏据此显示运行状态。
   const streamingConversationIds = ref<Set<string>>(new Set())
@@ -1646,6 +1651,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
+    waitingReplyByConversation.delete(activeConversationId.value)
     isStopRequested.value = true
 
     // 请求服务端取消整个任务树，客户端停止读取不代替取消回执。
@@ -1734,6 +1740,12 @@ export const useChatStore = defineStore('chat', () => {
     return message.content
   }
 
+  function endReplyWait(conversationId: string, messageId?: string): void {
+    if (messageId && waitingReplyByConversation.get(conversationId) === messageId) {
+      waitingReplyByConversation.delete(conversationId)
+    }
+  }
+
   // 根据当前上下文生成助手回复；发送新消息和重新生成都会复用这里。
 
   async function generateAssistantReply(
@@ -1761,6 +1773,7 @@ export const useChatStore = defineStore('chat', () => {
     isStopRequested.value = false
     const controller = new AbortController()
     const assistant = addMessage('assistant', '', undefined, { persist: false })
+    waitingReplyByConversation.set(conversationId, assistant.id)
     activeChatStreamController = controller
     activeChatRunId = null
     let runId: string | undefined
@@ -1809,7 +1822,10 @@ export const useChatStore = defineStore('chat', () => {
           resetSession: options.resetSession
         },
         controller.signal,
-        (delta) => appendMessageContent(assistant.id, delta),
+        (delta) => {
+          endReplyWait(conversationId, assistant.id)
+          appendMessageContent(assistant.id, delta)
+        },
         (data) => {
           if (isPlainRecord(data) && typeof data.runId === 'string') runId = data.runId
           handleToolStreamMessage(data, conversationId, assistant.id)
@@ -1840,7 +1856,9 @@ export const useChatStore = defineStore('chat', () => {
       return done.status === 'completed' || done.status === 'paused'
     } catch (error) {
       if (activeConversationId.value === conversationId) {
-        runtimeError.value = getReadableErrorMessage(error, '内核回合未完成。')
+        if (!controller.signal.aborted) {
+          runtimeError.value = getReadableErrorMessage(error, '内核回合未完成。')
+        }
         if (runId) void refreshAgentRun(runId)
       }
       messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(
@@ -1848,6 +1866,7 @@ export const useChatStore = defineStore('chat', () => {
       )
       return false
     } finally {
+      endReplyWait(conversationId, assistant.id)
       const streaming = new Set(streamingConversationIds.value)
       streaming.delete(conversationId)
       streamingConversationIds.value = streaming
@@ -2321,7 +2340,9 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     if (kind === 'thinking_delta' && assistantMessageId) {
-      appendMessageThinking(assistantMessageId, String(data.delta ?? ''))
+      const delta = String(data.delta ?? '')
+      if (delta) endReplyWait(conversationId, assistantMessageId)
+      appendMessageThinking(assistantMessageId, delta)
       return
     }
     if (kind === 'vault_attribution' && assistantMessageId) {
@@ -2362,6 +2383,7 @@ export const useChatStore = defineStore('chat', () => {
     if (kind === 'tool_call_started' || kind === 'tool_call_done') {
       const run = agentRuns.value[runId]
       if (!run || typeof data.toolCallId !== 'string') return
+      endReplyWait(conversationId, assistantMessageId)
       const steps = run.steps ?? []
       const previous = steps.find((item) => item.toolCallId === data.toolCallId)
       const number = (value: unknown): number | undefined =>
@@ -2393,6 +2415,7 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     if (kind === 'approval_requested' || kind === 'approval_resolved') {
+      endReplyWait(conversationId, assistantMessageId)
       const approval = normalizeApproval(data, runId)
       approvals.value[approval.id] = approval
       const run = agentRuns.value[runId]
@@ -2406,8 +2429,13 @@ export const useChatStore = defineStore('chat', () => {
       }
       return
     }
-    if (kind === 'run_status')
-      upsertAgentRun(normalizeAgentRun({ ...data, id: runId, conversationId }))
+    if (kind === 'run_status') {
+      const run = normalizeAgentRun({ ...data, id: runId, conversationId })
+      if (!['running', 'waiting_host', 'waiting_approval'].includes(run.status)) {
+        endReplyWait(conversationId, assistantMessageId)
+      }
+      upsertAgentRun(run)
+    }
   }
 
   function touchConversation(conversationId: string): void {
@@ -3408,6 +3436,7 @@ export const useChatStore = defineStore('chat', () => {
     isPreparingAttachments,
     contextFileError,
     isGenerating,
+    activeWaitingReplyId,
     isStopRequested,
     streamingConversationIds,
     generationStartedAt,

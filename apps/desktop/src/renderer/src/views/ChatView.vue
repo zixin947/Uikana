@@ -41,6 +41,7 @@ const {
   activeConversationId,
   activePersistedConversationId,
   activeMessages,
+  activeWaitingReplyId,
   activeToolApprovalMode,
   activeWorkspace,
   chatHistoryError,
@@ -427,6 +428,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :can-branch="!isGenerating && !isBranchingConversation"
                 :run="runPlacement.byAssistant.get(message.id) ?? null"
                 :live="isLiveRun(runPlacement.byAssistant.get(message.id))"
+                :waiting-for-reply="message.id === activeWaitingReplyId"
                 @branch="handleBranchMessage"
                 @delete="handleDeleteMessage"
                 @edit="handleEditMessage"

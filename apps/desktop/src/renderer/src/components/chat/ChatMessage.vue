@@ -16,6 +16,7 @@ import { useDialogFocus } from '../../lib/useDialogFocus'
 import type { AgentRun, ChatMessage } from '../../stores/chat'
 import { buildTurnBlocks, countSteps, groupTurnItems, splitTurn } from '../../lib/agentTurn'
 import AgentTurn from './AgentTurn.vue'
+import DotGridLoader from './DotGridLoader.vue'
 import RunInputComposer from './RunInputComposer.vue'
 import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
@@ -34,6 +35,7 @@ const props = defineProps<{
   canBranch: boolean
   run?: AgentRun | null
   live?: boolean
+  waitingForReply?: boolean
 }>()
 
 const vault = useVaultStore()
@@ -177,8 +179,9 @@ function getRoleLabel(role: ChatMessage['role']): string {
       {{ getRoleLabel(message.role) }}
     </div>
 
+    <DotGridLoader v-if="waitingForReply" />
     <AgentTurn
-      v-if="turn"
+      v-else-if="turn"
       :run="run"
       :process="turn.process"
       :steps="turn.steps"
@@ -207,6 +210,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
     <MarkdownRenderer v-else-if="messageContext.text" :content="messageContext.text" />
     <p
       v-else-if="
+        !waitingForReply &&
         message.role === 'assistant' &&
         !messageContext.snapshots.length &&
         !messageContext.tools.length
