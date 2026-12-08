@@ -440,6 +440,22 @@ export const useChatStore = defineStore('chat', () => {
 
   // 前端发起且仍在接收的回复流；切换会话后旧流继续在后台接收，侧栏据此显示运行状态。
   const streamingConversationIds = ref<Set<string>>(new Set())
+  const replyOutcomes = reactive(new Map<string, AgentRunStatus>())
+
+  const latestAgentRunsByConversation = computed(() => {
+    const latest = new Map<string, AgentRun>()
+    for (const run of Object.values(agentRuns.value)) {
+      const previous = latest.get(run.conversationId)
+      if (
+        !previous ||
+        (run.createdAt ?? 0) > (previous.createdAt ?? 0) ||
+        (run.createdAt === previous.createdAt && run.id > previous.id)
+      ) {
+        latest.set(run.conversationId, run)
+      }
+    }
+    return latest
+  })
 
   // 当前这一轮生成开始的时间；Composer 用它展示“歌う... 3s”。
   const generationStartedAt = ref<number | null>(null)
@@ -1072,6 +1088,24 @@ export const useChatStore = defineStore('chat', () => {
     })()
     runListRequest = loading
     await loading
+  }
+
+  // 后台活动消失后读取服务器终态，结束活动不表示任务成功。
+  async function loadLatestSidebarRun(conversationId: string, signal: AbortSignal): Promise<void> {
+    const data = await requestJson<{ conversationId: string; items: AgentRun[] }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent-runs?limit=1`,
+      { signal },
+      '读取会话状态失败'
+    )
+    const run = data.items?.[0]
+    if (
+      !signal.aborted &&
+      data.conversationId === conversationId &&
+      run?.id &&
+      run.conversationId === conversationId
+    ) {
+      upsertAgentRun(normalizeAgentRun(run))
+    }
   }
 
   function readRunDetail(runId: string): Promise<boolean> {
@@ -1788,6 +1822,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!conversationId || !trigger) return false
     replyRevision += 1
     isGenerating.value = true
+    replyOutcomes.delete(conversationId)
     streamingConversationIds.value = new Set(streamingConversationIds.value).add(conversationId)
     runtimeError.value = ''
     generationStartedAt.value = Date.now()
@@ -1853,6 +1888,9 @@ export const useChatStore = defineStore('chat', () => {
           handleToolStreamMessage(data, conversationId, assistant.id)
         }
       )
+      if (!runId && (done.status === 'completed' || done.status === 'paused')) {
+        replyOutcomes.set(conversationId, done.status)
+      }
       if (done.status === 'completed' || done.status === 'paused') {
         beforePersist?.()
         if (!assistant.content.trim() && done.status === 'completed')
@@ -1877,6 +1915,8 @@ export const useChatStore = defineStore('chat', () => {
       }
       return done.status === 'completed' || done.status === 'paused'
     } catch (error) {
+      if (!runId)
+        replyOutcomes.set(conversationId, controller.signal.aborted ? 'cancelled' : 'failed')
       if (activeConversationId.value === conversationId) {
         if (!controller.signal.aborted) {
           runtimeError.value = getReadableErrorMessage(error, '内核回合未完成。')
@@ -3466,6 +3506,9 @@ export const useChatStore = defineStore('chat', () => {
     thoughtTimings,
     isStopRequested,
     streamingConversationIds,
+    replyOutcomes,
+    latestAgentRunsByConversation,
+    loadLatestSidebarRun,
     generationStartedAt,
     generatedTokenCount,
     isLoadingChatHistory,

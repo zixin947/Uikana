@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -19,16 +20,18 @@ import {
   Plus,
   Search,
   Star,
-  Trash2
+  Trash2,
+  X
 } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
 import type { Conversation, ConversationFolder } from '../stores/chat'
 import { useChatStore } from '../stores/chat'
 import { useInterfaceStore } from '../stores/interface'
 import { useConversationPreferencesStore } from '../stores/conversationPreferences'
+import { useDesktopFeaturesStore } from '../stores/desktopFeatures'
 import { useServicesStore } from '../stores/services'
+import { sessionMark, type SessionMark } from '../lib/sessionMark'
 
-type SessionStatus = 'blocked' | 'running' | 'completed'
 type FavoriteSort = 'collected' | 'updated' | 'project'
 
 interface FavoriteEntry {
@@ -65,6 +68,7 @@ const chatStore = useChatStore()
 const ui = useInterfaceStore()
 const preferences = useConversationPreferencesStore()
 const services = useServicesStore()
+const desktop = useDesktopFeaturesStore()
 
 const { activeConversationId, chatHistoryError, conversations, folders } = storeToRefs(chatStore)
 
@@ -84,7 +88,6 @@ const pendingDeleteConversation = ref<Conversation | null>(null)
 const pendingDeleteFolder = ref<ConversationFolder | null>(null)
 const collapsedFolderIds = ref<Set<string>>(readCollapsedFolderIds())
 const extraCounts = ref<Record<string, number>>({})
-const completedUnseen = ref<Set<string>>(new Set())
 const now = ref(Date.now())
 const conversationMenu = ref<HTMLElement | null>(null)
 const menuPosition = ref({ x: 0, y: 0 })
@@ -226,7 +229,6 @@ function chooseFavoriteSort(sort: FavoriteSort): void {
 
 function openFavorite(conversationId: string): void {
   closeMenus()
-  forgetCompleted(conversationId)
   ui.favoriteOpenId = conversationId
   chatStore.selectConversation(conversationId)
 }
@@ -244,6 +246,7 @@ function toggleStar(item: Conversation): void {
   ui.notify(starred ? '已收藏会话' : '已取消收藏')
 }
 const activity = ref<Record<string, { running: boolean; approvals: number }>>({})
+const endedActivity = new Set<string>()
 // 每个分组已展示的行数只增不减，避免会话状态变化时列表在眼前收缩；折叠或改变展开量时重置。
 const watermarks = new Map<string, { key: string; value: number }>()
 // 记住每个分组最近打开的会话，点击项目时回到它。
@@ -308,17 +311,21 @@ watch(
   { deep: true }
 )
 
-// 前端发起的回复流结束时，如果用户已经离开该会话，标记为已完成未查看。
 watch(
   () => chatStore.streamingConversationIds,
   (next, previous) => {
-    for (const id of previous ?? []) if (!next.has(id)) markCompleted(id)
+    for (const id of previous ?? []) {
+      if (next.has(id)) continue
+      const status = chatStore.latestAgentRunsByConversation.get(id)?.status
+      if (status === 'running' || status === 'waiting_approval' || status === 'waiting_host')
+        endedActivity.add(id)
+    }
+    if (!document.hidden) void loadActivity()
   }
 )
 
 watch(activeConversationId, (id) => {
   if (!id) return
-  forgetCompleted(id)
   const conversation = conversations.value.find((item) => item.id === id)
   if (conversation) lastOpenedInGroup.set(conversation.folderId ?? UNGROUPED_KEY, id)
 })
@@ -341,6 +348,7 @@ onBeforeUnmount(() => {
   clearInterval(activityTimer)
   clearInterval(clockTimer)
   activityRead?.abort()
+  endedActivity.clear()
 })
 
 async function loadActivity(): Promise<void> {
@@ -353,11 +361,19 @@ async function loadActivity(): Promise<void> {
     })
     if (response.ok && !controller.signal.aborted) {
       const next = (await response.json()) as typeof activity.value
-      // 后台跑完、用户还没看过的会话显示绿点。
       for (const [id, state] of Object.entries(activity.value)) {
-        if (state.running && !next[id]?.running) markCompleted(id)
+        if ((state.running || state.approvals) && !next[id]?.running && !next[id]?.approvals)
+          endedActivity.add(id)
       }
       activity.value = next
+      const ids = [...endedActivity].filter((id) => !isRunning(id) && !next[id]?.approvals)
+      await Promise.allSettled(
+        ids.slice(0, 5).map(async (id) => {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])
+          await chatStore.loadLatestSidebarRun(id, signal)
+          if (!signal.aborted) endedActivity.delete(id)
+        })
+      )
     }
   } catch {
     /* 下一次状态读取会重试。 */
@@ -366,20 +382,8 @@ async function loadActivity(): Promise<void> {
   }
 }
 
-function forgetCompleted(id: string): void {
-  if (!completedUnseen.value.has(id)) return
-  const next = new Set(completedUnseen.value)
-  next.delete(id)
-  completedUnseen.value = next
-}
-
 function isRunning(id: string): boolean {
   return chatStore.streamingConversationIds.has(id) || activity.value[id]?.running === true
-}
-
-function markCompleted(id: string): void {
-  if (id === activeConversationId.value || completedUnseen.value.has(id)) return
-  completedUnseen.value = new Set(completedUnseen.value).add(id)
 }
 
 function approvalsWaiting(id: string): number {
@@ -390,19 +394,24 @@ function approvalsWaiting(id: string): number {
   return activity.value[id]?.approvals ?? 0
 }
 
-function sessionStatus(id: string): SessionStatus | null {
-  if (approvalsWaiting(id)) return 'blocked'
-  if (isRunning(id)) return 'running'
-  if (completedUnseen.value.has(id)) return 'completed'
-  return null
+function sessionStatus(id: string): SessionMark {
+  const status =
+    chatStore.replyOutcomes.get(id) ?? chatStore.latestAgentRunsByConversation.get(id)?.status
+  return sessionMark(status, isRunning(id), approvalsWaiting(id))
 }
 
 function statusLabel(id: string): string {
   const status = sessionStatus(id)
-  if (status === 'blocked') return `等待审批 · ${approvalsWaiting(id)}`
+  if (status === 'blocked') {
+    const count = approvalsWaiting(id)
+    return count ? `等待审批 · ${count}` : '等待审批'
+  }
   if (status === 'running') return '正在运行'
-  if (status === 'completed') return '已完成，尚未查看'
-  return ''
+  if (status === 'completed') return '已完成'
+  if (status === 'failed') return '运行失败'
+  if (status === 'stopped') return '已停止'
+  if (status === 'paused') return '已暂停'
+  return '空闲'
 }
 
 function buildGroup(
@@ -427,7 +436,8 @@ function buildGroup(
     if (
       item.id === activeConversationId.value ||
       preferences.has('pinned', item.id) ||
-      sessionStatus(item.id)
+      desktop.unread.includes(item.id) ||
+      ['running', 'blocked', 'failed'].includes(sessionStatus(item.id))
     ) {
       required = index + 1
     }
@@ -646,7 +656,6 @@ watch(
 
 function handleSelectConversation(conversationId: string): void {
   closeMenus()
-  forgetCompleted(conversationId)
   ui.setAppMode(ui.appMode)
   chatStore.selectConversation(conversationId)
 }
@@ -1380,7 +1389,7 @@ function clearDragState(): void {
                 :key="conversation.id"
                 class="session-row"
                 :class="[
-                  sessionStatus(conversation.id) ? `status-${sessionStatus(conversation.id)}` : '',
+                  `status-${sessionStatus(conversation.id)}`,
                   {
                     active: conversation.id === activeConversationId,
                     dragging: draggingConversationId === conversation.id,
@@ -1399,12 +1408,18 @@ function clearDragState(): void {
                 @dragstart="handleConversationDragStart($event, conversation)"
                 @dragend="handleConversationDragEnd"
               >
-                <span class="status-slot" aria-hidden="true">
-                  <i class="status-dot" />
+                <span class="status-slot" :title="statusLabel(conversation.id)" aria-hidden="true">
+                  <Check v-if="sessionStatus(conversation.id) === 'completed'" :size="13" />
+                  <X v-else-if="sessionStatus(conversation.id) === 'failed'" :size="13" />
+                  <i v-else class="status-ring" />
                 </span>
-                <span v-if="sessionStatus(conversation.id)" class="visually-hidden" role="status">{{
-                  statusLabel(conversation.id)
-                }}</span>
+                <span
+                  v-if="sessionStatus(conversation.id) !== 'idle'"
+                  class="visually-hidden"
+                  role="status"
+                >
+                  {{ statusLabel(conversation.id) }}
+                </span>
                 <Pin
                   v-if="preferences.has('pinned', conversation.id)"
                   class="session-pin"
@@ -1948,34 +1963,54 @@ function clearDragState(): void {
 }
 .status-slot {
   display: flex;
-  width: 10px;
+  width: 13px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
+  color: var(--ui-muted);
 }
-.status-dot {
-  width: 8px;
-  height: 8px;
+.status-ring {
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid currentColor;
   border-radius: 50%;
-  background: transparent;
 }
-.status-blocked .status-dot {
-  background: #f97316;
+.status-blocked .status-slot {
+  color: var(--ui-warning);
 }
-.status-running .status-dot {
-  background: #3b82f6;
+.status-running .status-ring {
+  border-inline-end-color: transparent;
+  border-bottom-color: transparent;
+  color: var(--ui-info);
 }
-.status-completed .status-dot {
-  background: #22c55e;
+.status-completed .status-slot {
+  color: var(--ui-success);
+}
+.status-failed .status-slot {
+  color: var(--ui-danger);
+}
+.status-stopped .status-ring,
+.status-paused .status-ring {
+  border-style: dashed;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .status-running .status-dot {
-    animation: running-pulse 1.6s ease-in-out infinite alternate;
+  .status-running .status-ring {
+    animation: status-spin 900ms linear infinite;
+  }
+  .status-slot > svg {
+    animation: status-settle 160ms cubic-bezier(0.23, 1, 0.32, 1);
   }
 }
-@keyframes running-pulse {
+@keyframes status-spin {
   to {
-    opacity: 0.45;
+    transform: rotate(1turn);
+  }
+}
+@keyframes status-settle {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
   }
 }
 .session-pin {
