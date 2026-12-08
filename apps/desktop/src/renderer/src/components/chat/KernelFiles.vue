@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronRight, FolderGit2, GitBranch, History, RefreshCw, Search, X } from '@lucide/vue'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import FileIcon from '../workspace/FileIcon.vue'
+import HoldConfirm from '../layout/HoldConfirm.vue'
 import { shortenHome } from '../../lib/agentTurn'
 
 interface Change {
@@ -193,7 +194,7 @@ async function discard(): Promise<void> {
 
 async function commit(): Promise<void> {
   const item = preview.value
-  if (!item || loading.value) return
+  if (!item || loading.value || props.busy) return
   const owner = previewOwner.value
   loading.value = true
   error.value = ''
@@ -372,7 +373,9 @@ onBeforeUnmount(() => {
           </ul>
           <footer>
             <button type="button" :disabled="loading" @click="discard">取消</button>
-            <button type="button" :disabled="loading" @click="commit">确认回退</button>
+            <HoldConfirm :key="preview.token" :disabled="loading || busy" @confirm="commit">
+              {{ loading ? '回退中' : '按住确认回退' }}
+            </HoldConfirm>
           </footer>
         </section>
       </div>
@@ -664,7 +667,7 @@ pre {
   gap: 8px;
   margin-top: 14px;
 }
-.rewind-dialog footer button {
+.rewind-dialog footer button:not(.hold-confirm) {
   padding: 6px 12px;
   border: 1px solid var(--ui-border);
   border-radius: 7px;

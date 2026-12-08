@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { Trash2 } from '@lucide/vue'
+import HoldConfirm from '../layout/HoldConfirm.vue'
 import { ProjectTeamError, teamApi, type TaskCheckout } from '../../lib/projectTeams'
 import { useInterfaceStore } from '../../stores/interface'
 import { useTerminalsStore } from '../../stores/terminals'
@@ -50,9 +51,9 @@ async function remove(): Promise<void> {
       >
       <span v-else>删除“{{ task.project }}”的任务工作树和目录？会话记录会保留。</span>
       <button type="button" :disabled="busy" @click="step = 'idle'">取消</button>
-      <button type="button" class="danger" :disabled="busy || disabled" @click="remove">
-        {{ busy ? '删除中' : step === 'discard' ? '放弃改动并删除' : '删除' }}
-      </button>
+      <HoldConfirm :key="step" :disabled="busy || disabled" @confirm="remove">
+        {{ busy ? '删除中' : step === 'discard' ? '按住放弃改动并删除' : '按住删除' }}
+      </HoldConfirm>
     </div>
     <button v-else type="button" :disabled="disabled" @click="ask">
       <Trash2 :size="14" />删除工作树
@@ -93,9 +94,6 @@ button {
   font: inherit;
   background: var(--ui-surface);
   cursor: pointer;
-}
-button.danger {
-  color: var(--ui-danger);
 }
 button:disabled {
   opacity: 0.5;
