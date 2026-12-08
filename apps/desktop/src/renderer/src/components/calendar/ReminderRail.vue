@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { AlarmClock, X } from '@lucide/vue'
 import {
   calendarApi,
@@ -8,16 +8,39 @@ import {
   type CalendarReminder
 } from '../../lib/scheduleApi'
 import { useInterfaceStore } from '../../stores/interface'
+import SwipeNotice from './SwipeNotice.vue'
 
 const POLL_MS = 10_000
+const NOTICE_MS = 9_000
 const VISIBLE = 3
 const snoozeOptions = [5, 10, 30, 60]
 const ui = useInterfaceStore()
 const reminders = ref<CalendarReminder[]>([])
-const visible = computed(() => reminders.value.slice(0, VISIBLE))
-const hidden = computed(() => reminders.value.length - visible.value.length)
+const checkingCalendar = computed(() => ui.activePage === 'calendar')
+const dismissedToasts = reactive(new Set<string>())
+const toastEntries = computed(() =>
+  reminders.value.filter((item) => !dismissedToasts.has(reminderKey(item)))
+)
+const entries = computed(() => (checkingCalendar.value ? reminders.value : toastEntries.value))
+const visible = computed(() => entries.value.slice(0, VISIBLE))
+const hidden = computed(() => entries.value.length - visible.value.length)
+const pendingInCalendar = computed(() => reminders.value.length - toastEntries.value.length)
 let timer: ReturnType<typeof setInterval> | undefined
 let revision = 0
+
+function reminderKey(item: CalendarReminder): string {
+  return `${item.eventId}:${item.start}`
+}
+
+watch(reminders, (items) => {
+  const keys = new Set(items.map(reminderKey))
+  for (const key of dismissedToasts) if (!keys.has(key)) dismissedToasts.delete(key)
+})
+
+function openPendingReminders(): void {
+  const reminder = reminders.value.find((item) => dismissedToasts.has(reminderKey(item)))
+  if (reminder) ui.openCalendar(reminder.start)
+}
 
 async function refresh(): Promise<void> {
   const current = ++revision
@@ -67,13 +90,18 @@ onBeforeUnmount(() => {
 
 <template>
   <section v-if="reminders.length" class="reminder-rail" aria-label="日程提醒">
-    <article v-for="item in visible" :key="`${item.eventId}:${item.start}`">
+    <SwipeNotice
+      v-for="item in visible"
+      :key="`${reminderKey(item)}:${checkingCalendar}`"
+      :duration="checkingCalendar ? 0 : NOTICE_MS"
+      @dismiss="dismissedToasts.add(reminderKey(item))"
+    >
       <AlarmClock :size="16" />
       <button type="button" class="body" title="在日历中查看" @click="ui.openCalendar(item.start)">
         <strong>{{ item.title }}</strong>
         <span>{{ describe(item) }}</span>
       </button>
-      <select aria-label="稍后提醒" @change="snooze(item, $event)">
+      <select aria-label="稍后提醒" data-notice-action @change="snooze(item, $event)">
         <option value="">稍后提醒</option>
         <option v-for="minutes in snoozeOptions" :key="minutes" :value="minutes">
           {{ minutes === 60 ? '1 小时后' : `${minutes} 分钟后` }}
@@ -84,12 +112,22 @@ onBeforeUnmount(() => {
         class="close"
         :aria-label="`知道了：${item.title}`"
         title="知道了"
+        data-notice-action
         @click="settle(item, null)"
       >
         <X :size="14" />
       </button>
-    </article>
+    </SwipeNotice>
     <small v-if="hidden">另有 {{ hidden }} 条提醒</small>
+    <button
+      v-if="!checkingCalendar && pendingInCalendar"
+      type="button"
+      class="reminder-summary"
+      @click="openPendingReminders"
+    >
+      <AlarmClock :size="14" />
+      {{ pendingInCalendar }} 条待处理的日程提醒
+    </button>
   </section>
 </template>
 
@@ -162,5 +200,20 @@ option {
 }
 small {
   justify-self: end;
+}
+.reminder-summary {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: var(--ui-elevated);
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.reminder-summary:hover {
+  color: var(--ui-text);
 }
 </style>
