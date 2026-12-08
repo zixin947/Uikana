@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-const props = defineProps<{ duration: number }>()
+const props = defineProps<{ duration: number; busy?: boolean }>()
 const emit = defineEmits<{ dismiss: [] }>()
 const counting = computed(() => props.duration > 0)
 const root = ref<HTMLElement | null>(null)
@@ -11,7 +11,9 @@ const held = ref(false)
 const dragging = ref(false)
 const closing = ref(false)
 const offset = ref(0)
-const paused = computed(() => hovering.value || focused.value || held.value || closing.value)
+const paused = computed(
+  () => hovering.value || focused.value || held.value || closing.value || props.busy
+)
 let pointer: { id: number; y: number; timestamp: number } | undefined
 let remaining = props.duration
 let deadline: number | undefined
@@ -43,7 +45,15 @@ watch(
 )
 
 function start(event: PointerEvent): void {
-  if (!counting.value || closing.value || pointer || event.button !== 0 || !event.isPrimary) return
+  if (
+    !counting.value ||
+    props.busy ||
+    closing.value ||
+    pointer ||
+    event.button !== 0 ||
+    !event.isPrimary
+  )
+    return
   if (event.target instanceof Element && event.target.closest('[data-notice-action]')) return
   pointer = { id: event.pointerId, y: event.clientY, timestamp: event.timeStamp }
   held.value = true

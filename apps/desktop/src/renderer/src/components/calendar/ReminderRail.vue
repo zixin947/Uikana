@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { AlarmClock, X } from '@lucide/vue'
+import { AlarmClock, Check } from '@lucide/vue'
 import {
   calendarApi,
   formatClock,
@@ -12,21 +12,31 @@ import SwipeNotice from './SwipeNotice.vue'
 
 const POLL_MS = 10_000
 const NOTICE_MS = 9_000
+const ACKNOWLEDGED_MS = 420
 const VISIBLE = 3
 const snoozeOptions = [5, 10, 30, 60]
 const ui = useInterfaceStore()
 const reminders = ref<CalendarReminder[]>([])
 const checkingCalendar = computed(() => ui.activePage === 'calendar')
 const dismissedToasts = reactive(new Set<string>())
+const settling = reactive(new Set<string>())
+const acknowledged = reactive(new Map<string, { item: CalendarReminder; index: number }>())
+const acknowledgementTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const toastEntries = computed(() =>
   reminders.value.filter((item) => !dismissedToasts.has(reminderKey(item)))
 )
-const entries = computed(() => (checkingCalendar.value ? reminders.value : toastEntries.value))
+const entries = computed(() => {
+  const source = checkingCalendar.value ? reminders.value : toastEntries.value
+  const rows = source.filter((item) => !acknowledged.has(reminderKey(item)))
+  for (const { item, index } of acknowledged.values()) rows.splice(index, 0, item)
+  return rows
+})
 const visible = computed(() => entries.value.slice(0, VISIBLE))
 const hidden = computed(() => entries.value.length - visible.value.length)
 const pendingInCalendar = computed(() => reminders.value.length - toastEntries.value.length)
 let timer: ReturnType<typeof setInterval> | undefined
 let revision = 0
+let disposed = false
 
 function reminderKey(item: CalendarReminder): string {
   return `${item.eventId}:${item.start}`
@@ -43,6 +53,7 @@ function openPendingReminders(): void {
 }
 
 async function refresh(): Promise<void> {
+  if (settling.size || disposed) return
   const current = ++revision
   try {
     const items = await calendarApi.listReminders()
@@ -53,12 +64,30 @@ async function refresh(): Promise<void> {
 }
 
 async function settle(reminder: CalendarReminder, snooze: number | null): Promise<void> {
-  const current = ++revision
+  const key = reminderKey(reminder)
+  if (settling.has(key) || acknowledged.has(key)) return
+  const index = entries.value.findIndex((item) => reminderKey(item) === key)
+  settling.add(key)
+  revision += 1
   try {
-    const items = await calendarApi.settleReminder(reminder, snooze)
-    if (current === revision) reminders.value = items
+    await calendarApi.settleReminder(reminder, snooze)
+    if (disposed) return
+    if (snooze === null) {
+      acknowledged.set(key, { item: reminder, index: Math.max(0, index) })
+      acknowledgementTimers.set(
+        key,
+        setTimeout(() => {
+          acknowledged.delete(key)
+          acknowledgementTimers.delete(key)
+        }, ACKNOWLEDGED_MS)
+      )
+    }
+    reminders.value = reminders.value.filter((item) => reminderKey(item) !== key)
   } catch (error) {
-    ui.notify((error as Error).message, 'error')
+    if (!disposed) ui.notify((error as Error).message, 'error')
+  } finally {
+    settling.delete(key)
+    if (!disposed && !settling.size) void refresh()
   }
 }
 
@@ -82,41 +111,53 @@ onMounted(() => {
   window.addEventListener('focus', onFocus)
 })
 onBeforeUnmount(() => {
+  disposed = true
   revision += 1
   clearInterval(timer)
+  for (const expiry of acknowledgementTimers.values()) clearTimeout(expiry)
+  acknowledgementTimers.clear()
   window.removeEventListener('focus', onFocus)
 })
 </script>
 
 <template>
-  <section v-if="reminders.length" class="reminder-rail" aria-label="日程提醒">
+  <section v-if="entries.length || pendingInCalendar" class="reminder-rail" aria-label="日程提醒">
     <SwipeNotice
       v-for="item in visible"
       :key="`${reminderKey(item)}:${checkingCalendar}`"
       :duration="checkingCalendar ? 0 : NOTICE_MS"
+      :busy="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
+      :class="{ acknowledged: acknowledged.has(reminderKey(item)) }"
       @dismiss="dismissedToasts.add(reminderKey(item))"
     >
-      <AlarmClock :size="16" />
+      <button
+        type="button"
+        role="checkbox"
+        class="reminder-check"
+        :aria-label="`确认已查看 ${item.title}`"
+        :aria-checked="acknowledged.has(reminderKey(item))"
+        :aria-disabled="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
+        title="标记为已查看"
+        data-notice-action
+        @click="settle(item, null)"
+      >
+        <Check :size="14" aria-hidden="true" />
+      </button>
       <button type="button" class="body" title="在日历中查看" @click="ui.openCalendar(item.start)">
         <strong>{{ item.title }}</strong>
         <span>{{ describe(item) }}</span>
       </button>
-      <select aria-label="稍后提醒" data-notice-action @change="snooze(item, $event)">
+      <select
+        aria-label="稍后提醒"
+        data-notice-action
+        :disabled="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
+        @change="snooze(item, $event)"
+      >
         <option value="">稍后提醒</option>
         <option v-for="minutes in snoozeOptions" :key="minutes" :value="minutes">
           {{ minutes === 60 ? '1 小时后' : `${minutes} 分钟后` }}
         </option>
       </select>
-      <button
-        type="button"
-        class="close"
-        :aria-label="`知道了：${item.title}`"
-        title="知道了"
-        data-notice-action
-        @click="settle(item, null)"
-      >
-        <X :size="14" />
-      </button>
     </SwipeNotice>
     <small v-if="hidden">另有 {{ hidden }} 条提醒</small>
     <button
@@ -148,9 +189,6 @@ article {
   box-shadow: var(--ui-shadow);
   color: var(--ui-text);
 }
-article > svg {
-  flex: none;
-}
 button,
 select {
   border: 0;
@@ -168,11 +206,31 @@ select {
   text-align: left;
 }
 .body strong {
+  position: relative;
   overflow: hidden;
+  align-self: start;
+  justify-self: start;
+  max-width: 100%;
   font-size: 13px;
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.body strong::after {
+  position: absolute;
+  inset: 51% 0 auto;
+  height: 1px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 100ms 145ms cubic-bezier(0.23, 1, 0.32, 1);
+  content: '';
+}
+.acknowledged .body strong {
+  color: var(--ui-muted);
+}
+.acknowledged .body strong::after {
+  transform: scaleX(1);
 }
 .body span,
 small {
@@ -184,19 +242,57 @@ select {
   height: 26px;
   font-size: 12px;
 }
-select:hover,
-.close:hover {
+select:hover:not(:disabled) {
   background: var(--ui-hover);
 }
 option {
   background: var(--ui-surface);
 }
-.close {
+.reminder-check {
+  position: relative;
   display: grid;
-  width: 24px;
-  height: 24px;
+  width: 19px;
+  height: 19px;
   flex: none;
   place-items: center;
+  padding: 0;
+  border: 1px solid var(--ui-muted);
+}
+.reminder-check::before {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  background: var(--ui-success);
+  opacity: 0;
+  transform: scale(0.9);
+  transition:
+    opacity 90ms ease,
+    transform 90ms cubic-bezier(0.23, 1, 0.32, 1);
+  content: '';
+}
+.reminder-check svg {
+  position: relative;
+  color: var(--ui-bg);
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  transition: stroke-dashoffset 105ms 55ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.reminder-check:hover:not([aria-disabled='true']) {
+  background: var(--ui-hover);
+}
+.acknowledged .reminder-check::before {
+  opacity: 1;
+  transform: scale(1);
+}
+.acknowledged .reminder-check svg {
+  stroke-dashoffset: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .reminder-check::before,
+  .reminder-check svg,
+  .body strong::after {
+    transition: none;
+  }
 }
 small {
   justify-self: end;
