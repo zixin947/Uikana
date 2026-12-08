@@ -35,9 +35,17 @@ const { integrationPages, visibleIntegrationPages } = await import('../lib/integ
 const { useConversationPreferencesStore } = await import('./conversationPreferences.ts')
 test('全部待接入页面有独立身份、分类、表单及空态', () => {
   assert.equal(new Set(integrationPages.map((page) => page.id)).size, integrationPages.length)
-  assert.ok(integrationPages.length >= 16)
   // 已接入的页面使用各自的业务组件。
-  for (const id of ['calendar', 'automations', 'chat-mode', 'terminal-input']) {
+  for (const id of [
+    'calendar',
+    'automations',
+    'chat-mode',
+    'terminal-input',
+    'git',
+    'channels',
+    'proxy',
+    'usage'
+  ]) {
     assert.equal(
       integrationPages.some((page) => page.id === id),
       false
@@ -95,7 +103,7 @@ test('隐藏功能不进入设置索引，保留继续开发的入口', () => {
     'account'
   ])
     assert.equal(exposed.has(id), false, id)
-  for (const id of ['proxy', 'channels', 'usage']) assert.equal(exposed.has(id), true, id)
+  assert.equal(exposed.size, 0)
 })
 
 test('项目归档可重新加载，恢复后兼容旧会话归档、收藏和置顶', () => {

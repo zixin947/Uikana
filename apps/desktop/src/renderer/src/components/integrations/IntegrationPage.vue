@@ -66,9 +66,7 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
         v-if="
           state.editing ||
           (state.tab === 0 &&
-            ['proxy', 'voice', 'vision', 'api', 'feishu', 'dingtalk', 'slack', 'wechat'].includes(
-              pageId
-            ))
+            ['voice', 'vision', 'api', 'feishu', 'dingtalk', 'slack', 'wechat'].includes(pageId))
         "
         class="config-card"
         @submit.prevent="drafts.explainPending(pageId)"

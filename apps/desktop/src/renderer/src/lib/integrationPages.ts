@@ -65,18 +65,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: `尚无${title}连接记录`
   })),
   {
-    id: 'git',
-    title: '版本控制',
-    group: '工作空间',
-    description: '查看工作区状态、分支与提交记录。',
-    tabs: ['工作区改动', '提交历史', '分支'],
-    fields: [
-      { key: 'repository', label: '仓库目录' },
-      { key: 'message', label: '提交说明', type: 'textarea' }
-    ],
-    empty: 'Git 状态接口尚未接入'
-  },
-  {
     id: 'prompts',
     title: '提示词',
     group: 'AI 与工具',
@@ -88,25 +76,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
       { key: 'content', label: '提示词内容', type: 'textarea' }
     ],
     empty: '尚无已保存的提示词模板'
-  },
-  {
-    id: 'channels',
-    title: '模型渠道',
-    group: 'AI 与工具',
-    description: '组织多个模型供应商与调用渠道。',
-    tabs: ['渠道列表', '路由规则'],
-    fields: [
-      { key: 'name', label: '渠道名称' },
-      {
-        key: 'protocol',
-        label: '协议',
-        type: 'select',
-        options: ['OpenAI 兼容', 'Anthropic', 'Gemini']
-      },
-      { key: 'url', label: '服务地址' },
-      { key: 'key', label: 'API Key', type: 'password' }
-    ],
-    empty: '多渠道管理尚未接入，当前模型配置可在“模型设置”中使用。'
   },
   {
     id: 'voice',
@@ -136,19 +105,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
     empty: '视觉转发服务尚未接入'
   },
   {
-    id: 'proxy',
-    title: '代理设置',
-    group: '系统',
-    description: '配置模型和扩展的网络访问方式。',
-    tabs: ['网络代理', '连接检查'],
-    fields: [
-      { key: 'mode', label: '代理模式', type: 'select', options: ['系统代理', '直连', '手动设置'] },
-      { key: 'address', label: '代理地址', placeholder: 'http://127.0.0.1:7890' },
-      { key: 'bypass', label: '绕过地址', type: 'textarea' }
-    ],
-    empty: '代理配置接口尚未接入'
-  },
-  {
     id: 'storage',
     title: '存储与迁移',
     group: '系统',
@@ -159,22 +115,6 @@ export const integrationPages: IntegrationPageDefinition[] = [
       { key: 'source', label: '导入来源', type: 'select', options: ['本地备份', '其他应用导出'] }
     ],
     empty: '数据管理接口尚未接入'
-  },
-  {
-    id: 'usage',
-    title: '用量记录',
-    group: 'AI 与工具',
-    description: '查看各会话和模型的调用统计。',
-    tabs: ['概览', '调用明细'],
-    fields: [
-      {
-        key: 'range',
-        label: '时间范围',
-        type: 'select',
-        options: ['最近 7 天', '最近 30 天', '全部时间']
-      }
-    ],
-    empty: '尚无可查询的汇总用量数据'
   },
   {
     id: 'api',

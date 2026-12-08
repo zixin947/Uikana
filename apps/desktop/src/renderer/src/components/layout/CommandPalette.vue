@@ -55,6 +55,7 @@ const keyword = computed(() => query.value.trim().toLocaleLowerCase())
 const base = 'http://127.0.0.1:8000/api/v1'
 const sectionIndex = [
   { id: 'model', title: '模型设置', keywords: '模型 API Key 上下文 温度' },
+  { id: 'channels', title: '模型渠道与用量', keywords: '供应商 路由 账号 登录 用量记录 统计' },
   { id: 'extensions', title: 'Skills 与 MCP', keywords: '技能 扩展 工具' },
   { id: 'permissions', title: '权限与审计', keywords: '允许 规则 审批' },
   { id: 'rag', title: '知识库', keywords: 'RAG 嵌入 检索' },
@@ -63,6 +64,7 @@ const sectionIndex = [
   { id: 'appearance', title: '外观', keywords: '主题 浅色 深色 系统' },
   { id: 'shortcuts', title: '快捷键', keywords: '键盘 命令' },
   { id: 'updates', title: '关于与更新', keywords: '版本 下载' },
+  { id: 'proxy', title: '代理设置', keywords: '网络 系统代理 直连 手动 连接检查' },
   ...visibleIntegrationPages.map(({ id, title, description }) => ({
     id,
     title,

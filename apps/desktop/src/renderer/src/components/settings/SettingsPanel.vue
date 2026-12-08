@@ -45,6 +45,7 @@ const settingsNavigation = [
   { id: 'appearance', title: '外观', group: '界面与交互', icon: Palette },
   { id: 'shortcuts', title: '快捷键', group: '界面与交互', icon: Keyboard },
   { id: 'updates', title: '关于与更新', group: '系统', icon: RefreshCw },
+  { id: 'proxy', title: '代理设置', group: '系统', icon: Plug },
   ...visibleIntegrationPages.map((page) => ({ ...page, icon: Plug }))
 ]
 const navigationGroups = ['界面与交互', 'AI 与工具', '工作空间', '连接', '系统']
