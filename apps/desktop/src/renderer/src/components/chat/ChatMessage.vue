@@ -995,6 +995,20 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .message.user :deep(.markdown-body p) {
   color: var(--ui-user-text);
 }
+/* 气泡底色与页面相反，使用页面文字色的元素改为跟随气泡文字色。 */
+.message.user :deep(.markdown-body :is(h1, h2, h3, h4, a, blockquote, th, td, code:not(pre code))) {
+  color: inherit;
+}
+.message.user :deep(.markdown-body :is(a, hr, blockquote)) {
+  border-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-decoration-color: currentColor;
+}
+.message.user :deep(.markdown-body :is(blockquote, th, code:not(pre code))) {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.message.user :deep(.markdown-body code.file-ref:is(:hover, :focus-visible)) {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
 .message.user .message-actions {
   justify-content: flex-end;
   color: var(--ui-muted);

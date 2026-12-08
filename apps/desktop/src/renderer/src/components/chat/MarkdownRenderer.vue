@@ -12,6 +12,7 @@ import 'katex/dist/katex.min.css'
 import 'markdown-it-texmath/css/texmath.css'
 import { fileIconUrl } from '../../lib/fileIcons'
 import { looksLikeFileName, workspaceRelativePath } from '../../lib/fileReference'
+import { applyLinkRules } from '../../lib/markdownLinks'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
@@ -163,17 +164,7 @@ function createMarkdownRenderer(): MarkdownIt {
     typographer: false
   })
 
-  // Markdown 内容来自用户或模型，只允许生成可交给系统浏览器的网页链接。
-  renderer.validateLink = (url) => {
-    try {
-      const protocol = new URL(url).protocol
-
-      return protocol === 'https:' || protocol === 'http:'
-    } catch {
-      return false
-    }
-  }
-
+  applyLinkRules(renderer)
   renderer.use(taskLists, {
     enabled: false,
     label: false
