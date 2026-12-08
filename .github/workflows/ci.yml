@@ -1,0 +1,113 @@
+name: 自动检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# 应用目前只发布 macOS 版，内核和沙箱测试也只在 macOS 上运行。
+jobs:
+  desktop:
+    name: 桌面端
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/desktop
+    env:
+      # 检查和构建不启动窗口，跳过 Electron 本体下载。
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+      - name: 代码规范
+        run: npm run lint -- --max-warnings 0
+      - name: 单元测试
+        run: npm test
+      - name: 类型检查与构建
+        run: npm run build
+
+  backend:
+    name: 业务 API
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      UIKANA_KERNEL_BINARY: ${{ github.workspace }}/apps/desktop/resources/kernel/darwin-arm64/uikana-kernel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: kernel/go.mod
+          cache-dependency-path: kernel/go.sum
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.7.6
+          python-version: '3.12'
+          cache-dependency-glob: backend/uv.lock
+      - run: uv sync --locked
+      - name: 代码规范
+        run: |
+          uv run ruff check app tests
+          uv run black --check app tests
+      - name: 类型检查
+        run: uv run mypy app
+      - name: 构建内核
+        run: python3 ../apps/desktop/scripts/build-kernel.py --arch arm64
+      - name: 测试
+        run: uv run pytest -q
+
+  ai-service:
+    name: 检索服务
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ai_service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.7.6
+          python-version: '3.12'
+          cache-dependency-glob: ai_service/uv.lock
+      - run: uv sync --locked
+      - name: 代码规范
+        run: |
+          uv run ruff check .
+          uv run black --check .
+      - name: 类型检查
+        run: uv run mypy .
+      - name: 测试
+        run: uv run pytest -q
+
+  kernel:
+    name: 内核
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: kernel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: kernel/go.mod
+          cache-dependency-path: kernel/go.sum
+      - run: go vet ./...
+      - run: go test ./...

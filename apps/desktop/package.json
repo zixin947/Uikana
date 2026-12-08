@@ -11,6 +11,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "test": "node --experimental-strip-types --test \"src/**/*.test.mjs\"",
     "test:services": "node --experimental-strip-types --test src/main/services.test.mjs",
     "setup:kernel": "python3 scripts/build-kernel.py",
     "build:kernel": "node scripts/build-kernel.mjs",
