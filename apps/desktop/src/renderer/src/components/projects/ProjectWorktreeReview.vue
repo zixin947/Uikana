@@ -1,18 +1,20 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { GitMerge, Play, RefreshCw, Terminal } from '@lucide/vue'
+import { GitMerge, GitPullRequestArrow, Play, RefreshCw, Terminal } from '@lucide/vue'
 import { teamApi, type CheckoutReview, type TaskCheckout } from '../../lib/projectTeams'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import { useTerminalsStore } from '../../stores/terminals'
 
 const props = defineProps<{ task: TaskCheckout; compact?: boolean }>()
+const emit = defineEmits<{ changed: [] }>()
 const chat = useChatStore()
 const ui = useInterfaceStore()
 const terminals = useTerminalsStore()
 const info = ref<CheckoutReview | null>(null)
 const command = ref('')
 const confirming = ref(false)
+const aborting = ref(false)
 const busy = ref(false)
 const loading = ref(false)
 const opening = ref(false)
@@ -29,7 +31,7 @@ const canMerge = computed(
     !info.value.merged &&
     !info.value.dirty &&
     !info.value.busy &&
-    info.value.main === info.value.base
+    info.value.behind === 0
 )
 function readable(cause: unknown): string {
   return cause instanceof Error ? cause.message : '工作树操作失败。'
@@ -53,6 +55,7 @@ watch(
     info.value = null
     command.value = ''
     confirming.value = false
+    aborting.value = false
     error.value = ''
     void refresh()
   },
@@ -102,6 +105,25 @@ async function verify(): Promise<void> {
     busy.value = false
   }
 }
+async function update(action: 'start' | 'finish' | 'abort'): Promise<void> {
+  const revision = info.value?.head
+  if (!revision || busy.value || loading.value) return
+  busy.value = true
+  error.value = ''
+  confirming.value = false
+  try {
+    const result = await teamApi.update(props.task.id, action, revision)
+    if (result.updated) ui.notify('工作树已包含最新 main，请重新验收')
+    else if (action === 'abort') ui.notify('已回到更新前的版本')
+  } catch (cause) {
+    error.value = readable(cause)
+  } finally {
+    aborting.value = false
+    await refresh()
+    busy.value = false
+    if (!error.value) emit('changed')
+  }
+}
 async function merge(): Promise<void> {
   const revision = info.value?.head
   if (!confirming.value || !revision || !canMerge.value || busy.value || loading.value) return
@@ -137,7 +159,7 @@ async function merge(): Promise<void> {
       <div v-else class="revision-line">
         <span>main {{ info.main.slice(0, 8) }}</span>
         <span>工作树 {{ info.head?.slice(0, 8) }}</span>
-        <span v-if="info.main !== info.base">基线已变化</span>
+        <span v-if="info.behind">落后 main {{ info.behind }} 个提交</span>
       </div>
       <details :open="compact || undefined">
         <summary>相对 main 的改动</summary>
@@ -150,7 +172,36 @@ async function merge(): Promise<void> {
           </li>
         </ul>
       </details>
-      <template v-if="!info.merged">
+      <div v-if="info.updating" class="update-conflicts" role="status">
+        <p>最新 main 与工作树有冲突。让 Agent 或自己改好以下文件，再完成更新。</p>
+        <ul class="untracked">
+          <li v-for="path in info.conflicts" :key="path">{{ path }}</li>
+        </ul>
+        <div v-if="aborting" class="merge-approval">
+          <span>放弃更新会撤销工作树里未提交的改动。</span>
+          <button type="button" @click="aborting = false">取消</button>
+          <button type="button" :disabled="busy || loading" @click="update('abort')">
+            确认放弃
+          </button>
+        </div>
+        <div v-else class="merge-approval">
+          <button type="button" :disabled="busy || loading" @click="update('finish')">
+            完成更新
+          </button>
+          <button type="button" :disabled="busy || loading" @click="aborting = true">
+            放弃更新
+          </button>
+        </div>
+      </div>
+      <template v-else-if="!info.merged">
+        <button
+          v-if="info.behind"
+          type="button"
+          :disabled="busy || loading || info.dirty || info.busy"
+          @click="update('start')"
+        >
+          <GitPullRequestArrow :size="14" />更新到最新 main
+        </button>
         <form @submit.prevent="verify">
           <label
             >项目验收命令<input v-model="command" maxlength="4096" placeholder="例如 npm test"
@@ -162,7 +213,9 @@ async function merge(): Promise<void> {
             <Play :size="14" />{{ busy ? '处理中' : '运行验收' }}
           </button>
         </form>
-        <p v-if="info.dirty || info.busy">提交工作树改动后运行验收。</p>
+        <p v-if="info.dirty || info.busy">
+          {{ info.behind ? '提交工作树改动后更新并运行验收。' : '提交工作树改动后运行验收。' }}
+        </p>
         <div v-if="info.result" class="check-result">
           <strong>{{
             passed
@@ -212,7 +265,8 @@ header,
 form,
 .merge-approval,
 .revision-line,
-.check-result {
+.check-result,
+.update-conflicts {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
@@ -230,6 +284,9 @@ p {
 p,
 .revision-line {
   color: var(--ui-muted);
+}
+.update-conflicts > * {
+  width: 100%;
 }
 .review-error {
   color: var(--ui-danger);

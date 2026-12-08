@@ -30,6 +30,9 @@ export interface CheckoutReview {
   head: string | null
   dirty: boolean
   busy: boolean
+  behind: number
+  updating: boolean
+  conflicts: string[]
   files: { path: string; working: string | null; staged: string | null }[]
   diff: string
   truncated: boolean
@@ -71,6 +74,12 @@ export const teamApi = {
     call(checkout(id) + '/check', { command, revision }),
   merge: (id: string, revision: string): Promise<{ merged: boolean; revision: string }> =>
     call(checkout(id) + '/merge', { approved: true, revision }),
+  update: (
+    id: string,
+    action: 'start' | 'finish' | 'abort',
+    revision: string
+  ): Promise<{ updated: boolean; conflicts: string[] }> =>
+    call(checkout(id) + '/update', { action, revision }),
   remove: (id: string, discard: boolean): Promise<{ removed: boolean }> =>
     call(checkout(id) + (discard ? '?discard=true' : ''), undefined, 'DELETE')
 }

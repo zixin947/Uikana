@@ -331,3 +331,133 @@ async def test_remove_works_after_the_project_is_gone(
 
     assert not checkout.exists()
     assert local_store.read_items(WORKTREE_INDEX) == []
+
+
+def commit(root: Path, name: str, text: str) -> str:
+    (root / name).write_text(text)
+    git(root, "add", name)
+    git(root, "commit", "-m", f"改 {name}")
+    return git(root, "rev-parse", "HEAD")
+
+
+async def accept(client: AsyncClient, route: str, revision: str) -> None:
+    body = {"command": "git --version", "revision": revision}
+    checked = await client.post(f"{route}/check", json=body)
+    assert checked.raise_for_status().json()["passed"], checked.text
+
+
+async def test_update_brings_new_main_into_the_worktree_before_merge(
+    api_client: AsyncClient, local_store: LocalStore, tmp_path: Path
+) -> None:
+    (repo,), (task,) = await make_team(api_client, tmp_path, "项目")
+    checkout = checkout_of(local_store, task["id"])
+    route = f"{BASE}/worktrees/{task['id']}"
+    head = commit(checkout, "feature.txt", "任务改动")
+    await accept(api_client, route, head)
+    main = commit(repo, "other.txt", "另一个任务先合入")
+
+    before = (await api_client.get(route)).json()
+    refused = await api_client.post(
+        f"{route}/merge", json={"revision": head, "approved": True}
+    )
+    updated = await api_client.post(f"{route}/update", json={"revision": head})
+    after = (await api_client.get(route)).json()
+
+    assert before["behind"] == 1 and "other.txt" not in before["diff"]
+    assert refused.json()["code"] == "worktree_behind_main"
+    assert updated.json() == {"updated": True, "conflicts": []}
+    assert (after["behind"], after["updating"], after["dirty"]) == (0, False, False)
+    assert (checkout / "other.txt").exists() and git(repo, "rev-parse", "HEAD") == main
+    # 更新产生了新版本，原验收结果不能直接用于合入。
+    assert (
+        await api_client.post(
+            f"{route}/merge", json={"revision": after["head"], "approved": True}
+        )
+    ).json()["code"] == "worktree_check_required"
+    await accept(api_client, route, after["head"])
+    merged = await api_client.post(
+        f"{route}/merge", json={"revision": after["head"], "approved": True}
+    )
+    assert merged.json() == {"merged": True, "revision": after["head"]}
+    assert (repo / "feature.txt").read_text() == "任务改动"
+    assert (repo / "other.txt").read_text() == "另一个任务先合入"
+
+
+async def test_update_without_task_commits_fast_forwards(
+    api_client: AsyncClient, local_store: LocalStore, tmp_path: Path
+) -> None:
+    (repo,), (task,) = await make_team(api_client, tmp_path, "项目")
+    checkout = checkout_of(local_store, task["id"])
+    head = git(checkout, "rev-parse", "HEAD")
+    main = commit(repo, "other.txt", "新提交")
+
+    await api_client.post(
+        f"{BASE}/worktrees/{task['id']}/update", json={"revision": head}
+    )
+
+    assert git(checkout, "rev-parse", "HEAD") == main
+
+
+async def test_update_conflicts_can_be_finished_or_aborted(
+    api_client: AsyncClient, local_store: LocalStore, tmp_path: Path
+) -> None:
+    (repo,), (task,) = await make_team(api_client, tmp_path, "项目")
+    checkout = checkout_of(local_store, task["id"])
+    route = f"{BASE}/worktrees/{task['id']}"
+    head = commit(checkout, "notes.txt", "任务版本")
+    commit(repo, "notes.txt", "main 版本")
+    commit(repo, "other.txt", "无冲突文件")
+
+    async def run(action: str) -> JsonObject:
+        result = await api_client.post(
+            f"{route}/update", json={"action": action, "revision": head}
+        )
+        body: JsonObject = result.json()
+        return body
+
+    assert (await run("finish"))["code"] == "worktree_not_updating"
+    assert await run("start") == {"updated": False, "conflicts": ["notes.txt"]}
+    state = (await api_client.get(route)).json()
+    assert state["updating"] and state["conflicts"] == ["notes.txt"]
+    assert (await run("start"))["code"] == "worktree_dirty"
+    assert (await run("finish"))["code"] == "worktree_conflicts_remain"
+
+    (checkout / "other.txt").write_text("处理冲突时的额外改动")
+    assert await run("abort") == {"updated": False, "conflicts": []}
+    state = (await api_client.get(route)).json()
+    assert (state["head"], state["updating"], state["dirty"]) == (head, False, False)
+    assert (checkout / "notes.txt").read_text() == "任务版本"
+
+    await run("start")
+    (checkout / "notes.txt").write_text("两边都保留")
+    assert await run("finish") == {"updated": True, "conflicts": []}
+    state = (await api_client.get(route)).json()
+    assert (state["behind"], state["updating"], state["dirty"]) == (0, False, False)
+    assert git(checkout, "show", "HEAD:notes.txt") == "两边都保留"
+
+
+async def test_update_refuses_unsafe_or_stale_state(
+    api_client: AsyncClient, local_store: LocalStore, tmp_path: Path
+) -> None:
+    (repo,), (task,) = await make_team(api_client, tmp_path, "项目")
+    checkout = checkout_of(local_store, task["id"])
+    route = f"{BASE}/worktrees/{task['id']}/update"
+    head = commit(checkout, "feature.txt", "任务改动")
+    commit(repo, "other.txt", "新提交")
+
+    stale = await api_client.post(route, json={"revision": "0" * 40})
+    async with get_kernel_runtime(local_store).control.hold(task["conversationId"]):
+        busy = await api_client.post(route, json={"revision": head})
+    (checkout / "draft.txt").write_text("未提交")
+    dirty = await api_client.post(route, json={"revision": head})
+    (checkout / "draft.txt").unlink()
+    git(repo, "config", "merge.Custom.driver", "touch executed")
+    driver = await api_client.post(route, json={"revision": head})
+
+    assert [item.json()["code"] for item in (stale, busy, dirty, driver)] == [
+        "worktree_stale_revision",
+        "worktree_busy",
+        "worktree_dirty",
+        "worktree_merge_driver",
+    ]
+    assert git(checkout, "rev-parse", "HEAD") == head

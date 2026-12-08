@@ -48,6 +48,8 @@ _ISOLATED_CONFIG = (
     "maintenance.auto=false",
     "gc.auto=0",
     "submodule.recurse=false",
+    "rerere.enabled=false",
+    "merge.conflictStyle=merge",
     "protocol.allow=never",
 )
 

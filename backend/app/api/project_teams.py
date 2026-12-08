@@ -8,6 +8,7 @@ from app.services.project_teams import (
     ProjectMergeIn,
     ProjectTeamIn,
     ProjectTeams,
+    ProjectUpdateIn,
 )
 from app.store import JsonObject, LocalStore
 
@@ -57,6 +58,13 @@ async def merge_worktree(
     task_id: UUID, request: ProjectMergeIn, store: LocalStore = Depends(get_store)
 ) -> JsonObject:
     return await ProjectTeams(store).merge(str(task_id), request)
+
+
+@router.post("/worktrees/{task_id}/update")
+async def update_worktree(
+    task_id: UUID, request: ProjectUpdateIn, store: LocalStore = Depends(get_store)
+) -> JsonObject:
+    return await ProjectTeams(store).update(str(task_id), request)
 
 
 @router.delete("/worktrees/{task_id}")

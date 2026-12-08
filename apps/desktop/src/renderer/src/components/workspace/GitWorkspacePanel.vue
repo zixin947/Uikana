@@ -199,7 +199,13 @@ onBeforeUnmount(reset)
   <section class="git-panel" aria-label="工作区 Git">
     <p v-if="!workspace" class="muted">打开工作区后可以管理 Git。</p>
     <template v-else>
-      <ProjectWorktreeReview v-if="worktree" :key="reviewRevision" :task="worktree" compact />
+      <ProjectWorktreeReview
+        v-if="worktree"
+        :key="reviewRevision"
+        :task="worktree"
+        compact
+        @changed="refresh"
+      />
       <div class="git-toolbar">
         <GitBranch :size="16" />
         <select

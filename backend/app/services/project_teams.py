@@ -7,6 +7,7 @@ import shutil
 import signal
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,13 +18,19 @@ from app.schemas.agent_runtime import WorkspaceIn
 from app.schemas.conversations import ConversationCreateIn
 from app.services.chat_history import ChatHistoryService
 from app.services.kernel_runtime import get_kernel_runtime
-from app.services.managed_worktrees import TEAM_INDEX, WORKTREE_INDEX, owned_base
+from app.services.managed_worktrees import (
+    TEAM_INDEX,
+    WORKTREE_INDEX,
+    managed_git_dir,
+    owned_base,
+)
 from app.services.workspace_files import WorkspaceFileService
 from app.services.workspace_git import _LOCKS, WorkspaceGit
 from app.services.workspace_settings import WorkspaceSettingsService
 from app.store import JsonObject, LocalStore, now_ms
 
 _WORKTREE_LIMIT = 64
+_UPDATE_MESSAGE = "合入最新 main"
 # 正在由本进程创建的任务。重启后遗留的 preparing 记录不在其中。
 _CREATING: set[str] = set()
 
@@ -44,6 +51,19 @@ class ProjectMergeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: str = Field(pattern=r"^[0-9a-f]{40,64}$")
     approved: bool = False
+
+
+class ProjectUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start", "finish", "abort"] = "start"
+    revision: str = Field(pattern=r"^[0-9a-f]{40,64}$")
+
+
+def _has_conflict_markers(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        return any(line.startswith((b"<<<<<<< ", b">>>>>>> ")) for line in stream)
 
 
 class ProjectTeams:
@@ -108,6 +128,32 @@ class ProjectTeams:
             root, "rev-parse", "--verify", "refs/heads/main", limit=128
         )
         return result.decode("ascii").strip()
+
+    @staticmethod
+    async def _behind(git: WorkspaceGit, checkout: Path, main: str) -> int:
+        """本地 main 中尚未进入工作树的提交数。为 0 时可以快进合入。"""
+        count, _ = await git._git(
+            checkout, "rev-list", "--count", f"HEAD..{main}", limit=64
+        )
+        return int(count)
+
+    def _updating(self, checkout: Path) -> bool:
+        return (managed_git_dir(self.store, checkout) / "MERGE_HEAD").exists()
+
+    @staticmethod
+    async def _conflicts(git: WorkspaceGit, checkout: Path) -> list[str]:
+        names, truncated = await git._git(
+            checkout,
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+            "--no-ext-diff",
+            "--ignore-submodules=all",
+            "-z",
+        )
+        if truncated:
+            raise ApiError(413, "git_output_limit", "仓库变更过多，无法完整显示。")
+        return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
     def _find(self, task_id: str) -> JsonObject:
         item = next(
@@ -269,10 +315,12 @@ class ProjectTeams:
             "--no-textconv",
             "--no-color",
             "--ignore-submodules=all",
+            "--merge-base",
             main,
             "--",
             limit=192 * 1024,
         )
+        updating = self._updating(checkout)
         return {
             "id": task_id,
             "main": main,
@@ -280,6 +328,9 @@ class ProjectTeams:
             "head": live.head,
             "dirty": bool(live.files),
             "busy": live.busy,
+            "behind": await self._behind(git, checkout, main),
+            "updating": updating,
+            "conflicts": await self._conflicts(git, checkout) if updating else [],
             "files": [
                 item.model_dump(mode="json", by_alias=True) for item in live.files
             ],
@@ -363,16 +414,17 @@ class ProjectTeams:
                 if target.head == request.revision and target.branch == "main":
                     await self._change(task_id, state="merged", mergedAt=now_ms())
                     return {"merged": True, "revision": target.head}
-                if (
-                    target.files
-                    or target.busy
-                    or target.branch != "main"
-                    or target.head != task["base"]
-                ):
+                if target.files or target.busy or target.branch != "main":
                     raise ApiError(
                         409,
                         "worktree_stale_main",
-                        "原项目 main 分支有变化或未提交文件。",
+                        "原项目需要停在 main 分支，并且没有未提交文件。",
+                    )
+                if await self._behind(git, checkout, str(target.head)):
+                    raise ApiError(
+                        409,
+                        "worktree_behind_main",
+                        "main 有新提交，请先更新工作树并重新验收。",
                     )
                 await git._git(
                     source,
@@ -391,6 +443,117 @@ class ProjectTeams:
                     )
                 await self._change(task_id, state="merged", mergedAt=now_ms())
                 return {"merged": True, "revision": after.head}
+
+    async def update(self, task_id: str, request: ProjectUpdateIn) -> JsonObject:
+        """把原项目最新的本地 main 并入工作树。冲突留在工作树内处理后再完成。"""
+        record = self._find(task_id)
+        original, checkout, _ = await self._check_owner(record)
+        async with _LOCKS.setdefault(original, asyncio.Lock()):
+            async with _LOCKS.setdefault(checkout, asyncio.Lock()):
+                task = self._find(task_id)
+                self._require_idle(task)
+                control = get_kernel_runtime(self.store).control
+                async with control.hold(str(task["conversationId"])):
+                    source, current, git = await self._check_owner(task)
+                    live = await git._status(checkout)
+                    if (
+                        (source, current) != (original, checkout)
+                        or task.get("state") != "ready"
+                        or live.head != request.revision
+                    ):
+                        raise ApiError(
+                            409, "worktree_stale_revision", "工作树已变化，请刷新。"
+                        )
+                    if request.action == "start":
+                        if live.files or live.busy:
+                            raise ApiError(
+                                409, "worktree_dirty", "请先提交工作树的改动再更新。"
+                            )
+                        return await self._start_update(git, source, checkout)
+                    if not self._updating(checkout):
+                        raise ApiError(
+                            409, "worktree_not_updating", "工作树没有进行中的更新。"
+                        )
+                    if request.action == "abort":
+                        # 更新只在没有未提交改动时开始，回到更新前的提交即可。
+                        await git._git(checkout, "reset", "--hard", "HEAD")
+                        return {"updated": False, "conflicts": []}
+                    return await self._finish_update(git, checkout)
+
+    async def _start_update(
+        self, git: WorkspaceGit, source: Path, checkout: Path
+    ) -> JsonObject:
+        main = await self._main(source)
+        if not await self._behind(git, checkout, main):
+            return {"updated": True, "conflicts": []}
+        drivers, _ = await git._git(
+            source,
+            "config",
+            "--file",
+            ".git/config",
+            "--no-includes",
+            "--name-only",
+            "--get-regexp",
+            r"^merge\..*\.driver$",
+            accept_missing=True,
+        )
+        if drivers:
+            raise ApiError(
+                409,
+                "worktree_merge_driver",
+                "项目配置了自定义合并程序，请在终端中更新工作树。",
+            )
+        # 有冲突时 Git 以 1 退出，并保留 MERGE_HEAD 等待处理。
+        await git._git(
+            checkout,
+            "merge",
+            "--no-gpg-sign",
+            "--no-overwrite-ignore",
+            "-m",
+            _UPDATE_MESSAGE,
+            main,
+            accept_missing=True,
+            identity=await git._identity(checkout),
+        )
+        if self._updating(checkout):
+            return {"updated": False, "conflicts": await self._conflicts(git, checkout)}
+        if await self._behind(git, checkout, main):
+            raise ApiError(
+                409,
+                "worktree_update_failed",
+                "Git 未能更新工作树，请检查是否有被忽略的同名文件。",
+            )
+        return {"updated": True, "conflicts": []}
+
+    async def _finish_update(self, git: WorkspaceGit, checkout: Path) -> JsonObject:
+        conflicts = await self._conflicts(git, checkout)
+        try:
+            remaining = [
+                name
+                for name in conflicts
+                if await asyncio.to_thread(_has_conflict_markers, checkout / name)
+            ]
+        except OSError as error:
+            raise ApiError(
+                409, "worktree_conflicts_remain", "无法读取冲突文件，请检查权限。"
+            ) from error
+        if remaining:
+            raise ApiError(
+                409,
+                "worktree_conflicts_remain",
+                "仍有冲突标记：" + "、".join(remaining[:5]),
+            )
+        if conflicts:
+            await git._git(checkout, "add", "-A", "--", *conflicts)
+        await git._git(
+            checkout,
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            _UPDATE_MESSAGE,
+            identity=await git._identity(checkout),
+        )
+        return {"updated": True, "conflicts": []}
 
     async def remove(self, task_id: str, *, discard: bool) -> JsonObject:
         """删除任务工作树，保留会话记录。
