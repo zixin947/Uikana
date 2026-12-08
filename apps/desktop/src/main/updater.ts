@@ -191,7 +191,7 @@ export class AppUpdaterController {
   private readableError(error: unknown, fallback: string): string {
     if (error instanceof Error && error.message.trim()) {
       const message = error.message.trim()
-      if (message.includes('404') && message.includes('github.com/balixin/Uikana')) {
+      if (message.includes('404') && message.includes('github.com/zixin947/Uikana')) {
         return `${fallback}GitHub Release 更新元数据当前不可访问。请确认仓库和 Release 对未登录用户可见，或稍后重试。`
       }
       if (message.includes('releases.atom')) {
