@@ -3,27 +3,45 @@ import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { floatingPosition } from '../../lib/floatingPosition'
 
 const props = withDefaults(
-  defineProps<{ open: boolean; anchor: HTMLElement | null; width?: number }>(),
+  defineProps<{
+    open: boolean
+    anchor: HTMLElement | null
+    width?: number
+    fromCorner?: boolean
+  }>(),
   { width: 340 }
 )
 const panel = ref<HTMLElement | null>(null)
-const position = ref({ left: '12px', top: '12px', width: '340px', maxHeight: '400px' })
+const position = ref({
+  left: '12px',
+  top: '12px',
+  width: '340px',
+  maxHeight: '400px',
+  '--panel-origin': 'right bottom',
+  '--panel-offset': '4px'
+})
 let observer: ResizeObserver | null = null
 let scheduled = 0
 function measure(): void {
   if (!props.open || !props.anchor || !panel.value) return
   const rect = props.anchor.getBoundingClientRect()
+  const viewport = { width: window.innerWidth, height: window.innerHeight }
+  const width = Math.min(props.width, viewport.width - 24)
   const result = floatingPosition(
-    rect,
-    { width: window.innerWidth, height: window.innerHeight },
+    { left: props.fromCorner ? rect.right - width : rect.left, top: rect.top, bottom: rect.bottom },
+    viewport,
     props.width,
     panel.value.scrollHeight
   )
+  const above = result.top < rect.top
+  const originX = Math.max(0, Math.min(result.width, rect.right - result.left))
   position.value = {
     left: `${result.left}px`,
     top: `${result.top}px`,
     width: `${result.width}px`,
-    maxHeight: `${result.maxHeight}px`
+    maxHeight: `${result.maxHeight}px`,
+    '--panel-origin': `${originX}px ${above ? 'bottom' : 'top'}`,
+    '--panel-offset': above ? '4px' : '-4px'
   }
 }
 function schedule(): void {
@@ -57,7 +75,14 @@ onBeforeUnmount(release)
 
 <template>
   <Teleport to="body">
-    <div v-if="open" ref="panel" class="floating-panel" data-composer-overlay :style="position">
+    <div
+      v-if="open"
+      ref="panel"
+      class="floating-panel"
+      :class="{ 'from-corner': fromCorner }"
+      data-composer-overlay
+      :style="position"
+    >
       <slot />
     </div>
   </Teleport>
@@ -74,6 +99,28 @@ onBeforeUnmount(release)
   border: 1px solid var(--ui-border);
   border-radius: 12px;
   box-shadow: var(--ui-shadow);
+}
+.from-corner {
+  transform-origin: var(--panel-origin);
+  transition:
+    opacity 170ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 170ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+@starting-style {
+  .from-corner {
+    opacity: 0;
+    transform: translateY(var(--panel-offset)) scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .from-corner {
+    transition-property: opacity;
+  }
+  @starting-style {
+    .from-corner {
+      transform: none;
+    }
+  }
 }
 .floating-panel :deep(.context-popover),
 .floating-panel :deep(.model-popover),

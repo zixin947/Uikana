@@ -21,7 +21,7 @@ import {
   X,
   Zap
 } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from '../../stores/chat'
 import { permissionModes } from '../../lib/agentPermissionMode'
@@ -112,6 +112,11 @@ const effortLevel = ref<EffortLevel>('high')
 const effortLevels: EffortLevel[] = ['auto', 'low', 'medium', 'high']
 const contextMenuRef = ref<HTMLElement | null>(null)
 const modelMenuRef = ref<HTMLElement | null>(null)
+const modelTrigger = ref<HTMLButtonElement | null>(null)
+const modelList = ref<HTMLElement | null>(null)
+const modelScroll = ref<HTMLElement | null>(null)
+const modelMenuId = useId()
+const modelCursor = ref(0)
 const effortMenuRef = ref<HTMLElement | null>(null)
 const skillMenuRef = ref<HTMLElement | null>(null)
 const generationNow = ref(Date.now())
@@ -132,6 +137,25 @@ const modelLabel = computed(
 const modelOptions = computed(() => {
   return [...new Set([settings.value.model, ...availableModels.value].filter(Boolean))]
 })
+
+function modelOptionId(index: number): string {
+  return `${modelMenuId}-option-${index}`
+}
+
+watch(
+  modelCursor,
+  (index) => {
+    const list = modelScroll.value
+    const option = document.getElementById(modelOptionId(index))
+    if (!list || !option) return
+    const top = option.offsetTop
+    const bottom = top + option.offsetHeight
+    if (top < list.scrollTop) list.scrollTop = top
+    else if (bottom > list.scrollTop + list.clientHeight)
+      list.scrollTop = bottom - list.clientHeight
+  },
+  { flush: 'post' }
+)
 const canSend = computed(
   () =>
     Boolean(
@@ -354,20 +378,70 @@ function handleClearContext(): void {
 
 // 打开或关闭模型选择浮层。
 function toggleModelMenu(): void {
-  isModelMenuOpen.value = !isModelMenuOpen.value
-
   if (isModelMenuOpen.value) {
-    isContextMenuOpen.value = false
-    isEffortMenuOpen.value = false
-    isSkillMenuOpen.value = false
+    closeModelMenu()
+    return
   }
+  isContextMenuOpen.value = false
+  isEffortMenuOpen.value = false
+  isSkillMenuOpen.value = false
+  modelCursor.value = Math.max(0, modelOptions.value.indexOf(settings.value.model))
+  isModelMenuOpen.value = true
+  void nextTick(() => modelList.value?.focus({ preventScroll: true }))
+}
+
+function closeModelMenu(restoreFocus = false): void {
+  isModelMenuOpen.value = false
+  if (restoreFocus) modelTrigger.value?.focus({ preventScroll: true })
+}
+
+function handleModelTriggerKey(event: KeyboardEvent): void {
+  if (routedChannel.value || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+  event.preventDefault()
+  if (!isModelMenuOpen.value) toggleModelMenu()
+}
+
+function handleModelListKey(event: KeyboardEvent): void {
+  if (event.key === 'Tab') {
+    closeModelMenu(true)
+    return
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeModelMenu(true)
+    return
+  }
+  const count = modelOptions.value.length
+  if (!count || event.isComposing) return
+  switch (event.key) {
+    case 'ArrowDown':
+      modelCursor.value = (modelCursor.value + 1) % count
+      break
+    case 'ArrowUp':
+      modelCursor.value = (modelCursor.value + count - 1) % count
+      break
+    case 'Home':
+      modelCursor.value = 0
+      break
+    case 'End':
+      modelCursor.value = count - 1
+      break
+    case 'Enter':
+    case ' ':
+      setModel(modelOptions.value[modelCursor.value])
+      break
+    default:
+      return
+  }
+  event.preventDefault()
 }
 
 // 切换当前模型并立即保存，确保下一条消息和下次启动都使用该模型。
 function setModel(model: string): void {
   if (!canUseAi.value) return
   settingsStore.updateModel(model)
-  isModelMenuOpen.value = false
+  closeModelMenu(true)
   settingsStore.saveSettings()
 }
 
@@ -766,39 +840,60 @@ function stopGenerationTimer(): void {
           </button>
           <div ref="modelMenuRef" class="tool-popover-anchor model-popover-anchor">
             <button
+              ref="modelTrigger"
               class="tool-select"
               type="button"
               aria-haspopup="listbox"
               :aria-label="`选择模型，当前模型 ${modelLabel}`"
               :title="routedChannel ? routedChannel.title + ' · ' + modelLabel : modelLabel"
               :aria-expanded="isModelMenuOpen"
+              :aria-controls="isModelMenuOpen ? modelMenuId : undefined"
               :class="{ active: isModelMenuOpen }"
               :disabled="!canUseAi || isGenerating"
               @click="routedChannel ? settingsStore.openSettings('channels') : toggleModelMenu()"
+              @keydown="handleModelTriggerKey"
             >
               <Gauge class="tool-icon" :size="14" />
               <span class="tool-label">{{ modelLabel }}</span>
               <ChevronsUpDown class="chevron" :size="12" />
             </button>
 
-            <FloatingPanel :open="isModelMenuOpen" :anchor="modelMenuRef"
-              ><div class="model-popover" role="listbox" aria-label="选择模型">
+            <FloatingPanel :open="isModelMenuOpen" :anchor="modelMenuRef" from-corner>
+              <div
+                :id="modelMenuId"
+                ref="modelList"
+                class="model-popover"
+                role="listbox"
+                tabindex="-1"
+                aria-label="选择模型"
+                :aria-activedescendant="
+                  modelOptions.length ? modelOptionId(modelCursor) : undefined
+                "
+                @keydown="handleModelListKey"
+              >
                 <div class="model-popover-title">
                   <span>模型</span>
-                  <small v-if="availableModels.length"
-                    >{{ availableModels.length }} available</small
-                  >
+                  <small v-if="availableModels.length">{{ availableModels.length }} 个可用</small>
                 </div>
 
-                <div class="model-options">
+                <div ref="modelScroll" class="model-options">
+                  <span
+                    v-if="modelOptions.length"
+                    class="model-highlight"
+                    aria-hidden="true"
+                    :style="{ '--model-row-index': modelCursor }"
+                  />
                   <button
-                    v-for="model in modelOptions"
+                    v-for="(model, index) in modelOptions"
+                    :id="modelOptionId(index)"
                     :key="model"
                     class="model-item"
                     type="button"
                     role="option"
+                    tabindex="-1"
                     :aria-selected="model === settings.model"
                     :class="{ active: model === settings.model }"
+                    @pointermove="modelCursor = index"
                     @click="setModel(model)"
                   >
                     <Gauge :size="14" />
@@ -810,8 +905,8 @@ function stopGenerationTimer(): void {
                 <p v-if="!availableModels.length" class="model-popover-empty">
                   在设置中获取模型后，可在这里快速切换。
                 </p>
-              </div></FloatingPanel
-            >
+              </div>
+            </FloatingPanel>
           </div>
           <button
             class="send-button"
@@ -1997,15 +2092,32 @@ function stopGenerationTimer(): void {
 }
 
 .model-options {
+  --model-row-height: 36px;
+  --model-row-gap: 4px;
+  position: relative;
   display: grid;
   max-height: 260px;
-  gap: 4px;
+  gap: var(--model-row-gap);
   overflow: auto;
 }
 
+.model-highlight {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--model-row-height);
+  border-radius: 9px;
+  background: var(--ui-hover);
+  transform: translateY(
+    calc(var(--model-row-index) * (var(--model-row-height) + var(--model-row-gap)))
+  );
+  transition: transform 180ms cubic-bezier(0.77, 0, 0.175, 1);
+  pointer-events: none;
+}
+
 .model-item {
+  position: relative;
   display: grid;
-  min-height: 36px;
+  height: var(--model-row-height);
   min-width: 0;
   grid-template-columns: 18px minmax(0, 1fr) 18px;
   align-items: center;
@@ -2019,15 +2131,14 @@ function stopGenerationTimer(): void {
   text-align: left;
 }
 
-.model-item:hover,
-.model-item.active {
-  background: rgba(var(--ui-accent-rgb), 0.12);
-  color: var(--ui-text);
-}
-
 .model-item.active,
 .model-item svg {
   color: var(--ui-accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .model-highlight {
+    transition: none;
+  }
 }
 
 .model-item span {
