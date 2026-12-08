@@ -1,20 +1,31 @@
 <script setup lang="ts">
 import SystemSync from '../organizer/SystemSync.vue'
+import RecurrenceFields from './RecurrenceFields.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, Plus, Trash2, X } from '@lucide/vue'
+import { ChevronLeft, ChevronRight, Plus, Repeat, Trash2, X } from '@lucide/vue'
 import {
   calendarApi,
   formatClock,
   pad,
   type CalendarEvent,
-  type CalendarGroup
+  type CalendarGroup,
+  type CalendarRecurrence,
+  type EventScope
 } from '../../lib/scheduleApi'
+import {
+  defaultReminder,
+  describeRecurrence,
+  reminderOptions,
+  sameRecurrence
+} from '../../lib/calendarRules'
+import { useInterfaceStore } from '../../stores/interface'
 
 const HOUR_HEIGHT = 52
 const DAY_MS = 86_400_000
 const weekNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 const swatches = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#14b8a6']
 
+const ui = useInterfaceStore()
 const view = ref<'week' | 'month'>('week')
 const anchor = ref(startOfDay(new Date()))
 const events = ref<CalendarEvent[]>([])
@@ -61,6 +72,11 @@ const rangeLabel = computed(() => {
   return `${head} – ${last.getMonth() + 1} 月 ${last.getDate()} 日`
 })
 const groupById = computed(() => new Map(groups.value.map((group) => [group.id, group])))
+
+// 重复日程的各次共用一个 id。
+function keyOf(event: CalendarEvent): string {
+  return `${event.id}:${event.start}`
+}
 
 function colorOf(event: CalendarEvent): string {
   return (event.groupId && groupById.value.get(event.groupId)?.color) || '#737373'
@@ -161,6 +177,23 @@ async function load(): Promise<void> {
 
 watch(range, () => void load())
 
+const WORK_HOUR = 8
+let openingHour = WORK_HOUR
+
+// 从系统通知或提醒卡片打开时，定位到对应日期和时间。全天日程从零点开始，仍显示工作时段。
+watch(
+  () => ui.calendarTarget,
+  (target) => {
+    if (target === null) return
+    ui.calendarTarget = null
+    const date = new Date(target)
+    anchor.value = startOfDay(date)
+    openingHour = target === anchor.value.getTime() ? WORK_HOUR : Math.max(0, date.getHours() - 1)
+    void nextTick(() => scrollToHour(openingHour))
+  },
+  { immediate: true }
+)
+
 function move(step: number): void {
   if (view.value === 'week') anchor.value = addDays(anchor.value, step * 7)
   else anchor.value = new Date(anchor.value.getFullYear(), anchor.value.getMonth() + step, 1)
@@ -168,32 +201,61 @@ function move(step: number): void {
 
 function goToday(): void {
   anchor.value = startOfDay(new Date())
-  void nextTick(scrollToWorkHours)
+  void nextTick(() => scrollToHour(WORK_HOUR))
 }
 
-function scrollToWorkHours(): void {
-  if (scroller.value) scroller.value.scrollTop = 8 * HOUR_HEIGHT - 12
+function scrollToHour(hour: number): void {
+  if (scroller.value) scroller.value.scrollTop = hour * HOUR_HEIGHT - 12
 }
 
 // ---- 新建与编辑 ----
 
 interface Draft {
-  id: string | null
+  // 正在编辑的日程，新建时为空。
+  source: CalendarEvent | null
   title: string
   groupId: string | null
   allDay: boolean
   start: string
   end: string
   notes: string
+  recurrence: CalendarRecurrence | null
+  reminder: number | null
 }
 
 const draft = ref<Draft | null>(null)
+// 重复日程保存或删除前，先选择影响范围。
+const choosing = ref<'save' | 'delete' | null>(null)
 const saving = ref(false)
 const dialogError = ref('')
 const groupFormOpen = ref(false)
 const groupName = ref('')
 const groupColor = ref(swatches[0])
 const titleInput = ref<HTMLInputElement | null>(null)
+const draftStart = computed(() => (draft.value ? fromInput(draft.value.start) : Number.NaN))
+const ruleChanged = computed(
+  () =>
+    !!draft.value?.source && !sameRecurrence(draft.value.source.recurrence, draft.value.recurrence)
+)
+const scopes = computed(() => {
+  const items: { value: EventScope; label: string }[] = [
+    { value: 'this', label: '仅此次' },
+    { value: 'future', label: '此次及以后' },
+    { value: 'all', label: '整个系列' }
+  ]
+  // 重复规则属于整个系列，改动后不能只用于一次。
+  return choosing.value === 'save' && ruleChanged.value ? items.slice(1) : items
+})
+
+// 新建时只选了开始当天，改日期后跟随到新的星期。
+watch(draftStart, (start, previous) => {
+  const value = draft.value
+  if (!value || value.source || value.recurrence?.freq !== 'weekly') return
+  if (!Number.isFinite(start) || !Number.isFinite(previous)) return
+  const weekday = (ms: number): number => (new Date(ms).getDay() + 6) % 7
+  if (value.recurrence.weekdays.join() === String(weekday(previous)))
+    value.recurrence = { ...value.recurrence, weekdays: [weekday(start)] }
+})
 
 function toInput(ms: number, allDay: boolean): string {
   const date = new Date(ms)
@@ -213,14 +275,17 @@ function openCreate(start?: Date): void {
     begin.setHours(begin.getHours() + 1)
   }
   const end = begin.getTime() + 3_600_000
+  choosing.value = null
   draft.value = {
-    id: null,
+    source: null,
     title: '',
     groupId: null,
     allDay: false,
     start: toInput(begin.getTime(), false),
     end: toInput(end, false),
-    notes: ''
+    notes: '',
+    recurrence: null,
+    reminder: defaultReminder(false)
   }
   dialogError.value = ''
   groupFormOpen.value = false
@@ -228,15 +293,18 @@ function openCreate(start?: Date): void {
 }
 
 function openEdit(event: CalendarEvent): void {
+  choosing.value = null
   draft.value = {
-    id: event.id,
+    source: event,
     title: event.title,
     groupId: event.groupId,
     allDay: event.allDay,
     start: toInput(event.start, event.allDay),
     // 全天日程保存为次日零点结束，编辑时显示为最后一天。
     end: toInput(event.allDay ? event.end - DAY_MS : event.end, event.allDay),
-    notes: event.notes
+    notes: event.notes,
+    recurrence: event.recurrence,
+    reminder: event.reminderMinutes
   }
   dialogError.value = ''
   groupFormOpen.value = false
@@ -248,6 +316,7 @@ function toggleAllDay(): void {
   const start = fromInput(value.start)
   const end = fromInput(value.end)
   value.allDay = !value.allDay
+  if (value.reminder !== null) value.reminder = defaultReminder(value.allDay)
   if (value.allDay) {
     value.start = toInput(start, true)
     value.end = toInput(Math.max(start, end), true)
@@ -263,9 +332,10 @@ function closeDialog(): void {
   draft.value = null
 }
 
-async function saveDraft(): Promise<void> {
+async function saveDraft(scope?: EventScope): Promise<void> {
   const value = draft.value
   if (!value || saving.value) return
+  dialogError.value = ''
   const title = value.title.trim()
   let start = fromInput(value.start)
   let end = fromInput(value.end)
@@ -278,6 +348,8 @@ async function saveDraft(): Promise<void> {
     return void (dialogError.value = '请选择完整的开始和结束时间。')
   }
   if (end <= start) return void (dialogError.value = '结束时间必须晚于开始时间。')
+  const source = value.source
+  if (source?.recurrence && !scope) return void (choosing.value = 'save')
   saving.value = true
   try {
     const input = {
@@ -286,9 +358,11 @@ async function saveDraft(): Promise<void> {
       start,
       end,
       allDay: value.allDay,
-      notes: value.notes
+      notes: value.notes,
+      reminderMinutes: value.reminder,
+      ...(!source || ruleChanged.value ? { recurrence: value.recurrence } : {})
     }
-    if (value.id) await calendarApi.updateEvent(value.id, input)
+    if (source) await calendarApi.updateEvent(source, input, scope)
     else await calendarApi.createEvent(input)
     draft.value = null
     await load()
@@ -299,12 +373,13 @@ async function saveDraft(): Promise<void> {
   }
 }
 
-async function deleteDraft(): Promise<void> {
-  const value = draft.value
-  if (!value?.id || saving.value) return
+async function deleteDraft(scope?: EventScope): Promise<void> {
+  const source = draft.value?.source
+  if (!source || saving.value) return
+  if (source.recurrence && !scope) return void (choosing.value = 'delete')
   saving.value = true
   try {
-    await calendarApi.deleteEvent(value.id)
+    await calendarApi.deleteEvent(source, scope)
     draft.value = null
     await load()
   } catch (reason) {
@@ -365,8 +440,12 @@ function onNewEventRequest(): void {
 }
 
 onMounted(() => {
-  void load().then(() => nextTick(scrollToWorkHours))
-  clock = setInterval(() => (now.value = Date.now()), 60_000)
+  void load().then(() => nextTick(() => scrollToHour(openingHour)))
+  clock = setInterval(() => {
+    now.value = Date.now()
+    // Agent 可能在后台改动日程。
+    if (!draft.value) void load()
+  }, 60_000)
   window.addEventListener('uikana:calendar-new', onNewEventRequest)
 })
 
@@ -439,7 +518,7 @@ onBeforeUnmount(() => {
         <div v-for="day in weekDays" :key="day.getTime()" class="all-day-cell">
           <button
             v-for="event in allDayEvents(day)"
-            :key="event.id"
+            :key="keyOf(event)"
             type="button"
             class="chip"
             :style="{ '--event-color': colorOf(event) }"
@@ -476,7 +555,7 @@ onBeforeUnmount(() => {
           <div v-if="isToday(day)" class="now-line" :style="{ top: nowTop + 'px' }" />
           <button
             v-for="item in placedEvents(day)"
-            :key="item.event.id"
+            :key="keyOf(item.event)"
             type="button"
             class="event"
             :style="{
@@ -488,7 +567,11 @@ onBeforeUnmount(() => {
             }"
             @click="openEdit(item.event)"
           >
-            <strong>{{ item.event.title }}</strong>
+            <strong
+              ><Repeat v-if="item.event.recurrence" :size="10" class="repeats" />{{
+                item.event.title
+              }}</strong
+            >
             <span>{{ formatClock(item.event.start) }} – {{ formatClock(item.event.end) }}</span>
           </button>
         </div>
@@ -510,7 +593,7 @@ onBeforeUnmount(() => {
           <span class="date" @click="monthCellClick(day)">{{ day.getDate() }}</span>
           <button
             v-for="event in monthEvents(day).slice(0, 3)"
-            :key="event.id"
+            :key="keyOf(event)"
             type="button"
             class="month-event"
             :style="{ '--event-color': colorOf(event) }"
@@ -532,8 +615,8 @@ onBeforeUnmount(() => {
         class="event-dialog"
         role="dialog"
         aria-modal="true"
-        :aria-label="draft.id ? '编辑日程' : '新建日程'"
-        @submit.prevent="saveDraft"
+        :aria-label="draft.source ? '编辑日程' : '新建日程'"
+        @submit.prevent="saveDraft()"
       >
         <div class="dialog-title-row">
           <input
@@ -624,8 +707,27 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div class="time-block">
+          <RecurrenceFields v-model="draft.recurrence" :start="draftStart" />
+          <small v-if="draft.recurrence" class="rule">{{
+            describeRecurrence(draft.recurrence)
+          }}</small>
+          <label class="reminder">
+            <span>提醒</span>
+            <select v-model="draft.reminder">
+              <option
+                v-for="option in reminderOptions(draft.allDay, draft.reminder)"
+                :key="String(option.value)"
+                :value="option.value"
+              >
+                {{ option.label }}
+              </option>
+            </select>
+          </label>
+        </div>
+
         <textarea
-          v-if="draft.id"
+          v-if="draft.source"
           v-model="draft.notes"
           class="notes"
           rows="3"
@@ -635,13 +737,31 @@ onBeforeUnmount(() => {
 
         <p v-if="dialogError" class="dialog-error" role="alert">{{ dialogError }}</p>
 
-        <footer>
+        <footer v-if="choosing" class="scope" role="group" aria-label="影响范围">
+          <span>{{ choosing === 'delete' ? '删除哪些日程？' : '修改哪些日程？' }}</span>
+          <div class="actions">
+            <button type="button" class="ghost" :disabled="saving" @click="choosing = null">
+              返回
+            </button>
+            <button
+              v-for="scope in scopes"
+              :key="scope.value"
+              type="button"
+              :class="choosing === 'delete' ? 'danger-ghost' : 'ghost'"
+              :disabled="saving"
+              @click="choosing === 'delete' ? deleteDraft(scope.value) : saveDraft(scope.value)"
+            >
+              {{ scope.label }}
+            </button>
+          </div>
+        </footer>
+        <footer v-else>
           <button
-            v-if="draft.id"
+            v-if="draft.source"
             type="button"
             class="danger-ghost"
             :disabled="saving"
-            @click="deleteDraft"
+            @click="deleteDraft()"
           >
             <Trash2 :size="14" />删除
           </button>
@@ -649,7 +769,7 @@ onBeforeUnmount(() => {
           <div class="actions">
             <button type="button" class="ghost" @click="closeDialog">取消</button>
             <button type="submit" class="primary" :disabled="saving || !draft.title.trim()">
-              {{ draft.id ? '保存' : '创建' }}
+              {{ draft.source ? '保存' : '创建' }}
             </button>
           </div>
         </footer>
@@ -923,7 +1043,9 @@ onBeforeUnmount(() => {
   text-align: left;
   cursor: pointer;
 }
+/* 高度不足时先保留标题。 */
 .event strong {
+  flex: 0 0 auto;
   overflow: hidden;
   font-weight: 500;
   text-overflow: ellipsis;
@@ -932,6 +1054,11 @@ onBeforeUnmount(() => {
 .event span {
   color: rgba(var(--ui-text-rgb), 0.65);
   font-size: 11px;
+}
+
+.repeats {
+  margin-right: 3px;
+  vertical-align: -1px;
 }
 
 /* ---- 月视图 ---- */
@@ -1037,7 +1164,9 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 16px;
   width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
   padding: 16px;
+  overflow-y: auto;
   border: 1px solid var(--ui-border);
   border-radius: 10px;
   background: var(--ui-elevated, var(--ui-surface));
@@ -1189,6 +1318,37 @@ onBeforeUnmount(() => {
   margin: 0;
   color: var(--ui-danger);
   font-size: 12px;
+}
+.reminder {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: center;
+  font-size: 13px;
+}
+.reminder span {
+  color: rgba(var(--ui-text-rgb), 0.6);
+}
+.reminder select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: rgba(var(--ui-text-rgb), 0.05);
+  color: var(--ui-text);
+  font: inherit;
+  outline: none;
+  color-scheme: light dark;
+}
+.reminder option {
+  background: var(--ui-surface);
+}
+.rule {
+  padding-left: 44px;
+  color: rgba(var(--ui-text-rgb), 0.5);
+  font-size: 12px;
+}
+.scope > span {
+  font-size: 13px;
 }
 .event-dialog footer {
   display: flex;

@@ -183,11 +183,11 @@ void app
       'uikana-browser-e2e-pages'
     )
     registerBrowserIpc(ipcMain, new Map([[window.webContents.id, host]]))
-    const releaseDesktop = registerDesktopFeatures(ipcMain, {
+    const desktopFeatures = registerDesktopFeatures(ipcMain, {
       window: () => window,
       trusted: (event) => host.owns(event)
     })
-    app.on('will-quit', releaseDesktop)
+    app.on('will-quit', desktopFeatures.release)
     const js = (source: string): Promise<unknown> =>
       window.webContents.executeJavaScript(source, true)
     const click = async (selector: string): Promise<void> => {

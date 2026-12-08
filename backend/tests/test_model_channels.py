@@ -67,6 +67,11 @@ async def test_routes_pin_endpoint_and_never_return_keys(
             and primary_key == "base-test-key"
             and ref is None
         )
+        # 定时任务可以越过分流规则，指定渠道或默认模型。
+        pinned, key, _ = await store.select("agent", settings, record_id)
+        assert pinned.model == "test-model" and key == "other-test-key"
+        fixed, _, ref = await store.select("chat", settings, "default")
+        assert fixed.model == "base-model" and ref is None
         summary = await client.get(base + "channels")
         assert summary.json()["channels"][0]["hasCredential"] is True
         assert "other-test-key" not in summary.text

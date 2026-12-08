@@ -82,6 +82,17 @@ _ORGANIZER_TOOLS = {
     "install_extension",
     "install_uikana_skill",
     "install_uikana_mcp",
+    "list_automations",
+    "get_automation",
+    "create_automation",
+    "update_automation",
+    "delete_automation",
+    "run_automation_now",
+    "list_calendar_events",
+    "get_calendar_event",
+    "create_calendar_event",
+    "update_calendar_event",
+    "delete_calendar_event",
 }
 
 
@@ -161,6 +172,8 @@ class KernelTurn:
     ancestors: tuple[str, ...] = ()
     read_only: bool = False
     chat_only: bool = False
+    # 由定时任务启动的回合记录任务 id，本机工具据此限制可用操作。
+    automation_id: str | None = None
     provider_key: str = field(default="", repr=False)
     has_background_commands: bool = False
     vault: VaultBinding | None = None
@@ -827,6 +840,8 @@ class KernelRuntime:
         rag_service: RagService,
         *,
         allow_vault: bool = False,
+        channel_id: str | None = None,
+        automation_id: str | None = None,
     ) -> StreamingResponse:
         conversation_id = request.conversation_id
         history = ChatHistoryService(self.store)
@@ -896,7 +911,7 @@ class KernelRuntime:
         ]
         blocks = await prompt_blocks(self.store, request, conversation_id, selected)
         settings, key, channel = await ModelChannels(self.store).select(
-            "chat" if chat_only else "agent", settings_service
+            "chat" if chat_only else "agent", settings_service, channel_id
         )
         if not key:
             raise ApiError(400, "api_key_required", "请先保存 API Key。")
@@ -1032,6 +1047,7 @@ class KernelRuntime:
             ancestors=lineage,
             read_only=child_read_only,
             chat_only=chat_only,
+            automation_id=automation_id,
             provider_key=key,
             vault=vault,
             vault_filter=VaultPathFilter(vault.root) if vault else None,

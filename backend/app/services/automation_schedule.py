@@ -5,6 +5,8 @@ from datetime import date, datetime, time, timedelta
 
 from app.schemas.automations import AutomationSchedule
 
+TASKS_INDEX = "automations/tasks.json"
+
 # 搜索上限：一年内找不到合法触发点即视为没有下一次。
 _SEARCH_DAYS = 400
 

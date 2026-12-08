@@ -51,6 +51,8 @@ export const useInterfaceStore = defineStore('interface', () => {
   let toastSequence = 0
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
+  // 日历打开后需要定位到的日期。
+  const calendarTarget = ref<number | null>(null)
   const archiveTab = ref<'conversations' | 'projects'>('conversations')
   // 侧栏顶部的 Agent / Chat 模式；Chat 目前是占位页。
   const appMode = ref<'agent' | 'chat'>('agent')
@@ -186,6 +188,11 @@ export const useInterfaceStore = defineStore('interface', () => {
     else if (page === 'chat-mode') appMode.value = 'chat'
   }
 
+  function openCalendar(at: number): void {
+    calendarTarget.value = at
+    showPage('calendar')
+  }
+
   // 进入收藏页会展开侧栏；当前会话已收藏时继续显示它。
   function openFavorites(openId: string | null): void {
     favoriteOpenId.value = openId
@@ -239,6 +246,8 @@ export const useInterfaceStore = defineStore('interface', () => {
     notify,
     dismissToast,
     activePage,
+    calendarTarget,
+    openCalendar,
     archiveTab,
     appMode,
     setAppMode,

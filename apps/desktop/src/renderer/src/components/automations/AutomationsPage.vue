@@ -21,6 +21,7 @@ import {
   pad,
   weekdayLabels,
   type Automation,
+  type AutomationNotify,
   type AutomationPatch,
   type AutomationRun,
   type AutomationRunStatus,
@@ -64,6 +65,14 @@ const dayOptions: { value: RunDays; label: string }[] = [
   { value: 'weekends', label: '周末（周六、周日）' },
   { value: 'custom', label: '自定义' }
 ]
+const notifyOptions: { value: AutomationNotify; label: string }[] = [
+  { value: 'always', label: '每次运行后' },
+  { value: 'success', label: '仅成功时' },
+  { value: 'error', label: '仅失败时' },
+  { value: 'never', label: '不通知' }
+]
+// 与后端一致：连续失败达到此次数后任务自动暂停。
+const MAX_FAILURES = 5
 const statusLabels: Record<AutomationRunStatus, string> = {
   running: '运行中',
   completed: '已完成',
@@ -84,6 +93,10 @@ const visibleTasks = computed(() => {
     newestFirst.value ? b.createdAt - a.createdAt : a.createdAt - b.createdAt
   )
 })
+const channels = computed(() => settingsStore.channelSettings.channels)
+const followedModel = computed(
+  () => settingsStore.routeFor('agent')?.model ?? settingsStore.settings.model
+)
 const projectOptions = computed(() => folders.value.filter((folder) => !folder.missing))
 
 // 正在编辑的副本：文本字段延迟保存，其余字段立即保存。
@@ -93,7 +106,9 @@ const form = reactive({
   schedule: null as AutomationSchedule | null,
   // type="number" 的 v-model 会把输入转成数字，清空时仍为空字符串。
   maxRuns: '' as string | number,
-  folderId: null as string | null
+  folderId: null as string | null,
+  channelId: null as string | null,
+  notify: 'always' as AutomationNotify
 })
 
 // 任务对象来自 Vue 响应式代理，structuredClone 无法复制代理，按纯 JSON 深拷贝。
@@ -110,6 +125,8 @@ function syncForm(task: Automation | null): void {
   form.schedule = cloneSchedule(task.schedule)
   form.maxRuns = task.maxRuns ? String(task.maxRuns) : ''
   form.folderId = task.folderId
+  form.channelId = task.channelId
+  form.notify = task.notify
 }
 
 watch(selectedId, () => {
@@ -177,6 +194,7 @@ async function save(patch: AutomationPatch): Promise<void> {
     // 失败时回到服务端状态，例如启用条件不满足。
     const fresh = tasks.value.find((item) => item.id === task.id)
     if (fresh && 'schedule' in patch) form.schedule = cloneSchedule(fresh.schedule)
+    if (fresh && 'channelId' in patch) form.channelId = fresh.channelId
   }
 }
 
@@ -322,11 +340,13 @@ function taskStatus(task: Automation): string {
   if (task.running) return '运行中…'
   if (task.enabled && task.nextRunAt) return `下次 ${formatDateTime(task.nextRunAt)}`
   if (task.maxRuns && task.runCount >= task.maxRuns) return `已完成 ${task.runCount} 次`
+  if (task.failureCount >= MAX_FAILURES) return '连续失败，已暂停'
   return '未启用'
 }
 
 onMounted(() => {
   void loadTasks()
+  void settingsStore.loadChannels().catch(() => {})
   timer = setInterval(() => {
     void loadTasks()
     if (selected.value?.running || runs.value.some((run) => run.status === 'running')) {
@@ -368,7 +388,7 @@ onBeforeUnmount(() => {
       <div v-if="!tasks.length" class="panel-empty">
         <span class="empty-icon"><Clock :size="18" /></span>
         <strong>还没有定时任务</strong>
-        <p>让 Uikana 定期执行检查、汇总与跟进工作。</p>
+        <p>让 Uikana 定期执行检查、汇总与跟进工作，也可以在会话里让 Agent 创建。</p>
         <button type="button" class="create small" :disabled="busy" @click="createTask">
           <Plus :size="15" />新建定时任务
         </button>
@@ -504,9 +524,11 @@ onBeforeUnmount(() => {
                       : '已启用'
                     : selected.maxRuns && selected.runCount >= selected.maxRuns
                       ? `已运行 ${selected.runCount} 次，达到上限；提高上限后可再次启用`
-                      : form.title.trim() && form.prompt.trim()
-                        ? '开启后按运行频率自动执行'
-                        : '补全任务名称和任务描述后方可启用'
+                      : selected.failureCount >= MAX_FAILURES
+                        ? `已连续失败 ${selected.failureCount} 次，任务已暂停；处理后可重新启用`
+                        : form.title.trim() && form.prompt.trim()
+                          ? '开启后按运行频率自动执行'
+                          : '补全任务名称和任务描述后方可启用'
                 }}</small>
               </div>
               <button
@@ -662,10 +684,37 @@ onBeforeUnmount(() => {
               >
             </label>
 
-            <div class="field">
+            <label class="field">
               <span>模型</span>
-              <p class="readonly">沿用模型设置 · {{ settingsStore.settings.model }}</p>
-            </div>
+              <select
+                :value="form.channelId ?? ''"
+                @change="
+                  ((form.channelId = ($event.target as HTMLSelectElement).value || null),
+                  save({ channelId: form.channelId }))
+                "
+              >
+                <option value="">沿用模型设置 · {{ followedModel }}</option>
+                <option value="default">默认模型 · {{ settingsStore.settings.model }}</option>
+                <option
+                  v-for="channel in channels"
+                  :key="channel.id"
+                  :value="channel.id"
+                  :disabled="!channel.hasCredential"
+                >
+                  {{ channel.title }} · {{ channel.model
+                  }}{{ channel.hasCredential ? '' : '（缺少凭据）' }}
+                </option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>系统通知</span>
+              <select v-model="form.notify" @change="save({ notify: form.notify })">
+                <option v-for="option in notifyOptions" :key="option.value" :value="option.value">
+                  {{ option.label }}
+                </option>
+              </select>
+            </label>
 
             <label class="field">
               <span>项目</span>
@@ -716,6 +765,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  container-type: inline-size;
   background: var(--ui-bg);
   color: var(--ui-text);
 }
@@ -777,6 +827,7 @@ onBeforeUnmount(() => {
 .search {
   display: flex;
   flex: 1;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   height: 34px;
@@ -1193,8 +1244,7 @@ onBeforeUnmount(() => {
 }
 .field select,
 .field input,
-.time-pair input,
-.readonly {
+.time-pair input {
   height: 36px;
   padding: 0 10px;
   border: 1px solid var(--ui-border);
@@ -1208,13 +1258,6 @@ onBeforeUnmount(() => {
 }
 .field select option {
   background: var(--ui-surface);
-}
-.readonly {
-  display: flex;
-  align-items: center;
-  margin: 0;
-  color: rgba(var(--ui-text-rgb), 0.65);
-  font-size: 13px;
 }
 .suffix-input {
   display: flex;
@@ -1312,5 +1355,37 @@ onBeforeUnmount(() => {
 .run-once:disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+/* ---- 窄窗口：配置排到任务描述下方，列表收窄 ---- */
+@container (max-width: 960px) {
+  .editor-body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .compose {
+    flex: 0 0 auto;
+  }
+  .config {
+    width: auto;
+    flex: 0 0 auto;
+    border-top: 1px solid var(--ui-border);
+    border-left: 0;
+  }
+  .config-scroll {
+    flex: none;
+    overflow: visible;
+  }
+  .config footer {
+    position: sticky;
+    bottom: 0;
+    background: var(--ui-bg);
+  }
+}
+@container (max-width: 700px) {
+  .task-panel {
+    width: 210px;
+    flex-basis: 210px;
+  }
 }
 </style>

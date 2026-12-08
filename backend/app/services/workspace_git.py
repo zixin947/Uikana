@@ -12,9 +12,11 @@ from app.schemas.workspace_git import (
     GitDiffOut,
     GitFileOut,
     GitMutationIn,
+    GitRemoteIn,
     GitStatusOut,
 )
 from app.services.chat_history import ChatHistoryService
+from app.services.git_remote import GitRemote, check_config, check_lfs
 from app.services.managed_worktrees import (
     check_pointer,
     managed_git_dir,
@@ -192,6 +194,7 @@ class WorkspaceGit:
         accept_missing: bool = False,
         global_config: bool = False,
         identity: dict[str, str] | None = None,
+        timeout: float = 12,
     ) -> tuple[bytes, bool]:
         git = shutil.which("git")
         if git is None:
@@ -232,7 +235,7 @@ class WorkspaceGit:
             raise ApiError(503, "git_unavailable", "系统 Git 无法启动。") from error
         assert process.stdout is not None
         try:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(timeout):
                 try:
                     data = await process.stdout.readexactly(limit + 1)
                 except asyncio.IncompleteReadError as complete:
@@ -258,7 +261,8 @@ class WorkspaceGit:
                 # 释放被已读取到上限的 stdout 管道。
                 await process.communicate()
 
-    async def _validate(self, root: Path) -> None:
+    async def _validate(self, root: Path) -> list[bytes]:
+        """检查仓库元数据，返回仓库级配置的键名。"""
         try:
             checkout = managed_record(self.store, root)
             origin = Path(str(checkout["source"])) if checkout else root
@@ -281,6 +285,7 @@ class WorkspaceGit:
             "--null",
             "--list",
         )
+        keys = config.lower().split(b"\0")
         if truncated or any(
             key.startswith((b"include.", b"includeif.", b"filter.", b"extensions."))
             or (key.startswith(b"remote.") and key.endswith(b".promisor"))
@@ -290,9 +295,10 @@ class WorkspaceGit:
                 b"core.alternaterefscommand",
                 b"core.alternaterefsprefixes",
             }
-            for key in config.lower().split(b"\0")
+            for key in keys
         ):
             raise _unsupported()
+        return keys
 
     async def _status(self, root: Path) -> GitStatusOut:
         raw, truncated = await self._git(
@@ -313,8 +319,10 @@ class WorkspaceGit:
         )
         if truncated or refs_truncated:
             raise ApiError(413, "git_output_limit", "仓库变更过多，无法完整显示。")
+        remotes, _ = await self._git(root, "remote")
         revision = hashlib.sha256(os.fsencode(root) + b"\0" + raw + refs)
-        head = branch = None
+        head = branch = upstream = None
+        ahead = behind = 0
         git_dir = managed_git_dir(self.store, root)
         busy = any((git_dir / marker).exists() for marker in _IN_PROGRESS)
         files: list[GitFileOut] = []
@@ -323,6 +331,10 @@ class WorkspaceGit:
                 branch = item.removeprefix("# branch.head ")
             elif item.startswith("# branch.oid "):
                 head = item.removeprefix("# branch.oid ")
+            elif item.startswith("# branch.upstream "):
+                upstream = item.removeprefix("# branch.upstream ")
+            elif item.startswith("# branch.ab "):
+                ahead, behind = (abs(int(part)) for part in item.split()[2:4])
             elif item.startswith(("1 ", "? ", "u ")):
                 if item.startswith("1 "):
                     fields = item.split(" ", 8)
@@ -351,6 +363,10 @@ class WorkspaceGit:
                 row.split(b"\0", 1)[0].decode("utf-8", "replace")
                 for row in refs.splitlines()
             ],
+            remotes=remotes.decode("utf-8", "replace").splitlines(),
+            upstream=upstream,
+            ahead=ahead,
+            behind=behind,
         )
 
     async def status(self) -> GitStatusOut:
@@ -425,32 +441,39 @@ class WorkspaceGit:
             truncated=len(data) > _DIFF_LIMIT or len(patch) > _DIFF_LIMIT,
         )
 
-    async def _identity(self, root: Path) -> dict[str, str]:
-        identity: dict[str, str] = {}
-        for field in ("name", "email"):
+    async def _setting(self, root: Path, name: str) -> str:
+        """读取仓库级配置，没有时读取用户全局配置。无法使用的值返回空文本。"""
+        data, oversized = await self._git(
+            root,
+            "config",
+            "--no-includes",
+            "--get",
+            name,
+            accept_missing=True,
+            limit=1024,
+        )
+        if not data:
             data, oversized = await self._git(
                 root,
                 "config",
+                "--global",
                 "--no-includes",
                 "--get",
-                f"user.{field}",
+                name,
                 accept_missing=True,
+                global_config=True,
                 limit=1024,
             )
-            if not data:
-                data, oversized = await self._git(
-                    root,
-                    "config",
-                    "--global",
-                    "--no-includes",
-                    "--get",
-                    f"user.{field}",
-                    accept_missing=True,
-                    global_config=True,
-                    limit=1024,
-                )
-            value = data.decode("utf-8", "replace").strip()
-            if not value or oversized or any(ord(char) < 32 for char in value):
+        value = data.decode("utf-8", "replace").strip()
+        if oversized or any(ord(char) < 32 for char in value):
+            return ""
+        return value
+
+    async def _identity(self, root: Path) -> dict[str, str]:
+        identity: dict[str, str] = {}
+        for field in ("name", "email"):
+            value = await self._setting(root, f"user.{field}")
+            if not value:
                 raise ApiError(
                     409, "git_identity_required", "请先在 Git 中配置提交者姓名和邮箱。"
                 )
@@ -458,10 +481,170 @@ class WorkspaceGit:
             identity[f"GIT_COMMITTER_{field.upper()}"] = value
         return identity
 
+    async def _create_branch(self, root: Path, state: GitStatusOut, name: str) -> None:
+        # 大小写不敏感的文件系统上，仅大小写不同的分支会互相覆盖。
+        if name.casefold() in {item.casefold() for item in state.branches}:
+            raise ApiError(409, "git_branch_exists", "同名分支已存在。")
+        try:
+            if name.startswith("-"):
+                raise ValueError
+            await self._git(root, "check-ref-format", f"refs/heads/{name}")
+        except (ApiError, ValueError) as error:
+            raise ApiError(
+                422,
+                "git_branch_invalid",
+                "分支名无效，请勿使用空格、连续的点或 ~ ^ : ? * [ 等符号。",
+            ) from error
+        await self._git(root, "switch", "--no-guess", "-c", name)
+
+    async def _tracking(
+        self, root: Path, state: GitStatusOut
+    ) -> tuple[str, str, str | None]:
+        """返回当前分支、远端名，以及已跟踪的远端引用。"""
+        if state.branch is None or state.head is None:
+            raise ApiError(409, "git_branch_required", "请先切换到已有提交的本地分支。")
+        if not state.remotes:
+            raise ApiError(409, "git_remote_missing", "当前仓库还没有配置远端。")
+        tracked: list[str] = []
+        for field in ("remote", "merge"):
+            data, _ = await self._git(
+                root,
+                "config",
+                "--no-includes",
+                "--get",
+                f"branch.{state.branch}.{field}",
+                accept_missing=True,
+                limit=1024,
+            )
+            tracked.append(data.decode("utf-8", "replace").strip())
+        remote, merge = tracked
+        if remote and merge:
+            if remote not in state.remotes or not merge.startswith("refs/heads/"):
+                raise ApiError(
+                    409, "git_remote_custom", "当前分支的跟踪设置请在终端中处理。"
+                )
+            return state.branch, remote, merge
+        if "origin" not in state.remotes and len(state.remotes) > 1:
+            raise ApiError(
+                409, "git_remote_ambiguous", "有多个远端，请先在终端为分支设置上游。"
+            )
+        return (
+            state.branch,
+            "origin" if "origin" in state.remotes else state.remotes[0],
+            None,
+        )
+
+    async def _push(self, root: Path, state: GitStatusOut) -> None:
+        branch, remote, merge = await self._tracking(root, state)
+        await GitRemote(self.store, root, managed_git_dir(self.store, root)).run(
+            remote,
+            "push",
+            "--no-verify",
+            "--porcelain",
+            *([] if merge else ["--set-upstream"]),
+            "--",
+            remote,
+            f"refs/heads/{branch}:{merge or f'refs/heads/{branch}'}",
+        )
+
+    async def _pull(self, root: Path, state: GitStatusOut) -> None:
+        branch, remote, merge = await self._tracking(root, state)
+        await GitRemote(self.store, root, managed_git_dir(self.store, root)).run(
+            remote, "fetch", "--no-recurse-submodules", "--", remote
+        )
+        if merge is None:
+            found, _ = await self._git(
+                root,
+                "rev-parse",
+                "--quiet",
+                "--verify",
+                f"refs/remotes/{remote}/{branch}",
+                accept_missing=True,
+            )
+            if not found:
+                raise ApiError(
+                    409,
+                    "git_upstream_missing",
+                    "远端还没有同名分支，请先推送当前分支。",
+                )
+            await self._git(
+                root, "branch", f"--set-upstream-to={remote}/{branch}", "--", branch
+            )
+        latest = await self._status(root)
+        if latest.upstream is None or not latest.behind:
+            return
+        if (latest.branch, latest.head) != (state.branch, state.head):
+            raise ApiError(409, "git_stale_state", "仓库状态已变化，请刷新后重试。")
+        if not latest.ahead:
+            try:
+                await self._git(
+                    root,
+                    "merge",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    "@{upstream}",
+                    timeout=60,
+                )
+            except ApiError as error:
+                raise ApiError(
+                    409,
+                    "git_pull_blocked",
+                    "未提交的改动与远端更新涉及相同文件，请先提交后再拉取。",
+                ) from error
+            return
+        if any(item.working != "?" for item in latest.files):
+            raise ApiError(
+                409,
+                "git_pull_blocked",
+                "本地和远端都有新提交，请先提交当前改动再拉取。",
+            )
+        await self._integrate(root)
+
+    async def _integrate(self, root: Path) -> None:
+        """合并已分叉的远端提交，沿用用户的 pull.rebase 设置。有冲突时恢复原状。"""
+        identity = await self._identity(root)
+        rebase = (await self._setting(root, "pull.rebase")).lower() in {
+            "true",
+            "yes",
+            "on",
+            "1",
+        }
+        command = "rebase" if rebase else "merge"
+        options = ["--no-autostash"] if rebase else ["--no-edit", "--no-gpg-sign"]
+        try:
+            await self._git(
+                root,
+                command,
+                *options,
+                "@{upstream}",
+                identity=identity,
+                timeout=60,
+            )
+        except ApiError as error:
+            names, _ = await self._git(
+                root, "diff", "--name-only", "--diff-filter=U", "-z"
+            )
+            git_dir = managed_git_dir(self.store, root)
+            if any((git_dir / marker).exists() for marker in _IN_PROGRESS):
+                await self._git(root, command, "--abort", identity=identity)
+            files = [
+                item for item in names.decode("utf-8", "replace").split("\0") if item
+            ]
+            listed = "、".join(files[:5]) + (" 等" if len(files) > 5 else "")
+            raise ApiError(
+                409,
+                "git_pull_conflict",
+                (
+                    f"与远端修改冲突：{listed}。仓库已恢复原状，请在终端中处理。"
+                    if files
+                    else "无法合并远端更新，仓库已恢复原状，请在终端中处理。"
+                ),
+            ) from error
+
     async def mutate(self, request: GitMutationIn) -> GitStatusOut:
         root = await self._root()
         async with _LOCKS.setdefault(root, asyncio.Lock()):
-            await self._validate(root)
+            config_keys = await self._validate(root)
             state = await self._status(root)
             if state.revision != request.revision:
                 raise ApiError(409, "git_stale_state", "仓库状态已变化，请刷新后重试。")
@@ -473,11 +656,25 @@ class WorkspaceGit:
                     "git_repository_busy",
                     "请先在 Git 中完成当前合并、变基或冲突处理。",
                 )
-            if request.action == "switch":
-                if managed_record(self.store, root) is not None:
-                    raise ApiError(
-                        409, "worktree_switch_denied", "任务工作树使用独立验收版本。"
-                    )
+            if (
+                request.action in {"switch", "create_branch", "push", "pull"}
+                and managed_record(self.store, root) is not None
+            ):
+                raise ApiError(
+                    409, "worktree_switch_denied", "任务工作树使用独立验收版本。"
+                )
+            if request.action == "create_branch":
+                await self._create_branch(root, state, request.branch.strip())
+            elif isinstance(request, GitRemoteIn):
+                check_config(config_keys)
+                await asyncio.to_thread(
+                    check_lfs, root, managed_git_dir(self.store, root)
+                )
+                if request.action == "push":
+                    await self._push(root, state)
+                else:
+                    await self._pull(root, state)
+            elif request.action == "switch":
                 if request.branch not in state.branches or state.files:
                     raise ApiError(
                         409,

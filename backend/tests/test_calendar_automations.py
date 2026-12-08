@@ -4,11 +4,16 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from httpx import AsyncClient
 
-from app.schemas.automations import AutomationIn, AutomationSchedule
+from app.schemas.automations import (
+    AutomationIn,
+    AutomationSchedule,
+    AutomationUpdateIn,
+)
 from app.services import automations as automations_module
 from app.services.automation_schedule import next_run
 from app.services.automations import AutomationService, TurnResult
 from app.services.chat_history import ChatHistoryService
+from app.services.desktop_notices import get_desktop_notices
 from app.store import LocalStore
 
 pytestmark = pytest.mark.anyio
@@ -129,6 +134,7 @@ class FakeRunner:
     def __init__(self, result: TurnResult) -> None:
         self.result = result
         self.calls: list[tuple[str, str]] = []
+        self.channels: list[str | None] = []
 
     async def __call__(
         self,
@@ -136,8 +142,12 @@ class FakeRunner:
         user_message_id: str,
         assistant_message_id: str,
         prompt: str,
+        *,
+        task_id: str,
+        channel_id: str | None,
     ) -> TurnResult:
         self.calls.append((conversation_id, prompt))
+        self.channels.append(channel_id)
         return self.result
 
 
@@ -273,6 +283,102 @@ async def test_tick_runs_due_tasks_and_stops_at_limit(
     assert await service.tick() == []
 
 
+async def test_each_task_keeps_its_own_model(
+    api_client: AsyncClient, local_store: LocalStore
+) -> None:
+    runner = FakeRunner(TurnResult("好", "", "completed"))
+    service = install(local_store, runner)
+    channel = {
+        "title": "专用渠道",
+        "baseUrl": "http://127.0.0.1:9/v1",
+        "model": "task-model",
+        "credential": "environment",
+        "envName": "UIKANA_CHANNEL_TASK",
+    }
+    async with api_client as client:
+        channel_id = (
+            await client.post("/api/v1/models/channels", json=channel)
+        ).json()["id"]
+        unknown = await client.post(
+            "/api/v1/automations",
+            json={"channelId": "00000000-0000-4000-8000-000000000000"},
+        )
+        malformed = await client.post("/api/v1/automations", json={"channelId": "x"})
+        created = await client.post(
+            "/api/v1/automations", json={"prompt": "检查", "channelId": channel_id}
+        )
+        url = "/api/v1/automations/" + created.json()["id"]
+        used: list[str | None] = [channel_id, "default", None]
+        for value in used:
+            await client.patch(url, json={"channelId": value})
+            await client.post(url + "/run")
+            await service.wait_idle()
+        await client.patch(url, json={"channelId": channel_id})
+        in_use = await client.delete(f"/api/v1/models/channels/{channel_id}")
+        await client.delete(url)
+        removed = await client.delete(f"/api/v1/models/channels/{channel_id}")
+
+    assert unknown.status_code == 404
+    assert malformed.status_code == 422
+    assert runner.channels == used
+    assert in_use.status_code == 409 and "定时任务" in in_use.json()["message"]
+    assert removed.status_code == 204
+
+
+async def test_finished_runs_queue_desktop_notices(local_store: LocalStore) -> None:
+    runner = FakeRunner(TurnResult("第一行\n\n第二行", "", "completed"))
+    service = install(local_store, runner)
+    notices = get_desktop_notices(local_store)
+    task = await service.create_task(AutomationIn(title="日报", prompt="汇总"))
+
+    async def run(notify: str, result: TurnResult) -> list[tuple[str, str]]:
+        runner.result = result
+        await service.update_task(
+            task.id, AutomationUpdateIn.model_validate({"notify": notify})
+        )
+        await service.run_now(task.id)
+        await service.wait_idle()
+        return [(item.title, item.body) for item in notices.take()]
+
+    done = TurnResult("第一行\n\n第二行", "", "completed")
+    failed = TurnResult("", "", "failed", "模型不可用")
+    stopped = TurnResult("", "", "cancelled", "运行已停止。")
+    assert await run("always", done) == [("日报 · 已完成", "第一行 第二行")]
+    marked = "## 日报\n\n> - **2 次**提交，见 [说明](https://a.test/b) 和 `a*b.py`"
+    assert await run("always", TurnResult(marked, "", "completed")) == [
+        ("日报 · 已完成", "日报 2 次提交，见 说明 和 a*b.py")
+    ]
+    assert await run("always", failed) == [("日报 · 运行失败", "模型不可用")]
+    assert await run("success", failed) == []
+    assert await run("error", done) == []
+    assert len(await run("error", failed)) == 1
+    assert await run("never", failed) == []
+    assert await run("always", stopped) == []
+
+
+async def test_task_pauses_after_repeated_failures(local_store: LocalStore) -> None:
+    runner = FakeRunner(TurnResult("", "", "failed", "模型不可用"))
+    service = install(local_store, runner)
+    task = await service.create_task(
+        AutomationIn(title="巡检", prompt="检查", enabled=True)
+    )
+    for _ in range(4):
+        await service.run_now(task.id)
+        await service.wait_idle()
+    assert (await service.get_task(task.id)).enabled is True
+    await service.run_now(task.id)
+    await service.wait_idle()
+    paused = await service.get_task(task.id)
+    assert (paused.enabled, paused.next_run_at, paused.failure_count) == (
+        False,
+        None,
+        5,
+    )
+    assert "任务已暂停" in get_desktop_notices(local_store).take()[-1].body
+    resumed = await service.update_task(task.id, AutomationUpdateIn(enabled=True))
+    assert (resumed.enabled, resumed.failure_count) == (True, 0)
+
+
 async def test_run_now_requires_prompt(
     api_client: AsyncClient, local_store: LocalStore
 ) -> None:
@@ -291,7 +397,7 @@ class HangingRunner(FakeRunner):
         super().__init__(TurnResult("", "", "completed"))
         self.entered = asyncio.Event()
 
-    async def __call__(self, *args: str) -> TurnResult:
+    async def __call__(self, *args: str, **kwargs: str | None) -> TurnResult:
         self.entered.set()
         await asyncio.Event().wait()
         return self.result

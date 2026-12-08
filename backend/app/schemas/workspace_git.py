@@ -17,6 +17,10 @@ class GitStatusOut(BaseModel):
     revision: str
     files: list[GitFileOut]
     busy: bool
+    remotes: list[str]
+    upstream: str | None
+    ahead: int
+    behind: int
 
 
 class GitDiffOut(BaseModel):
@@ -45,6 +49,16 @@ class GitSwitchIn(GitMutationBase):
     branch: str = Field(min_length=1, max_length=512)
 
 
+class GitCreateBranchIn(GitMutationBase):
+    action: Literal["create_branch"]
+    branch: str = Field(min_length=1, max_length=200)
+
+
+class GitRemoteIn(GitMutationBase):
+    action: Literal["push", "pull"]
+
+
 GitMutationIn = Annotated[
-    GitStageIn | GitCommitIn | GitSwitchIn, Field(discriminator="action")
+    GitStageIn | GitCommitIn | GitSwitchIn | GitCreateBranchIn | GitRemoteIn,
+    Field(discriminator="action"),
 ]

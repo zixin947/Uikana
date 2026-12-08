@@ -114,7 +114,7 @@ function sync(): void {
         <div v-if="state.binding" class="system-sync-fields">
           <button type="button" :disabled="busy" @click="sync">立即同步</button>
           <button type="button" :disabled="busy" @click="unbind">解除连接</button>
-          <small v-if="kind === 'calendar'">最近 30 天至未来 365 天</small>
+          <small v-if="kind === 'calendar'">最近 30 天至未来 365 天，不含重复日程</small>
         </div>
       </template>
     </div>

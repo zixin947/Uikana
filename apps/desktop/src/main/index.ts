@@ -12,6 +12,7 @@ import { registerVaultIpc } from './vault'
 import { registerTerminalIpc } from './terminal'
 import { registerOrganizerIpc } from './organizer'
 import { registerDesktopFeatures } from './desktopFeatures'
+import { startNotices } from './notices'
 import icon from '../../resources/icon.png?asset'
 import { registerBrowserIpc, type BrowserHost } from './browser'
 import { createBrowserHost } from './browserHost'
@@ -155,10 +156,22 @@ if (hasSingleInstanceLock) {
       (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false
     )
     registerWindowChromeIpc(ipcMain, windowChromeControllers)
-    releaseDesktopFeatures = registerDesktopFeatures(ipcMain, {
+    const desktopFeatures = registerDesktopFeatures(ipcMain, {
       trusted: (event) => browserHosts.get(event.sender.id)?.owns(event) ?? false,
       window: () => BrowserWindow.getAllWindows()[0] ?? createWindow()
     })
+    const stopNotices = startNotices({
+      port: () => {
+        const api = supervisor?.getStatus().businessApi
+        return api?.phase === 'ready' ? api.port : null
+      },
+      token: organizerHostToken,
+      show: desktopFeatures.notify
+    })
+    releaseDesktopFeatures = () => {
+      stopNotices()
+      desktopFeatures.release()
+    }
     const updater = new AppUpdaterController({
       isPackaged: app.isPackaged,
       broadcast: (snapshot) => {

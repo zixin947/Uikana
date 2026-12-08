@@ -64,6 +64,12 @@ const api = {
       const wrapped = (_event: IpcRendererEvent, request: number): void => listener(request)
       ipcRenderer.on('desktop:quick-task', wrapped)
       return () => ipcRenderer.removeListener('desktop:quick-task', wrapped)
+    },
+    takeOpenRequest: () => ipcRenderer.invoke('desktop:take-open-request'),
+    onOpenRequest: (listener) => {
+      const wrapped = (): void => listener()
+      ipcRenderer.on('desktop:open-request', wrapped)
+      return () => ipcRenderer.removeListener('desktop:open-request', wrapped)
     }
   } satisfies DesktopFeaturesAPI,
   organizer: {

@@ -9,9 +9,13 @@ from app.schemas.calendar import (
     CalendarGroupIn,
     CalendarGroupOut,
     CalendarGroupsOut,
+    CalendarReminderIn,
+    CalendarRemindersOut,
+    EventScope,
 )
 from app.schemas.conversations import DeleteOut
 from app.services.calendar import CalendarService
+from app.services.calendar_reminders import CalendarReminders
 from app.store import LocalStore
 
 router = APIRouter(prefix="/api/v1/calendar", tags=["calendar"])
@@ -42,18 +46,38 @@ async def create_event(
 async def update_event(
     event_id: str,
     request: CalendarEventUpdateIn,
+    scope: EventScope = "all",
+    occurrence: int | None = Query(default=None, ge=0),
     service: CalendarService = Depends(get_calendar_service),
 ) -> CalendarEventOut:
-    return await service.update_event(event_id, request)
+    return await service.update_event(event_id, request, scope, occurrence)
 
 
 @router.delete("/events/{event_id}", response_model=DeleteOut)
 async def delete_event(
     event_id: str,
+    scope: EventScope = "all",
+    occurrence: int | None = Query(default=None, ge=0),
     service: CalendarService = Depends(get_calendar_service),
 ) -> DeleteOut:
-    await service.delete_event(event_id)
+    await service.delete_event(event_id, scope, occurrence)
     return DeleteOut()
+
+
+@router.get("/reminders", response_model=CalendarRemindersOut)
+async def list_reminders(
+    store: LocalStore = Depends(get_store),
+) -> CalendarRemindersOut:
+    return await CalendarReminders(store).active()
+
+
+@router.post("/reminders/{event_id}", response_model=CalendarRemindersOut)
+async def settle_reminder(
+    event_id: str,
+    request: CalendarReminderIn,
+    store: LocalStore = Depends(get_store),
+) -> CalendarRemindersOut:
+    return await CalendarReminders(store).settle(event_id, request)
 
 
 @router.get("/groups", response_model=CalendarGroupsOut)

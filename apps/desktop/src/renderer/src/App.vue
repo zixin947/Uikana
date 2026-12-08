@@ -19,6 +19,7 @@ import TerminalDock from './components/terminal/TerminalDock.vue'
 import TodoPage from './components/organizer/TodoPage.vue'
 import ChildSessionsPage from './components/child/ChildSessionsPage.vue'
 import ProjectTeamsPage from './components/projects/ProjectTeamsPage.vue'
+import ReminderRail from './components/calendar/ReminderRail.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import DesktopDialogs from './components/layout/DesktopDialogs.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
@@ -145,6 +146,25 @@ watch(businessReady, (ready) => {
     settingsStore.closeSettings()
   }
 })
+
+// 点按系统通知后打开对应的结果会话或日程。
+watch(
+  [businessDataReady, () => desktop.openRequest],
+  async ([ready, request]) => {
+    if (!ready || !request) return
+    desktop.openRequest = null
+    settingsStore.closeSettings()
+    ui.paletteOpen = false
+    if (request.kind === 'calendar') return ui.openCalendar(request.at)
+    const exists = (): boolean =>
+      chatStore.conversations.some((item) => item.id === request.conversationId)
+    if (!exists()) await chatStore.loadChatHistory()
+    if (!exists()) return ui.notify('结果会话已删除。', 'error')
+    ui.showPage('chat')
+    chatStore.selectConversation(request.conversationId)
+  },
+  { immediate: true }
+)
 
 // 网页获得原生焦点后，由宿主把应用级快捷键转回可信 Renderer。
 watch(
@@ -284,6 +304,7 @@ onBeforeUnmount(() => {
     <DesktopDialogs />
     <Teleport to="body">
       <div class="workbench-toasts" aria-live="polite">
+        <ReminderRail v-if="businessReady && businessDataReady" />
         <div v-for="toast in ui.toasts" :key="toast.id" class="workbench-toast" :class="toast.kind">
           <AlertCircle v-if="toast.kind === 'error'" :size="16" />
           <CircleCheck v-else :size="16" />

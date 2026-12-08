@@ -2,6 +2,7 @@ import {
   app,
   desktopCapturer,
   globalShortcut,
+  Notification,
   systemPreferences,
   type BrowserWindow,
   type IpcMain,
@@ -10,7 +11,12 @@ import {
 } from 'electron'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DesktopFeatureState, ScreenshotSource } from '../preload/desktopFeatureTypes'
+import type {
+  DesktopFeatureState,
+  OpenRequest,
+  ScreenshotSource
+} from '../preload/desktopFeatureTypes'
+import { openRequestFor, type DesktopNotice } from './notices'
 
 const defaultAccelerator = 'CommandOrControl+Shift+Space'
 const supported = new Set([
@@ -25,12 +31,19 @@ type HostOptions = {
   trusted: (event: IpcMainInvokeEvent) => boolean
 }
 export const quickTaskChannel = 'desktop:quick-task'
+export interface DesktopFeatures {
+  notify: (notice: DesktopNotice) => void
+  release: () => void
+}
 
-export function registerDesktopFeatures(ipc: IpcMain, options: HostOptions): () => void {
+export function registerDesktopFeatures(ipc: IpcMain, options: HostOptions): DesktopFeatures {
   const file = join(app.getPath('userData'), 'desktop-shortcut.json')
   let settings: Shortcut = { enabled: false, accelerator: defaultAccelerator }
   let registered = ''
   let quickRequest = 0
+  let openRequest: OpenRequest | null = null
+  // 通知对象被回收后不再响应点按，显示期间需要保留引用。
+  const notifications = new Set<Notification>()
   const captures = new Map<number, { ids: Set<string>; until: number }>()
   try {
     const saved: unknown = JSON.parse(readFileSync(file, 'utf8'))
@@ -48,14 +61,33 @@ export function registerDesktopFeatures(ipc: IpcMain, options: HostOptions): () 
     /* 首次使用或偏好文件不可读时沿用默认值。 */
   }
 
-  const activate = (): void => {
+  const bringToFront = (): BrowserWindow => {
     const window = options.window()
     if (window.isMinimized()) window.restore()
     if (process.platform === 'darwin') app.show()
     window.show()
     window.focus()
+    return window
+  }
+  const activate = (): void => {
+    const window = bringToFront()
     quickRequest += 1
     window.webContents.send(quickTaskChannel, quickRequest)
+  }
+  const notify = (notice: DesktopNotice): void => {
+    if (!Notification.isSupported()) return
+    const notification = new Notification({ title: notice.title, body: notice.body })
+    const forget = (): void => void notifications.delete(notification)
+    notification.on('click', () => {
+      forget()
+      openRequest = openRequestFor(notice)
+      // 窗口可能刚刚重建，由界面就绪后自行取走请求。
+      bringToFront().webContents.send('desktop:open-request')
+    })
+    notification.on('close', forget)
+    notification.on('failed', forget)
+    notifications.add(notification)
+    notification.show()
   }
   const state = (): DesktopFeatureState => ({
     shortcut: { ...settings, registered: !!registered && globalShortcut.isRegistered(registered) },
@@ -74,6 +106,12 @@ export function registerDesktopFeatures(ipc: IpcMain, options: HostOptions): () 
   ipc.handle('desktop:state', (event) => {
     requireOwner(event)
     return state()
+  })
+  ipc.handle('desktop:take-open-request', (event) => {
+    requireOwner(event)
+    const request = openRequest
+    openRequest = null
+    return request
   })
   ipc.handle('desktop:save-shortcut', (event, enabled: boolean, accelerator: string) => {
     requireOwner(event)
@@ -150,9 +188,13 @@ export function registerDesktopFeatures(ipc: IpcMain, options: HostOptions): () 
     if (data.length > 8 * 1024 * 1024) throw new Error('截图超过 8 MiB。')
     return { dataUrl: 'data:image/jpeg;base64,' + data.toString('base64') }
   })
-  return () => {
-    if (registered) globalShortcut.unregister(registered)
-    registered = ''
-    captures.clear()
+  return {
+    notify,
+    release: () => {
+      if (registered) globalShortcut.unregister(registered)
+      registered = ''
+      captures.clear()
+      notifications.clear()
+    }
   }
 }

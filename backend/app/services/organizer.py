@@ -108,6 +108,11 @@ class OrganizerSync:
         )
         return {key: row[key] for key in keys if row.get(key) is not None}
 
+    @staticmethod
+    def _repeats(row: JsonObject) -> bool:
+        # 系统桥接只处理单次日程，重复日程和从中单独修改的那几次只留在应用内。
+        return bool(row.get("recurrence") or row.get("seriesId"))
+
     def _apply(
         self, body: OrganizerBody, row: JsonObject, binding: OrganizerBinding
     ) -> None:
@@ -205,7 +210,7 @@ class OrganizerSync:
                 if (
                     self.kind == "calendar"
                     and row is not None
-                    and row.get("groupId") != binding.group_id
+                    and (row.get("groupId") != binding.group_id or self._repeats(row))
                 ):
                     continue
                 if system is None:
@@ -267,6 +272,7 @@ class OrganizerSync:
                     continue
                 if self.kind == "calendar" and (
                     row.get("groupId") != binding.group_id
+                    or self._repeats(row)
                     or int(row["start"]) >= request.end
                     or int(row["end"]) <= request.start
                 ):

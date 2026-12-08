@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { FileDiff, GitBranch, Minus, Plus, RefreshCcw } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  FileDiff,
+  GitBranch,
+  GitBranchPlus,
+  Minus,
+  Plus,
+  RefreshCcw
+} from '@lucide/vue'
 import { useInterfaceStore } from '../../stores/interface'
 import { teamApi, type TaskCheckout } from '../../lib/projectTeams'
 import ProjectWorktreeReview from '../projects/ProjectWorktreeReview.vue'
@@ -18,6 +27,10 @@ interface GitStatus {
   revision: string
   files: GitFile[]
   busy: boolean
+  remotes: string[]
+  upstream: string | null
+  ahead: number
+  behind: number
 }
 interface GitDiff {
   text: string
@@ -26,8 +39,9 @@ interface GitDiff {
 }
 type GitMutation =
   | { action: 'stage' | 'unstage'; path: string }
-  | { action: 'switch'; branch: string }
+  | { action: 'switch' | 'create_branch'; branch: string }
   | { action: 'commit'; message: string }
+  | { action: 'push' | 'pull' }
 
 const props = defineProps<{ conversationId: string; workspace: boolean }>()
 const ui = useInterfaceStore()
@@ -37,7 +51,9 @@ const selected = ref<{ path: string; staged: boolean } | null>(null)
 const message = ref('')
 const confirming = ref<GitMutation | null>(null)
 const loading = ref(false)
-const writing = ref(false)
+const writing = ref<GitMutation['action'] | null>(null)
+const newBranch = ref<string | null>(null)
+const branchInput = ref<HTMLInputElement | null>(null)
 const error = ref('')
 const diffError = ref('')
 const worktree = ref<TaskCheckout | null>(null)
@@ -54,6 +70,38 @@ const groups = computed(() => [
     files: state.value?.files.filter((file) => file.working) ?? []
   }
 ])
+const locked = computed(
+  () => !!worktree.value || !state.value || state.value.busy || loading.value || !!writing.value
+)
+const canSync = computed(
+  () => !locked.value && !!state.value?.branch && !!state.value.head && !!state.value.remotes.length
+)
+const remoteLabel = computed(() => {
+  const current = state.value
+  if (!current?.remotes.length) return '未配置远端'
+  if (!current.branch) return '当前不在分支上'
+  if (!current.upstream) return '尚未推送到远端'
+  const counts = [
+    current.ahead ? `领先 ${current.ahead}` : '',
+    current.behind ? `落后 ${current.behind}` : ''
+  ].filter(Boolean)
+  return [current.upstream, ...counts].join(' · ')
+})
+const confirmation = computed(() => {
+  const action = confirming.value
+  const current = state.value
+  if (!action || !current) return null
+  if (action.action === 'switch')
+    return { question: `切换到 ${action.branch}？`, confirm: '确认切换' }
+  if (action.action === 'push')
+    return {
+      question: current.upstream
+        ? `推送 ${current.ahead} 个提交到 ${current.upstream}？`
+        : `将 ${current.branch} 推送到远端并建立跟踪？`,
+      confirm: '确认推送'
+    }
+  return { question: `提交当前 ${groups.value[0].files.length} 个暂存文件？`, confirm: '确认提交' }
+})
 const patchLines = computed(() => diff.value?.text.split('\n') ?? [])
 let epoch = 0
 let read: AbortController | null = null
@@ -123,35 +171,52 @@ async function showDiff(file: GitFile, staged: boolean): Promise<void> {
 async function mutate(action: GitMutation): Promise<void> {
   if (!state.value || loading.value || writing.value) return
   const owner = epoch
-  const revision = state.value.revision
+  const before = state.value
   confirming.value = null
-  writing.value = true
+  writing.value = action.action
   error.value = ''
   try {
     const updated = await response<GitStatus>(endpoint(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...action, revision }),
-      signal: AbortSignal.timeout(60_000)
+      body: JSON.stringify({ ...action, revision: before.revision }),
+      // 访问远端最多等待两分钟，另留出本地合并的时间。
+      signal: AbortSignal.timeout(
+        action.action === 'push' || action.action === 'pull' ? 260_000 : 60_000
+      )
     })
     if (owner !== epoch) return
     state.value = updated
     if (worktree.value) reviewRevision.value += 1
     clearDiff()
     if (action.action === 'commit') message.value = ''
+    if (action.action === 'create_branch') newBranch.value = null
     const result = {
       commit: '已创建本地提交。',
       switch: '已切换本地分支。',
+      create_branch: '已新建并切换到分支。',
       stage: '已暂存文件。',
-      unstage: '已取消暂存。'
+      unstage: '已取消暂存。',
+      push: '已推送到远端。',
+      pull: before.head === updated.head ? '已是最新。' : '已拉取远端更新。'
     }
     ui.notify(result[action.action])
   } catch (failure) {
-    if (owner === epoch)
-      error.value = failure instanceof Error ? failure.message : 'Git 操作未完成，请刷新状态。'
+    if (owner !== epoch) return
+    const reason = failure instanceof Error ? failure.message : 'Git 操作未完成，请刷新状态。'
+    // 操作可能已改变部分状态，例如拉取时已获取远端记录，之后合并被拒绝。
+    writing.value = null
+    await refresh()
+    if (owner === epoch) error.value = reason
   } finally {
-    if (owner === epoch) writing.value = false
+    if (owner === epoch) writing.value = null
   }
+}
+
+async function toggleNewBranch(): Promise<void> {
+  newBranch.value = newBranch.value === null ? '' : null
+  await nextTick()
+  branchInput.value?.focus()
 }
 
 function selectBranch(event: Event): void {
@@ -167,7 +232,8 @@ function reset(): void {
   read = null
   clearDiff()
   loading.value = false
-  writing.value = false
+  writing.value = null
+  newBranch.value = null
   state.value = null
   error.value = ''
   confirming.value = null
@@ -211,9 +277,7 @@ onBeforeUnmount(reset)
         <select
           aria-label="本地分支"
           :value="state?.branch ?? ''"
-          :disabled="
-            !!worktree || !state || !!state.files.length || state.busy || loading || writing
-          "
+          :disabled="locked || !!state?.files.length"
           @change="selectBranch"
         >
           <option v-if="state && !state.branch" value="" disabled>{{ detached }}</option>
@@ -229,15 +293,58 @@ onBeforeUnmount(reset)
         </select>
         <button
           type="button"
+          title="新建分支"
+          aria-label="新建分支"
+          :aria-expanded="newBranch !== null"
+          :disabled="locked"
+          @click="toggleNewBranch"
+        >
+          <GitBranchPlus :size="15" />
+        </button>
+        <button
+          type="button"
           title="刷新 Git 状态"
           aria-label="刷新 Git 状态"
-          :disabled="loading || writing"
+          :disabled="loading || !!writing"
           @click="refresh"
         >
           <RefreshCcw :size="15" />
         </button>
       </div>
-      <p v-if="loading" class="muted" role="status">正在读取仓库…</p>
+      <form
+        v-if="newBranch !== null"
+        class="git-toolbar git-row"
+        @submit.prevent="mutate({ action: 'create_branch', branch: newBranch.trim() })"
+        @keydown.esc.stop="newBranch = null"
+      >
+        <input
+          ref="branchInput"
+          v-model="newBranch"
+          maxlength="200"
+          placeholder="新分支名称"
+          aria-label="新分支名称"
+          spellcheck="false"
+          :disabled="!!writing"
+        />
+        <button type="submit" :disabled="!newBranch.trim() || locked">创建</button>
+      </form>
+      <div v-if="state && !worktree" class="git-toolbar git-row">
+        <span class="git-remote muted" :title="remoteLabel">{{ remoteLabel }}</span>
+        <button type="button" :disabled="!canSync" @click="mutate({ action: 'pull' })">
+          <ArrowDownToLine :size="14" /> 拉取
+        </button>
+        <button
+          type="button"
+          :disabled="!canSync || (!!state.upstream && !state.ahead)"
+          @click="confirming = { action: 'push' }"
+        >
+          <ArrowUpFromLine :size="14" /> 推送
+        </button>
+      </div>
+      <p v-if="writing === 'push' || writing === 'pull'" class="muted" role="status">
+        {{ writing === 'push' ? '正在推送…' : '正在拉取…' }}
+      </p>
+      <p v-else-if="loading" class="muted" role="status">正在读取仓库…</p>
       <p v-if="error" class="git-error" role="alert">{{ error }}</p>
       <template v-if="state">
         <p v-if="state.busy" class="muted">仓库有尚未处理的 Git 操作或冲突。</p>
@@ -259,7 +366,7 @@ onBeforeUnmount(reset)
                   selected: selected?.path === file.path && selected?.staged === group.staged
                 }"
                 :title="file.path"
-                :disabled="!file.selectable || writing"
+                :disabled="!file.selectable || !!writing"
                 @click="showDiff(file, group.staged)"
               >
                 <FileDiff :size="14" />
@@ -270,7 +377,7 @@ onBeforeUnmount(reset)
                 type="button"
                 :title="group.staged ? '取消暂存' : '暂存文件'"
                 :aria-label="`${group.staged ? '取消暂存' : '暂存'} ${file.path}`"
-                :disabled="!file.selectable || state.busy || writing || loading"
+                :disabled="!file.selectable || state.busy || !!writing || loading"
                 @click="mutate({ action: group.staged ? 'unstage' : 'stage', path: file.path })"
               >
                 <Minus v-if="group.staged" :size="14" />
@@ -302,28 +409,22 @@ onBeforeUnmount(reset)
             rows="2"
             placeholder="提交说明"
             aria-label="Git 提交说明"
-            :disabled="writing"
+            :disabled="!!writing"
           />
-          <button type="submit" :disabled="!message.trim() || writing || loading || state.busy">
+          <button type="submit" :disabled="!message.trim() || !!writing || loading || state.busy">
             提交暂存改动
           </button>
         </form>
         <div
-          v-if="confirming"
+          v-if="confirming && confirmation"
           class="git-confirm"
           role="alert"
           @keydown.esc.stop="confirming = null"
         >
-          <p>
-            {{
-              confirming.action === 'switch'
-                ? `切换到 ${confirming.branch}？`
-                : `提交当前 ${groups[0].files.length} 个暂存文件？`
-            }}
-          </p>
+          <p>{{ confirmation.question }}</p>
           <button type="button" @click="confirming = null">取消</button>
-          <button type="button" :disabled="writing || loading" @click="mutate(confirming)">
-            {{ confirming.action === 'switch' ? '确认切换' : '确认提交' }}
+          <button type="button" :disabled="!!writing || loading" @click="mutate(confirming)">
+            {{ confirmation.confirm }}
           </button>
         </div>
       </template>
@@ -348,7 +449,22 @@ li,
   min-width: 0;
   gap: 5px;
 }
+.git-row {
+  margin-top: 6px;
+}
+.git-remote {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-row button {
+  flex: none;
+  gap: 4px;
+}
 select,
+input,
 textarea,
 button {
   font: inherit;
@@ -372,7 +488,8 @@ select:disabled {
   opacity: 0.5;
   cursor: default;
 }
-select {
+select,
+input {
   flex: 1;
   min-width: 0;
   padding: 5px;

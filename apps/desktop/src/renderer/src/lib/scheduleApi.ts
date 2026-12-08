@@ -1,6 +1,18 @@
 // 日程与定时任务的 Business API 客户端，类型与 docs/openapi.json 中的 calendar / automations 一致。
 const apiBase = 'http://127.0.0.1:8000/api/v1'
 
+// 重复规则，weekdays 以 0 表示周一，仅每周重复使用。
+export interface CalendarRecurrence {
+  freq: 'daily' | 'weekly' | 'monthly' | 'yearly'
+  interval: number
+  weekdays: number[]
+  until: number | null
+  count: number | null
+}
+
+// 重复日程的修改范围：仅此次、此次及以后、整个系列。
+export type EventScope = 'this' | 'future' | 'all'
+
 export interface CalendarEvent {
   id: string
   title: string
@@ -9,8 +21,21 @@ export interface CalendarEvent {
   end: number
   allDay: boolean
   notes: string
+  recurrence: CalendarRecurrence | null
+  // 提前提醒的分钟数，负数表示开始之后，空值表示不提醒。
+  reminderMinutes: number | null
+  // 重复日程的每一次单独成为一项，此处为该次的开始时间。
+  occurrence: number | null
   createdAt: number
   updatedAt: number
+}
+
+export interface CalendarReminder {
+  eventId: string
+  title: string
+  start: number
+  end: number
+  allDay: boolean
 }
 
 export interface CalendarEventInput {
@@ -20,6 +45,8 @@ export interface CalendarEventInput {
   end: number
   allDay: boolean
   notes?: string
+  recurrence?: CalendarRecurrence | null
+  reminderMinutes?: number | null
 }
 
 export interface CalendarGroup {
@@ -31,6 +58,7 @@ export interface CalendarGroup {
 
 export type ScheduleKind = 'interval' | 'daily' | 'weekly' | 'monthly' | 'once'
 export type RunDays = 'everyday' | 'weekdays' | 'weekends' | 'custom'
+export type AutomationNotify = 'always' | 'success' | 'error' | 'never'
 export type AutomationRunStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export interface AutomationSchedule {
@@ -53,7 +81,11 @@ export interface Automation {
   schedule: AutomationSchedule
   maxRuns: number | null
   folderId: string | null
+  // 空值沿用模型设置，default 固定使用默认模型，其余为模型渠道 id。
+  channelId: string | null
+  notify: AutomationNotify
   runCount: number
+  failureCount: number
   running: boolean
   lastRunAt: number | null
   nextRunAt: number | null
@@ -63,7 +95,10 @@ export interface Automation {
 }
 
 export type AutomationPatch = Partial<
-  Pick<Automation, 'title' | 'prompt' | 'enabled' | 'schedule' | 'maxRuns' | 'folderId'>
+  Pick<
+    Automation,
+    'title' | 'prompt' | 'enabled' | 'schedule' | 'maxRuns' | 'folderId' | 'channelId' | 'notify'
+  >
 >
 
 export interface AutomationRun {
@@ -112,6 +147,12 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   return (await response.json()) as T
 }
 
+function eventPath(id: string, scope: EventScope, occurrence: number | null): string {
+  const query = new URLSearchParams({ scope })
+  if (occurrence !== null) query.set('occurrence', String(occurrence))
+  return `/calendar/events/${encodeURIComponent(id)}?${query}`
+}
+
 export const calendarApi = {
   listEvents: (start: number, end: number) =>
     request<{ items: CalendarEvent[] }>(`/calendar/events?start=${start}&end=${end}`).then(
@@ -119,10 +160,21 @@ export const calendarApi = {
     ),
   createEvent: (input: CalendarEventInput) =>
     request<CalendarEvent>('/calendar/events', 'POST', input),
-  updateEvent: (id: string, input: Partial<CalendarEventInput>) =>
-    request<CalendarEvent>(`/calendar/events/${encodeURIComponent(id)}`, 'PATCH', input),
-  deleteEvent: (id: string) =>
-    request<{ ok: true }>(`/calendar/events/${encodeURIComponent(id)}`, 'DELETE'),
+  updateEvent: (
+    event: Pick<CalendarEvent, 'id' | 'occurrence'>,
+    input: Partial<CalendarEventInput>,
+    scope: EventScope = 'all'
+  ) => request<CalendarEvent>(eventPath(event.id, scope, event.occurrence), 'PATCH', input),
+  deleteEvent: (event: Pick<CalendarEvent, 'id' | 'occurrence'>, scope: EventScope = 'all') =>
+    request<{ ok: true }>(eventPath(event.id, scope, event.occurrence), 'DELETE'),
+  listReminders: () =>
+    request<{ items: CalendarReminder[] }>('/calendar/reminders').then((data) => data.items),
+  settleReminder: (reminder: CalendarReminder, snoozeMinutes: number | null) =>
+    request<{ items: CalendarReminder[] }>(
+      `/calendar/reminders/${encodeURIComponent(reminder.eventId)}`,
+      'POST',
+      { start: reminder.start, snoozeMinutes }
+    ).then((data) => data.items),
   listGroups: () =>
     request<{ items: CalendarGroup[] }>('/calendar/groups').then((data) => data.items),
   createGroup: (name: string, color: string) =>

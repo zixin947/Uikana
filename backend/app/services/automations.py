@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,16 +24,22 @@ from app.schemas.automations import (
     AutomationUpdateIn,
 )
 from app.schemas.conversations import ConversationCreateIn, MessageCreateIn
-from app.services.automation_schedule import next_run
+from app.services.automation_schedule import TASKS_INDEX, next_run
 from app.services.chat_history import FOLDERS_INDEX, ChatHistoryService
+from app.services.desktop_notices import DesktopNotice, get_desktop_notices
+from app.services.model_channels import ModelChannels
 from app.store import JsonObject, LocalStore, now_ms
 
 logger = logging.getLogger(__name__)
 
-TASKS_INDEX = "automations/tasks.json"
 RUN_HISTORY_LIMIT = 50
+# 连续失败达到此次数后暂停任务，避免无人值守时反复消耗。
+MAX_FAILURES = 5
 TICK_SECONDS = 20.0
 INTERRUPTED = "应用在运行期间退出，本次运行未完成。"
+MARKDOWN_MARKS = re.compile(
+    r"^\s*(?:(?:#{1,6}|>|[-*+])\s+)+|\*\*|`+|!?\[([^\]]*)\]\([^)]*\)", re.MULTILINE
+)
 
 
 def _runs_path(task_id: str) -> str:
@@ -41,6 +48,11 @@ def _runs_path(task_id: str) -> str:
 
 def _local_now() -> datetime:
     return datetime.now().astimezone()
+
+
+def _plain_text(markdown: str) -> str:
+    """系统通知不渲染 Markdown，去掉常见标记并合成一行。"""
+    return " ".join(MARKDOWN_MARKS.sub(r"\1", markdown).split())
 
 
 @dataclass
@@ -58,6 +70,9 @@ class AutomationTurnRunner(Protocol):
         user_message_id: str,
         assistant_message_id: str,
         prompt: str,
+        *,
+        task_id: str,
+        channel_id: str | None,
     ) -> TurnResult: ...
 
 
@@ -73,6 +88,9 @@ class KernelTurnRunner:
         user_message_id: str,
         assistant_message_id: str,
         prompt: str,
+        *,
+        task_id: str,
+        channel_id: str | None,
     ) -> TurnResult:
         from app.config import get_config
         from app.dependencies import (
@@ -100,6 +118,8 @@ class KernelTurnRunner:
             ExtensionSnapshotService(self._store, get_mcp_service(self._store)),
             get_rag_service(self._store, get_ai_service_client()),
             allow_vault=False,
+            channel_id=channel_id,
+            automation_id=task_id,
         )
         content: list[str] = []
         thinking: list[str] = []
@@ -149,6 +169,7 @@ class AutomationService:
     async def create_task(self, request: AutomationIn) -> AutomationOut:
         async with self._store.transaction():
             self._check_folder(request.folder_id)
+            self._check_channel(request.channel_id)
             now = now_ms()
             record: JsonObject = {
                 "id": f"auto_{uuid4().hex}",
@@ -158,7 +179,10 @@ class AutomationService:
                 "schedule": request.schedule.model_dump(by_alias=True),
                 "maxRuns": request.max_runs,
                 "folderId": request.folder_id,
+                "channelId": request.channel_id,
+                "notify": request.notify,
                 "runCount": 0,
+                "failureCount": 0,
                 "lastRunAt": None,
                 "nextRunAt": None,
                 "lastStatus": None,
@@ -190,6 +214,11 @@ class AutomationService:
             if "folder_id" in fields:
                 self._check_folder(request.folder_id)
                 record["folderId"] = request.folder_id
+            if "channel_id" in fields:
+                self._check_channel(request.channel_id)
+                record["channelId"] = request.channel_id
+            if "notify" in fields and request.notify is not None:
+                record["notify"] = request.notify
             enable = (
                 request.enabled
                 if "enabled" in fields and request.enabled is not None
@@ -326,6 +355,7 @@ class AutomationService:
             if folder_id is not None and not self._folder_active(folder_id):
                 folder_id = None
             prompt = str(record["prompt"])
+            channel_id = record.get("channelId")
             title = f"{record['title']} · {stamp}"
             record["runCount"] = int(record.get("runCount", 0)) + 1
             record["lastRunAt"] = started
@@ -359,18 +389,28 @@ class AutomationService:
         }
         await self._save_run(task_id, run)
         self._running[task_id] = asyncio.create_task(
-            self._execute(task_id, run, user_id, prompt)
+            self._execute(task_id, run, user_id, prompt, channel_id)
         )
         return AutomationRunOut.model_validate(run)
 
     async def _execute(
-        self, task_id: str, run: JsonObject, user_id: str, prompt: str
+        self,
+        task_id: str,
+        run: JsonObject,
+        user_id: str,
+        prompt: str,
+        channel_id: str | None,
     ) -> None:
         assistant_id = f"msg_{uuid4().hex}"
         history = ChatHistoryService(self._store)
         try:
             result = await self._runner(
-                run["conversationId"], user_id, assistant_id, prompt
+                run["conversationId"],
+                user_id,
+                assistant_id,
+                prompt,
+                task_id=task_id,
+                channel_id=channel_id,
             )
         except asyncio.CancelledError:
             result = TurnResult("", "", "cancelled", "运行已停止。")
@@ -400,17 +440,50 @@ class AutomationService:
             run["error"] = result.error
             run["finishedAt"] = now_ms()
             await self._save_run(task_id, run)
-            await self._finish(task_id, result.status)
+            await self._finish(task_id, run["conversationId"], result)
             self._running.pop(task_id, None)
 
-    async def _finish(self, task_id: str, status: str) -> None:
+    async def _finish(
+        self, task_id: str, conversation_id: str, result: TurnResult
+    ) -> None:
+        paused = False
         async with self._store.transaction():
             items = self._store.read_items(TASKS_INDEX)
-            for record in items:
-                if record["id"] == task_id:
-                    record["lastStatus"] = status
-                    self._store.write_items(TASKS_INDEX, items)
-                    return
+            record = next((item for item in items if item["id"] == task_id), None)
+            if record is None:
+                return
+            record["lastStatus"] = result.status
+            if result.status == "completed":
+                record["failureCount"] = 0
+            elif result.status == "failed":
+                record["failureCount"] = int(record.get("failureCount", 0)) + 1
+                if record["failureCount"] >= MAX_FAILURES and record.get("enabled"):
+                    record.update(enabled=False, nextRunAt=None)
+                    paused = True
+            self._store.write_items(TASKS_INDEX, items)
+        self._notify(record, conversation_id, result, paused)
+
+    def _notify(
+        self, record: JsonObject, conversation_id: str, result: TurnResult, paused: bool
+    ) -> None:
+        # 用户停止的运行不通知。
+        wanted = {"completed": "success", "failed": "error"}.get(result.status)
+        if wanted is None or record.get("notify", "always") not in {"always", wanted}:
+            return
+        succeeded = wanted == "success"
+        body = _plain_text(result.content if succeeded else result.error or "")
+        if len(body) > 160:
+            body = body[:160] + "…"
+        if paused:
+            body = f"已连续失败 {MAX_FAILURES} 次，任务已暂停。{body}"
+        get_desktop_notices(self._store).push(
+            DesktopNotice(
+                kind="automation",
+                title=f"{record['title']} · {'已完成' if succeeded else '运行失败'}",
+                body=body or "点按查看结果会话。",
+                conversationId=conversation_id,
+            )
+        )
 
     async def _save_run(self, task_id: str, run: JsonObject) -> None:
         async with self._store.transaction():
@@ -445,6 +518,7 @@ class AutomationService:
             raise ApiError(400, "automation_no_next_run", "当前设置没有可执行的时间。")
         record["enabled"] = True
         record["nextRunAt"] = upcoming
+        record["failureCount"] = 0
 
     def _next(self, record: JsonObject, base: datetime | None = None) -> int | None:
         schedule = AutomationSchedule.model_validate(record["schedule"])
@@ -458,6 +532,10 @@ class AutomationService:
     def _check_folder(self, folder_id: str | None) -> None:
         if folder_id is not None and not self._folder_active(folder_id):
             raise ApiError(404, "folder_not_found", "项目不存在。")
+
+    def _check_channel(self, channel_id: str | None) -> None:
+        if channel_id is not None:
+            ModelChannels(self._store).require(channel_id)
 
     def _folder_active(self, folder_id: str) -> bool:
         return any(

@@ -7,6 +7,10 @@ _CLOCK = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 ScheduleKind = Literal["interval", "daily", "weekly", "monthly", "once"]
 RunDays = Literal["everyday", "weekdays", "weekends", "custom"]
 AutomationRunStatus = Literal["running", "completed", "failed", "cancelled"]
+AutomationNotify = Literal["always", "success", "error", "never"]
+
+# 空值沿用模型设置，default 固定使用默认模型，其余为模型渠道 id。
+_CHANNEL = r"^(default|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
 
 
 class ScheduleWindow(BaseModel):
@@ -41,6 +45,8 @@ class AutomationIn(BaseModel):
     schedule: AutomationSchedule = Field(default_factory=AutomationSchedule)
     max_runs: int | None = Field(default=None, ge=1, le=100_000, alias="maxRuns")
     folder_id: str | None = Field(default=None, alias="folderId", max_length=160)
+    channel_id: str | None = Field(default=None, alias="channelId", pattern=_CHANNEL)
+    notify: AutomationNotify = "always"
 
 
 class AutomationUpdateIn(BaseModel):
@@ -52,6 +58,8 @@ class AutomationUpdateIn(BaseModel):
     schedule: AutomationSchedule | None = None
     max_runs: int | None = Field(default=None, ge=1, le=100_000, alias="maxRuns")
     folder_id: str | None = Field(default=None, alias="folderId", max_length=160)
+    channel_id: str | None = Field(default=None, alias="channelId", pattern=_CHANNEL)
+    notify: AutomationNotify | None = None
 
 
 class AutomationOut(BaseModel):
@@ -64,7 +72,10 @@ class AutomationOut(BaseModel):
     schedule: AutomationSchedule
     max_runs: int | None = Field(alias="maxRuns")
     folder_id: str | None = Field(alias="folderId")
+    channel_id: str | None = Field(default=None, alias="channelId")
+    notify: AutomationNotify = "always"
     run_count: int = Field(alias="runCount")
+    failure_count: int = Field(default=0, alias="failureCount")
     running: bool
     last_run_at: int | None = Field(alias="lastRunAt")
     next_run_at: int | None = Field(alias="nextRunAt")

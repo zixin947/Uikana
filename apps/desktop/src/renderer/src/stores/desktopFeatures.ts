@@ -1,6 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import type { DesktopFeatureState } from '../../../preload/desktopFeatureTypes'
+import type { DesktopFeatureState, OpenRequest } from '../../../preload/desktopFeatureTypes'
 
 const workspaceKey = 'uikana.desktop-features.v1'
 const MAX_TABS = 24
@@ -37,6 +37,8 @@ export const useDesktopFeaturesStore = defineStore('desktop-features', () => {
   const captureOpen = ref(false)
   const introOpen = ref(false)
   const badge = ref(0)
+  // 点按系统通知后待打开的位置，业务数据就绪后由 App 处理。
+  const openRequest = ref<OpenRequest | null>(null)
   let quickRevision = 0
   let badgeRevision = 0
 
@@ -80,11 +82,20 @@ export const useDesktopFeaturesStore = defineStore('desktop-features', () => {
     introOpen.value = false
   }
 
+  async function readOpenRequest(): Promise<void> {
+    const request = await window.api?.desktop?.takeOpenRequest()
+    if (request) openRequest.value = request
+  }
+
   function initialize(): () => void {
-    const detach = window.api?.desktop?.onQuickTask(showQuickTask)
+    const detachers = [
+      window.api?.desktop?.onQuickTask(showQuickTask),
+      window.api?.desktop?.onOpenRequest(() => void readOpenRequest().catch(() => {}))
+    ]
     void refresh().catch(() => {})
+    void readOpenRequest().catch(() => {})
     void publishBadge()
-    return () => detach?.()
+    return () => detachers.forEach((detach) => detach?.())
   }
   watch(
     local,
@@ -103,6 +114,7 @@ export const useDesktopFeaturesStore = defineStore('desktop-features', () => {
   return {
     state,
     badge,
+    openRequest,
     openedTabs,
     unread,
     quickOpen,

@@ -120,7 +120,7 @@ const launcherItems = [
   {
     id: 'git',
     title: 'Git',
-    description: '查看分支、暂存与提交改动',
+    description: '提交、推送、拉取与管理分支',
     icon: GitBranch,
     tone: 'orange',
     open: () => ui.openExplorerTab('git')

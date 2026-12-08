@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from app.config import get_config
 from app.errors import ApiError
+from app.services.automation_schedule import TASKS_INDEX
 from app.services.keychain import KeychainError, MacOSMcpSecretStore
 from app.services.model_catalog import provider_base_url
 from app.services.settings import SettingsFile, SettingsService
@@ -228,6 +229,11 @@ class ModelChannels:
             channel = self._find(current, channel_id)
             if channel_id in (current.routes.agent, current.routes.chat):
                 raise ApiError(409, "channel_in_use", "请先修改使用此渠道的分流规则。")
+            if any(
+                task.get("channelId") == str(channel_id)
+                for task in self.store.read_items(TASKS_INDEX)
+            ):
+                raise ApiError(409, "channel_in_use", "请先修改使用此渠道的定时任务。")
             self._save(
                 current.model_copy(
                     update={
@@ -240,12 +246,22 @@ class ModelChannels:
         if channel.credential == "keychain":
             await self.secrets.delete(f"model-channel-{channel_id}")
 
+    def require(self, channel_id: str) -> None:
+        if channel_id != "default":
+            self._find(self._read(), UUID(channel_id))
+
     async def select(
-        self, scope: ChannelScope, settings: SettingsService
+        self,
+        scope: ChannelScope,
+        settings: SettingsService,
+        override: str | None = None,
     ) -> tuple[SettingsFile, str, ModelChannelOut | None]:
+        """按分流规则选择模型。override 来自定时任务，指定默认模型或某个渠道。"""
         primary = await settings.load_file()
         data = self._read()
         channel_id = data.routes.chat if scope == "chat" else data.routes.agent
+        if override is not None:
+            channel_id = None if override == "default" else UUID(override)
         if not channel_id:
             return primary, await settings.get_api_key() or "", None
         channel = self._find(data, channel_id)
