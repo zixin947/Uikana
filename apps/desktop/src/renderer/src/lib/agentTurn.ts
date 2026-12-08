@@ -16,7 +16,14 @@ export interface TurnStep {
   contentOffset?: number
 }
 
-export type ActivityBlock = { type: 'thinking'; text: string } | { type: 'tool'; step: TurnStep }
+export interface ThoughtTiming {
+  offset: number
+  startedAt: number
+  finishedAt?: number
+}
+
+export type ActivityBlock =
+  { type: 'thinking'; text: string; timing?: ThoughtTiming } | { type: 'tool'; step: TurnStep }
 export type TurnBlock = ActivityBlock | { type: 'text'; text: string }
 export type TurnItem =
   { type: 'activity'; blocks: ActivityBlock[] } | { type: 'text'; text: string }
@@ -29,24 +36,40 @@ function clamp(value: number | undefined, min: number, max: number, fallback: nu
 
 // 偏移由后端按 UTF-16 计数，与 JS 字符串下标一致。旧记录没有偏移时，
 // 思考排在所有工具之前，正文排在所有工具之后。
-export function buildTurnBlocks(thinking: string, content: string, steps: TurnStep[]): TurnBlock[] {
+export function buildTurnBlocks(
+  thinking: string,
+  content: string,
+  steps: TurnStep[],
+  timings: readonly ThoughtTiming[] = []
+): TurnBlock[] {
   const blocks: TurnBlock[] = []
   let thought = 0
   let written = 0
-  const push = (type: 'thinking' | 'text', text: string): void => {
-    if (text.trim()) blocks.push({ type, text })
+  const pushText = (text: string): void => {
+    if (text.trim()) blocks.push({ type: 'text', text })
+  }
+  const pushThought = (end: number): void => {
+    const boundaries = timings.filter(({ offset }) => thought < offset && offset < end)
+    let from = thought
+    let timing = timings.findLast(({ offset }) => offset <= from)
+    for (const next of [...boundaries, { offset: end }]) {
+      const text = thinking.slice(from, next.offset)
+      if (text.trim()) blocks.push({ type: 'thinking', text, ...(timing ? { timing } : {}) })
+      from = next.offset
+      timing = 'startedAt' in next ? next : undefined
+    }
   }
   for (const step of steps) {
     const nextThought = clamp(step.thinkingOffset, thought, thinking.length, thinking.length)
     const nextWritten = clamp(step.contentOffset, written, content.length, written)
-    push('thinking', thinking.slice(thought, nextThought))
-    push('text', content.slice(written, nextWritten))
+    pushThought(nextThought)
+    pushText(content.slice(written, nextWritten))
     blocks.push({ type: 'tool', step })
     thought = nextThought
     written = nextWritten
   }
-  push('thinking', thinking.slice(thought))
-  push('text', content.slice(written))
+  pushThought(thinking.length)
+  pushText(content.slice(written))
   return blocks
 }
 

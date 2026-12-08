@@ -19,7 +19,7 @@ import { createSkillIdsRequest, useExtensionsStore } from './extensions'
 import { ChatStreamError, formatChatStreamError } from './chatErrors'
 import { vaultAttributions, vaultAuthorization } from '../lib/vault'
 import type { VaultAttribution, VaultFocus } from '../lib/vault'
-import type { TurnStep } from '../lib/agentTurn'
+import type { ThoughtTiming, TurnStep } from '../lib/agentTurn'
 import { useInterfaceStore } from './interface'
 import { useVaultStore } from './vault'
 
@@ -436,6 +436,7 @@ export const useChatStore = defineStore('chat', () => {
   const activeWaitingReplyId = computed(() =>
     waitingReplyByConversation.get(activeConversationId.value)
   )
+  const thoughtTimings = reactive(new Map<string, ThoughtTiming[]>())
 
   // 前端发起且仍在接收的回复流；切换会话后旧流继续在后台接收，侧栏据此显示运行状态。
   const streamingConversationIds = ref<Set<string>>(new Set())
@@ -811,8 +812,28 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
 
-    message.thinking = `${message.thinking ?? ''}${delta}`
+    const previous = message.thinking ?? ''
+    const timings = thoughtTimings.get(messageId) ?? []
+    if (delta.trim() && (!timings.length || timings.at(-1)?.finishedAt !== undefined)) {
+      const next = [...timings, { offset: previous.length, startedAt: performance.now() }]
+      thoughtTimings.set(messageId, next)
+      if (thoughtTimings.size > 128) {
+        for (const [id, history] of thoughtTimings) {
+          if (history.at(-1)?.finishedAt !== undefined) {
+            thoughtTimings.delete(id)
+            break
+          }
+        }
+      }
+    }
+    message.thinking = previous + delta
     touchConversation(conversationId)
+  }
+
+  // 只测量本次收到的思考流。旧记录没有时长时继续显示原有内容。
+  function finishThinking(messageId: string): void {
+    const latest = thoughtTimings.get(messageId)?.at(-1)
+    if (latest && latest.finishedAt === undefined) latest.finishedAt = performance.now()
   }
 
   // 直接替换某条消息内容；常用于把空回复替换为错误提示。
@@ -1824,6 +1845,7 @@ export const useChatStore = defineStore('chat', () => {
         controller.signal,
         (delta) => {
           endReplyWait(conversationId, assistant.id)
+          if (delta.trim()) finishThinking(assistant.id)
           appendMessageContent(assistant.id, delta)
         },
         (data) => {
@@ -1866,6 +1888,7 @@ export const useChatStore = defineStore('chat', () => {
       )
       return false
     } finally {
+      finishThinking(assistant.id)
       endReplyWait(conversationId, assistant.id)
       const streaming = new Set(streamingConversationIds.value)
       streaming.delete(conversationId)
@@ -2384,6 +2407,7 @@ export const useChatStore = defineStore('chat', () => {
       const run = agentRuns.value[runId]
       if (!run || typeof data.toolCallId !== 'string') return
       endReplyWait(conversationId, assistantMessageId)
+      if (kind === 'tool_call_started' && assistantMessageId) finishThinking(assistantMessageId)
       const steps = run.steps ?? []
       const previous = steps.find((item) => item.toolCallId === data.toolCallId)
       const number = (value: unknown): number | undefined =>
@@ -2416,6 +2440,7 @@ export const useChatStore = defineStore('chat', () => {
     }
     if (kind === 'approval_requested' || kind === 'approval_resolved') {
       endReplyWait(conversationId, assistantMessageId)
+      if (kind === 'approval_requested' && assistantMessageId) finishThinking(assistantMessageId)
       const approval = normalizeApproval(data, runId)
       approvals.value[approval.id] = approval
       const run = agentRuns.value[runId]
@@ -2433,6 +2458,7 @@ export const useChatStore = defineStore('chat', () => {
       const run = normalizeAgentRun({ ...data, id: runId, conversationId })
       if (!['running', 'waiting_host', 'waiting_approval'].includes(run.status)) {
         endReplyWait(conversationId, assistantMessageId)
+        if (assistantMessageId) finishThinking(assistantMessageId)
       }
       upsertAgentRun(run)
     }
@@ -3437,6 +3463,7 @@ export const useChatStore = defineStore('chat', () => {
     contextFileError,
     isGenerating,
     activeWaitingReplyId,
+    thoughtTimings,
     isStopRequested,
     streamingConversationIds,
     generationStartedAt,

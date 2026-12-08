@@ -21,7 +21,15 @@ const outcome = computed(() => {
   if (status === 'cancelled' || status === 'interrupted') return 'stopped'
   return 'completed'
 })
-const collapsible = computed(() => !props.live && outcome.value === 'completed')
+const thinkingOnly = computed(
+  () =>
+    props.process.length === 1 &&
+    props.process[0].type === 'activity' &&
+    props.process[0].blocks.every((block) => block.type === 'thinking')
+)
+const collapsible = computed(
+  () => !props.live && outcome.value === 'completed' && !thinkingOnly.value
+)
 const open = ref(false)
 const showProcess = computed(() => !collapsible.value || open.value)
 

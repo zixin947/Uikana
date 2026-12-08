@@ -60,10 +60,26 @@ function toolIcon(step: TurnStep): Component {
   return icons[step.toolName] ?? Wrench
 }
 
-const heading = computed(() => activityLabel(props.blocks, props.active, props.live))
+type Thought = Extract<ActivityBlock, { type: 'thinking' }>
+const thoughtOnly = computed(
+  () => props.blocks.length > 0 && props.blocks.every((block) => block.type === 'thinking')
+)
+const previewThoughts = computed(() => {
+  if (thoughtOnly.value)
+    return props.blocks.filter((block): block is Thought => block.type === 'thinking')
+  const last = props.blocks.at(-1)
+  return !open.value && last?.type === 'thinking' ? [last] : []
+})
+const heading = computed(() =>
+  activityLabel(props.blocks, props.active && !previewThoughts.value.length, props.live)
+)
 const count = computed(() => props.blocks.length)
 const expandable = computed(() => props.blocks.length > 0)
 const headingIcon = computed(() => (heading.value.tool ? toolIcon(heading.value.tool) : Brain))
+
+function isThinking(block: Thought): boolean {
+  return props.live && Boolean(block.timing && block.timing.finishedAt === undefined)
+}
 
 function argEntries(step: TurnStep): [string, string][] {
   const names: Record<string, string> = {
@@ -109,6 +125,7 @@ function isStderr(line: string): boolean {
 <template>
   <div class="turn-activity">
     <button
+      v-if="!thoughtOnly"
       type="button"
       class="activity-head"
       :class="{ open }"
@@ -127,9 +144,21 @@ function isStderr(line: string): boolean {
       </span>
       <ChevronRight v-if="expandable" class="activity-chevron" :size="14" />
     </button>
-    <div v-if="open && expandable" class="activity-body">
+    <TurnThinking
+      v-for="(block, index) in previewThoughts"
+      :key="index"
+      :text="block.text"
+      :timing="block.timing"
+      :active="isThinking(block)"
+    />
+    <div v-if="open && expandable && !thoughtOnly" class="activity-body">
       <template v-for="(block, index) in blocks" :key="index">
-        <TurnThinking v-if="block.type === 'thinking'" :text="block.text" />
+        <TurnThinking
+          v-if="block.type === 'thinking'"
+          :text="block.text"
+          :timing="block.timing"
+          :active="isThinking(block)"
+        />
         <div v-else class="tool-row">
           <button
             type="button"

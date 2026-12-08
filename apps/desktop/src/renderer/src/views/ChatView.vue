@@ -429,6 +429,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 :run="runPlacement.byAssistant.get(message.id) ?? null"
                 :live="isLiveRun(runPlacement.byAssistant.get(message.id))"
                 :waiting-for-reply="message.id === activeWaitingReplyId"
+                :thought-timings="chatStore.thoughtTimings.get(message.id)"
                 @branch="handleBranchMessage"
                 @delete="handleDeleteMessage"
                 @edit="handleEditMessage"

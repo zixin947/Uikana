@@ -62,6 +62,22 @@ test('旧记录没有偏移时思考在前、正文在后，越界偏移被收�
   assert.deepEqual(splitTurn(groupTurnItems(buildTurnBlocks('', '', [step('a')]))).final, '')
 })
 
+test('工具前后分别保留思考计时，旧历史不伪造时长', () => {
+  const first = { offset: 0, startedAt: 20, finishedAt: 100 }
+  const second = { offset: 2, startedAt: 110 }
+  const call = step('a', { thinkingOffset: 2 })
+  assert.deepEqual(buildTurnBlocks('甲乙丙丁', '', [call], [first, second]), [
+    { type: 'thinking', text: '甲乙', timing: first },
+    { type: 'tool', step: call },
+    { type: 'thinking', text: '丙丁', timing: second }
+  ])
+  assert.deepEqual(buildTurnBlocks('甲乙丙丁', '', [], [first, second]), [
+    { type: 'thinking', text: '甲乙', timing: first },
+    { type: 'thinking', text: '丙丁', timing: second }
+  ])
+  assert.deepEqual(buildTurnBlocks('旧记录', '', []), [{ type: 'thinking', text: '旧记录' }])
+})
+
 test('工具标签与摘要显示调用内容', () => {
   assert.equal(toolStateLabel(step('a'), 'completed'), '执行了命令')
   assert.equal(toolStateLabel(step('a'), 'running'), '正在执行命令')

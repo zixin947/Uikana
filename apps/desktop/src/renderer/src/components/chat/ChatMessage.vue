@@ -14,7 +14,13 @@ import { computed, ref } from 'vue'
 import { contextMessage, parseMessageContext } from '../../lib/composerContext'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import type { AgentRun, ChatMessage } from '../../stores/chat'
-import { buildTurnBlocks, countSteps, groupTurnItems, splitTurn } from '../../lib/agentTurn'
+import {
+  buildTurnBlocks,
+  countSteps,
+  groupTurnItems,
+  splitTurn,
+  type ThoughtTiming
+} from '../../lib/agentTurn'
 import AgentTurn from './AgentTurn.vue'
 import DotGridLoader from './DotGridLoader.vue'
 import RunInputComposer from './RunInputComposer.vue'
@@ -36,6 +42,7 @@ const props = defineProps<{
   run?: AgentRun | null
   live?: boolean
   waitingForReply?: boolean
+  thoughtTimings?: readonly ThoughtTiming[]
 }>()
 
 const vault = useVaultStore()
@@ -60,7 +67,12 @@ const emit = defineEmits<{
 const turn = computed(() => {
   if (props.message.role !== 'assistant') return null
   const items = groupTurnItems(
-    buildTurnBlocks(props.message.thinking ?? '', props.message.content, props.run?.steps ?? [])
+    buildTurnBlocks(
+      props.message.thinking ?? '',
+      props.message.content,
+      props.run?.steps ?? [],
+      props.thoughtTimings
+    )
   )
   const { process, final } = splitTurn(items)
   if (!process.length && !props.live) return null

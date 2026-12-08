@@ -1,81 +1,108 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue'
-import { Brain, ChevronDown, ChevronUp } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { Brain, ChevronRight } from '@lucide/vue'
+import { formatDuration, type ThoughtTiming } from '../../lib/agentTurn'
 import MarkdownRenderer from './MarkdownRenderer.vue'
 
-// 思考块：虚线框，超过四行时折叠，可展开全文。
-const props = defineProps<{ text: string }>()
-
-const body = ref<HTMLElement | null>(null)
+const props = defineProps<{ text: string; active: boolean; timing?: ThoughtTiming }>()
 const expanded = ref(false)
-const overflowing = ref(false)
+const bodyId = useId()
+const now = ref(0)
+let timer: number | undefined
 
-function measure(): void {
-  const element = body.value
-  if (!element) return
-  const lineHeight = parseFloat(getComputedStyle(element).lineHeight) || 22
-  overflowing.value = element.scrollHeight > lineHeight * 4 + 10
-}
-
-onMounted(measure)
 watch(
-  () => props.text,
-  () => void nextTick(measure)
+  () => props.active,
+  (active) => {
+    expanded.value = active
+    window.clearInterval(timer)
+    timer = undefined
+    if (active) {
+      now.value = performance.now()
+      timer = window.setInterval(() => (now.value = performance.now()), 250)
+    }
+  },
+  { immediate: true }
 )
+onBeforeUnmount(() => window.clearInterval(timer))
+
+const elapsed = computed(() => {
+  if (!props.timing) return null
+  const end = props.timing.finishedAt ?? (props.active ? now.value : null)
+  return end === null ? null : Math.max(0, end - props.timing.startedAt)
+})
 </script>
 
 <template>
-  <div class="turn-thinking">
-    <div class="thinking-head"><Brain :size="16" /><span>Thinking</span></div>
-    <div class="thinking-box">
-      <div ref="body" class="thinking-body" :class="{ clamped: overflowing && !expanded }">
-        <MarkdownRenderer :content="text" />
-      </div>
-      <button
-        v-if="overflowing"
-        type="button"
-        class="thinking-toggle"
-        @click="expanded = !expanded"
-      >
-        <ChevronUp v-if="expanded" :size="12" /><ChevronDown v-else :size="12" />
-        {{ expanded ? '收起' : '展开思考' }}
-      </button>
+  <div class="turn-thinking" :data-thinking="active ? 'active' : 'finished'">
+    <button
+      type="button"
+      class="thinking-head"
+      :aria-controls="bodyId"
+      :aria-expanded="expanded"
+      @click="expanded = !expanded"
+    >
+      <Brain :size="15" aria-hidden="true" />
+      <span>{{ active ? '正在思考' : '已思考' }}</span>
+      <time v-if="elapsed !== null" :datetime="`PT${(elapsed / 1000).toFixed(1)}S`">
+        {{ formatDuration(elapsed) }}
+      </time>
+      <ChevronRight :size="13" class="thinking-chevron" aria-hidden="true" />
+    </button>
+    <div :id="bodyId">
+      <Transition name="thought">
+        <div v-if="expanded" class="thinking-body">
+          <MarkdownRenderer :content="text" />
+        </div>
+      </Transition>
     </div>
   </div>
 </template>
 
 <style scoped>
 .turn-thinking {
-  margin-bottom: 12px;
+  min-width: 0;
+  margin: 2px 0;
 }
 .thinking-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 6px;
-  color: rgba(var(--ui-text-rgb), 0.55);
-  font-size: 15px;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  padding: 4px 6px;
+  margin-left: -6px;
+  min-height: 26px;
+  color: var(--ui-muted);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
 }
-.thinking-box {
-  position: relative;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background-color: rgba(var(--ui-text-rgb), 0.04);
-  /* 用圆角虚线边框区分过程与回复正文。 */
-  background-image: url("data:image/svg+xml,%3csvg width='100%25' height='100%25' xmlns='http://www.w3.org/2000/svg'%3e%3crect width='100%25' height='100%25' fill='none' rx='8' ry='8' stroke='rgba(128,128,128,0.5)' stroke-width='1.5' stroke-dasharray='8%2c 6' stroke-linecap='round'/%3e%3c/svg%3e");
+.thinking-head:hover {
+  background: var(--ui-hover);
+  color: var(--ui-text);
+}
+.thinking-head time {
+  font-variant-numeric: tabular-nums;
+}
+.thinking-chevron {
+  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.thinking-head[aria-expanded='true'] .thinking-chevron {
+  transform: rotate(90deg);
 }
 .thinking-body {
-  overflow: hidden;
-  color: rgba(var(--ui-text-rgb), 0.9);
-  font-size: 15px;
-  line-height: 1.625;
-}
-.thinking-body.clamped {
-  max-height: 5.6em;
+  margin: 3px 0 8px 7px;
+  padding: 3px 0 3px 12px;
+  border-inline-start: 1px solid var(--ui-border);
+  color: var(--ui-muted);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 .thinking-body :deep(.markdown-body) {
+  color: inherit;
   font-size: inherit;
   line-height: inherit;
 }
@@ -85,23 +112,15 @@ watch(
 .thinking-body :deep(.markdown-body > :last-child) {
   margin-bottom: 0;
 }
-.thinking-body :deep(strong),
-.thinking-body :deep(b) {
-  font-weight: 400;
+.thought-enter-active {
+  transition: opacity 160ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-.thinking-toggle {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 8px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.35);
-  font-size: 12px;
-  cursor: pointer;
+.thought-enter-from {
+  opacity: 0;
 }
-.thinking-toggle:hover {
-  color: rgba(var(--ui-text-rgb), 0.55);
+@media (prefers-reduced-motion: reduce) {
+  .thinking-chevron {
+    transition: none;
+  }
 }
 </style>
