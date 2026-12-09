@@ -17,11 +17,20 @@ export interface RestoredBrowserTab {
   zoom?: number
 }
 
+export interface BrowserDownload {
+  id: string
+  name: string
+  status: 'downloading' | 'saving' | 'completed' | 'cancelled' | 'failed'
+  receivedBytes: number
+  totalBytes: number
+}
+
 export interface BrowserSnapshot {
   revision: number
   epoch: number
   tabs: BrowserTab[]
   activeTabId: string | null
+  downloads: BrowserDownload[]
 }
 
 export interface BrowserSurface {
@@ -61,6 +70,9 @@ export interface BrowserAPI {
   reload: (tabId: string) => Promise<BrowserActionOut>
   stop: (tabId: string) => Promise<BrowserActionOut>
   openExternal: (tabId: string) => Promise<BrowserActionOut>
+  cancelDownload: (id: string) => Promise<BrowserActionOut>
+  openDownload: (id: string) => Promise<BrowserActionOut>
+  showDownload: (id: string) => Promise<BrowserActionOut>
   setZoom: (tabId: string, factor: number) => Promise<BrowserActionOut>
   find: (
     tabId: string,

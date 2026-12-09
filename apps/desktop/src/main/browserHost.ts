@@ -1,6 +1,7 @@
-import { clipboard, Menu, session, shell, WebContentsView } from 'electron'
+import { app, clipboard, Menu, session, shell, WebContentsView } from 'electron'
 import type { BrowserWindow } from 'electron'
 import { BrowserHost, isApplicationServiceUrl } from './browser'
+import { BrowserDownloads } from './browserDownloads'
 
 const hosts = new Set<BrowserHost>()
 const configuredSessions = new WeakSet<Electron.Session>()
@@ -22,17 +23,23 @@ export function createBrowserHost(
       for (const host of hosts)
         host.reportUnsupported(contents.id, '该网页请求的设备权限暂未开放，可在系统浏览器中继续。')
     })
-    browserSession.on('will-download', (event, _item, contents) => {
+    browserSession.on('will-download', (event, item, contents) => {
+      if (contents && [...hosts].some((host) => host.acceptDownload(contents.id, item))) return
       event.preventDefault()
       if (contents) {
         for (const host of hosts)
-          host.reportUnsupported(contents.id, '内置浏览器暂未提供下载管理，请在系统浏览器中下载。')
+          host.reportUnsupported(contents.id, '无法保存下载，请检查系统下载目录。')
       }
     })
   }
   const host = new BrowserHost({
     owner,
     trustedUrl,
+    downloads: new BrowserDownloads({
+      directory: () => app.getPath('downloads'),
+      open: (path) => shell.openPath(path),
+      show: (path) => shell.showItemInFolder(path)
+    }),
     openExternal: (url) => shell.openExternal(url),
     copyText: (value) => clipboard.writeText(value),
     showContextMenu: (items) => Menu.buildFromTemplate(items).popup({ window: owner }),

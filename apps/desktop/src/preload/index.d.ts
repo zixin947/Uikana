@@ -116,6 +116,7 @@ export interface UikanaUpdaterActionOut {
 }
 
 export interface UikanaAPI {
+  /** 内置浏览器的标签、导航和下载。 */
   browser: BrowserAPI
   desktop: import('./desktopFeatureTypes').DesktopFeaturesAPI
   terminal: TerminalAPI

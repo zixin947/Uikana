@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Bookmark,
+  Download,
   Globe,
   LoaderCircle,
   Link2,
@@ -15,6 +16,7 @@ import {
   ShieldCheck,
   X
 } from '@lucide/vue'
+import BrowserDownloads from './BrowserDownloads.vue'
 import { useBrowserStore } from '../../stores/browser'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
@@ -31,12 +33,22 @@ const draft = ref('')
 const addressFocused = ref(false)
 const overlayVisible = ref(false)
 const showBookmarks = ref(false)
+const showDownloads = ref(false)
 const findOpen = ref(false)
 const findQuery = ref('')
 const findField = ref<HTMLInputElement | null>(null)
 const zoom = computed(() => browser.activeTab?.zoom ?? 1)
 const bookmarked = computed(() =>
   browser.bookmarks.some((item) => item.url === browser.activeTab?.url)
+)
+const downloading = computed(() =>
+  browser.state.downloads.some((item) => item.status === 'downloading')
+)
+watch(
+  () => browser.state.downloads[0]?.id,
+  (id) => {
+    if (id && props.active) showDownloads.value = true
+  }
 )
 let findTimer: ReturnType<typeof setTimeout> | undefined
 const blocked = computed(
@@ -368,7 +380,27 @@ onBeforeUnmount(() => {
       >
         <Bookmark :size="16" />
       </button>
+      <button
+        type="button"
+        class="browser-icon download-toggle"
+        :class="{ downloading }"
+        aria-label="下载"
+        title="查看下载"
+        :aria-expanded="showDownloads"
+        aria-controls="browser-downloads"
+        @click="showDownloads = !showDownloads"
+      >
+        <Download :size="16" />
+      </button>
     </form>
+    <BrowserDownloads
+      v-if="showDownloads"
+      :downloads="browser.state.downloads"
+      @cancel="browser.cancelDownload"
+      @open="browser.openDownload"
+      @show="browser.showDownload"
+      @close="showDownloads = false"
+    />
     <div v-if="showBookmarks" class="browser-bookmarks" aria-label="书签与常用开发地址">
       <button
         v-for="bookmark in browser.bookmarks"
@@ -654,6 +686,9 @@ input:focus-visible {
 .tab-close:hover {
   background: var(--ui-hover);
   color: var(--ui-text);
+}
+.download-toggle.downloading {
+  color: var(--ui-accent);
 }
 .new-tab {
   align-self: center;

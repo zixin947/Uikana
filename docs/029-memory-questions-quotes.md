@@ -61,3 +61,17 @@ global_dir = "/path/to/data/memory/global"
 业务 API 生成该段，按已绑定项目或 `ungrouped` 解析 `project_dir`。记忆以带元数据的 Markdown 存储。内核和业务 API 写入时使用 `<data_dir>/memory/.locks` 下按目录规范路径计算的锁。项目记忆仍受会话权限规则控制。
 
 纯对话把当前轮图片以 ACP `image` 内容块交给内核。持久化的图片限定在该会话的 `.uikana-kernel/attachments/`，文本附件通过现有附件记录传递。较早轮次的图片不会自动重发。既有会话和 LocalStore 数据无需迁移。这部分沿用现有 `window.api`。
+
+## 内置浏览器下载
+
+Electron 主进程只接收受管网页发起的下载。文件先写入系统下载目录中的独立临时目录，完成后使用独占发布。同名文件依次追加 ` (1)`、` (2)` 等序号，已有文件保持原样。取消或失败后清理临时文件。
+
+`BrowserSnapshot` 增加 `downloads`。`browser:get-state` 与 `browser:state-changed` 使用同一结构。每条记录包含 `id`、`name`、`status`、`receivedBytes`、`totalBytes`，绝对路径保存在主进程。状态包括 `downloading`、`saving`、`completed`、`cancelled`、`failed`。总字节数未知时为 `0`。下载条目跟随当前窗口，已保存的文件留在系统下载目录。
+
+| `window.api.browser` 调用 | IPC | 行为 |
+| --- | --- | --- |
+| `cancelDownload(id)` | `browser:cancel-download` | 取消进行中的下载 |
+| `openDownload(id)` | `browser:open-download` | 用系统默认应用打开已完成的文件 |
+| `showDownload(id)` | `browser:show-download` | 在系统文件管理器中选中已完成的文件 |
+
+三种操作沿用 `BrowserActionOut`。主进程校验可信的应用窗口和下载 ID。

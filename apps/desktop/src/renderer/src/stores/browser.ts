@@ -45,7 +45,13 @@ function tabEntries(value: unknown): RestoredBrowserTab[] {
 }
 
 export const useBrowserStore = defineStore('browser', () => {
-  const state = ref<BrowserSnapshot>({ revision: -1, epoch: 0, tabs: [], activeTabId: null })
+  const state = ref<BrowserSnapshot>({
+    revision: -1,
+    epoch: 0,
+    tabs: [],
+    activeTabId: null,
+    downloads: []
+  })
   const available = ref(false)
   const ready = ref(false)
   const error = ref<string | null>(null)
@@ -214,6 +220,9 @@ export const useBrowserStore = defineStore('browser', () => {
     forward: () => action((bridge) => bridge.forward(state.value.activeTabId ?? '')),
     reload: () => action((bridge) => bridge.reload(state.value.activeTabId ?? '')),
     stop: () => action((bridge) => bridge.stop(state.value.activeTabId ?? '')),
+    cancelDownload: (id: string) => action((bridge) => bridge.cancelDownload(id)),
+    openDownload: (id: string) => action((bridge) => bridge.openDownload(id)),
+    showDownload: (id: string) => action((bridge) => bridge.showDownload(id)),
     setZoom: (factor: number) =>
       action((bridge) => bridge.setZoom(state.value.activeTabId ?? '', factor)),
     find: (query: string, direction: 'new' | 'next' | 'previous' = 'new') =>

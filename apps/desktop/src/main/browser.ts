@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type {
   BrowserWindow,
+  DownloadItem,
   IpcMain,
   IpcMainInvokeEvent,
   Rectangle,
@@ -13,6 +14,7 @@ import type {
   BrowserSurface,
   BrowserTab
 } from '../preload/browserTypes'
+import type { BrowserDownloads } from './browserDownloads'
 
 export const browserStateChannel = 'browser:state-changed'
 export const browserShortcutChannel = 'browser:shortcut'
@@ -104,6 +106,7 @@ interface BrowserHostOptions {
   openExternal: (url: string) => Promise<void>
   showContextMenu?: (items: Electron.MenuItemConstructorOptions[]) => void
   copyText?: (value: string) => void
+  downloads?: BrowserDownloads
 }
 
 export class BrowserHost {
@@ -155,7 +158,8 @@ export class BrowserHost {
         canGoForward:
           !view.webContents.isDestroyed() && view.webContents.navigationHistory.canGoForward()
       })),
-      activeTabId: this.activeTabId
+      activeTabId: this.activeTabId,
+      downloads: this.options.downloads?.list() ?? []
     }
   }
 
@@ -423,6 +427,20 @@ export class BrowserHost {
     }
   }
 
+  acceptDownload(contentsId: number, item: DownloadItem): boolean {
+    if (
+      this.disposed ||
+      ![...this.tabs.values()].some((tab) => tab.view.webContents.id === contentsId)
+    )
+      return false
+    return this.options.downloads?.start(item, () => this.publish()) ?? false
+  }
+
+  async downloadAction(id: string, action: 'cancel' | 'open' | 'show'): Promise<BrowserActionOut> {
+    if (typeof id !== 'string' || !this.options.downloads) return this.result('下载记录不存在。')
+    return this.result(await this.options.downloads.act(id, action))
+  }
+
   private fail(tab: HostedTab, message: string): void {
     tab.data.error = message
     tab.data.loading = false
@@ -572,6 +590,7 @@ export class BrowserHost {
   dispose = (): void => {
     if (this.disposed) return
     this.disposed = true
+    this.options.downloads?.dispose()
     for (const tab of this.tabs.values()) {
       if (!this.owner.isDestroyed()) this.owner.contentView.removeChildView(tab.view)
       if (!tab.view.webContents.isDestroyed())
@@ -608,6 +627,11 @@ export function registerBrowserIpc(ipc: IpcMain, hosts: Map<number, BrowserHost>
     ipc.handle(`browser:${action}`, (event, id: string) => getHost(event).command(id, action))
   }
   ipc.handle('browser:open-external', (event, id: string) => getHost(event).openExternal(id))
+  for (const action of ['cancel', 'open', 'show'] as const) {
+    ipc.handle(`browser:${action}-download`, (event, id: string) =>
+      getHost(event).downloadAction(id, action)
+    )
+  }
   ipc.handle('browser:set-zoom', (event, id: string, factor: number) =>
     getHost(event).setZoom(id, factor)
   )

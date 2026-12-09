@@ -2,7 +2,7 @@
 import { app, BrowserWindow, ipcMain, nativeTheme, session, WebContentsView } from 'electron'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createBrowserHost } from './browserHost'
@@ -46,6 +46,32 @@ function pass(label: string): void {
 }
 
 const server = createServer((request, response) => {
+  if (request.url === '/download' || request.url === '/download-copy') {
+    const body = request.url === '/download' ? '第一个文件\n' : '同名的第二个文件\n'
+    response.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="uikana-download.txt"'
+    })
+    response.end(body)
+    return
+  }
+  if (request.url === '/download-slow') {
+    const chunk = Buffer.alloc(32 * 1024, 120)
+    const count = 100
+    let sent = 0
+    response.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': 'attachment; filename="uikana-slow.bin"',
+      'Content-Length': count * chunk.length
+    })
+    const timer = setInterval(() => {
+      response.write(chunk)
+      sent += 1
+      if (sent === count) response.end()
+    }, 60)
+    response.once('close', () => clearInterval(timer))
+    return
+  }
   if (request.url === '/redirect-unsafe') {
     response.writeHead(302, { Location: 'file:///tmp/forbidden-browser-test' })
     response.end()
@@ -66,6 +92,9 @@ const server = createServer((request, response) => {
 void app
   .whenReady()
   .then(async () => {
+    const downloads = join(app.getPath('userData'), 'downloads')
+    await mkdir(downloads, { recursive: true })
+    app.setPath('downloads', downloads)
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const port = (server.address() as { port: number }).port
     const url = `http://127.0.0.1:${port}`
@@ -402,6 +431,64 @@ void app
       })
       pass('本地 HTTP 页面与 JavaScript 真实执行，远程页面无应用桥接、Node 与 require')
       await screenshot('02-browser-page')
+
+      const download = async (route: string): Promise<void> => {
+        await activeContents().executeJavaScript(
+          `(() => {
+            const link = document.createElement('a')
+            link.href = ${JSON.stringify(route)}
+            link.click()
+          })()`,
+          true
+        )
+      }
+      await download('/download')
+      await waitFor(
+        async () =>
+          (await js(
+            'Boolean(document.querySelector("#browser-downloads [data-download-status=completed]"))'
+          )) === true,
+        '下载面板显示已保存文件'
+      )
+      assert.equal(await readFile(join(downloads, 'uikana-download.txt'), 'utf8'), '第一个文件\n')
+      await screenshot('06-download-complete')
+      await download('/download-copy')
+      await waitFor(
+        async () =>
+          (await js(
+            'document.querySelectorAll("#browser-downloads [data-download-status=completed]").length'
+          )) === 2,
+        '同名文件下载结束'
+      )
+      assert.equal(await readFile(join(downloads, 'uikana-download.txt'), 'utf8'), '第一个文件\n')
+      assert.equal(
+        await readFile(join(downloads, 'uikana-download (1).txt'), 'utf8'),
+        '同名的第二个文件\n'
+      )
+      await screenshot('06-download-duplicate')
+      pass('真实网页普通下载及同名下载均落盘，原文件字节保持原样')
+      await download('/download-slow')
+      await waitFor(
+        async () =>
+          Boolean(await js('document.querySelector("#browser-downloads progress")?.value > 0')),
+        '收到下载进度'
+      )
+      await screenshot('06-download-progress')
+      await click('[aria-label="取消下载 uikana-slow.bin"]')
+      await waitFor(
+        async () =>
+          (await js(
+            'Boolean(document.querySelector("#browser-downloads [data-download-status=cancelled]"))'
+          )) === true,
+        '真实下载被取消'
+      )
+      assert.deepEqual((await readdir(downloads)).sort(), [
+        'uikana-download (1).txt',
+        'uikana-download.txt'
+      ])
+      await screenshot('06-download-cancelled')
+      await click('[aria-label="收起下载列表"]')
+      pass('真实分块下载报告进度，取消后未发布半截文件，临时目录清理')
 
       let privateApiReached = 0
       const privateServer = createServer((_request, response) => {

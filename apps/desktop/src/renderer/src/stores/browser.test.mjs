@@ -9,6 +9,7 @@ function snapshot(revision, epoch = 1) {
     revision,
     epoch,
     activeTabId: 'a',
+    downloads: [],
     tabs: [
       {
         id: 'a',
