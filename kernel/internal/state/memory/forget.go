@@ -69,4 +69,5 @@ func (t forgetTool) Execute(ctx context.Context, args json.RawMessage) (string, 
 	return fmt.Sprintf("Forgot memory %q (it no longer applies and will not load in future sessions).", in.Name), nil
 }
 
-func (forgetTool) ReadOnly() bool { return false }
+// ReadOnly follows remember: a host-placed store is host state.
+func (t forgetTool) ReadOnly() bool { return t.store.HostPlaced() }

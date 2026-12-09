@@ -57,9 +57,6 @@ func (c *Controller) modelReadsAny(candidates []string) bool {
 // the data only as candidates for a vision-capable child; vision-capable
 // parents reuse the same data URLs for their own provider request.
 func (c *Controller) resolveTurnImages(line string) *turnImages {
-	if c.chatOnly {
-		return &turnImages{}
-	}
 	candidates, skipped := c.resolveInputImageCandidates(line)
 	images := &turnImages{candidates: candidates, skipped: skipped, modelReads: c.modelReadsAny(candidates)}
 	if images.modelReads {

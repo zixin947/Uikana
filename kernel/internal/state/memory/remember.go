@@ -161,7 +161,10 @@ func (t rememberTool) Execute(ctx context.Context, args json.RawMessage) (string
 	return fmt.Sprintf("Saved memory id=%s revision=%d (%s background) as %s (it applies now and its derived index loads automatically in future sessions).", result.Memory.ID, result.Memory.Revision, factScope, providerMemoryReference(result.Memory)), nil
 }
 
-func (rememberTool) ReadOnly() bool { return false }
+// ReadOnly is true only for a store the host placed: saving then changes host
+// state, like todo_write, and never the workspace, so a read-only session may
+// still keep what it learned. Approval rules for remember apply either way.
+func (t rememberTool) ReadOnly() bool { return t.store.HostPlaced() }
 
 // parseExpiry accepts RFC3339, a bare date, or "never"/"none" to clear an
 // inherited expiry on update.

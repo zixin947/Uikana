@@ -128,6 +128,7 @@ func (s *service) sessionNew(ctx context.Context, raw json.RawMessage) (any, err
 	sink.bindCwd(cwd)
 	sink.bindExtensionSurface(s.extensionSurfaceSupported())
 	sink.bindElicitation(s.clientCapabilities())
+	sink.bindAskQuestions(s.clientCapabilities())
 	sessionParams := SessionParams{
 		Cwd:                cwd,
 		MCPServers:         mcpServers,
@@ -363,10 +364,13 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 		return nil, &RPCError{Code: ErrInvalidParams, Message: "session/prompt: unknown session " + p.SessionID}
 	}
 	if s.info.ChatOnly {
+		// 纯对话接受文字、文本资料和图片；图片存进本会话的附件目录后随本轮发给模型。
 		for _, block := range p.Prompt {
-			if block.Type != "text" && (block.Type != "resource" || block.Resource == nil ||
-				block.Resource.Blob != "" || block.Resource.MimeType != "text/plain") {
-				return nil, &RPCError{Code: ErrInvalidParams, Message: "纯对话仅支持文本消息"}
+			image := block.Type == "image" && strings.HasPrefix(strings.ToLower(block.MimeType), "image/")
+			text := block.Type == "text" || (block.Type == "resource" && block.Resource != nil &&
+				block.Resource.Blob == "" && block.Resource.MimeType == "text/plain")
+			if !image && !text {
+				return nil, &RPCError{Code: ErrInvalidParams, Message: "纯对话仅支持文字、文本附件和图片"}
 			}
 		}
 	}
@@ -407,6 +411,10 @@ func (s *service) sessionPrompt(ctx context.Context, raw json.RawMessage) (any, 
 		runErr = sess.ctrl.RunTurnWithRaw(runCtx, text, rawText, "")
 	} else {
 		runErr = drainACPInbox(runCtx, sess.ctrl, runPrompt(runCtx, sess.ctrl, text, rawText, invokedSkill))
+	}
+	// 用户跳过提问时控制器会取消本轮；这是用户的回答，回合按完成结束。
+	if runErr != nil && runCtx.Err() == nil && errors.Is(runErr, context.Canceled) && sess.sink.takeAskSkipped() {
+		runErr = nil
 	}
 
 	statusEvent := sess.status.finishTurn(

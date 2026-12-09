@@ -85,6 +85,7 @@ var errNoSessionPath = errors.New("session has content but no session path; conv
 // methods; observe through the Sink passed in Options.
 type Controller struct {
 	chatOnly              bool
+	attachmentRoot        string // 纯对话保存附件的目录；纯对话没有工作区根。
 	providerHealth        providerhealth.Checker
 	composition           *compositionControl
 	compositionMutationMu sync.Mutex
@@ -298,6 +299,8 @@ type Options struct {
 	// RecoveryReviewer is the optional independent recovery reviewer (nil =
 	// rule-only path with fail-closed human confirmation for ambiguous cases).
 	RecoveryReviewer recovery.Reviewer
+	// AttachmentRoot 只用于纯对话：ACP 把本轮图片存到这里。
+	AttachmentRoot string
 	// RecoveryHeadless blocks mutations that need confirmation instead of
 	// waiting forever when no human decision channel exists.
 	RecoveryHeadless bool
@@ -478,6 +481,7 @@ func New(opts Options) *Controller {
 	}
 	c := &Controller{
 		chatOnly:           opts.ChatOnly,
+		attachmentRoot:     opts.AttachmentRoot,
 		controllerDeps:     newControllerDeps(opts, sink, usageTee, runtimeOwner, pluginCtx),
 		guardianPath:       guardian.PathFor(opts.SessionPath),
 		systemPrompt:       opts.SystemPrompt,

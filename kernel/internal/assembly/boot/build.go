@@ -475,7 +475,7 @@ func (b *builder) controller() (*control.Controller, error) {
 	executor := b.executor()
 	if b.opts.ChatOnly {
 		ctrl := control.New(control.Options{
-			ChatOnly: true, Runner: executor, Executor: executor, Sink: b.sink,
+			ChatOnly: true, AttachmentRoot: b.root, Runner: executor, Executor: executor, Sink: b.sink,
 			SystemPrompt: b.prompt.prompt, ModelRef: b.model.ref, ModelEntry: b.model.entry,
 			SessionDir: b.session.dir, Registry: t.reg, Policy: t.policy,
 			Cleanup: func() { defer b.closeLifetime(); b.cleanup() },

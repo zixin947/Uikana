@@ -30,6 +30,8 @@ func buildMemoryAssembly(opts Options, cfg *config.Config, root, sysPrompt strin
 	}
 	set := memory.Load(memory.Options{
 		CWD: root, UserDir: opts.roots().MemoryUserDir(),
+		ProjectDir:        cfg.Memory.ProjectDir,
+		GlobalDir:         cfg.Memory.GlobalDir,
 		PinnedBudgetChars: cfg.Memory.PinnedBudgetChars,
 		RecallLimit:       cfg.Memory.RecallLimit,
 		RecallMaxChars:    cfg.Memory.RecallMaxChars,

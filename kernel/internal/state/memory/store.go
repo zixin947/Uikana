@@ -30,6 +30,10 @@ type Store struct {
 	Dir               string // ...uikana-kernel/projects/<slug>/memory
 	GlobalDir         string // ...uikana-kernel/memory/global (shared across projects)
 	PinnedBudgetChars int    // user ceiling on pinned-body runes; 0 = none
+	// LockDir holds the mutation locks when the host placed the store itself;
+	// every session writing these directories must agree on it. Empty uses the
+	// user lock root.
+	LockDir string
 }
 
 // Type classifies a memory, mirroring the auto-memory taxonomy.
@@ -127,6 +131,32 @@ func StoreFor(userDir, cwd string) Store {
 		GlobalDir: filepath.Join(userDir, "memory", "global"),
 	}
 }
+
+// StoreFor resolves the store these options name: the host's directories
+// when it placed them, otherwise the per-project default under UserDir. A
+// placed store keeps its locks beside it so separate homes serialize writes.
+func (o Options) StoreFor(cwd string) Store {
+	store := StoreFor(o.UserDir, cwd)
+	if o.ProjectDir == "" && o.GlobalDir == "" {
+		return store
+	}
+	if o.ProjectDir != "" {
+		store.Dir = filepath.Clean(o.ProjectDir)
+	}
+	if o.GlobalDir != "" {
+		store.GlobalDir = filepath.Clean(o.GlobalDir)
+	}
+	anchor := store.GlobalDir
+	if anchor == "" {
+		anchor = store.Dir
+	}
+	store.LockDir = filepath.Join(filepath.Dir(anchor), ".locks")
+	return store
+}
+
+// HostPlaced reports whether the host put this store outside the session's own
+// state, which makes its facts host state rather than workspace content.
+func (s Store) HostPlaced() bool { return s.LockDir != "" }
 
 // DirFor returns the directory for an explicit fact scope. When GlobalDir is
 // unavailable, global writes fall back to Dir rather than being dropped.

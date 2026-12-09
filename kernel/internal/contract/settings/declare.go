@@ -224,6 +224,8 @@ var table = []Entry{
 	{ID: "memory.proactive", Class: Preference, Effect: OnOpen},
 	{ID: "memory.recall_limit", Class: Preference, Effect: OnOpen},
 	{ID: "memory.recall_max_chars", Class: Preference, Effect: OnOpen},
+	{ID: "memory.project_dir", Class: Guarded, Effect: OnOpen},
+	{ID: "memory.global_dir", Class: Guarded, Effect: OnOpen},
 	{ID: "statusline.command", Class: Guarded, Effect: OnOpen},
 	{ID: "lsp.enabled", Class: Guarded, Effect: OnOpen},
 	{ID: "lsp.servers", Class: Guarded, Effect: OnOpen},

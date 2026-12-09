@@ -29,6 +29,9 @@ func (c *Controller) inputImages(line string) []string {
 // reference that is an image but cannot be sent is returned as skipped, so the
 // turn can say so; anything that was never an image stays silent.
 func (c *Controller) resolveInputImageCandidates(line string) ([]string, []error) {
+	if c.chatOnly {
+		return c.chatOnlyImageCandidates(line)
+	}
 	var urls []string
 	var skipped []error
 	for _, r := range c.detectRefs(line) {
@@ -37,6 +40,29 @@ func (c *Controller) resolveInputImageCandidates(line string) ([]string, []error
 			baseDir = r.baseDir
 		}
 		url, err := visionRefImageDataURL(r, baseDir)
+		switch {
+		case err == nil:
+			urls = append(urls, url)
+		case errors.Is(err, visionimage.ErrUnfit):
+			skipped = append(skipped, err)
+		}
+	}
+	return urls, skipped
+}
+
+// chatOnlyImageCandidates 只读取 ACP 存进本会话附件目录的图片。
+// 纯对话没有工作区，不按路径引用其他文件。
+func (c *Controller) chatOnlyImageCandidates(line string) ([]string, []error) {
+	if c.attachmentRoot == "" {
+		return nil, nil
+	}
+	var urls []string
+	var skipped []error
+	for _, token := range parseRefTokens(line) {
+		if !isAttachmentRef(token) || !isImageAttachmentRef(token) {
+			continue
+		}
+		url, err := visionImageDataURL(c.attachmentRoot, token)
 		switch {
 		case err == nil:
 			urls = append(urls, url)

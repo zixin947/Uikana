@@ -38,6 +38,10 @@ type Set struct {
 type Options struct {
 	CWD     string
 	UserDir string
+	// ProjectDir and GlobalDir, when set, place the auto-memory store (see
+	// Options.StoreFor).
+	ProjectDir string
+	GlobalDir  string
 	// Budgets are the user's; zero means unbounded for the pinned ceiling and
 	// the built-in default for the two recall axes.
 	PinnedBudgetChars int
@@ -63,7 +67,7 @@ func Load(opts Options) *Set {
 		return &Set{Docs: resolved.Documents, CWD: cwd, UserDir: opts.UserDir,
 			InstructionDiagnostics: resolved.Diagnostics, opts: opts}
 	}
-	store := StoreFor(opts.UserDir, cwd)
+	store := opts.StoreFor(cwd)
 	store.PinnedBudgetChars = opts.PinnedBudgetChars
 	pinned, storeErr := store.pinnedGuidanceForProject()
 	var recall *RecallIndex

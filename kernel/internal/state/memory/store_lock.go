@@ -53,7 +53,10 @@ func (s Store) lockMutations() (func(), error) {
 	if len(keys) == 0 {
 		return func() {}, nil
 	}
-	root := strings.TrimSpace(memoryLockRoot())
+	root := strings.TrimSpace(s.LockDir)
+	if root == "" {
+		root = strings.TrimSpace(memoryLockRoot())
+	}
 	if root == "" {
 		return nil, fmt.Errorf("memory store lock: no lock directory is available")
 	}

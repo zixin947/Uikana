@@ -20,6 +20,11 @@ type MemoryConfig struct {
 	// wants to keep for the user to accept, "auto" lets it write, "off" does
 	// not offer it the remember tool. Empty is "ask".
 	Proactive string `toml:"proactive"`
+	// ProjectDir and GlobalDir place the auto-memory store where a host keeps
+	// it, so sessions that each run under their own home share one project's
+	// facts. Empty keeps the store under the user state root.
+	ProjectDir string `toml:"project_dir"`
+	GlobalDir  string `toml:"global_dir"`
 }
 
 // MemoryProactive normalizes memory.proactive to ask, auto or off.

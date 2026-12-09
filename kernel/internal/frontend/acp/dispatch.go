@@ -70,8 +70,13 @@ type updateSink struct {
 	activeAttemptID    string
 	msgIDs             messageIDs
 	elicitModes        elicitModes
-	mu                 sync.Mutex
-	turnCtx            context.Context
+	// askQuestions records that the client draws the agent's questions itself.
+	askQuestions bool
+	// askSkipped marks a turn the user ended by declining a question; the
+	// controller cancels such a turn, which is an answer and not a failure.
+	askSkipped bool
+	mu         sync.Mutex
+	turnCtx    context.Context
 }
 
 func newUpdateSink(conn notifier, sessionID string) *updateSink {
@@ -114,7 +119,32 @@ func (s *updateSink) bindExtensionSurface(supported bool) { s.extensionSurface =
 func (s *updateSink) setTurnContext(ctx context.Context) {
 	s.mu.Lock()
 	s.turnCtx = ctx
+	s.askSkipped = false
 	s.mu.Unlock()
+}
+
+// takeAskSkipped reports whether the user declined a question in this turn.
+func (s *updateSink) takeAskSkipped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	skipped := s.askSkipped
+	s.askSkipped = false
+	return skipped
+}
+
+// answerOwnAsk delivers the user's reply to an agent question, noting a reply
+// with nothing selected because the controller then ends the turn.
+func (s *updateSink) answerOwnAsk(id string, answers []event.AskAnswer) {
+	selected := false
+	for _, answer := range answers {
+		selected = selected || len(answer.Selected) > 0
+	}
+	if !selected {
+		s.mu.Lock()
+		s.askSkipped = true
+		s.mu.Unlock()
+	}
+	s.answer(id, answers)
 }
 
 func (s *updateSink) clearTurnContext() {
@@ -525,16 +555,20 @@ func (s *updateSink) requestAsk(ctx context.Context, a event.Ask) {
 		s.answer(a.ID, s.elicit(ctx, a))
 		return
 	}
+	if s.askQuestions {
+		s.answerOwnAsk(a.ID, s.requestAskQuestions(ctx, a))
+		return
+	}
 	answers := make([]event.AskAnswer, 0, len(a.Questions))
 	for _, q := range a.Questions {
 		selected, ok := s.requestAskQuestion(ctx, a.ID, q)
 		if !ok {
-			s.answer(a.ID, nil)
+			s.answerOwnAsk(a.ID, nil)
 			return
 		}
 		answers = append(answers, event.AskAnswer{QuestionID: q.ID, Selected: []string{selected}})
 	}
-	s.answer(a.ID, answers)
+	s.answerOwnAsk(a.ID, answers)
 }
 
 func (s *updateSink) requestAskQuestion(ctx context.Context, askID string, q event.AskQuestion) (string, bool) {
