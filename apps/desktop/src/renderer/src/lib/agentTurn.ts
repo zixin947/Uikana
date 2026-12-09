@@ -121,6 +121,10 @@ const toolWords: Record<string, ToolWords> = {
   exit_plan_mode: { action: '提交计划审批', operation: '计划审批', completed: '提交了计划审批' },
   complete_step: { action: '完成计划步骤', operation: '计划步骤', completed: '完成了计划步骤' },
   spawn_agents: { action: '委派子任务', operation: '子任务委派', completed: '委派了子任务' },
+  remember: { action: '记住信息', operation: '项目记忆写入', completed: '记住了信息' },
+  forget: { action: '删除记忆', operation: '项目记忆删除', completed: '删除了记忆' },
+  memory: { action: '查看记忆', operation: '项目记忆查看', completed: '查看了记忆' },
+  ask: { action: '向你提问', operation: '提问', completed: '收到了回答' },
   read_subagent_result: {
     action: '读取子任务结果',
     operation: '子任务结果读取',

@@ -3,6 +3,7 @@ import { isUuid } from '../lib/uuid.ts'
 import { ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { TextFileAttachment, WorkspaceContextReference } from './chat'
+import type { ConversationReference, QuotedSelection } from '../lib/quotedSelection'
 
 export interface ContextSnapshot {
   id: string
@@ -33,6 +34,10 @@ export interface ComposerDraft {
   tools: McpReference[]
   skillIds: string[]
   images: ImageDraft[]
+  // 选中文字引用，发送时写在正文前。
+  quotes: QuotedSelection[]
+  // 输入框里引用的其他会话。
+  conversations: ConversationReference[]
   updatedAt: number
 }
 const storageKey = 'uikana.composer-drafts.v1'
@@ -45,6 +50,8 @@ const emptyDraft = (): ComposerDraft => ({
   tools: [],
   skillIds: [],
   images: [],
+  quotes: [],
+  conversations: [],
   updatedAt: Date.now()
 })
 
@@ -136,6 +143,30 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
               .slice(0, 4)
               .map(({ id, name, size, mediaType }: ImageDraft) => ({ id, name, size, mediaType }))
           }
+          draft.quotes = Array.isArray(value.quotes)
+            ? value.quotes
+                .filter(
+                  (item: QuotedSelection) =>
+                    item &&
+                    typeof item.id === 'string' &&
+                    typeof item.text === 'string' &&
+                    item.text.length <= 20000 &&
+                    typeof item.label === 'string' &&
+                    ['file', 'message'].includes(item.source)
+                )
+                .slice(0, 10)
+            : []
+          draft.conversations = Array.isArray(value.conversations)
+            ? value.conversations
+                .filter(
+                  (item: ConversationReference) =>
+                    item &&
+                    typeof item.id === 'string' &&
+                    /^[A-Za-z0-9_-]{1,100}$/.test(item.id) &&
+                    typeof item.title === 'string'
+                )
+                .slice(0, 5)
+            : []
           drafts.value[id] = draft
         }
       }
@@ -166,6 +197,8 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
       !current.snapshots.length &&
       !current.tools.length &&
       !current.images.length &&
+      !current.quotes.length &&
+      !current.conversations.length &&
       !current.skillIds.length
     )
       drafts.value[id] = { ...draft }
@@ -184,7 +217,9 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
               item.snapshots.length ||
               item.tools.length ||
               item.skillIds.length ||
-              item.images.length
+              item.images.length ||
+              item.quotes.length ||
+              item.conversations.length
           )
           .slice(-32)
         const serialized = JSON.stringify(
@@ -207,5 +242,25 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
     },
     { deep: true }
   )
-  return { drafts, persistenceError, get, clear, remove, capture, restoreIfEmpty }
+  // 把另一个会话加入草稿引用；返回不能加入的原因。
+  function referenceConversation(id: string, conversation: ConversationReference): string {
+    if (conversation.id === id) return '不能引用当前会话。'
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(conversation.id)) return '这个会话不能被引用。'
+    const draft = get(id)
+    if (draft.conversations.some((item) => item.id === conversation.id)) return ''
+    if (draft.conversations.length >= 5) return '每条消息最多引用 5 个会话。'
+    draft.conversations.push({ id: conversation.id, title: conversation.title || '新对话' })
+    return ''
+  }
+
+  return {
+    drafts,
+    persistenceError,
+    get,
+    clear,
+    remove,
+    capture,
+    restoreIfEmpty,
+    referenceConversation
+  }
 })

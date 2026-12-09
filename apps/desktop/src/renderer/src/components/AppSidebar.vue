@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   ArrowLeft,
+  Brain,
   Check,
   ChevronDown,
   ChevronsDownUp,
@@ -13,6 +14,7 @@ import {
   FolderInput,
   FolderOpen,
   Inbox,
+  MessagesSquare,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -27,10 +29,13 @@ import { storeToRefs } from 'pinia'
 import type { Conversation, ConversationFolder } from '../stores/chat'
 import { useChatStore } from '../stores/chat'
 import { useInterfaceStore } from '../stores/interface'
+import { useComposerDraftsStore } from '../stores/composerDrafts'
+import { conversationReferenceType } from '../lib/workspaceDrag'
 import { useConversationPreferencesStore } from '../stores/conversationPreferences'
 import { useDesktopFeaturesStore } from '../stores/desktopFeatures'
 import { useServicesStore } from '../stores/services'
 import { sessionMark, type SessionMark } from '../lib/sessionMark'
+import ProjectMemoryDialog from './projects/ProjectMemoryDialog.vue'
 
 type FavoriteSort = 'collected' | 'updated' | 'project'
 
@@ -81,6 +86,7 @@ const isOpeningProject = ref(false)
 const newFolderName = ref('')
 const openConversationMenuId = ref('')
 const openFolderMenuId = ref('')
+const memoryProject = ref<ConversationFolder | null>(null)
 const isNamingComposing = ref(false)
 const draggingConversationId = ref('')
 const dragOverFolderId = ref<string | null | undefined>(undefined)
@@ -388,7 +394,9 @@ function isRunning(id: string): boolean {
 
 function approvalsWaiting(id: string): number {
   if (id === activeConversationId.value) {
-    const pending = chatStore.activeApprovals.filter((item) => item.status === 'pending').length
+    const pending =
+      chatStore.activeApprovals.filter((item) => item.status === 'pending').length +
+      (chatStore.activeQuestion ? 1 : 0)
     if (pending) return pending
   }
   return activity.value[id]?.approvals ?? 0
@@ -876,6 +884,11 @@ function toggleConversationPreference(type: 'pinned' | 'archived', item: Convers
   )
 }
 
+function openProjectMemory(folder: ConversationFolder): void {
+  closeMenus()
+  memoryProject.value = folder
+}
+
 function archiveProject(folder: ConversationFolder): void {
   preferences.setPreference('archivedProjects', folder.id, true)
   closeMenus()
@@ -902,6 +915,22 @@ async function exportMarkdown(item: Conversation): Promise<void> {
   } catch {
     ui.notify('导出 Markdown 失败，请重试。', 'error')
   }
+}
+
+// 把会话作为引用放进当前会话的输入框。
+function referenceInComposer(item: Conversation): void {
+  closeMenus()
+  const target = chatStore.activePersistedConversationId
+  if (!target) {
+    ui.notify('请先打开一个会话。', 'error')
+    return
+  }
+  const problem = useComposerDraftsStore().referenceConversation(target, {
+    id: item.id,
+    title: item.title
+  })
+  if (problem) ui.notify(problem, 'error')
+  else ui.notify('已在输入框引用这个会话')
 }
 
 async function copyWorkspace(item: Conversation): Promise<void> {
@@ -979,9 +1008,10 @@ function handleConversationDragStart(event: DragEvent, conversation: Conversatio
   }
 
   event.dataTransfer?.setData('text/plain', conversation.id)
+  event.dataTransfer?.setData(conversationReferenceType, conversation.id)
 
   if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.effectAllowed = 'copyMove'
   }
 
   draggingConversationId.value = conversation.id
@@ -1363,6 +1393,9 @@ function clearDragState(): void {
                   <FolderOpen :size="13" />
                   {{ group.folder.workspacePath ? '更换项目目录' : '关联项目目录' }}
                 </button>
+                <button type="button" role="menuitem" @click="openProjectMemory(group.folder)">
+                  <Brain :size="13" />项目记忆
+                </button>
                 <button type="button" role="menuitem" @click="archiveProject(group.folder)">
                   <Archive :size="13" />归档项目
                 </button>
@@ -1548,6 +1581,13 @@ function clearDragState(): void {
         <button role="menuitem" @click="startRenameConversation(menuConversation)">
           <Pencil :size="13" />重命名
         </button>
+        <button
+          v-if="menuConversation.id !== chatStore.activePersistedConversationId"
+          role="menuitem"
+          @click="referenceInComposer(menuConversation)"
+        >
+          <MessagesSquare :size="13" />在输入框引用
+        </button>
         <button role="menuitem" @click="toggleConversationPreference('archived', menuConversation)">
           <Archive :size="13" />{{
             preferences.has('archived', menuConversation.id) ? '恢复到侧栏' : '归档'
@@ -1599,6 +1639,11 @@ function clearDragState(): void {
         <Archive :size="15" />已归档<small v-if="archivedCount">{{ archivedCount }}</small>
       </button>
     </footer>
+    <ProjectMemoryDialog
+      :project-id="memoryProject?.id ?? null"
+      :project-name="memoryProject?.name ?? ''"
+      @close="memoryProject = null"
+    />
   </aside>
 </template>
 

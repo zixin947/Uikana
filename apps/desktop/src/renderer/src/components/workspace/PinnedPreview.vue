@@ -33,8 +33,16 @@ const emit = defineEmits<{ close: [] }>()
         referrerpolicy="no-referrer"
         title="固定文档快照"
       />
-      <MarkdownRenderer v-else-if="/\.md(?:own)?$/i.test(path)" :content="content" />
-      <pre v-else>{{ content || '此文件没有可显示的文本快照。' }}</pre>
+      <div
+        v-else-if="/\.md(?:own)?$/i.test(path)"
+        data-quote-source="file"
+        :data-quote-label="path"
+      >
+        <MarkdownRenderer :content="content" />
+      </div>
+      <pre v-else data-quote-source="file" :data-quote-label="path">{{
+        content || '此文件没有可显示的文本快照。'
+      }}</pre>
     </div>
   </section>
 </template>

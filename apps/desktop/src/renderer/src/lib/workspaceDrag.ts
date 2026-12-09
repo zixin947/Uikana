@@ -1,4 +1,6 @@
 export const workspaceReferenceType = 'application/x-uikana-workspace-reference'
+// 侧栏会话拖入输入框时附带的会话 ID。
+export const conversationReferenceType = 'application/x-uikana-conversation-reference'
 
 export interface WorkspaceDragReference {
   conversationId: string

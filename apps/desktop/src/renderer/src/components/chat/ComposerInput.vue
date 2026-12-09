@@ -1,6 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { AtSign, FileText, Folder, Hash, ListTodo, LoaderCircle, Sparkles, X } from '@lucide/vue'
+import {
+  AtSign,
+  FileText,
+  Folder,
+  Hash,
+  ListTodo,
+  LoaderCircle,
+  MessagesSquare,
+  Quote,
+  Sparkles,
+  X
+} from '@lucide/vue'
+import { quoteExcerpt, quoteSourceLabel } from '../../lib/quotedSelection'
 import { useChatStore } from '../../stores/chat'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import type { ImageDraft } from '../../stores/composerDrafts'
@@ -13,12 +25,16 @@ import {
   maxComposerFiles,
   maxComposerTotalBytes
 } from '../../lib/composerContext'
-import { parseWorkspaceReference, workspaceReferenceType } from '../../lib/workspaceDrag'
+import {
+  conversationReferenceType,
+  parseWorkspaceReference,
+  workspaceReferenceType
+} from '../../lib/workspaceDrag'
 import FloatingPanel from '../layout/FloatingPanel.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
 import { quoteTodo, todoApi, type Todo } from '../../lib/todos'
 
-const props = defineProps<{ disabled: boolean; placeholder: string }>()
+const props = defineProps<{ disabled: boolean; placeholder: string; plain?: boolean }>()
 const emit = defineEmits<{ send: []; busy: [value: boolean] }>()
 const chat = useChatStore()
 const drafts = useComposerDraftsStore()
@@ -36,16 +52,17 @@ const reading = ref<Record<string, number>>({})
 const importing = new Set<string>()
 const busy = computed(() => Boolean(reading.value[chat.activeConversationId]))
 watch(busy, (value) => emit('busy', value), { immediate: true })
-const trigger = computed(() =>
-  props.disabled || composing.value || dismissed.value
-    ? null
-    : composerTrigger(current.value.text, caret.value)
-)
+const tools = computed(() => (props.plain ? [] : current.value.tools))
+const trigger = computed(() => {
+  if (props.disabled || composing.value || dismissed.value) return null
+  const token = composerTrigger(current.value.text, caret.value)
+  return props.plain && token?.kind !== '&' ? null : token
+})
 type Candidate = {
   id: string
   name: string
   detail: string
-  kind: 'file' | 'directory' | 'skill' | 'tool' | 'todo'
+  kind: 'file' | 'directory' | 'skill' | 'tool' | 'todo' | 'conversation'
   path?: string
   serverId?: string
   serverName?: string
@@ -60,6 +77,22 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 const candidates = computed<Candidate[]>(() => {
   const query = trigger.value?.query.toLowerCase() || ''
   if (trigger.value?.kind === '@') return [...todos.value, ...files.value]
+  if (trigger.value?.kind === '&')
+    return [...chat.conversations]
+      .filter(
+        (item) =>
+          item.id !== chat.activeConversationId &&
+          !current.value.conversations.some((entry) => entry.id === item.id) &&
+          item.title.toLowerCase().includes(query)
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 30)
+      .map((item) => ({
+        id: item.id,
+        name: item.title || '新对话',
+        detail: `${item.mode === 'chat' ? '对话' : 'Agent'} · ${new Date(item.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`,
+        kind: 'conversation' as const
+      }))
   if (trigger.value?.kind === '/')
     return extensions.enabledSkills
       .filter(
@@ -218,7 +251,16 @@ function select(item: Candidate): void {
   if (!token) return
   if (item.kind === 'file' || item.kind === 'directory')
     chat.addWorkspaceReference({ kind: item.kind, path: item.path || '', name: item.name })
-  else if (item.kind === 'todo' && item.todo) {
+  else if (item.kind === 'conversation') {
+    const problem = drafts.referenceConversation(chat.activeConversationId, {
+      id: item.id,
+      title: item.name
+    })
+    if (problem) {
+      searchError.value = problem
+      return
+    }
+  } else if (item.kind === 'todo' && item.todo) {
     if (!quoteTodo(current.value, item.todo)) {
       searchError.value = '引用已达上限，请先移除一个引用。'
       return
@@ -391,7 +433,12 @@ function paste(event: ClipboardEvent): void {
 function drag(event: DragEvent): void {
   if (props.disabled) return
   if (
-    event.dataTransfer?.types.some((type) => type === 'Files' || type === workspaceReferenceType)
+    event.dataTransfer?.types.some(
+      (type) =>
+        type === 'Files' ||
+        type === conversationReferenceType ||
+        (!props.plain && type === workspaceReferenceType)
+    )
   ) {
     event.preventDefault()
     dragOver.value = true
@@ -402,8 +449,17 @@ async function drop(event: DragEvent): Promise<void> {
   event.preventDefault()
   if (props.disabled || !event.dataTransfer) return
   const owner = chat.activeConversationId
+  const conversationId = event.dataTransfer.getData(conversationReferenceType)
+  if (conversationId) {
+    const conversation = chat.conversations.find((item) => item.id === conversationId)
+    errors.value[owner] = conversation
+      ? drafts.referenceConversation(owner, { id: conversation.id, title: conversation.title })
+      : '找不到这个会话。'
+    return
+  }
   const reference = event.dataTransfer.getData(workspaceReferenceType)
   if (reference) {
+    if (props.plain) return
     const entry = parseWorkspaceReference(
       reference,
       owner,
@@ -471,11 +527,48 @@ onBeforeUnmount(() => {
     @drop.stop="drop"
   >
     <div
-      v-if="current.tools.length || current.snapshots.length || current.images.length"
+      v-if="
+        tools.length ||
+        current.snapshots.length ||
+        current.images.length ||
+        current.quotes.length ||
+        current.conversations.length
+      "
       class="draft-items"
     >
       <span
-        v-for="tool in current.tools"
+        v-for="item in current.conversations"
+        :key="item.id"
+        class="draft-chip conversation-chip"
+        :title="`引用会话：${item.title}`"
+        ><MessagesSquare :size="13" /><span class="draft-name">{{ item.title }}</span
+        ><small>会话</small
+        ><button
+          type="button"
+          :aria-label="`移除会话引用 ${item.title}`"
+          @click="
+            current.conversations = current.conversations.filter((entry) => entry.id !== item.id)
+          "
+        >
+          <X :size="13" /></button
+      ></span>
+      <span
+        v-for="quote in current.quotes"
+        :key="quote.id"
+        class="draft-chip quote-chip"
+        :title="quote.text"
+        ><Quote :size="13" /><span class="quote-copy"
+          ><span class="draft-name">{{ quoteExcerpt(quote.text, 60) }}</span
+          ><small>{{ quoteSourceLabel(quote) }}</small></span
+        ><button
+          type="button"
+          :aria-label="`移除引用 ${quoteExcerpt(quote.text, 20)}`"
+          @click="current.quotes = current.quotes.filter((item) => item.id !== quote.id)"
+        >
+          <X :size="13" /></button
+      ></span>
+      <span
+        v-for="tool in tools"
         :key="tool.id"
         class="draft-chip"
         :title="`${tool.serverName} / ${tool.name}`"
@@ -552,19 +645,26 @@ onBeforeUnmount(() => {
       @paste="paste"
       @blur="dismissed = true"
     />
-    <div v-if="dragOver" class="drop-label">放开以引用文件 · 支持多文件与文件夹</div>
+    <div v-if="dragOver" class="drop-label">
+      {{ plain ? '放开以添加附件或引用会话' : '放开以引用文件 · 支持多文件与文件夹' }}
+    </div>
     <FloatingPanel :open="Boolean(trigger)" :anchor="input" :width="420">
       <div id="composer-suggestions" class="suggestions" role="listbox" aria-label="上下文联想">
         <header>
           <AtSign v-if="trigger?.kind === '@'" :size="14" /><Sparkles
             v-else-if="trigger?.kind === '/'"
             :size="14"
-          /><Hash v-else :size="14" />{{
+          /><MessagesSquare v-else-if="trigger?.kind === '&'" :size="14" /><Hash
+            v-else
+            :size="14"
+          />{{
             trigger?.kind === '@'
               ? '文件和待办'
               : trigger?.kind === '/'
                 ? '已安装 Skill'
-                : '已配置 MCP 工具'
+                : trigger?.kind === '&'
+                  ? '引用会话'
+                  : '已配置 MCP 工具'
           }}<small>↑↓ 选择 · Enter 引用</small>
         </header>
         <p v-if="loading">正在搜索…</p>
@@ -590,10 +690,10 @@ onBeforeUnmount(() => {
           <Folder v-if="item.kind === 'directory'" :size="15" /><FileText
             v-else-if="item.kind === 'file'"
             :size="15"
-          /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><ListTodo
-            v-else-if="item.kind === 'todo'"
+          /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><MessagesSquare
+            v-else-if="item.kind === 'conversation'"
             :size="15"
-          /><Hash v-else :size="15" /><span
+          /><ListTodo v-else-if="item.kind === 'todo'" :size="15" /><Hash v-else :size="15" /><span
             ><strong>{{ item.name }}</strong
             ><small>{{ item.detail }}</small></span
           >
@@ -681,6 +781,22 @@ textarea:disabled {
 }
 .draft-chip small {
   font-size: 10px;
+}
+.conversation-chip > svg {
+  color: var(--ui-accent);
+}
+.quote-chip {
+  border-color: rgba(var(--ui-accent-rgb), 0.28);
+  background: rgba(var(--ui-accent-rgb), 0.06);
+}
+.quote-chip > svg {
+  color: var(--ui-accent);
+}
+.quote-copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  line-height: 1.25;
 }
 .draft-name {
   min-width: 0;

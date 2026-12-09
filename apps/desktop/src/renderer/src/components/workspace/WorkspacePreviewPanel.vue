@@ -28,35 +28,34 @@ import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
 import WorkspaceOfficePreview from './WorkspaceOfficePreview.vue'
 import WorkspacePdfPreview from './WorkspacePdfPreview.vue'
+import { maxQuoteChars, maxQuotes } from '../../lib/quotedSelection'
 
 const ui = useInterfaceStore()
 const chat = useChatStore()
 const drafts = useComposerDraftsStore()
 const selectedText = ref('')
 const referenceNotice = ref('')
+// 预览正文中的选区：浮窗和工具栏按钮都把它作为引用加入输入框。
 function captureSelection(): void {
   const selection = window.getSelection()
   const element = selection?.anchorNode?.parentElement
-  selectedText.value = element?.closest('.code-lines') ? selection?.toString() || '' : ''
+  selectedText.value = element?.closest('.workspace-preview [data-quote-source="file"]')
+    ? selection?.toString().trim() || ''
+    : ''
 }
 function referencePreview(): void {
   if (!previewEntry.value) return
   if (selectedText.value) {
-    const size = new TextEncoder().encode(selectedText.value).length
     const draft = drafts.get(chat.activeConversationId)
-    if (
-      size > 100 * 1024 ||
-      draft.snapshots.reduce((sum, item) => sum + item.size, 0) + size > 256 * 1024 ||
-      draft.snapshots.length >= 20
-    ) {
-      referenceNotice.value = '选区过大，请缩小范围后引用。'
+    if (selectedText.value.length > maxQuoteChars || draft.quotes.length >= maxQuotes) {
+      referenceNotice.value = '选区过大或引用过多，请缩小范围后引用。'
       return
     }
-    draft.snapshots.push({
+    draft.quotes.push({
       id: crypto.randomUUID(),
-      name: `${previewEntry.value.path}（选中片段）`,
-      size,
-      content: selectedText.value
+      text: selectedText.value,
+      source: 'file',
+      label: previewEntry.value.path
     })
     referenceNotice.value = '已将选中片段添加到输入框。'
   } else {
@@ -559,7 +558,14 @@ function escapeHtml(value: string): string {
             spellcheck="false"
           />
 
-          <div v-else-if="isMarkdown && !preview.truncated" class="markdown-preview">
+          <div
+            v-else-if="isMarkdown && !preview.truncated"
+            class="markdown-preview"
+            data-quote-source="file"
+            :data-quote-label="previewEntry.path"
+            @mouseup="captureSelection"
+            @keyup="captureSelection"
+          >
             <MarkdownRenderer :content="preview.content ?? ''" />
           </div>
 
@@ -568,7 +574,13 @@ function escapeHtml(value: string): string {
               <AlertTriangle :size="15" />
               文件超过安全预览上限，仅展示前 1 MiB，当前内容不可编辑。
             </div>
-            <div class="code-lines" @mouseup="captureSelection" @keyup="captureSelection">
+            <div
+              class="code-lines"
+              data-quote-source="file"
+              :data-quote-label="previewEntry.path"
+              @mouseup="captureSelection"
+              @keyup="captureSelection"
+            >
               <div v-for="line in previewLines" :key="line.number" class="code-line">
                 <span class="line-number" aria-hidden="true">{{ line.number }}</span>
                 <!-- highlight.js 只返回经过转义的语法标记；未知语言由 escapeHtml 处理。 -->

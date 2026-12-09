@@ -5,15 +5,19 @@ import {
   FileText,
   Folder,
   GitBranch,
+  MessagesSquare,
   Pencil,
+  Quote,
   RotateCcw,
   Trash2,
   X
 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { contextMessage, parseMessageContext } from '../../lib/composerContext'
+import { parseQuotes, quoteSourceLabel, withQuotes } from '../../lib/quotedSelection'
 import { useDialogFocus } from '../../lib/useDialogFocus'
 import type { AgentRun, ChatMessage } from '../../stores/chat'
+import { useChatStore } from '../../stores/chat'
 import {
   buildTurnBlocks,
   countSteps,
@@ -84,9 +88,17 @@ const messageContext = computed(() =>
     ? parseMessageContext(props.message.content)
     : { text: props.message.content, snapshots: [], tools: [] }
 )
+// 用户消息正文前的选中文字引用，显示为引用卡片。
+const quoted = computed(() =>
+  props.message.role === 'user'
+    ? parseQuotes(messageContext.value.text)
+    : { conversations: [], quotes: [], text: messageContext.value.text }
+)
+const quoteLabel = computed(() => (props.message.role === 'user' ? '你的消息' : 'Agent 回复'))
 const copyText = computed(() =>
   [
-    messageContext.value.text,
+    ...quoted.value.quotes.map((item) => `> ${item.text.replace(/\n/g, '\n> ')}`),
+    quoted.value.text,
     ...messageContext.value.snapshots.map((item) => `${item.name}\n${item.content}`),
     ...messageContext.value.tools.map((item) => `MCP: ${item.serverName} / ${item.name}`)
   ]
@@ -125,7 +137,7 @@ function startEdit(): void {
     return
   }
 
-  editDraft.value = messageContext.value.text
+  editDraft.value = quoted.value.text
   isEditing.value = true
 }
 
@@ -146,7 +158,15 @@ function submitEdit(): void {
   emit(
     'edit',
     props.message.id,
-    contextMessage(content, messageContext.value.snapshots, messageContext.value.tools)
+    contextMessage(
+      withQuotes(
+        content,
+        quoted.value.quotes.map((item, index) => ({ ...item, id: String(index) })),
+        quoted.value.conversations
+      ),
+      messageContext.value.snapshots,
+      messageContext.value.tools
+    )
   )
   cancelEdit()
 }
@@ -157,6 +177,16 @@ function handleRetry(): void {
 }
 
 // 通知上层从这条消息复制上下文创建新会话。
+// 打开消息里引用的会话；会话已删除时给出提示。
+function openReferencedConversation(id: string): void {
+  const chat = useChatStore()
+  if (!chat.conversations.some((item) => item.id === id)) {
+    ui.notify('引用的会话已不存在。', 'error')
+    return
+  }
+  chat.selectConversation(id)
+}
+
 function handleBranch(): void {
   if (!props.canBranch) {
     return
@@ -217,11 +247,53 @@ function getRoleLabel(role: ChatMessage['role']): string {
     </form>
 
     <template v-else-if="turn">
-      <MarkdownRenderer v-if="turn.final" :content="turn.final" />
+      <div
+        v-if="turn.final"
+        class="quote-region"
+        data-quote-source="message"
+        :data-quote-label="quoteLabel"
+      >
+        <MarkdownRenderer :content="turn.final" />
+      </div>
     </template>
-    <MarkdownRenderer v-else-if="messageContext.text" :content="messageContext.text" />
+    <template v-else>
+      <div v-if="quoted.conversations.length" class="message-references">
+        <button
+          v-for="item in quoted.conversations"
+          :key="item.id"
+          type="button"
+          class="message-reference conversation-reference"
+          :title="`打开引用的会话：${item.title}`"
+          @click="openReferencedConversation(item.id)"
+        >
+          <MessagesSquare :size="12" />{{ item.title }}
+        </button>
+      </div>
+      <blockquote
+        v-for="(item, index) in quoted.quotes"
+        :key="index"
+        class="message-quote"
+        :title="item.text"
+      >
+        <span class="message-quote-source"><Quote :size="12" />{{ quoteSourceLabel(item) }}</span>
+        <span class="message-quote-text">{{ item.text }}</span>
+      </blockquote>
+      <div
+        v-if="quoted.text"
+        class="quote-region"
+        data-quote-source="message"
+        :data-quote-label="quoteLabel"
+      >
+        <MarkdownRenderer :content="quoted.text" />
+      </div>
+    </template>
     <p
-      v-else-if="
+      v-if="
+        !turn &&
+        !isEditing &&
+        !quoted.text &&
+        !quoted.quotes.length &&
+        !quoted.conversations.length &&
         !waitingForReply &&
         message.role === 'assistant' &&
         !messageContext.snapshots.length &&
@@ -440,6 +512,36 @@ function getRoleLabel(role: ChatMessage['role']): string {
   opacity: 0.55;
   cursor: default;
 }
+.quote-region {
+  display: contents;
+}
+.message-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-left: 3px solid rgba(var(--ui-accent-rgb), 0.55);
+  border-radius: 4px;
+  background: rgba(var(--ui-accent-rgb), 0.06);
+  font-size: 12px;
+}
+.message-quote-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ui-muted);
+  font-size: 11px;
+}
+.message-quote-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .snapshot-detail {
   border: 1px solid currentColor;
   border-color: color-mix(in srgb, currentColor 18%, transparent);
@@ -626,6 +728,12 @@ function getRoleLabel(role: ChatMessage['role']): string {
   margin-top: 9px;
 }
 
+.conversation-reference {
+  margin: 0 0 8px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
 .message-reference {
   display: inline-flex;
   max-width: min(360px, 100%);

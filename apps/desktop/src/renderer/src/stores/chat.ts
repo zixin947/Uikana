@@ -20,6 +20,9 @@ import { ChatStreamError, formatChatStreamError } from './chatErrors'
 import { vaultAttributions, vaultAuthorization } from '../lib/vault'
 import type { VaultAttribution, VaultFocus } from '../lib/vault'
 import type { ThoughtTiming, TurnStep } from '../lib/agentTurn'
+import { normalizeAgentQuestion } from '../lib/agentQuestions'
+import { withQuotes } from '../lib/quotedSelection'
+import type { AgentQuestion, AgentQuestionAnswer } from '../lib/agentQuestions'
 import { useInterfaceStore } from './interface'
 import { useVaultStore } from './vault'
 
@@ -265,6 +268,7 @@ export interface AgentRun {
   steps?: KernelStep[]
   commandJobs?: CommandJob[]
   approvals?: unknown[]
+  questions?: unknown[]
   id: string
   conversationId: string
   status: AgentRunStatus
@@ -336,6 +340,8 @@ export const useChatStore = defineStore('chat', () => {
   const toolSettings = ref<Record<string, ToolSettingsOut>>({})
   const agentRuns = ref<Record<string, AgentRun>>({})
   const approvals = ref<Record<string, AgentApproval>>({})
+  const questions = ref<Record<string, AgentQuestion>>({})
+  const answeringQuestions = reactive(new Set<string>())
   const cancellingRuns = ref<string[]>([])
   let anchorSupport: { generation: number; supported: boolean } | undefined
   // 聊天 Thinking 区只展示本轮正在执行的一条命令；完整历史由 Terminal Store 管理。
@@ -598,6 +604,19 @@ export const useChatStore = defineStore('chat', () => {
       (approval) => agentRuns.value[approval.runId]?.conversationId === activeConversationId.value
     )
   })
+
+  // 同一时间只展示最早的一组待回答提问。
+  const activeQuestion = computed(
+    () =>
+      Object.values(questions.value)
+        .filter(
+          (item) =>
+            item.status === 'pending' &&
+            (agentRuns.value[item.runId]?.conversationId ?? item.conversationId) ===
+              activeConversationId.value
+        )
+        .sort((a, b) => a.createdAt - b.createdAt)[0] ?? null
+  )
 
   // 粗略估算当前正在生成内容的 token 数，Demo 阶段用于状态条展示。
   const generatedTokenCount = computed(() => {
@@ -1421,6 +1440,33 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  // answers 为空表示跳过：Agent 停下来等下一条消息。
+  async function answerQuestion(
+    question: AgentQuestion,
+    answers: AgentQuestionAnswer[]
+  ): Promise<boolean> {
+    if (question.status !== 'pending' || answeringQuestions.has(question.id)) return false
+    answeringQuestions.add(question.id)
+    try {
+      const resolved = await requestJson<unknown>(
+        `/api/v1/agent-runs/${encodeURIComponent(question.runId)}/questions/${encodeURIComponent(question.id)}`,
+        { method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ answers }) },
+        '提交回答失败'
+      )
+      const next = normalizeAgentQuestion(resolved, question.runId, question.conversationId)
+      if (next) questions.value[next.id] = next
+      return true
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        questions.value[question.id] = { ...question, status: 'expired', resolvedAt: Date.now() }
+      }
+      runtimeError.value = getReadableErrorMessage(error, '提交回答失败')
+      return false
+    } finally {
+      answeringQuestions.delete(question.id)
+    }
+  }
+
   async function reconcileApprovalConflict(approval: AgentApproval): Promise<void> {
     const owner = captureRuntimeOwner()
     try {
@@ -1875,7 +1921,9 @@ export const useChatStore = defineStore('chat', () => {
           ragMode: chatOnly ? 'disabled' : ragStore.consumeNextRagMode(),
           collaborationMode: options.collaborationMode,
           resumeGoal: options.resumeGoal,
-          resetSession: options.resetSession
+          resetSession: options.resetSession,
+          // 主会话界面能显示提问卡片，Agent 可以中途向用户提问。
+          askUser: !chatOnly
         },
         controller.signal,
         (delta) => {
@@ -1948,20 +1996,8 @@ export const useChatStore = defineStore('chat', () => {
     const conversationId = activePersistedConversationId.value
     if (!conversationId) return
     const original = composerDrafts.capture(conversationId)
-    if (activeConversation.value?.mode === 'chat') {
-      const text = original.text.trim()
-      if (!text || !canStartGeneration()) return
-      if (!servicesStore.canUseAi) {
-        runtimeError.value = servicesStore.aiUnavailableMessage
-        return
-      }
-      renameActiveConversationFromFirstMessage(text)
-      addMessage('user', text)
-      composerDrafts.clear(conversationId)
-      await generateAssistantReply()
-      return
-    }
-    if (/^\s*\/compact\s*$/i.test(original.text)) {
+    const chatOnly = activeConversation.value?.mode === 'chat'
+    if (!chatOnly && /^\s*\/compact\s*$/i.test(original.text)) {
       await requestManualContextCompression()
       if (activeConversationId.value === conversationId && draft.value === original.text)
         draft.value = ''
@@ -1977,31 +2013,45 @@ export const useChatStore = defineStore('chat', () => {
       return
     }
     const hasFiles =
-      original.attachments.length || original.snapshots.length || original.tools.length
-    const references = pendingWorkspaceReferences.value.map((reference) => ({ ...reference }))
+      original.attachments.length ||
+      original.snapshots.length ||
+      (!chatOnly && original.tools.length)
+    const references = chatOnly ? [] : original.references
     if (
-      (!original.text.trim() && !hasFiles && !imageIds.length && !references.length) ||
+      (!original.text.trim() &&
+        !hasFiles &&
+        !imageIds.length &&
+        !references.length &&
+        !original.quotes.length &&
+        !original.conversations.length) ||
       isPreparingAttachments.value ||
       !canStartGeneration()
     )
       return
 
     const owner = captureRuntimeOwner()
-    const files = hasFiles ? await prepareDraftAttachments(original) : []
+    const files = hasFiles ? await prepareDraftAttachments(original, !chatOnly) : []
     if (!files || !ownsRuntime(owner) || !canStartGeneration()) return
     const content = original.text.trim()
       ? original.text
       : imageIds.length
         ? '请描述这张图片。'
-        : '请查看附件。'
+        : original.quotes.length || original.conversations.length
+          ? '请看引用的内容。'
+          : '请查看附件。'
     renameActiveConversationFromFirstMessage(content)
-    addMessage('user', content, files.length ? files : undefined, {
-      workspaceReferences: references,
-      imageAttachmentIds: imageIds
-    })
+    addMessage(
+      'user',
+      withQuotes(content, original.quotes, original.conversations),
+      files.length ? files : undefined,
+      {
+        workspaceReferences: references,
+        imageAttachmentIds: imageIds
+      }
+    )
     composerDrafts.clear(conversationId)
     contextFileError.value = ''
-    await generateAssistantReply({ ...options, skillIds: original.skillIds })
+    await generateAssistantReply(chatOnly ? {} : { ...options, skillIds: original.skillIds })
   }
 
   async function requestManualContextCompression(): Promise<void> {
@@ -2185,6 +2235,7 @@ export const useChatStore = defineStore('chat', () => {
       resetSession?: boolean
       assistantMessageId?: string
       vaultFocus?: VaultFocus
+      askUser?: boolean
     },
     signal: AbortSignal,
     onDelta: (delta: string) => void,
@@ -2494,6 +2545,15 @@ export const useChatStore = defineStore('chat', () => {
       }
       return
     }
+    if (kind === 'question_requested' || kind === 'question_resolved') {
+      endReplyWait(conversationId, assistantMessageId)
+      if (kind === 'question_requested' && assistantMessageId) finishThinking(assistantMessageId)
+      const question = normalizeAgentQuestion(data, runId, conversationId)
+      if (question) questions.value[question.id] = question
+      const run = agentRuns.value[runId]
+      if (run) run.status = kind === 'question_requested' ? 'waiting_approval' : 'running'
+      return
+    }
     if (kind === 'run_status') {
       const run = normalizeAgentRun({ ...data, id: runId, conversationId })
       if (!['running', 'waiting_host', 'waiting_approval'].includes(run.status)) {
@@ -2800,17 +2860,18 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function prepareDraftAttachments(
-    original: ComposerDraft
+    original: ComposerDraft,
+    includeTools: boolean
   ): Promise<TextFileAttachment[] | null> {
     const owner = captureRuntimeOwner()
     const generation = servicesStore.snapshot?.generation
     const cycle = servicesStore.readyCycle
     const current = composerDrafts.get(owner.conversationId)
-    const entries = [...current.snapshots, ...current.tools]
+    const entries = includeTools ? [...current.snapshots, ...current.tools] : current.snapshots
     const controller = new AbortController()
     attachmentPreparation.value = controller
     try {
-      const materials = composerTextMaterials(original)
+      const materials = composerTextMaterials(includeTools ? original : { ...original, tools: [] })
       const native = await historyAttachments(original.attachments, controller.signal)
       const files: TextFileAttachment[] = native.map((file, index) => ({
         ...file,
@@ -3101,7 +3162,8 @@ export const useChatStore = defineStore('chat', () => {
       commandJobs: Array.isArray(source.commandJobs)
         ? (source.commandJobs as CommandJob[])
         : undefined,
-      approvals: Array.isArray(source.approvals) ? source.approvals : undefined
+      approvals: Array.isArray(source.approvals) ? source.approvals : undefined,
+      questions: Array.isArray(source.questions) ? source.questions : undefined
     }
   }
 
@@ -3126,6 +3188,10 @@ export const useChatStore = defineStore('chat', () => {
     for (const approval of run.approvals ?? []) {
       const normalized = normalizeApproval(approval, run.id)
       approvals.value[normalized.id] = normalized
+    }
+    for (const entry of run.questions ?? []) {
+      const question = normalizeAgentQuestion(entry, run.id, run.conversationId)
+      if (question) questions.value[question.id] = question
     }
     if (run.goal) {
       const latest = Object.values(agentRuns.value)
@@ -3536,6 +3602,8 @@ export const useChatStore = defineStore('chat', () => {
     activeToolApprovalMode,
     activeRagEnabled,
     activeApprovals,
+    activeQuestion,
+    answeringQuestions,
     createConversation,
     createConversationInMode,
     restoreModeConversation,
@@ -3582,6 +3650,7 @@ export const useChatStore = defineStore('chat', () => {
     resendEditedUserMessage,
     stopGeneration,
     resolveApproval,
+    answerQuestion,
     cancelAgentRun,
     readCommandJobs,
     stopCommand,

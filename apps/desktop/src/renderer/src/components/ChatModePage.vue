@@ -1,26 +1,54 @@
 <script setup lang="ts">
-import { computed, useTemplateRef, watch } from 'vue'
-import { ArrowUp, MessageCircle, Square } from '@lucide/vue'
+import { computed, ref, useTemplateRef, watch } from 'vue'
+import { ArrowUp, FileText, ImagePlus, MessageCircle, Paperclip, Square, X } from '@lucide/vue'
 import ChatMessage from './chat/ChatMessage.vue'
+import ComposerInput from './chat/ComposerInput.vue'
+import SelectionQuote from './chat/SelectionQuote.vue'
 import { useChatStore } from '../stores/chat'
+import { useComposerDraftsStore } from '../stores/composerDrafts'
 import { useInterfaceStore } from '../stores/interface'
 import { useServicesStore } from '../stores/services'
 import { useSettingsStore } from '../stores/settings'
 
 const chat = useChatStore()
+const drafts = useComposerDraftsStore()
 const ui = useInterfaceStore()
 const services = useServicesStore()
 const settings = useSettingsStore()
 const routedChannel = computed(() => settings.routeFor('chat'))
 const log = useTemplateRef<HTMLElement>('log')
+const composer = useTemplateRef<InstanceType<typeof ComposerInput>>('composer')
+const readingAttachments = ref(false)
+const draft = computed(() => drafts.get(chat.activeConversationId))
 const streaming = computed(() => chat.streamingConversationIds.has(chat.activeConversationId))
 const messages = computed(() => chat.activeMessages.filter((message) => message.role !== 'system'))
 const models = computed(() => [
   ...new Set([settings.settings.model, ...settings.availableModels].filter(Boolean))
 ])
-const canSend = computed(
-  () => !!chat.draft.trim() && !!chat.activePersistedConversationId && !chat.isGenerating
+const canAttach = computed(
+  () =>
+    services.canUseAi &&
+    !!chat.activePersistedConversationId &&
+    !streaming.value &&
+    !chat.isGenerating &&
+    !chat.isSelectingContextFile &&
+    !chat.isPreparingAttachments &&
+    !readingAttachments.value
 )
+const canSend = computed(() => {
+  const item = draft.value
+  return (
+    canAttach.value &&
+    Boolean(
+      item.text.trim() ||
+      item.attachments.length ||
+      item.snapshots.length ||
+      item.images.length ||
+      item.quotes.length ||
+      item.conversations.length
+    )
+  )
+})
 let followLatest = true
 
 function syncScroll(): void {
@@ -64,12 +92,6 @@ function submit(): void {
   void chat.sendDraft()
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return
-  event.preventDefault()
-  submit()
-}
-
 function setModel(event: Event): void {
   settings.updateModel((event.target as HTMLSelectElement).value)
   void settings.saveSettings()
@@ -110,15 +132,58 @@ function configureModels(): void {
     </div>
     <form class="chat-mode-composer" @submit.prevent="submit">
       <p v-if="chat.runtimeError" class="chat-mode-error" role="alert">{{ chat.runtimeError }}</p>
+      <p v-if="chat.contextFileError" class="chat-mode-error" role="alert">
+        {{ chat.contextFileError }}
+      </p>
       <div class="chat-mode-input">
-        <textarea
-          v-model="chat.draft"
-          rows="1"
-          placeholder="给 Uikana 发消息…"
-          aria-label="对话消息"
-          @keydown="onKeydown"
+        <ul
+          v-if="draft.attachments.length"
+          class="chat-mode-attachments"
+          aria-label="待发送的文本附件"
+        >
+          <li v-for="(file, index) in draft.attachments" :key="file.id || index" :title="file.name">
+            <FileText :size="14" aria-hidden="true" />
+            <span>{{ file.name }}</span>
+            <button
+              type="button"
+              :aria-label="`移除附件 ${file.name}`"
+              @click="
+                file.id ? chat.removeContextFile(file.id) : draft.attachments.splice(index, 1)
+              "
+            >
+              <X :size="14" aria-hidden="true" />
+            </button>
+          </li>
+        </ul>
+        <ComposerInput
+          ref="composer"
+          plain
+          :disabled="!services.canUseAi"
+          placeholder="给 Uikana 发消息…（& 引用会话）"
+          @send="submit"
+          @busy="readingAttachments = $event"
         />
         <div class="chat-mode-actions">
+          <div class="chat-mode-add">
+            <button
+              type="button"
+              :disabled="!canAttach"
+              aria-label="添加文本附件"
+              title="添加文本附件"
+              @click="chat.selectContextFile"
+            >
+              <Paperclip :size="16" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              :disabled="!canAttach"
+              aria-label="添加图片"
+              title="添加图片"
+              @click="composer?.selectImages()"
+            >
+              <ImagePlus :size="16" aria-hidden="true" />
+            </button>
+          </div>
           <button
             v-if="routedChannel"
             type="button"
@@ -163,6 +228,7 @@ function configureModels(): void {
         </div>
       </div>
     </form>
+    <SelectionQuote />
   </section>
 </template>
 
@@ -241,6 +307,7 @@ function configureModels(): void {
   color: var(--ui-danger, #d45f66);
 }
 .chat-mode-input {
+  --composer-attachments-max-height: min(16dvh, 110px);
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--ui-border);
@@ -250,21 +317,68 @@ function configureModels(): void {
 .chat-mode-input:focus-within {
   border-color: var(--ui-muted);
 }
-.chat-mode-input textarea {
-  display: block;
-  width: 100%;
-  min-height: 46px;
-  max-height: min(29dvh, 220px);
-  padding: 12px;
-  resize: none;
-  field-sizing: content;
+.chat-mode-attachments {
+  display: flex;
+  max-height: var(--composer-attachments-max-height);
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 9px 12px 0;
+  list-style: none;
+}
+.chat-mode-attachments li {
+  display: flex;
+  min-width: 0;
+  max-width: min(320px, 100%);
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  padding: 2px 4px 2px 7px;
+  font-size: 12px;
+}
+.chat-mode-attachments li > svg {
+  flex: none;
+  color: var(--ui-muted);
+}
+.chat-mode-attachments li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-mode-attachments button,
+.chat-mode-add button {
+  display: grid;
+  flex: none;
+  place-items: center;
   border: 0;
-  outline: none;
+  border-radius: 5px;
+  padding: 4px;
   background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: 14px;
-  line-height: 1.5;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.chat-mode-attachments button:hover,
+.chat-mode-add button:hover:enabled {
+  background: var(--ui-hover);
+  color: var(--ui-text);
+}
+.chat-mode-add {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  margin-inline-end: auto;
+}
+.chat-mode-add button {
+  width: 29px;
+  height: 29px;
+}
+.chat-mode-add button:disabled {
+  opacity: 0.54;
+  cursor: default;
 }
 .chat-mode-actions {
   display: flex;
@@ -286,6 +400,7 @@ function configureModels(): void {
 }
 .send-button {
   display: grid;
+  flex: none;
   place-items: center;
   width: 32px;
   height: 32px;

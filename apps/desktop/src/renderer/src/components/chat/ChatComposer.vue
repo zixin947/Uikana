@@ -160,6 +160,8 @@ const canSend = computed(
       selectedContextFiles.value.length ||
       pendingWorkspaceReferences.value.length ||
       activeDraft.value.snapshots.length ||
+      activeDraft.value.quotes.length ||
+      activeDraft.value.conversations.length ||
       activeDraft.value.images.length ||
       activeDraft.value.tools.length
     ) &&
@@ -755,7 +757,7 @@ function stopGenerationTimer(): void {
           canUseAi
             ? hasPendingAgentRun
               ? '下一轮草稿…'
-              : '输入消息…（@ 引用文件，/ 调用 Skill，# 使用 MCP；Enter 发送）'
+              : '输入消息…（@ 引用文件，/ 调用 Skill，# 使用 MCP，& 引用会话；Enter 发送）'
             : servicesStore.aiUnavailableMessage
         "
         @send="handleSend"

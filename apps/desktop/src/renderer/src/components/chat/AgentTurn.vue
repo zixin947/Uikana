@@ -90,7 +90,12 @@ const hasFileChanges = computed(() =>
     </button>
     <div v-if="showProcess" class="turn-process">
       <template v-for="(item, index) in process" :key="index">
-        <div v-if="item.type === 'text'" class="turn-text">
+        <div
+          v-if="item.type === 'text'"
+          class="turn-text"
+          data-quote-source="message"
+          data-quote-label="Agent 回复"
+        >
           <MarkdownRenderer :content="item.text" />
         </div>
         <TurnActivity

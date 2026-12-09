@@ -18,6 +18,8 @@ import WorkspaceExplorer from '../components/workspace/WorkspaceExplorer.vue'
 import WorkspacePreviewPanel from '../components/workspace/WorkspacePreviewPanel.vue'
 import AgentTurn from '../components/chat/AgentTurn.vue'
 import RunInputComposer from '../components/chat/RunInputComposer.vue'
+import QuestionCard from '../components/chat/QuestionCard.vue'
+import SelectionQuote from '../components/chat/SelectionQuote.vue'
 import { buildTurnBlocks, countSteps, groupTurnItems } from '../lib/agentTurn'
 import { useDialogFocus } from '../lib/useDialogFocus'
 import { sanitizeExtensionText } from '../stores/extensions'
@@ -38,6 +40,7 @@ const { isSavingOverrides } = storeToRefs(extensionsStore)
 const {
   activeAgentRuns,
   activeApprovals,
+  activeQuestion,
   activeConversationId,
   activePersistedConversationId,
   activeMessages,
@@ -148,6 +151,11 @@ const approvalOpen = computed(() => Boolean(pendingApproval.value))
 useDialogFocus(approvalDialogRef, approvalOpen, () => {})
 const approvalMode = computed(() => permissionModes[activeToolApprovalMode.value])
 const isExtensionApproval = computed(() => pendingApproval.value?.tool === 'install_extension')
+// 项目记忆的写入和删除：用户偏好、全局记忆、修改已有记忆需要确认。
+const memoryApproval = computed<'remember' | 'forget' | null>(() => {
+  const tool = pendingApproval.value?.tool
+  return tool === 'remember' || tool === 'forget' ? tool : null
+})
 const pendingFileToolName = computed<FileToolName | null>(() => {
   return pendingApproval.value && isFileToolName(pendingApproval.value.tool)
     ? pendingApproval.value.tool
@@ -162,6 +170,8 @@ const approvalTitle = computed(() => {
 
   if (pendingApproval.value?.tool === 'exit_plan_mode') return '确认计划并开始执行？'
   if (isExtensionApproval.value) return '安装全局扩展？'
+  if (memoryApproval.value === 'remember') return '允许 Agent 记住这条信息？'
+  if (memoryApproval.value === 'forget') return '允许 Agent 删除这条记忆？'
   return pendingApproval.value?.provider === 'mcp'
     ? '允许调用外部 MCP 工具？'
     : pendingFileToolName.value
@@ -181,6 +191,11 @@ const approvalRiskDescription = computed(() => {
   if (isExtensionApproval.value) {
     return '扩展将添加到设置中的全局目录，可供后续 Agent 回合使用。请核对来源与版本。'
   }
+  if (memoryApproval.value) {
+    return pendingApproval.value?.args?.scope === 'global'
+      ? '这条记忆对所有项目生效。之后可在项目菜单的「项目记忆」中查看、修改或删除。'
+      : '记忆保存在当前项目，之后的会话会参考。可在项目菜单的「项目记忆」中查看、修改或删除。'
+  }
   return pendingFileToolName.value
     ? risks[pendingFileToolName.value]
     : '命令可能读取或修改工作区内容，请确认命令、工作目录与影响范围。'
@@ -192,6 +207,7 @@ const approvalWorkspaceLabel = computed(
 const approvalDisplayTool = computed(() => {
   if (!pendingApproval.value) return ''
   if (isExtensionApproval.value) return '扩展安装'
+  if (memoryApproval.value) return '项目记忆'
   if (isMcpApproval.value) {
     return sanitizeExtensionText(
       pendingApproval.value.mcpOriginalToolName || pendingApproval.value.tool,
@@ -206,6 +222,12 @@ const approvalSafeSubject = computed(() => {
   if (!pendingApproval.value) return ''
   if (isMcpApproval.value) {
     return `${sanitizeExtensionText(pendingApproval.value.mcpServerName, 'MCP 服务')} · ${approvalDisplayTool.value}`
+  }
+  const args = pendingApproval.value.args ?? {}
+  if (memoryApproval.value === 'remember') {
+    return [args.title || args.name, args.description, args.body]
+      .filter((part) => typeof part === 'string' && part.trim())
+      .join('\n\n')
   }
   return pendingApproval.value.subject
 })
@@ -472,6 +494,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
           <MessageNavigator :messages="activeMessages" :scroll-container="messageListRef" />
         </div>
 
+        <QuestionCard v-if="activeQuestion" :question="activeQuestion" />
         <ChatComposer @rewind="showFileDecisions" />
       </div>
 
@@ -480,6 +503,7 @@ function getRelativePath(args?: Record<string, unknown>): string {
     </div>
 
     <TerminalDock v-if="ui.commandActivityOpen && ui.activePage === 'chat'" />
+    <SelectionQuote />
     <Teleport to="body">
       <div v-if="pendingApproval" class="approval-backdrop">
         <section
@@ -534,7 +558,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
 
           <div class="approval-command">
             <span>{{
-              isExtensionApproval ? '安装来源' : pendingFileToolName ? '操作详情' : '准备执行'
+              isExtensionApproval
+                ? '安装来源'
+                : memoryApproval
+                  ? '记忆内容'
+                  : pendingFileToolName
+                    ? '操作详情'
+                    : '准备执行'
             }}</span>
             <pre>{{ approvalSafeSubject }}</pre>
           </div>

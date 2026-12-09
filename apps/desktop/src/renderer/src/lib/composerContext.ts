@@ -1,7 +1,7 @@
 import type { ComposerDraft, ContextSnapshot, McpReference } from '../stores/composerDrafts'
 
 export interface ComposerTrigger {
-  kind: '@' | '/' | '#'
+  kind: '@' | '/' | '#' | '&'
   query: string
   start: number
   end: number
@@ -10,7 +10,7 @@ export interface ComposerTrigger {
 // 只识别光标所在词，保留邮件、路径与 /compact 的普通输入语义。
 export function composerTrigger(text: string, caret: number): ComposerTrigger | null {
   const prefix = text.slice(0, caret)
-  const match = /(?:^|\s)([@/#])([^\s@#]*)$/.exec(prefix)
+  const match = /(?:^|\s)([@/#&])([^\s@#&]*)$/.exec(prefix)
   if (!match || (match[1] === '/' && match[2].toLowerCase() === 'compact')) return null
   return {
     kind: match[1] as ComposerTrigger['kind'],
