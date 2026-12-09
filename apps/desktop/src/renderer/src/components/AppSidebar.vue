@@ -38,6 +38,7 @@ import { sessionMark, type SessionMark } from '../lib/sessionMark'
 import ProjectMemoryDialog from './projects/ProjectMemoryDialog.vue'
 
 type FavoriteSort = 'collected' | 'updated' | 'project'
+type MemoryProject = Pick<ConversationFolder, 'id' | 'name'>
 
 interface FavoriteEntry {
   conversation: Conversation
@@ -86,7 +87,7 @@ const isOpeningProject = ref(false)
 const newFolderName = ref('')
 const openConversationMenuId = ref('')
 const openFolderMenuId = ref('')
-const memoryProject = ref<ConversationFolder | null>(null)
+const memoryProject = ref<MemoryProject | null>(null)
 const isNamingComposing = ref(false)
 const draggingConversationId = ref('')
 const dragOverFolderId = ref<string | null | undefined>(undefined)
@@ -884,9 +885,9 @@ function toggleConversationPreference(type: 'pinned' | 'archived', item: Convers
   )
 }
 
-function openProjectMemory(folder: ConversationFolder): void {
+function openProjectMemory(project: MemoryProject): void {
   closeMenus()
-  memoryProject.value = folder
+  memoryProject.value = project
 }
 
 function archiveProject(folder: ConversationFolder): void {
@@ -1360,6 +1361,16 @@ function clearDragState(): void {
                 @click.stop="toggleFolderMenu(group.key)"
               >
                 <MoreHorizontal :size="13" />
+              </button>
+              <button
+                v-else
+                class="project-menu-button project-memory-button"
+                type="button"
+                aria-label="未分组项目记忆"
+                title="项目记忆"
+                @click.stop="openProjectMemory({ id: 'ungrouped', name: '未分组' })"
+              >
+                <Brain :size="13" />
               </button>
               <button
                 class="project-add-button"
@@ -1955,7 +1966,8 @@ function clearDragState(): void {
 }
 .project-row:hover .project-menu-button,
 .project-row.menu-open .project-menu-button,
-.project-menu-button:focus-visible {
+.project-menu-button:focus-visible,
+.project-memory-button {
   opacity: 1;
 }
 .project-add-button:hover,
