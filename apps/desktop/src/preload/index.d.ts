@@ -116,7 +116,7 @@ export interface UikanaUpdaterActionOut {
 }
 
 export interface UikanaAPI {
-  /** 内置浏览器的标签、导航和下载。 */
+  /** 内置浏览器的标签、导航和下载，下载的 revealOnly 由主进程判定。 */
   browser: BrowserAPI
   desktop: import('./desktopFeatureTypes').DesktopFeaturesAPI
   terminal: TerminalAPI

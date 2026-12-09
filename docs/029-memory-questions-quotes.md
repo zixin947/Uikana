@@ -66,12 +66,14 @@ global_dir = "/path/to/data/memory/global"
 
 Electron 主进程只接收受管网页发起的下载。文件先写入系统下载目录中的独立临时目录，完成后使用独占发布。同名文件依次追加 ` (1)`、` (2)` 等序号，已有文件保持原样。取消或失败后清理临时文件。
 
-`BrowserSnapshot` 增加 `downloads`。`browser:get-state` 与 `browser:state-changed` 使用同一结构。每条记录包含 `id`、`name`、`status`、`receivedBytes`、`totalBytes`，绝对路径保存在主进程。状态包括 `downloading`、`saving`、`completed`、`cancelled`、`failed`。总字节数未知时为 `0`。下载条目跟随当前窗口，已保存的文件留在系统下载目录。
+`BrowserSnapshot` 增加 `downloads`。`browser:get-state` 与 `browser:state-changed` 使用同一结构。每条记录包含 `id`、`name`、`status`、`revealOnly`、`receivedBytes`、`totalBytes`，绝对路径保存在主进程。状态包括 `downloading`、`saving`、`completed`、`cancelled`、`failed`。总字节数未知时为 `0`。下载条目跟随当前窗口，已保存的文件留在系统下载目录。
+
+主进程按最终文件名的扩展名和执行权限判定 `revealOnly`，并在打开前重新检查磁盘文件。受限下载在面板仅提供系统文件管理器定位。主进程也允许定位已记录路径上的实际应用或安装包目录。
 
 | `window.api.browser` 调用 | IPC | 行为 |
 | --- | --- | --- |
 | `cancelDownload(id)` | `browser:cancel-download` | 取消进行中的下载 |
-| `openDownload(id)` | `browser:open-download` | 用系统默认应用打开已完成的文件 |
+| `openDownload(id)` | `browser:open-download` | 用系统默认应用打开允许直接打开的已完成文件，受限文件返回中文提示 |
 | `showDownload(id)` | `browser:show-download` | 在系统文件管理器中选中已完成的文件 |
 
 三种操作沿用 `BrowserActionOut`。主进程校验可信的应用窗口和下载 ID。

@@ -21,6 +21,7 @@ export interface BrowserDownload {
   id: string
   name: string
   status: 'downloading' | 'saving' | 'completed' | 'cancelled' | 'failed'
+  revealOnly: boolean
   receivedBytes: number
   totalBytes: number
 }

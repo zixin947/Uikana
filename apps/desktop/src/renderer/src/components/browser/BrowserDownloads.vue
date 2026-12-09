@@ -18,6 +18,8 @@ const statusLabel: Record<BrowserDownload['status'], string> = {
   failed: '下载失败'
 }
 const byteFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
+const isMac = /Mac/.test(navigator.platform)
+const revealLabel = isMac ? '在 Finder 中显示' : '在文件夹中显示'
 
 function bytes(size: number): string {
   if (size < 1024) return `${size} B`
@@ -42,6 +44,9 @@ function bytes(size: number): string {
           <span class="filename" :title="item.name">{{ item.name }}</span>
           <span class="status">
             {{ statusLabel[item.status] }}
+            <template v-if="item.status === 'completed' && item.revealOnly">
+              · 仅在{{ isMac ? ' Finder ' : '文件夹' }}中显示
+            </template>
             <template v-if="item.status === 'downloading'">
               · {{ bytes(item.receivedBytes) }}
               <template v-if="item.totalBytes">/ {{ bytes(item.totalBytes) }}</template>
@@ -56,6 +61,7 @@ function bytes(size: number): string {
         </div>
         <div v-if="item.status === 'completed'" class="actions">
           <button
+            v-if="!item.revealOnly"
             type="button"
             :aria-label="`打开 ${item.name}`"
             title="打开文件"
@@ -65,8 +71,8 @@ function bytes(size: number): string {
           </button>
           <button
             type="button"
-            :aria-label="`在文件夹中显示 ${item.name}`"
-            title="在文件夹中显示"
+            :aria-label="`${revealLabel} ${item.name}`"
+            :title="revealLabel"
             @click="emit('show', item.id)"
           >
             <FolderOpen :size="16" />

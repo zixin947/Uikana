@@ -18,6 +18,54 @@ interface DownloadOptions {
   show: (path: string) => void
 }
 
+const bundleExtensions = new Set(['.app', '.pkg', '.mpkg', '.workflow', '.scptd'])
+const restrictedExtensions = new Set([
+  ...bundleExtensions,
+  '.dmg',
+  '.command',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.tool',
+  '.terminal',
+  '.scpt',
+  '.applescript',
+  '.jar',
+  '.py',
+  '.pyw',
+  '.rb',
+  '.pl',
+  '.exe',
+  '.com',
+  '.scr',
+  '.msi',
+  '.appx',
+  '.msix',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.vbs',
+  '.vbe',
+  '.wsf',
+  '.hta',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.webloc',
+  '.inetloc',
+  '.fileloc',
+  '.lnk',
+  '.url',
+  '.desktop',
+  '.appimage'
+])
+
+function restrictsOpen(path: string, mode = 0): boolean {
+  return restrictedExtensions.has(extname(path).toLowerCase()) || (mode & 0o111) !== 0
+}
+
 function downloadName(value: string): string {
   const original = [...value].filter((character) => character >= ' ' && character !== '\u007f')
   const cleaned = original
@@ -63,8 +111,11 @@ async function publishFile(staged: string, directory: string, name: string): Pro
 
 export class BrowserDownloads {
   private readonly records = new Map<string, DownloadRecord>()
+  private readonly options: DownloadOptions
 
-  constructor(private readonly options: DownloadOptions) {}
+  constructor(options: DownloadOptions) {
+    this.options = options
+  }
 
   list(): BrowserDownload[] {
     return [...this.records.values()].reverse().map(({ state }) => ({ ...state }))
@@ -82,10 +133,12 @@ export class BrowserDownloads {
       if (staging) void rm(staging, { recursive: true, force: true }).catch(() => {})
       return false
     }
+    const name = downloadName(item.getFilename())
     const state: BrowserDownload = {
       id: randomUUID(),
-      name: downloadName(item.getFilename()),
+      name,
       status: 'downloading',
+      revealOnly: restrictsOpen(name),
       receivedBytes: item.getReceivedBytes(),
       totalBytes: item.getTotalBytes()
     }
@@ -119,7 +172,9 @@ export class BrowserDownloads {
         const info = await lstat(staged)
         if (!info.isFile()) throw new Error('下载文件不可用。')
         const path = await publishFile(staged, directory, state.name)
+        const published = await lstat(path)
         state.name = basename(path)
+        state.revealOnly = restrictsOpen(state.name, published.mode)
         state.receivedBytes = info.size
         record.destination = path
         state.status = 'completed'
@@ -147,17 +202,23 @@ export class BrowserDownloads {
       record.item.cancel()
       return null
     }
-    if (record.state.status !== 'completed' || !record.destination) return '文件尚未下载完成。'
-    try {
-      if (!(await lstat(record.destination)).isFile()) return '下载的文件已移动或删除。'
-    } catch {
+    const { destination, state } = record
+    if (state.status !== 'completed' || !destination) return '文件尚未下载完成。'
+    const info = await lstat(destination).catch(() => null)
+    const bundle = info?.isDirectory() && bundleExtensions.has(extname(destination).toLowerCase())
+    if (!info || (!info.isFile() && !bundle)) {
       return '下载的文件已移动或删除。'
     }
     if (action === 'show') {
-      this.options.show(record.destination)
+      this.options.show(destination)
       return null
     }
-    return (await this.options.open(record.destination)) ? '无法打开下载的文件。' : null
+    if (state.revealOnly || restrictsOpen(destination, info.mode)) {
+      return process.platform === 'darwin'
+        ? '此类文件不能直接打开，请在 Finder 中查看。'
+        : '此类文件不能直接打开，请在文件管理器中查看。'
+    }
+    return (await this.options.open(destination)) ? '无法打开下载的文件。' : null
   }
 
   dispose(): void {

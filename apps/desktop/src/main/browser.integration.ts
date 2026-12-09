@@ -46,6 +46,15 @@ function pass(label: string): void {
 }
 
 const server = createServer((request, response) => {
+  if (request.url === '/test.sh' || request.url === '/test.txt') {
+    const name = request.url.slice(1)
+    response.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${name}"`
+    })
+    response.end(name === 'test.sh' ? '# 下载验证用的注释\n' : 'Uikana 下载验证文本\n')
+    return
+  }
   if (request.url === '/download' || request.url === '/download-copy') {
     const body = request.url === '/download' ? '第一个文件\n' : '同名的第二个文件\n'
     response.writeHead(200, {
@@ -487,8 +496,42 @@ void app
         'uikana-download.txt'
       ])
       await screenshot('06-download-cancelled')
-      await click('[aria-label="收起下载列表"]')
       pass('真实分块下载报告进度，取消后未发布半截文件，临时目录清理')
+
+      const revealScript =
+        process.platform === 'darwin' ? '在 Finder 中显示 test.sh' : '在文件夹中显示 test.sh'
+      await download('/test.sh')
+      await waitFor(
+        async () =>
+          (await js(`Boolean(document.querySelector('[aria-label="${revealScript}"]'))`)) === true,
+        '脚本下载完成后可定位'
+      )
+      assert.equal(
+        await js(`Boolean(document.querySelector('[aria-label="打开 test.sh"]'))`),
+        false
+      )
+      const script = host.snapshot().downloads.find((item) => item.name === 'test.sh')
+      assert.ok(script?.revealOnly)
+      const denial = (await js(
+        `window.api.browser.openDownload(${JSON.stringify(script.id)})`
+      )) as { ok: boolean; error: string }
+      assert.equal(denial.ok, false)
+      assert.match(denial.error, /此类文件不能直接打开/)
+      await screenshot('07-test-sh')
+
+      await download('/test.txt')
+      await waitFor(
+        async () =>
+          (await js(`Boolean(document.querySelector('[aria-label="打开 test.txt"]'))`)) === true,
+        '文本下载完成后可打开'
+      )
+      assert.equal(
+        host.snapshot().downloads.find((item) => item.name === 'test.txt')?.revealOnly,
+        false
+      )
+      await screenshot('08-test-txt')
+      await click('[aria-label="收起下载列表"]')
+      pass('普通文本保留打开入口，下载脚本仅可定位，直接 IPC 也拒绝打开')
 
       let privateApiReached = 0
       const privateServer = createServer((_request, response) => {

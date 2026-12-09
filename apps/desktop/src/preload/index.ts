@@ -24,7 +24,7 @@ const windowChrome: WindowChromeAPI = {
 }
 
 const browser: BrowserAPI = {
-  getState: () => ipcRenderer.invoke('browser:get-state'),
+  getState: (): Promise<BrowserSnapshot> => ipcRenderer.invoke('browser:get-state'),
   createTab: (url) => ipcRenderer.invoke('browser:create-tab', url),
   restoreTabs: (tabs, selected) => ipcRenderer.invoke('browser:restore-tabs', tabs, selected),
   selectTab: (id) => ipcRenderer.invoke('browser:select-tab', id),
