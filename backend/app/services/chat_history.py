@@ -166,6 +166,11 @@ class ChatHistoryService:
                 self._store.write_items(CONVERSATIONS_INDEX, conversations)
             return self._folder_out(folder)
 
+    async def require_folder(self, folder_id: str) -> None:
+        """项目不存在或已删除时报 404。"""
+        async with self._store.transaction():
+            self._require_folder_record(folder_id)
+
     async def update_folder(self, folder_id: str, request: FolderUpdateIn) -> FolderOut:
         async with self._store.transaction():
             folders = self._folder_records()

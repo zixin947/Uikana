@@ -29,9 +29,10 @@ async def activity(store: LocalStore = Depends(get_store)) -> dict[str, Activity
     for turn in get_kernel_runtime(store).active.values():
         state = result.setdefault(turn.run.conversation_id, ActivityOut())
         state.running |= turn.run.status == "running"
+        # 待回答的提问和待审批一样需要用户处理，合并计数。
         state.approvals += sum(
             item.item.status == "pending" for item in turn.approvals.values()
-        )
+        ) + sum(item.item.status == "pending" for item in turn.questions.values())
     return result
 
 

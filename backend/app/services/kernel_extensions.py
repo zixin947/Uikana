@@ -11,6 +11,7 @@ from app.schemas.mcp import McpServerRuntimeInternalIn
 from app.schemas.skills import SkillRuntimeInternalIn
 from app.services.attachments import AttachmentsService
 from app.services.chat_history import ChatHistoryService
+from app.services.conversation_references import conversation_references
 from app.services.images import ImageAttachments
 from app.services.kernel_migration import LEGACY_LOCAL_ID
 from app.store import JsonObject, LocalStore
@@ -110,6 +111,12 @@ async def prompt_blocks(
         text = "请查看我附上的资料。"
 
     blocks: list[JsonObject] = [{"type": "text", "text": text}]
+    blocks.extend(
+        _resource(f"引用会话 {title}", "text/plain", body)
+        for title, body in await conversation_references(
+            store, prompt.content, conversation_id
+        )
+    )
     if request.attachment_ids:
         attachments = await AttachmentsService(store).get_attachment_contents(
             request.attachment_ids, conversation_id=conversation_id

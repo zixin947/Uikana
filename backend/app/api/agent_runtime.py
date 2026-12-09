@@ -7,12 +7,14 @@ from app.config import get_config
 from app.dependencies import get_settings_service, get_store
 from app.errors import ApiError
 from app.schemas.agent_runtime import (
+    AgentQuestionOut,
     AgentRunOut,
     AgentRunsOut,
     ApprovalDecisionIn,
     ApprovalOut,
     CancelAgentRunIn,
     CommandJobOut,
+    QuestionReplyIn,
     StopCommandIn,
     ToolApprovalMode,
     ToolAuditEventsOut,
@@ -247,6 +249,19 @@ async def resolve_approval(
     if result is None:
         raise ApiError(404, "approval_not_found", "审批不存在。")
     return result
+
+
+@router.post(
+    "/api/v1/agent-runs/{run_id}/questions/{question_id}",
+    response_model=AgentQuestionOut,
+)
+async def answer_question(
+    run_id: UUID,
+    question_id: UUID,
+    request: QuestionReplyIn,
+    store: LocalStore = Depends(get_store),
+) -> AgentQuestionOut:
+    return await get_kernel_runtime(store).answer_question(run_id, question_id, request)
 
 
 @router.post("/api/v1/agent-runs/{run_id}/steer")

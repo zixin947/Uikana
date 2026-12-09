@@ -22,11 +22,13 @@ from starlette.types import Receive, Scope, Send
 
 from app.errors import ApiError
 from app.schemas.agent_runtime import (
+    AgentQuestionOut,
     AgentRunOut,
     AgentRunsOut,
     ApprovalDecisionIn,
     ApprovalOut,
     CommandJobOut,
+    QuestionReplyIn,
     RunStatus,
     SessionPermissionMode,
     StopCommandIn,
@@ -50,10 +52,19 @@ from app.services.kernel_extensions import (
     workspace_root,
 )
 from app.services.kernel_migration import BACKUP_DIR, LEGACY_LOCAL_ID
+from app.services.kernel_questions import (
+    ASK_METHOD,
+    QUESTION_TIMEOUT,
+    PendingQuestion,
+    check_answers,
+    kernel_reply,
+    parse_question,
+)
 from app.services.kernel_vault import VaultPathFilter, focus_resource, vault_source
 from app.services.model_catalog import provider_base_url
 from app.services.model_channels import ChannelWire, ModelChannels
 from app.services.network_proxy import NetworkProxy
+from app.services.project_memory import memory_dirs
 from app.services.rag import RagService
 from app.services.settings import SettingsFile, SettingsService
 from app.services.vault import VaultBinding, VaultService, vault_attributions_path
@@ -75,7 +86,10 @@ _CHAT_TOOLS = (
     "spawn_agents",
 )
 _BUILTINS = (*_FILE_TOOLS, "bash", *_CHAT_TOOLS)
-_DISABLED_TOOLS = ("ask",)
+# 原生 ask 会暂停回合向用户提问，只在有人值守的顶层会话开放。
+_ASK_TOOL = "ask"
+_MEMORY_READ_TOOLS = ("memory",)
+_MEMORY_WRITE_TOOLS = ("memory", "remember", "forget")
 _ORGANIZER_TOOLS = {
     "list_todos",
     "save_todo",
@@ -161,6 +175,7 @@ class KernelTurn:
     run: AgentRunOut
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
     approvals: dict[UUID, PendingApproval] = field(default_factory=dict)
+    questions: dict[UUID, PendingQuestion] = field(default_factory=dict)
     tools: dict[str, JsonObject] = field(default_factory=dict)
     client: AcpClient | None = None
     session_id: str | None = None
@@ -174,6 +189,8 @@ class KernelTurn:
     chat_only: bool = False
     # 由定时任务启动的回合记录任务 id，本机工具据此限制可用操作。
     automation_id: str | None = None
+    ask_user: bool = False
+    memory: tuple[Path, Path] | None = None
     provider_key: str = field(default="", repr=False)
     has_background_commands: bool = False
     vault: VaultBinding | None = None
@@ -184,6 +201,21 @@ class KernelTurn:
     # 用来标记每个工具调用落在思维链和正文的哪个位置。
     content_units: int = 0
     thinking_units: int = 0
+
+    @property
+    def can_ask(self) -> bool:
+        # 只有主会话界面能作答；定时任务无人值守，纯对话不调用工具，子会话由父会话驱动。
+        return (
+            self.ask_user
+            and self.automation_id is None
+            and not self.chat_only
+            and not self.ancestors
+        )
+
+    @property
+    def can_remember(self) -> bool:
+        # 写记忆可能需要用户确认；定时任务和子会话只读。
+        return self.automation_id is None and not self.chat_only and not self.ancestors
 
     def set_mode(self, mode: str) -> None:
         self.collaboration_mode = mode
@@ -323,6 +355,9 @@ def _config_text(
     vault: VaultBinding | None = None,
     proxy_mode: str = "auto",
     wire: ChannelWire = "completions",
+    ask_user: bool = False,
+    memory: tuple[Path, Path] | None = None,
+    remember: bool = False,
 ) -> str:
     window = settings.context_windows_for(settings.base_url).get(settings.model)
     protected = (
@@ -334,6 +369,7 @@ def _config_text(
                 "store",
                 "rag",
                 "kernel",
+                "memory",
                 LEGACY_LOCAL_ID,
                 BACKUP_DIR,
                 "settings.json",
@@ -347,6 +383,10 @@ def _config_text(
         return json.dumps(value, ensure_ascii=False)
 
     relay_path = _RESPONSES_PATH if wire == "responses" else _PROVIDER_PATH
+    tools = [*(_BUILTINS if bound_workspace or vault else _CHAT_TOOLS)]
+    if memory is not None:
+        # 项目记忆：读取随时可用，写入和删除只给有人值守的会话。
+        tools.extend(_MEMORY_WRITE_TOOLS if remember else _MEMORY_READ_TOOLS)
     lines = [
         'default_model = "uikana"',
         "[agent]",
@@ -360,9 +400,8 @@ def _config_text(
         f"deny = {quoted(deny)}",
         f"ask = {quoted(ask)}",
         "[tools]",
-        f"enabled = {quoted(_BUILTINS if bound_workspace or vault else _CHAT_TOOLS)}",
-        # 原生 ask 不受执行档约束，会中断回合向用户提问；Uikana 不启用。
-        f"disabled = {quoted(list(_DISABLED_TOOLS))}",
+        f"enabled = {quoted([*tools, _ASK_TOOL] if ask_user else tools)}",
+        f"disabled = {quoted([] if ask_user else [_ASK_TOOL])}",
         "browser_tools = false",
         "setting_tool = false",
         "present_files = false",
@@ -377,6 +416,13 @@ def _config_text(
         'api_key_env = "UIKANA_KERNEL_RELAY_TOKEN"',
         f"vision = {'true' if vision else 'false'}",
     ]
+    if memory is not None:
+        lines[lines.index("[skills]") : lines.index("[skills]")] = [
+            "[memory]",
+            'proactive = "auto"',
+            f"project_dir = {quoted(str(memory[0]))}",
+            f"global_dir = {quoted(str(memory[1]))}",
+        ]
     if wire == "responses":
         lines.append('responses_mode = "stateless"')
     elif urlsplit(settings.base_url).hostname == "api.deepseek.com":
@@ -788,6 +834,26 @@ class KernelRuntime:
             approval.decision.set_result(option)
             return approval.item.model_copy()
 
+    async def answer_question(
+        self, run_id: UUID, question_id: UUID, request: QuestionReplyIn
+    ) -> AgentQuestionOut:
+        turn = self.active.get(run_id)
+        if turn is None:
+            if self.snapshot(run_id) is not None:
+                raise ApiError(409, "question_expired", "该内核回合已结束。")
+            raise ApiError(404, "question_not_found", "问题不存在。")
+        pending = turn.questions.get(question_id)
+        if pending is None:
+            raise ApiError(404, "question_not_found", "问题不存在。")
+        answers = check_answers(pending.item, request.answers)
+        if pending.reply.done() or turn.cancelled.is_set():
+            raise ApiError(409, "question_expired", "这个问题已回答或已过期。")
+        pending.item.status = "answered" if answers else "skipped"
+        pending.item.answers = answers
+        pending.item.resolved_at = now_ms()
+        pending.reply.set_result(answers)
+        return pending.item.model_copy()
+
     async def steer(self, run_id: UUID, text: str) -> JsonObject:
         turn = self.active.get(run_id)
         if not turn or not turn.steer_method or not turn.client or not turn.session_id:
@@ -857,15 +923,14 @@ class KernelRuntime:
         chat_only = conversation is not None and conversation.mode == "chat"
         child_read_only = bool(conversation and conversation.read_only)
         if chat_only and conversation_id:
+            # 纯对话可以带文本附件和图片，但不加载技能、笔记库或目标推进。
             if (
                 request.skill_ids
-                or request.attachment_ids
-                or any(m.image_attachment_ids for m in request.messages)
                 or request.vault_focus
                 or request.collaboration_mode != "chat"
                 or request.resume_goal
             ):
-                raise ApiError(400, "chat_mode_tools", "纯对话仅支持文本消息。")
+                raise ApiError(400, "chat_mode_tools", "纯对话不能使用技能和工具。")
             trigger_id = next(
                 (m.id for m in reversed(request.messages) if m.role == "user"), None
             )
@@ -876,7 +941,10 @@ class KernelRuntime:
                     continue
                 saved_messages.append(
                     ChatMessageIn(
-                        id=message.id, role=message.role, content=message.content
+                        id=message.id,
+                        role=message.role,
+                        content=message.content,
+                        imageAttachmentIds=message.image_attachment_ids or None,
                     )
                 )
                 if message.role == "user" and message.id == trigger_id:
@@ -1048,6 +1116,12 @@ class KernelRuntime:
             read_only=child_read_only,
             chat_only=chat_only,
             automation_id=automation_id,
+            ask_user=request.ask_user,
+            memory=memory_dirs(
+                self.store,
+                (conversation.folder_id if conversation else None)
+                or next((item.folder_id for item in ancestors if item.folder_id), None),
+            ),
             provider_key=key,
             vault=vault,
             vault_filter=VaultPathFilter(vault.root) if vault else None,
@@ -1168,7 +1242,10 @@ class KernelRuntime:
                     "clientInfo": {"name": "uikana", "version": "025"},
                     "clientCapabilities": {
                         "_meta": {
-                            "uikana.local": {"statusUpdates": {"supported": True}}
+                            "uikana.local": {
+                                "statusUpdates": {"supported": True},
+                                "askQuestions": {"supported": True},
+                            }
                         }
                     },
                 },
@@ -1364,6 +1441,9 @@ class KernelRuntime:
                     vault=turn.vault,
                     proxy_mode=proxy_mode,
                     wire=lease.wire,
+                    ask_user=turn.can_ask,
+                    memory=turn.memory,
+                    remember=turn.can_remember,
                 ),
             )
             relay_file = home / ".env"
@@ -1469,6 +1549,16 @@ class KernelRuntime:
                         ) as events:
                             async for event in events:
                                 yield event
+                    elif (
+                        method == ASK_METHOD
+                        and params.get("sessionId") == turn.session_id
+                        and "id" in packet
+                    ):
+                        async with aclosing(
+                            self.question(turn, client, packet)
+                        ) as events:
+                            async for event in events:
+                                yield event
                     elif method and "id" in packet:
                         await client.reject(packet)
             result = await turn.until_cancelled(prompt_task)
@@ -1554,6 +1644,10 @@ class KernelRuntime:
                         if item.status == "pending":
                             item.status = "interrupted"
                             item.resolved_at = now_ms()
+                    for question in turn.run.questions:
+                        if question.status == "pending":
+                            question.status = "interrupted"
+                            question.resolved_at = now_ms()
                     for step in turn.run.steps:
                         if step["status"] == "running":
                             step["status"] = "interrupted"
@@ -1872,6 +1966,46 @@ class KernelRuntime:
         turn.set_status("running")
         yield turn.message(
             "approval_resolved", **item.model_dump(mode="json", by_alias=True)
+        )
+
+    async def question(
+        self, turn: KernelTurn, client: AcpClient, packet: JsonObject
+    ) -> AsyncGenerator[bytes, None]:
+        item = (
+            parse_question(
+                turn.run.id,
+                turn.run.conversation_id,
+                _object(packet.get("params")),
+                turn.vault_filter.redact if turn.vault_filter else lambda text: text,
+            )
+            if turn.can_ask
+            else None
+        )
+        if item is None:
+            await client.send(id=packet["id"], result=kernel_reply([]))
+            return
+        pending = PendingQuestion(item, asyncio.get_running_loop().create_future())
+        turn.questions[item.id] = pending
+        turn.run.questions.append(item)
+        turn.set_status("waiting_approval")
+        yield turn.message(
+            "question_requested", **item.model_dump(mode="json", by_alias=True)
+        )
+
+        async def wait_for_reply() -> list[Any]:
+            return await pending.reply
+
+        try:
+            async with asyncio.timeout(QUESTION_TIMEOUT):
+                answers = await turn.until_cancelled(wait_for_reply())
+        except TimeoutError:
+            answers = []
+            item.status = "expired"
+            item.resolved_at = now_ms()
+        await client.send(id=packet["id"], result=kernel_reply(answers))
+        turn.set_status("running")
+        yield turn.message(
+            "question_resolved", **item.model_dump(mode="json", by_alias=True)
         )
 
 

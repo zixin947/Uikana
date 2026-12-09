@@ -33,6 +33,8 @@ class ChatStreamIn(BaseModel):
         alias="collaborationMode",
     )
     reset_session: bool = Field(default=False, alias="resetSession")
+    # 调用方能显示提问卡片时开放原生 ask，Agent 可在回合中向用户提问。
+    ask_user: bool = Field(default=False, alias="askUser")
     resume_goal: bool = Field(default=False, alias="resumeGoal")
     vault_focus: VaultFocus | None = Field(default=None, alias="vaultFocus")
     assistant_message_id: str | None = Field(

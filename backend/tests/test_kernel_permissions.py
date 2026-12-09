@@ -6,8 +6,10 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
-from app.schemas.agent_runtime import AgentRunOut
+from app.errors import ApiError
+from app.schemas.agent_runtime import AgentRunOut, QuestionAnswerIn
 from app.services.kernel_acp import AcpError
+from app.services.kernel_questions import check_answers, parse_question
 from app.services.kernel_runtime import (
     KernelRuntime,
     KernelTurn,
@@ -143,6 +145,77 @@ def test_native_ask_tool_disabled(tmp_path: Path, bound_workspace: bool) -> None
     tools = config["tools"]
     assert tools["disabled"] == ["ask"]
     assert "ask" not in tools["enabled"]
+
+
+def test_native_ask_tool_only_for_attended_turns(tmp_path: Path) -> None:
+    text = _config_text(
+        SettingsFile(),
+        "http://127.0.0.1:8000",
+        tmp_path,
+        tmp_path / "skills",
+        [],
+        [],
+        bound_workspace=False,
+        vision=False,
+        ask_user=True,
+    )
+    tools = tomllib.loads(text)["tools"]
+    assert tools["disabled"] == []
+    assert "ask" in tools["enabled"]
+
+
+def test_question_answers_follow_the_card() -> None:
+    item = parse_question(
+        uuid4(),
+        "conv_1",
+        {
+            "questions": [
+                {
+                    "id": "q1",
+                    "question": "数据库？",
+                    "options": [{"label": "SQLite"}, {"label": "Postgres"}],
+                },
+                {
+                    "id": "q2",
+                    "question": "平台？",
+                    "multiSelect": True,
+                    "options": [{"label": "macOS"}, {"label": "Linux"}],
+                },
+            ]
+        },
+    )
+    assert item is not None
+    answers = check_answers(
+        item,
+        [
+            QuestionAnswerIn(questionId="q1", other="  JSON 文件  "),
+            QuestionAnswerIn(questionId="q2", selected=["macOS"], other="Windows"),
+        ],
+    )
+    assert [(a.question_id, a.selected, a.other) for a in answers] == [
+        ("q1", [], "JSON 文件"),
+        ("q2", ["macOS"], "Windows"),
+    ]
+    assert check_answers(item, [QuestionAnswerIn(questionId="q1")]) == []
+    for bad in (
+        [QuestionAnswerIn(questionId="q1", selected=["SQLite", "Postgres"])],
+        [QuestionAnswerIn(questionId="q1", selected=["SQLite"], other="都行")],
+        [QuestionAnswerIn(questionId="q1", selected=["MySQL"])],
+        [QuestionAnswerIn(questionId="q3", selected=["SQLite"])],
+        [QuestionAnswerIn(questionId="q2", selected=["macOS", "macOS"])],
+        [
+            QuestionAnswerIn(questionId="q1", selected=["SQLite"]),
+            QuestionAnswerIn(questionId="q1", selected=["Postgres"]),
+        ],
+    ):
+        with pytest.raises(ApiError):
+            check_answers(item, bad)
+    for broken in (
+        {},
+        {"questions": [{"id": "q1", "options": []}]},
+        {"questions": [{"id": "q1", "options": [{"label": "A"}, {"label": "A"}]}]},
+    ):
+        assert parse_question(uuid4(), "conv_1", broken) is None
 
 
 def test_tool_steps_record_position_timing_and_output(tmp_path: Path) -> None:

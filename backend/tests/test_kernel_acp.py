@@ -104,6 +104,39 @@ class ModelFixture(BaseHTTPRequestHandler):
             elif "agent.md" in prompt and not type(self).wrote_agent_fixture:
                 type(self).wrote_agent_fixture = True
                 call = ("write_file", {"path": "agent.md", "content": "# Agent\n"})
+            elif "UIKANA-REMEMBER" in prompt:
+                call = (
+                    "remember",
+                    {
+                        "name": "build-command",
+                        "title": "构建命令",
+                        "description": "项目用 make dist 打包",
+                        "type": "project",
+                        "body": "发布前运行 make dist。",
+                    },
+                )
+            elif "UIKANA-ASK" in prompt:
+                call = (
+                    "ask",
+                    {
+                        "questions": [
+                            {
+                                "header": "数据库",
+                                "question": "用哪个数据库？",
+                                "options": [
+                                    {"label": "SQLite", "description": "单机"},
+                                    {"label": "Postgres"},
+                                ],
+                            },
+                            {
+                                "header": "平台",
+                                "question": "支持哪些平台？",
+                                "multiSelect": True,
+                                "options": [{"label": "macOS"}, {"label": "Linux"}],
+                            },
+                        ]
+                    },
+                )
             elif "abc.md" in prompt:
                 call = ("write_file", {"path": "abc.md", "content": "hello"})
             elif "blocked.md" in prompt:
@@ -430,6 +463,63 @@ def test_chat_mode_has_no_tool_surface_and_uses_only_saved_history(
         assert "UNTRUSTED-HISTORY" not in messages
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="桌面内核测试需要 macOS")
+def test_chat_mode_sends_images_and_text_attachments(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先构建桌面内核")
+    address, samples = model_endpoint
+    with _api(tmp_path, address, binary) as (client, _):
+        cid = (
+            client.post("/api/v1/conversations", json={"title": "问答", "mode": "chat"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        raw = io.BytesIO()
+        Image.new("RGB", (16, 16), "red").save(raw, format="PNG")
+        image = (
+            client.post(
+                f"/api/v1/conversations/{cid}/images",
+                params={"name": "chat.png"},
+                headers={"Content-Type": "image/png"},
+                content=raw.getvalue(),
+            )
+            .raise_for_status()
+            .json()
+        )
+        material = (
+            client.post(
+                "/api/v1/attachments",
+                json={
+                    "conversationId": cid,
+                    "name": "notes.txt",
+                    "mimeType": "text/plain",
+                    "content": "CHAT-MODE-ATTACHMENT",
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        payload = _request(cid, "看看图片和附件")
+        payload["messages"][0]["imageAttachmentIds"] = [image["id"]]
+        client.post(
+            f"/api/v1/conversations/{cid}/messages", json=payload["messages"][0]
+        ).raise_for_status()
+        # 纯对话从已保存消息取图片，不信任请求里另附的图片。
+        payload["messages"][0].pop("imageAttachmentIds")
+        payload["attachmentIds"] = [material["id"]]
+        with client.stream("POST", "/api/v1/chat/stream", json=payload) as stream:
+            assert stream.status_code == 200, stream.read()
+            _assert_completed(list(_events(stream)))
+        sample = json.dumps(samples[-1])
+        assert "image_url" in sample and "CHAT-MODE-ATTACHMENT" in sample
+        assert not samples[-1].get("tools")
+        skill = {**_request(cid, "x"), "skillIds": [str(uuid4())]}
+        assert client.post("/api/v1/chat/stream", json=skill).status_code == 400
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")
 def test_real_kernel_rounds(
     tmp_path: Path, model_endpoint: tuple[str, list[dict]]
@@ -707,6 +797,174 @@ def test_first_turn_remembers_session_grant(
                 repeated.append((event, payload))
         _assert_completed(repeated)
         assert (workspace / "blocked.md").is_file()
+
+
+def test_project_memory_is_shared_inside_the_project(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run build:kernel")
+    address, received = model_endpoint
+    with _api(tmp_path, address, binary) as (client, _):
+        project = (
+            client.post("/api/v1/conversation-folders", json={"name": "记忆项目"})
+            .raise_for_status()
+            .json()["id"]
+        )
+
+        def conversation(folder: str | None) -> str:
+            created = client.post(
+                "/api/v1/conversations",
+                json={"title": "记忆", **({"folderId": folder} if folder else {})},
+            )
+            return str(created.raise_for_status().json()["id"])
+
+        first = conversation(project)
+        events = _run(client, first, "UIKANA-REMEMBER")
+        _assert_completed(events)
+        facts = (
+            client.get(f"/api/v1/project-memory/{project}").raise_for_status().json()
+        )["facts"]
+        assert [(f["name"], f["scope"], f["body"]) for f in facts] == [
+            ("build-command", "project", "发布前运行 make dist。")
+        ]
+
+        # 同一项目的新会话按需召回相关记忆；其他项目召回不到。
+        question = "发布前怎么打包，make dist 吗？"
+
+        def recalled(folder: str | None) -> str:
+            _assert_completed(_run(client, conversation(folder), question))
+            return json.dumps(received[-1]["messages"], ensure_ascii=False)
+
+        assert "发布前运行 make dist" in recalled(project)
+        assert "发布前运行 make dist" not in recalled(None)
+
+        url = f"/api/v1/project-memory/{project}/project/build-command"
+        updated = client.put(
+            url,
+            json={
+                "description": "项目用 make dist 打包",
+                "body": "发布前运行 make dist release。",
+            },
+        ).raise_for_status()
+        assert updated.json()["body"] == "发布前运行 make dist release。"
+        assert "发布前运行 make dist release" in recalled(project)
+        client.delete(url).raise_for_status()
+        assert (
+            client.get(f"/api/v1/project-memory/{project}").raise_for_status().json()
+        )["facts"] == []
+
+
+def test_referenced_conversation_history_reaches_the_model(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run build:kernel")
+    address, received = model_endpoint
+    with _api(tmp_path, address, binary) as (client, _):
+
+        def conversation(title: str) -> str:
+            created = client.post("/api/v1/conversations", json={"title": title})
+            return str(created.raise_for_status().json()["id"])
+
+        source, target = conversation("登录方案"), conversation("当前")
+        for role, content in [
+            ("user", "登录用短信验证码"),
+            ("assistant", "已确定：验证码 5 分钟过期。"),
+        ]:
+            client.post(
+                f"/api/v1/conversations/{source}/messages",
+                json={"role": role, "content": content},
+            ).raise_for_status()
+        marker = (
+            f'<referenced_conversation id="{source}" title="登录方案" />\n\n'
+            f'<referenced_conversation id="conv_{"0" * 32}" title="已删除" />\n\n'
+        )
+        _assert_completed(_run(client, target, marker + "照这个方案继续"))
+        sent = json.dumps(received[-1]["messages"], ensure_ascii=False)
+        assert "验证码 5 分钟过期" in sent and "引用了会话「登录方案」" in sent
+        assert "引用了会话「已删除」" not in sent
+
+
+def test_agent_question_resumes_the_same_turn(
+    tmp_path: Path, model_endpoint: tuple[str, list[dict]]
+) -> None:
+    binary = Path(os.environ.get("UIKANA_TEST_KERNEL_BINARY", str(NATIVE_BINARY)))
+    if not binary.is_file():
+        pytest.skip("先在 apps/desktop 执行 npm run build:kernel")
+    address, received = model_endpoint
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with _api(tmp_path, address, binary) as (client, _):
+        conversation = (
+            client.post("/api/v1/conversations", json={"title": "中途提问"})
+            .raise_for_status()
+            .json()["id"]
+        )
+        client.put(
+            f"/api/v1/conversations/{conversation}/workspace",
+            json={"workspacePath": str(workspace)},
+        ).raise_for_status()
+
+        def ask(answers: list[dict]) -> list[tuple[str, dict]]:
+            events = []
+            with client.stream(
+                "POST",
+                "/api/v1/chat/stream",
+                json={**_request(conversation, "UIKANA-ASK"), "askUser": True},
+            ) as stream:
+                for event, payload in _events(stream):
+                    events.append((event, payload))
+                    if payload.get("kind") != "question_requested":
+                        continue
+                    assert [q["header"] for q in payload["questions"]] == [
+                        "数据库",
+                        "平台",
+                    ]
+                    assert payload["questions"][1]["multiSelect"] is True
+                    url = (
+                        f"/api/v1/agent-runs/{payload['runId']}"
+                        f"/questions/{payload['id']}"
+                    )
+                    invalid = client.post(
+                        url,
+                        json={
+                            "answers": [
+                                {"questionId": "q1", "selected": ["SQLite", "Postgres"]}
+                            ]
+                        },
+                    )
+                    assert invalid.status_code == 422
+                    run = client.get(
+                        f"/api/v1/agent-runs/{payload['runId']}"
+                    ).raise_for_status()
+                    assert run.json()["questions"][0]["status"] == "pending"
+                    client.post(url, json={"answers": answers}).raise_for_status()
+            assert not any(event == "error" for event, _ in events), events
+            assert events[-1][0] == "done", events
+            assert events[-1][1]["status"] == "completed", events
+            return events
+
+        events = ask(
+            [
+                {"questionId": "q1", "other": "先用 JSON 文件"},
+                {"questionId": "q2", "selected": ["macOS", "Linux"]},
+            ]
+        )
+        resolved = next(p for _, p in events if p.get("kind") == "question_resolved")
+        assert resolved["status"] == "answered"
+        tool_reply = json.dumps(received[-1]["messages"][-1], ensure_ascii=False)
+        assert "in their own words: 先用 JSON 文件" in tool_reply
+        assert "macOS, Linux" in tool_reply
+
+        # 跳过即停下等用户下一条消息：本轮正常结束，不再请求模型。
+        calls = len(received)
+        events = ask([])
+        resolved = next(p for _, p in events if p.get("kind") == "question_resolved")
+        assert resolved["status"] == "skipped"
+        assert len(received) == calls + 1
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="025 固定发行物仅提供 macOS")

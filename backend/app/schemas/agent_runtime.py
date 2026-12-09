@@ -28,6 +28,8 @@ RunStatus = Literal[
     "paused",
 ]
 ApprovalStatus = Literal["pending", "approved", "denied", "expired", "interrupted"]
+# 跳过：用户不替 Agent 作选择，Agent 停下来等下一条消息。
+QuestionStatus = Literal["pending", "answered", "skipped", "expired", "interrupted"]
 DecisionScope = Literal["once", "conversation", "workspace"]
 ToolAuditRecordType = Literal["tool_execution", "approval_decision"]
 ToolAuditEventName = Literal["started", "done", "approval_resolved"]
@@ -207,6 +209,7 @@ class AgentRunOut(BaseModel):
     steps: list[dict[str, Any]] = Field(default_factory=list)
     command_jobs: list[CommandJobOut] = Field(default_factory=list, alias="commandJobs")
     approvals: list["ApprovalOut"] = Field(default_factory=list)
+    questions: list["AgentQuestionOut"] = Field(default_factory=list)
 
 
 class ApprovalDecisionIn(BaseModel):
@@ -231,6 +234,56 @@ class ApprovalOut(BaseModel):
     status: ApprovalStatus
     decision_scope: DecisionScope | None = Field(alias="decisionScope")
     reason: str | None
+    created_at: int = Field(alias="createdAt")
+    resolved_at: int | None = Field(alias="resolvedAt")
+
+
+class QuestionOptionOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    description: str = ""
+
+
+class QuestionItemOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str
+    header: str
+    question: str
+    options: list[QuestionOptionOut]
+    multi_select: bool = Field(alias="multiSelect")
+
+
+class QuestionAnswerIn(BaseModel):
+    """other 为用户自己写的回答，可与多选项同时提交，单选题二者只能有一项。"""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    question_id: str = Field(alias="questionId", min_length=1, max_length=64)
+    selected: list[str] = Field(default_factory=list, max_length=8)
+    other: str = Field(default="", max_length=4096)
+
+
+class QuestionReplyIn(BaseModel):
+    """answers 为空表示跳过。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answers: list[QuestionAnswerIn] = Field(max_length=8)
+
+
+class AgentQuestionOut(BaseModel):
+    """Agent 在回合中向用户提出的一组问题，回答后同一回合继续。"""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: UUID
+    run_id: UUID = Field(alias="runId")
+    conversation_id: str = Field(alias="conversationId")
+    questions: list[QuestionItemOut]
+    status: QuestionStatus
+    answers: list[QuestionAnswerIn] = Field(default_factory=list)
     created_at: int = Field(alias="createdAt")
     resolved_at: int | None = Field(alias="resolvedAt")
 
