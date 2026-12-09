@@ -105,6 +105,7 @@ flowchart LR
 2. **SSE 事件契约(前端 ↔ 业务 API)**
    - 事件类型固定:`message` / `delta` / `done` / `error` / `abort`
    - payload 为 JSON,禁止裸字符串
+   - Agent 提问通过 `message` 传递，`kind` 为 `question_requested` 或 `question_resolved`，见 [029 契约](docs/029-memory-questions-quotes.md)。
    - abort 由客户端主动触发,服务端收到即停止流
 
 3. **胶水契约(前端 ↔ Electron)**
