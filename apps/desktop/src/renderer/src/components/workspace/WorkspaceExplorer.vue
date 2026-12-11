@@ -75,12 +75,6 @@ const sessionAttachments = computed(() =>
     ).values()
   )
 )
-watch(
-  () => ui.explorerDocked,
-  (docked) => {
-    if (!docked) ui.explorerOpen = false
-  }
-)
 const isOpen = computed({
   get: () => ui.explorerOpen,
   set: (value) => {

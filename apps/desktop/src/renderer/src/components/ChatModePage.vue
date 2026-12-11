@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useTemplateRef, watch } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import { ArrowUp, FileText, ImagePlus, MessageCircle, Paperclip, Square, X } from '@lucide/vue'
 import ChatMessage from './chat/ChatMessage.vue'
 import ArchivedConversationLink from './chat/ArchivedConversationLink.vue'
@@ -10,6 +10,7 @@ import { useComposerDraftsStore } from '../stores/composerDrafts'
 import { useInterfaceStore } from '../stores/interface'
 import { useServicesStore } from '../stores/services'
 import { useSettingsStore } from '../stores/settings'
+import { useMessageScroll } from '../lib/useMessageScroll'
 
 const chat = useChatStore()
 const drafts = useComposerDraftsStore()
@@ -50,46 +51,11 @@ const canSend = computed(() => {
     )
   )
 })
-let followLatest = true
-
-function syncScroll(): void {
-  const element = log.value
-  if (!element) return
-  followLatest = element.scrollHeight - element.clientHeight - element.scrollTop < 48
-}
-
-watch(
-  () => chat.activeConversationId,
-  () => {
-    followLatest = true
-  }
-)
-watch(
-  [
-    () => messages.value.at(-1)?.content,
-    () => messages.value.at(-1)?.thinking,
-    () => messages.value.length
-  ],
-  () => {
-    if (followLatest && log.value) log.value.scrollTop = log.value.scrollHeight
-  },
-  { flush: 'post' }
-)
-watch(
-  [() => ui.messageTarget, () => messages.value.length],
-  ([target]) => {
-    if (!target || target.conversationId !== chat.activeConversationId) return
-    const item = log.value?.querySelector(`[data-message-id="${CSS.escape(target.messageId)}"]`)
-    if (!item) return
-    item.scrollIntoView({ block: 'center' })
-    ui.messageTarget = null
-  },
-  { immediate: true, flush: 'post' }
-)
+const { onScroll: syncScroll, followLatest } = useMessageScroll(log, messages, 48)
 
 function submit(): void {
   if (!canSend.value) return
-  followLatest = true
+  followLatest()
   void chat.sendDraft()
 }
 

@@ -13,7 +13,7 @@ import {
   Network,
   BookOpen
 } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useSettingsStore } from '../../stores/settings'
 import ModelSettingsPanel from './ModelSettingsPanel.vue'
@@ -34,6 +34,7 @@ import { useDialogFocus } from '../../lib/useDialogFocus'
 
 const ui = useInterfaceStore()
 const panelRef = ref<HTMLElement | null>(null)
+const contentRef = ref<HTMLElement | null>(null)
 const settingsNavigation = [
   { id: 'model', title: '模型设置', group: 'AI 与工具', icon: SlidersHorizontal },
   { id: 'channels', title: '模型渠道与用量', group: 'AI 与工具', icon: Network },
@@ -60,6 +61,13 @@ const activeTab = computed({
     ui.settingsPage = value
   }
 })
+watch(
+  [isSettingsOpen, activeTab],
+  ([open]) => {
+    if (open && contentRef.value) contentRef.value.scrollTop = 0
+  },
+  { flush: 'post' }
+)
 </script>
 
 <template>
@@ -94,7 +102,11 @@ const activeTab = computed({
             <ArrowLeft :size="16" /><span>返回</span><kbd>Esc</kbd>
           </button>
         </nav>
-        <div class="settings-content" :class="{ 'model-content': activeTab === 'model' }">
+        <div
+          ref="contentRef"
+          class="settings-content"
+          :class="{ 'model-content': activeTab === 'model' }"
+        >
           <div class="settings-content-inner">
             <ModelSettingsPanel v-if="activeTab === 'model'" />
             <ModelChannelsPanel v-else-if="activeTab === 'channels'" />

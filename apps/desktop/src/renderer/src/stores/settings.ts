@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { defineStore } from 'pinia'
+import { defineStore, storeToRefs } from 'pinia'
 import { useServicesStore } from './services'
 import { useInterfaceStore } from './interface'
 import {
@@ -45,7 +45,7 @@ const businessApiBaseUrl = 'http://127.0.0.1:8000'
 export const useSettingsStore = defineStore('settings', () => {
   const servicesStore = useServicesStore()
   // 控制设置面板是否打开。
-  const isSettingsOpen = ref(false)
+  const { isSettingsOpen } = storeToRefs(useInterfaceStore())
 
   // 当前模型配置来自 Python 业务 API，前端不长期保存明文 API Key。
   const settings = ref<ModelSettings>({

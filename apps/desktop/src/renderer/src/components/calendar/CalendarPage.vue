@@ -2,6 +2,7 @@
 import SystemSync from '../organizer/SystemSync.vue'
 import RecurrenceFields from './RecurrenceFields.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { storeToRefs } from 'pinia'
 import { ChevronLeft, ChevronRight, Plus, Repeat, Trash2, X } from '@lucide/vue'
 import {
   calendarApi,
@@ -26,8 +27,13 @@ const weekNames = ['周日', '周一', '周二', '周三', '周四', '周五', '
 const swatches = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#14b8a6']
 
 const ui = useInterfaceStore()
-const view = ref<'week' | 'month'>('week')
-const anchor = ref(startOfDay(new Date()))
+const { calendarView: view } = storeToRefs(ui)
+const anchor = computed({
+  get: () => startOfDay(new Date(ui.calendarAnchor ?? Date.now())),
+  set: (date: Date) => {
+    ui.calendarAnchor = date.getTime()
+  }
+})
 const events = ref<CalendarEvent[]>([])
 const groups = ref<CalendarGroup[]>([])
 const error = ref('')

@@ -729,6 +729,8 @@ export const useChatStore = defineStore('chat', () => {
     if (!selected) return
     const ui = useInterfaceStore()
     const mode = selected.mode ?? 'agent'
+    if (ui.messageTarget && ui.messageTarget.conversationId !== conversationId)
+      ui.messageTarget = null
     activeConversationId.value = conversationId
     if (
       ui.activePage === 'favorites' &&

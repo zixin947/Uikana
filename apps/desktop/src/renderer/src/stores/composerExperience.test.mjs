@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
-import { nextTick } from 'vue'
+import { effectScope, nextTick, shallowRef } from 'vue'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 
 const hook = registerHooks({
@@ -38,6 +38,7 @@ const { useServicesStore } = await import('./services.ts')
 const { useSettingsStore } = await import('./settings.ts')
 const { useInterfaceStore } = await import('./interface.ts')
 const { useConversationPreferencesStore } = await import('./conversationPreferences.ts')
+const { useMessageScroll } = await import('../lib/useMessageScroll.ts')
 const { composerTrigger, removeComposerTrigger, contextMessage, parseMessageContext } =
   await import('../lib/composerContext.ts')
 const { lineDiff } = await import('../lib/lineDiff.ts')
@@ -213,6 +214,86 @@ test('会话草稿、文件与引用独立，切回后保留且改变工作区�
     assert.equal(f.chat.pendingWorkspaceReferences.length, 0)
     assert.equal(f.chat.selectedContextFile.id, 'a-file')
   } finally {
+    f.dispose()
+  }
+})
+
+test('跨会话搜索等目标渲染后定位，历史读回和程序滚动不会把它挤出视口', async () => {
+  const f = fixture()
+  const scope = effectScope()
+  const previousCSS = globalThis.CSS
+  globalThis.CSS = { escape: (value) => value }
+  try {
+    const ui = useInterfaceStore()
+    let canLocate = false
+    const element = {
+      scrollHeight: 1000,
+      clientHeight: 500,
+      scrollTop: 0,
+      querySelector(selector) {
+        assert.equal(selector, '[data-message-id="target"]')
+        return canLocate ? { scrollIntoView: () => (element.scrollTop = 470) } : null
+      }
+    }
+    const rendered = shallowRef([])
+    const { onScroll } = scope.run(() => useMessageScroll(shallowRef(element), rendered))
+    element.scrollTop = 0
+    ui.messageTarget = { conversationId: 'b', messageId: 'target' }
+    f.chat.selectConversation('b')
+    await nextTick()
+    assert.equal(element.scrollTop, 0)
+    assert.equal(ui.messageTarget?.messageId, 'target')
+
+    canLocate = true
+    rendered.value = [{ id: 'target' }]
+    await nextTick()
+    assert.equal(element.scrollTop, 470)
+    assert.equal(ui.messageTarget, null)
+    onScroll()
+    rendered.value = [{ id: 'target' }, { id: 'other' }]
+    await nextTick()
+    assert.equal(element.scrollTop, 470)
+
+    ui.messageTarget = { conversationId: 'b', messageId: 'deleted-target' }
+    f.chat.selectConversation('a')
+    await nextTick()
+    assert.equal(ui.messageTarget, null)
+    assert.equal(element.scrollTop, 1000)
+  } finally {
+    scope.stop()
+    globalThis.CSS = previousCSS
+    f.dispose()
+  }
+})
+
+test('导航在重新创建窗口状态后恢复工具页、日期、设置和来时的会话模式', async () => {
+  const f = fixture()
+  globalThis.window = { localStorage: globalThis.localStorage, removeEventListener: () => {} }
+  const ui = useInterfaceStore()
+  const anotherWindow = createPinia()
+  let restored
+  try {
+    ui.restoreNavigation('chat')
+    assert.equal(ui.activePage, 'chat-mode')
+    ui.showPage('calendar')
+    ui.calendarView = 'month'
+    ui.calendarAnchor = 1797782400000
+    ui.settingsPage = 'channels'
+    ui.isSettingsOpen = true
+    await nextTick()
+    restored = useInterfaceStore(anotherWindow)
+    restored.restoreNavigation('agent')
+    assert.equal(restored.activePage, 'calendar')
+    assert.equal(restored.calendarView, 'month')
+    assert.equal(restored.calendarAnchor, 1797782400000)
+    assert.equal(restored.settingsPage, 'channels')
+    assert.equal(restored.isSettingsOpen, true)
+    restored.returnToConversation()
+    assert.equal(restored.activePage, 'chat-mode')
+  } finally {
+    restored?.dispose()
+    disposePinia(anotherWindow)
+    ui.dispose()
     f.dispose()
   }
 })

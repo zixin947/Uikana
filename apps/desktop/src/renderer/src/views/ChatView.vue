@@ -22,6 +22,7 @@ import QuestionCard from '../components/chat/QuestionCard.vue'
 import SelectionQuote from '../components/chat/SelectionQuote.vue'
 import { buildTurnBlocks, countSteps, groupTurnItems } from '../lib/agentTurn'
 import { useDialogFocus } from '../lib/useDialogFocus'
+import { useMessageScroll } from '../lib/useMessageScroll'
 import { sanitizeExtensionText } from '../stores/extensions'
 import { permissionModes } from '../lib/agentPermissionMode'
 
@@ -126,25 +127,7 @@ function showFileDecisions(): void {
 
 const contextDividerSet = computed(() => new Set(chatStore.activeContextDividers ?? []))
 const messageListRef = ref<HTMLElement | null>(null)
-const followMessages = ref(true)
-watch(
-  [() => ui.messageTarget, activeConversationId, () => activeMessages.value.length],
-  ([target, conversation]) => {
-    if (!target || target.conversationId !== conversation) return
-    const message = messageListRef.value?.querySelector<HTMLElement>(
-      `[data-message-id="${CSS.escape(target.messageId)}"]`
-    )
-    if (!message) return
-    followMessages.value = false
-    message.scrollIntoView({ block: 'center' })
-    ui.messageTarget = null
-  },
-  { flush: 'post' }
-)
-function onMessageScroll(): void {
-  const list = messageListRef.value
-  if (list) followMessages.value = list.scrollHeight - list.scrollTop - list.clientHeight < 80
-}
+const { onScroll: onMessageScroll } = useMessageScroll(messageListRef, activeMessages)
 const approvalDialogRef = ref<HTMLElement | null>(null)
 const resolvingApprovalId = ref('')
 const pendingApproval = computed(
@@ -252,39 +235,6 @@ const retryableAssistantMessageId = computed(() => {
 })
 
 // 消息变化后，等待页面更新完成，再把消息列表滚动到底部。
-async function scrollToBottom(): Promise<void> {
-  await nextTick()
-
-  const messageList = messageListRef.value
-
-  if (!messageList) {
-    return
-  }
-
-  messageList.scrollTop = messageList.scrollHeight
-}
-
-// 监听消息列表变化；用户发送和助手回复时都会自动滚动到底部。
-watch(
-  activeMessages,
-  () => {
-    if (followMessages.value) void scrollToBottom()
-  },
-  {
-    deep: true,
-    flush: 'post'
-  }
-)
-
-watch(
-  activeConversationId,
-  () => {
-    followMessages.value = true
-    void scrollToBottom()
-  },
-  { immediate: true, flush: 'sync' }
-)
-
 onMounted(() => {
   layoutObserver = new ResizeObserver((entries) => {
     ui.workbenchWidth = entries[0]?.contentRect.width ?? window.innerWidth

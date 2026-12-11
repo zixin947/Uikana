@@ -1,9 +1,16 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { parseInterfacePreferences, type ThemeMode } from '../lib/interfacePreferences'
+import {
+  isConversationPage as isConversationRoute,
+  parseWorkbenchNavigation,
+  type ConversationPage,
+  type WorkbenchNavigation
+} from '../lib/workbenchNavigation'
 import type { WindowChromeState } from '../../../preload/windowChromeTypes'
 
 const STORAGE_KEY = 'uikana.interface.v2'
+const NAVIGATION_KEY = 'uikana.navigation.v1'
 
 export type ExplorerExtraTab = 'git' | 'vault' | 'launcher'
 export type ExplorerTab = 'files' | 'changes' | ExplorerExtraTab
@@ -51,12 +58,12 @@ export const useInterfaceStore = defineStore('interface', () => {
   let toastSequence = 0
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
-  let conversationPage = 'chat'
-  const isConversationPage = computed(() =>
-    ['chat', 'chat-mode', 'favorites'].includes(activePage.value)
-  )
+  let conversationPage: ConversationPage = 'chat'
+  const isConversationPage = computed(() => isConversationRoute(activePage.value))
   // 日历打开后需要定位到的日期。
   const calendarTarget = ref<number | null>(null)
+  const calendarView = ref<'week' | 'month'>('week')
+  const calendarAnchor = ref<number | null>(null)
   const archiveTab = ref<'conversations' | 'projects'>('conversations')
   const appMode = ref<'agent' | 'chat'>('agent')
   const workbenchWidth = ref(1024)
@@ -69,6 +76,7 @@ export const useInterfaceStore = defineStore('interface', () => {
         (explorerOpen.value && explorerDocked.value ? preferences.value.explorerWidth : 44)
   )
   const settingsPage = ref('model')
+  const isSettingsOpen = ref(false)
   const compact = computed(() => viewportWidth.value < 860)
   watch(
     [compact, explorerOpen],
@@ -87,6 +95,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   const sidebarVisible = computed(() => !preferences.value.sidebarCollapsed || sidebarOpen.value)
   let media: MediaQueryList | null = null
   let stopWatching: (() => void) | null = null
+  let stopNavigation: (() => void) | null = null
   let stopChrome: (() => void) | null = null
   let chromeLifecycle = 0
   let chromeRevision = -1
@@ -164,6 +173,8 @@ export const useInterfaceStore = defineStore('interface', () => {
     media?.removeEventListener('change', readSystemTheme)
     stopWatching?.()
     stopWatching = null
+    stopNavigation?.()
+    stopNavigation = null
     for (const timer of toastTimers.values()) clearTimeout(timer)
     toastTimers.clear()
     toasts.value = []
@@ -185,7 +196,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   function showPage(page: string): void {
     activePage.value = page
     sidebarOpen.value = false
-    if (isConversationPage.value) conversationPage = page
+    if (isConversationRoute(page)) conversationPage = page
     if (page === 'chat') appMode.value = 'agent'
     else if (page === 'chat-mode') appMode.value = 'chat'
   }
@@ -209,6 +220,48 @@ export const useInterfaceStore = defineStore('interface', () => {
 
   function setAppMode(mode: 'agent' | 'chat'): void {
     showPage(mode === 'chat' ? 'chat-mode' : 'chat')
+  }
+
+  function restoreNavigation(defaultMode: 'agent' | 'chat'): void {
+    if (stopNavigation) return
+    let saved: WorkbenchNavigation | null = null
+    try {
+      saved = parseWorkbenchNavigation(window.localStorage.getItem(NAVIGATION_KEY))
+    } catch {
+      /* 未保存位置时从当前会话恢复。 */
+    }
+    if (saved) {
+      appMode.value = saved.mode
+      conversationPage = saved.conversationPage
+      settingsPage.value = saved.settingsPage
+      isSettingsOpen.value = saved.isSettingsOpen
+      calendarView.value = saved.calendarView
+      calendarAnchor.value = saved.calendarAnchor
+      if (saved.page === 'favorites') openFavorites()
+      else showPage(saved.page)
+    } else {
+      setAppMode(defaultMode)
+    }
+    stopNavigation = watch(
+      [activePage, appMode, settingsPage, isSettingsOpen, calendarView, calendarAnchor],
+      () => {
+        const position: WorkbenchNavigation = {
+          page: activePage.value,
+          conversationPage,
+          mode: appMode.value,
+          settingsPage: settingsPage.value,
+          isSettingsOpen: isSettingsOpen.value,
+          calendarView: calendarView.value,
+          calendarAnchor: calendarAnchor.value
+        }
+        try {
+          window.localStorage.setItem(NAVIGATION_KEY, JSON.stringify(position))
+        } catch {
+          /* 存储不可用时仍保留当前窗口的位置。 */
+        }
+      },
+      { immediate: true, flush: 'post' }
+    )
   }
 
   function dismissToast(id: number): void {
@@ -255,12 +308,16 @@ export const useInterfaceStore = defineStore('interface', () => {
     isConversationPage,
     returnToConversation,
     calendarTarget,
+    calendarView,
+    calendarAnchor,
     openCalendar,
     archiveTab,
     appMode,
     setAppMode,
     openFavorites,
     settingsPage,
+    isSettingsOpen,
+    restoreNavigation,
     initialize,
     dispose,
     setTheme,

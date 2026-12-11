@@ -126,7 +126,7 @@ const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (r
 
   if (reason === 'initial') {
     chatStore.initializeChat()
-    ui.setAppMode(chatStore.activeConversation?.mode ?? 'agent')
+    ui.restoreNavigation(chatStore.activeConversation?.mode ?? 'agent')
     desktop.checkIntro(
       settingsStore.isModelReady || Boolean(settingsStore.routeFor(ui.appMode)?.hasCredential)
     )
