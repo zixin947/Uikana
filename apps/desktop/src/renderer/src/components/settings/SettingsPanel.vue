@@ -90,6 +90,8 @@ watch(
                 v-for="item in settingsNavigation.filter((item) => item.group === group)"
                 :key="item.id"
                 type="button"
+                :title="item.title"
+                :aria-label="item.title"
                 :class="{ active: activeTab === item.id }"
                 :aria-current="activeTab === item.id ? 'page' : undefined"
                 @click="activeTab = item.id"
@@ -98,7 +100,13 @@ watch(
               </button>
             </template>
           </div>
-          <button type="button" class="settings-back" @click="settingsStore.closeSettings">
+          <button
+            type="button"
+            class="settings-back"
+            title="返回"
+            aria-label="返回"
+            @click="settingsStore.closeSettings"
+          >
             <ArrowLeft :size="16" /><span>返回</span><kbd>Esc</kbd>
           </button>
         </nav>

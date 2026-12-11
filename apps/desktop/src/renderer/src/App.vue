@@ -227,13 +227,13 @@ onBeforeUnmount(() => {
     <div v-if="businessReady && businessDataReady" class="app-workspace">
       <IconRail />
       <button
-        v-if="ui.compact && ui.sidebarOpen"
+        v-if="ui.compact && ui.sidebarVisible"
         class="sidebar-backdrop"
         aria-label="关闭侧栏"
         @click="ui.sidebarOpen = false"
       />
       <div
-        v-if="ui.compact ? ui.sidebarOpen : ui.sidebarVisible"
+        v-if="ui.sidebarVisible"
         class="sidebar-container"
         :class="{ floating: ui.compact }"
         :style="{ width: `${ui.preferences.sidebarWidth}px` }"

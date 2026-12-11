@@ -903,6 +903,18 @@ small {
     min-width: 100px;
   }
 }
+@media (max-width: 480px) {
+  .browser-toolbar {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-inline: 8px;
+  }
+  .browser-address {
+    order: -1;
+    flex: 0 0 100%;
+    margin: 0;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .spin,
   .loading-line:after {

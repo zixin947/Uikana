@@ -840,11 +840,16 @@ onBeforeUnmount(() => {
 }
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 20px 12px 28px;
   border-bottom: 1px solid var(--ui-border);
   flex: 0 0 auto;
+}
+.toolbar .ghost {
+  flex: none;
+  white-space: nowrap;
 }
 .segmented {
   display: inline-flex;
@@ -1168,6 +1173,7 @@ onBeforeUnmount(() => {
 }
 .event-dialog {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   width: min(440px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
@@ -1197,6 +1203,7 @@ onBeforeUnmount(() => {
   outline: none;
 }
 .title-input {
+  min-width: 0;
   height: 36px;
   padding: 0 10px;
   font-size: 15px;
@@ -1302,7 +1309,7 @@ onBeforeUnmount(() => {
 }
 .time-fields {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 .time-fields label {
@@ -1312,6 +1319,9 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 .time-fields input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   height: 36px;
   padding: 0 8px;
   color-scheme: light dark;
@@ -1358,8 +1368,10 @@ onBeforeUnmount(() => {
 }
 .event-dialog footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 .hint {
   color: rgba(var(--ui-text-rgb), 0.5);
@@ -1367,6 +1379,8 @@ onBeforeUnmount(() => {
 }
 .actions {
   display: flex;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
   gap: 8px;
 }
 .actions .ghost {
@@ -1390,5 +1404,16 @@ onBeforeUnmount(() => {
 .danger-ghost {
   border-color: transparent;
   color: var(--ui-danger);
+}
+@media (max-width: 440px) {
+  .toolbar {
+    padding-inline: 12px;
+  }
+  .range-label {
+    flex-basis: 100%;
+  }
+  .time-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 </style>

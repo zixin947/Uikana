@@ -81,7 +81,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   watch(
     [compact, explorerOpen],
     ([isCompact, filesOpen]) => {
-      if (isCompact && filesOpen) sidebarOpen.value = false
+      if (!isCompact || filesOpen) sidebarOpen.value = false
     },
     { flush: 'sync' }
   )
@@ -92,7 +92,9 @@ export const useInterfaceStore = defineStore('interface', () => {
         : 'light'
       : preferences.value.theme
   )
-  const sidebarVisible = computed(() => !preferences.value.sidebarCollapsed || sidebarOpen.value)
+  const sidebarVisible = computed(() =>
+    compact.value ? sidebarOpen.value : !preferences.value.sidebarCollapsed
+  )
   let media: MediaQueryList | null = null
   let stopWatching: (() => void) | null = null
   let stopNavigation: (() => void) | null = null

@@ -298,6 +298,42 @@ test('导航在重新创建窗口状态后恢复工具页、日期、设置和�
   }
 })
 
+test('侧栏在 860/859、620 和 390 只按当前布局显示，保留宽窗偏好', () => {
+  const f = fixture()
+  try {
+    const ui = useInterfaceStore()
+    ui.preferences.sidebarCollapsed = false
+    ui.viewportWidth = 860
+    assert.equal(ui.compact, false)
+    assert.equal(ui.sidebarVisible, true)
+    for (const width of [859, 620, 390]) {
+      ui.viewportWidth = width
+      assert.equal(ui.compact, true)
+      assert.equal(ui.sidebarVisible, false)
+      ui.toggleSidebar()
+      assert.equal(ui.sidebarVisible, true)
+      ui.toggleSidebar()
+    }
+    ui.toggleSidebar()
+    ui.explorerOpen = true
+    assert.equal(ui.sidebarVisible, false)
+    ui.toggleSidebar()
+    assert.equal(ui.explorerOpen, false)
+    ui.viewportWidth = 860
+    assert.equal(ui.sidebarOpen, false)
+    assert.equal(ui.sidebarVisible, true)
+    ui.toggleSidebar()
+    assert.equal(ui.sidebarVisible, false)
+    ui.viewportWidth = 859
+    ui.toggleSidebar()
+    assert.equal(ui.sidebarVisible, true)
+    ui.viewportWidth = 860
+    assert.equal(ui.sidebarVisible, false)
+  } finally {
+    f.dispose()
+  }
+})
+
 test('系统文件选择迟到后仍只绑定原会话，上传带原会话身份', async () => {
   const f = fixture()
   try {

@@ -11,7 +11,7 @@ import {
   Settings,
   Trash2
 } from '@lucide/vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { parentDirectory, useVaultStore } from '../../stores/vault'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
@@ -26,6 +26,12 @@ const props = withDefaults(defineProps<{ viewKey?: string; compact?: boolean }>(
 const vault = useVaultStore()
 const ui = useInterfaceStore()
 const settings = useSettingsStore()
+const workspace = ref<HTMLElement | null>(null)
+const workspaceWidth = ref(0)
+const compact = computed(
+  () => props.compact || (workspaceWidth.value > 0 && workspaceWidth.value < 560)
+)
+let workspaceObserver: ResizeObserver | undefined
 const expanded = ref(new Set<string>())
 const showTree = ref(true)
 const source = ref(false)
@@ -51,6 +57,16 @@ const rows = computed(() => {
   append('', 0)
   return result
 })
+
+onMounted(() => {
+  if (!workspace.value) return
+  workspaceWidth.value = workspace.value.clientWidth
+  workspaceObserver = new ResizeObserver(([entry]) => {
+    workspaceWidth.value = entry.contentRect.width
+  })
+  workspaceObserver.observe(workspace.value)
+})
+onBeforeUnmount(() => workspaceObserver?.disconnect())
 
 watch(
   () => vault.summary?.vaultId,
@@ -90,7 +106,7 @@ async function open(entry: VaultEntry): Promise<void> {
     return
   }
   vault.folders.set(props.viewKey, entry.path)
-  if (props.compact) vault.opened.delete(props.viewKey)
+  if (compact.value) vault.opened.delete(props.viewKey)
   if (expanded.value.has(entry.path)) expanded.value.delete(entry.path)
   else {
     expanded.value.add(entry.path)
@@ -184,6 +200,7 @@ async function follow(link: string): Promise<void> {
 
 <template>
   <section
+    ref="workspace"
     class="vault-workspace"
     :class="{ 'vault-compact': compact }"
     aria-label="Obsidian 笔记空间"

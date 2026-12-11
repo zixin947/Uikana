@@ -359,7 +359,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="automations-page">
+  <section class="automations-page" :class="{ 'editing-task': selected && form.schedule }">
     <aside class="task-panel">
       <header class="panel-head" data-window-drag><h1>定时任务</h1></header>
       <button type="button" class="create" :disabled="busy" @click="createTask">
@@ -740,18 +740,18 @@ onBeforeUnmount(() => {
             </p>
             <p class="schedule-summary">{{ describeSchedule(form.schedule) }}</p>
           </div>
-          <footer>
-            <button
-              type="button"
-              class="run-once"
-              :disabled="busy || selected.running || !form.prompt.trim()"
-              @click="runOnce"
-            >
-              <Play :size="14" />{{ selected.running ? '运行中…' : '运行一次' }}
-            </button>
-          </footer>
         </aside>
       </div>
+      <footer class="editor-footer">
+        <button
+          type="button"
+          class="run-once"
+          :disabled="busy || selected.running || !form.prompt.trim()"
+          @click="runOnce"
+        >
+          <Play :size="14" />{{ selected.running ? '运行中…' : '运行一次' }}
+        </button>
+      </footer>
     </main>
   </section>
 </template>
@@ -1056,13 +1056,15 @@ onBeforeUnmount(() => {
 
 /* ---- 编辑页 ---- */
 .editor {
-  display: flex;
+  display: grid;
   flex: 1;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
-  flex-direction: column;
 }
 .editor-bar {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1073,6 +1075,8 @@ onBeforeUnmount(() => {
 .back {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   gap: 6px;
   border: 0;
   background: transparent;
@@ -1112,11 +1116,10 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 .editor-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
+  display: contents;
 }
 .compose {
+  grid-row: 2 / 4;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -1162,8 +1165,7 @@ onBeforeUnmount(() => {
 }
 .config {
   display: flex;
-  width: 340px;
-  flex: 0 0 340px;
+  min-width: 0;
   min-height: 0;
   flex-direction: column;
   border-left: 1px solid var(--ui-border);
@@ -1330,9 +1332,11 @@ onBeforeUnmount(() => {
   color: rgba(var(--ui-text-rgb), 0.45);
   font-size: 12px;
 }
-.config footer {
+.editor-footer {
+  grid-column: 2;
   padding: 12px 18px 16px;
   border-top: 1px solid var(--ui-border);
+  border-left: 1px solid var(--ui-border);
 }
 .run-once {
   display: inline-flex;
@@ -1356,15 +1360,19 @@ onBeforeUnmount(() => {
 
 /* ---- 窄窗口：配置排到任务描述下方，列表收窄 ---- */
 @container (max-width: 960px) {
+  .editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .editor-body {
+    display: flex;
     flex-direction: column;
+    min-height: 0;
     overflow-y: auto;
   }
   .compose {
     flex: 0 0 auto;
   }
   .config {
-    width: auto;
     flex: 0 0 auto;
     border-top: 1px solid var(--ui-border);
     border-left: 0;
@@ -1373,16 +1381,26 @@ onBeforeUnmount(() => {
     flex: none;
     overflow: visible;
   }
-  .config footer {
-    position: sticky;
-    bottom: 0;
-    background: var(--ui-bg);
+  .editor-footer {
+    grid-column: 1;
+    border-left: 0;
   }
 }
 @container (max-width: 700px) {
   .task-panel {
     width: 210px;
     flex-basis: 210px;
+  }
+}
+@container (max-width: 480px) {
+  .automations-page.editing-task .task-panel,
+  .intro {
+    display: none;
+  }
+  .task-panel {
+    flex: 1;
+    min-width: 0;
+    border-right: 0;
   }
 }
 </style>

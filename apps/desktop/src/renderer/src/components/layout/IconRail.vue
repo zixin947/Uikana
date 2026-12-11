@@ -202,6 +202,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry"
         :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
         :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+        :aria-expanded="ui.sidebarVisible"
         @click="ui.toggleSidebar"
       >
         <span class="rail-icon"><PanelLeft /></span>
