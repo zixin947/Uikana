@@ -108,7 +108,6 @@ async function openQuickHistory(): Promise<void> {
     quickError.value = '会话暂未加载，请稍后重试。'
     return
   }
-  ui.showPage('chat')
   chat.selectConversation(record.id)
   desktop.markRead(record.id)
   desktop.quickOpen = false
@@ -181,7 +180,7 @@ async function attachScreenshot(): Promise<void> {
       return
     }
     draft.images.push(item)
-    ui.showPage('chat')
+    ui.returnToConversation()
     ui.notify('截图已加入当前 Agent 输入框')
     desktop.captureOpen = false
   } catch (error) {

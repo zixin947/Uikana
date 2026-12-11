@@ -518,6 +518,32 @@ export const useChatStore = defineStore('chat', () => {
       (conversation) => conversation.id === activeConversationId.value
     )
   })
+  const activeConversationArchived = computed(() =>
+    activeConversation.value
+      ? useConversationPreferencesStore().isConversationArchived(activeConversation.value)
+      : false
+  )
+  const visibleConversationId = computed(() => {
+    const ui = useInterfaceStore()
+    const conversation = activeConversation.value
+    if (!ui.isConversationPage || !conversation) return ''
+    if (
+      ui.activePage === 'favorites' &&
+      !useConversationPreferencesStore().isStarred(conversation.id)
+    )
+      return ''
+    return conversation.id
+  })
+  const recentByMode: Record<ConversationMode, string> = { agent: '', chat: '' }
+  watch(
+    activeConversationId,
+    () => {
+      const conversation = activeConversation.value
+      if (conversation && !activeConversationArchived.value)
+        recentByMode[conversation.mode ?? 'agent'] = conversation.id
+    },
+    { flush: 'sync' }
+  )
 
   // 取出当前会话对应的消息列表。
   const activeMessages = computed(() => {
@@ -689,9 +715,10 @@ export const useChatStore = defineStore('chat', () => {
   function restoreModeConversation(mode: ConversationMode): void {
     if (activeConversation.value && (activeConversation.value.mode ?? 'agent') === mode) return
     const preferences = useConversationPreferencesStore()
-    const next = conversations.value.find(
+    const available = conversations.value.filter(
       (item) => (item.mode ?? 'agent') === mode && !preferences.isConversationArchived(item)
     )
+    const next = available.find((item) => item.id === recentByMode[mode]) ?? available[0]
     if (next) selectConversation(next.id)
     else createConversation(null, undefined, mode)
   }
@@ -699,12 +726,19 @@ export const useChatStore = defineStore('chat', () => {
   // 切换聊天面板到一个已经存在的会话。
   function selectConversation(conversationId: string): void {
     const selected = conversations.value.find((item) => item.id === conversationId)
+    if (!selected) return
     const ui = useInterfaceStore()
-    if (selected && ['chat', 'chat-mode'].includes(ui.activePage)) {
-      const mode = selected.mode ?? 'agent'
-      if (ui.appMode !== mode) ui.setAppMode(mode)
-    }
+    const mode = selected.mode ?? 'agent'
     activeConversationId.value = conversationId
+    if (
+      ui.activePage === 'favorites' &&
+      useConversationPreferencesStore().isStarred(conversationId)
+    ) {
+      ui.appMode = mode
+      ui.sidebarOpen = false
+    } else {
+      ui.setAppMode(mode)
+    }
     queueChatHistoryMutation(async () => {
       await saveDesktopStateRemote(conversationId)
     }, '保存当前会话失败')
@@ -977,13 +1011,14 @@ export const useChatStore = defineStore('chat', () => {
       if (!ownsRuntime(previousOwner) || requestNumber !== historyReadNumber) return
       const loadedConversations = data.conversations.map(normalizeConversation)
       const loadedFolders = (data.folders ?? []).map(normalizeFolder)
-      const activeId = data.activeConversationId ?? loadedConversations[0]?.id ?? ''
+      const active =
+        loadedConversations.find((item) => item.id === activeConversationId.value) ??
+        loadedConversations.find((item) => item.id === data.activeConversationId) ??
+        loadedConversations[0]
 
       folders.value = loadedFolders
       conversations.value = loadedConversations
-      activeConversationId.value = loadedConversations.some((item) => item.id === activeId)
-        ? activeId
-        : (loadedConversations[0]?.id ?? '')
+      activeConversationId.value = active?.id ?? ''
 
       const nextMessages: Record<string, ChatMessage[]> = {}
       const nextContextDividers: Record<string, string[]> = {}
@@ -1533,6 +1568,7 @@ export const useChatStore = defineStore('chat', () => {
       messages.value[conversation.id] = data.messages.map(normalizeMessage)
       contextDividers.value[conversation.id] = [...new Set(data.contextDividers ?? [])]
       activeConversationId.value = conversation.id
+      useInterfaceStore().setAppMode(conversation.mode ?? 'agent')
     } catch (error) {
       chatHistoryError.value = getReadableErrorMessage(error, '创建分支会话失败')
     } finally {
@@ -3595,6 +3631,8 @@ export const useChatStore = defineStore('chat', () => {
     isCheckingWorkspaceAccess,
     isSavingToolSettings,
     activeConversation,
+    activeConversationArchived,
+    visibleConversationId,
     activeMessages,
     activeAgentRuns,
     cancellingRuns,

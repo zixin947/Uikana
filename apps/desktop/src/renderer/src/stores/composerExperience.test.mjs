@@ -37,6 +37,7 @@ const { useChatStore } = await import('./chat.ts')
 const { useServicesStore } = await import('./services.ts')
 const { useSettingsStore } = await import('./settings.ts')
 const { useInterfaceStore } = await import('./interface.ts')
+const { useConversationPreferencesStore } = await import('./conversationPreferences.ts')
 const { composerTrigger, removeComposerTrigger, contextMessage, parseMessageContext } =
   await import('../lib/composerContext.ts')
 const { lineDiff } = await import('../lib/lineDiff.ts')
@@ -131,6 +132,66 @@ test('光标中段补全保留后续文字，邮件和 compact 不被联想吞�
   assert.equal(composerTrigger('/compact', 8), null)
   assert.equal(composerTrigger('使用 /画图', 6).kind, '/')
   assert.equal(composerTrigger('调用 #search', 10).kind, '#')
+})
+
+test('收藏跳转以实际会话为准，跨项目时同步工作区与导航', () => {
+  const f = fixture()
+  try {
+    globalThis.window = { localStorage: globalThis.localStorage }
+    const ui = useInterfaceStore()
+    const preferences = useConversationPreferencesStore()
+    preferences.setStarred('a', true)
+    ui.openFavorites()
+    assert.equal(f.chat.visibleConversationId, 'a')
+    f.chat.selectConversation('b')
+    assert.equal(ui.activePage, 'chat')
+    assert.equal(f.chat.visibleConversationId, 'b')
+    assert.equal(f.chat.activeWorkspace.workspacePath, '/workspace/b')
+
+    preferences.setStarred('b', true)
+    ui.openFavorites()
+    f.chat.selectConversation('a')
+    assert.equal(ui.activePage, 'favorites')
+    assert.equal(f.chat.visibleConversationId, 'a')
+    preferences.setStarred('a', false)
+    assert.equal(f.chat.visibleConversationId, '')
+  } finally {
+    f.dispose()
+  }
+})
+
+test('来回切换模式保留各自的会话，工具页返回仍是原模式', () => {
+  const f = fixture()
+  try {
+    globalThis.window = { localStorage: globalThis.localStorage }
+    const ui = useInterfaceStore()
+    f.chat.conversations.push({ ...f.chat.conversations[0], id: 'pure', mode: 'chat' })
+    f.chat.selectConversation('b')
+    ui.setAppMode('chat')
+    f.chat.restoreModeConversation('chat')
+    assert.equal(f.chat.visibleConversationId, 'pure')
+
+    ui.showPage('archived')
+    assert.equal(f.chat.visibleConversationId, '')
+    ui.returnToConversation()
+    assert.equal(ui.activePage, 'chat-mode')
+    assert.equal(f.chat.visibleConversationId, 'pure')
+
+    ui.setAppMode('agent')
+    f.chat.restoreModeConversation('agent')
+    assert.equal(f.chat.visibleConversationId, 'b')
+    useConversationPreferencesStore().setPreference('archived', 'b', true)
+    f.chat.selectConversation('b')
+    assert.equal(f.chat.visibleConversationId, 'b')
+    assert.equal(f.chat.activeConversationArchived, true)
+    ui.setAppMode('chat')
+    f.chat.restoreModeConversation('chat')
+    ui.setAppMode('agent')
+    f.chat.restoreModeConversation('agent')
+    assert.equal(f.chat.visibleConversationId, 'a')
+  } finally {
+    f.dispose()
+  }
 })
 
 test('会话草稿、文件与引用独立，切回后保留且改变工作区只清理路径引用', () => {

@@ -246,7 +246,7 @@ async function bindWorkspace(): Promise<void> {
 }
 
 function dismiss(): void {
-  if (props.expanded) ui.setAppMode(ui.appMode)
+  if (props.expanded) ui.returnToConversation()
   else ui.commandActivityOpen = false
 }
 </script>

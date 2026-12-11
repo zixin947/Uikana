@@ -236,7 +236,6 @@ function chooseFavoriteSort(sort: FavoriteSort): void {
 
 function openFavorite(conversationId: string): void {
   closeMenus()
-  ui.favoriteOpenId = conversationId
   chatStore.selectConversation(conversationId)
 }
 
@@ -262,14 +261,9 @@ let activityTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let activityRead: AbortController | undefined
 
-const activeFolderId = computed(() => {
-  return (
-    conversations.value.find((conversation) => conversation.id === activeConversationId.value)
-      ?.folderId ?? null
-  )
-})
-
-const currentGroupKey = computed(() => activeFolderId.value ?? UNGROUPED_KEY)
+const currentGroupKey = computed(() =>
+  chatStore.visibleConversationId ? (chatStore.activeConversation?.folderId ?? UNGROUPED_KEY) : null
+)
 
 const folderGroups = computed<SessionGroup[]>(() => {
   return activeFolders.value
@@ -655,17 +649,23 @@ watch(
     if (page !== 'favorites') return
     favoriteQuery.value = ''
     favoriteSortOpen.value = false
+  }
+)
+watch(
+  () => (ui.activePage === 'favorites' ? chatStore.visibleConversationId : null),
+  (id) => {
+    if (id === null) return
     favoriteFilter.value = allFavorites.value.some(
-      (entry) => entry.conversation.id === ui.favoriteOpenId && entry.archived
+      (entry) => entry.conversation.id === id && entry.archived
     )
       ? 'archived'
       : 'active'
-  }
+  },
+  { immediate: true }
 )
 
 function handleSelectConversation(conversationId: string): void {
   closeMenus()
-  ui.setAppMode(ui.appMode)
   chatStore.selectConversation(conversationId)
 }
 
@@ -1137,12 +1137,14 @@ function clearDragState(): void {
             <div
               class="favorite-row"
               :class="{
-                active: ui.favoriteOpenId === entry.conversation.id,
+                active: chatStore.visibleConversationId === entry.conversation.id,
                 'menu-open': openConversationMenuId === entry.conversation.id
               }"
               role="button"
               tabindex="0"
-              :aria-current="ui.favoriteOpenId === entry.conversation.id ? 'true' : undefined"
+              :aria-current="
+                chatStore.visibleConversationId === entry.conversation.id ? 'true' : undefined
+              "
               @click="openFavorite(entry.conversation.id)"
               @keydown="handleFavoriteKeydown($event, entry.conversation.id)"
               @contextmenu.prevent="toggleConversationMenu(entry.conversation.id, $event)"
@@ -1435,14 +1437,16 @@ function clearDragState(): void {
                 :class="[
                   `status-${sessionStatus(conversation.id)}`,
                   {
-                    active: conversation.id === activeConversationId,
+                    active: conversation.id === chatStore.visibleConversationId,
                     dragging: draggingConversationId === conversation.id,
                     'menu-open': openConversationMenuId === conversation.id
                   }
                 ]"
                 role="button"
                 tabindex="0"
-                :aria-current="conversation.id === activeConversationId ? 'true' : undefined"
+                :aria-current="
+                  conversation.id === chatStore.visibleConversationId ? 'true' : undefined
+                "
                 :draggable="
                   conversation.mode !== 'chat' && editingConversationId !== conversation.id
                 "

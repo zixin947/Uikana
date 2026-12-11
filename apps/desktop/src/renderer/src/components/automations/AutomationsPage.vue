@@ -30,12 +30,10 @@ import {
   type ScheduleKind
 } from '../../lib/scheduleApi'
 import { useChatStore } from '../../stores/chat'
-import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
 
 const POLL_MS = 4000
 const chat = useChatStore()
-const ui = useInterfaceStore()
 const settingsStore = useSettingsStore()
 const { folders } = storeToRefs(chat)
 
@@ -327,7 +325,6 @@ async function openRun(run: AutomationRun): Promise<void> {
   if (!chat.conversations.some((item) => item.id === run.conversationId)) {
     await chat.loadChatHistory()
   }
-  ui.showPage('chat')
   chat.selectConversation(run.conversationId)
 }
 

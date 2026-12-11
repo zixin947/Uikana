@@ -13,6 +13,7 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import ArchivedConversationLink from './ArchivedConversationLink.vue'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
 import type { WorkspaceAccessStatus } from '../../stores/chat'
@@ -239,6 +240,7 @@ function handleToggleTerminal(): void {
           :title="project.workspacePath || project.name"
           >{{ project.name }}</span
         >
+        <ArchivedConversationLink />
         <span
           v-if="activeWorkspace.workspacePath && accessStatus !== 'ok'"
           class="access-status"

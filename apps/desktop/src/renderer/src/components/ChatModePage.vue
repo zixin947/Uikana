@@ -2,6 +2,7 @@
 import { computed, ref, useTemplateRef, watch } from 'vue'
 import { ArrowUp, FileText, ImagePlus, MessageCircle, Paperclip, Square, X } from '@lucide/vue'
 import ChatMessage from './chat/ChatMessage.vue'
+import ArchivedConversationLink from './chat/ArchivedConversationLink.vue'
 import ComposerInput from './chat/ComposerInput.vue'
 import SelectionQuote from './chat/SelectionQuote.vue'
 import { useChatStore } from '../stores/chat'
@@ -109,6 +110,7 @@ function configureModels(): void {
       <MessageCircle :size="16" aria-hidden="true" />
       <h1>{{ chat.activeConversation?.title || '新对话' }}</h1>
       <span>Chat</span>
+      <ArchivedConversationLink />
     </header>
     <div ref="log" class="chat-mode-log" @scroll.passive="syncScroll">
       <div v-if="!messages.length" class="chat-mode-empty">

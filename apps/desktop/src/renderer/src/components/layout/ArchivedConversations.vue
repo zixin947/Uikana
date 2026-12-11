@@ -35,7 +35,6 @@ const projectConversations = computed(() => {
 })
 
 function open(id: string): void {
-  ui.showPage('chat')
   chat.selectConversation(id)
 }
 
@@ -56,7 +55,7 @@ function restoreProject(id: string): void {
 <template>
   <section class="archive" aria-label="已归档">
     <header data-window-drag>
-      <button type="button" aria-label="返回会话" @click="ui.showPage('chat')">
+      <button type="button" aria-label="返回会话" @click="ui.returnToConversation">
         <ArrowLeft :size="17" />
       </button>
       <h1>已归档</h1>

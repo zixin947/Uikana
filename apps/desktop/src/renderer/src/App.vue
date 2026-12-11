@@ -45,8 +45,7 @@ let releaseDesktop: (() => void) | undefined
 const { businessDataReady, businessReady, showBlockingRecovery } = storeToRefs(servicesStore)
 const conversationVisible = computed(
   () =>
-    ['chat', 'chat-mode'].includes(ui.activePage) ||
-    (ui.activePage === 'favorites' && !!ui.favoriteOpenId)
+    !!chatStore.visibleConversationId || ui.activePage === 'chat' || ui.activePage === 'chat-mode'
 )
 const pureChatVisible = computed(
   () => ui.activePage === 'chat-mode' || chatStore.activeConversation?.mode === 'chat'
@@ -160,7 +159,6 @@ watch(
       chatStore.conversations.some((item) => item.id === request.conversationId)
     if (!exists()) await chatStore.loadChatHistory()
     if (!exists()) return ui.notify('结果会话已删除。', 'error')
-    ui.showPage('chat')
     chatStore.selectConversation(request.conversationId)
   },
   { immediate: true }
@@ -255,7 +253,7 @@ onBeforeUnmount(() => {
         <ChatView v-if="!pureChatVisible" v-show="conversationVisible" />
         <ChatModePage v-else-if="conversationVisible" />
         <section
-          v-if="ui.activePage === 'favorites' && !ui.favoriteOpenId"
+          v-if="ui.activePage === 'favorites' && !conversationVisible"
           class="favorites-empty"
           data-window-drag
         >

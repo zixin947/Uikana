@@ -51,13 +51,14 @@ export const useInterfaceStore = defineStore('interface', () => {
   let toastSequence = 0
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const activePage = ref('chat')
+  let conversationPage = 'chat'
+  const isConversationPage = computed(() =>
+    ['chat', 'chat-mode', 'favorites'].includes(activePage.value)
+  )
   // 日历打开后需要定位到的日期。
   const calendarTarget = ref<number | null>(null)
   const archiveTab = ref<'conversations' | 'projects'>('conversations')
-  // 侧栏顶部的 Agent / Chat 模式；Chat 目前是占位页。
   const appMode = ref<'agent' | 'chat'>('agent')
-  // 收藏页右侧打开的会话；为空时显示收藏页引导。
-  const favoriteOpenId = ref<string | null>(null)
   const workbenchWidth = ref(1024)
   const explorerDocked = computed(() => workbenchWidth.value >= 820)
   const previewDocked = computed(
@@ -184,8 +185,14 @@ export const useInterfaceStore = defineStore('interface', () => {
   function showPage(page: string): void {
     activePage.value = page
     sidebarOpen.value = false
+    if (isConversationPage.value) conversationPage = page
     if (page === 'chat') appMode.value = 'agent'
     else if (page === 'chat-mode') appMode.value = 'chat'
+  }
+
+  function returnToConversation(): void {
+    if (conversationPage === 'favorites') openFavorites()
+    else showPage(conversationPage)
   }
 
   function openCalendar(at: number): void {
@@ -194,8 +201,7 @@ export const useInterfaceStore = defineStore('interface', () => {
   }
 
   // 进入收藏页会展开侧栏；当前会话已收藏时继续显示它。
-  function openFavorites(openId: string | null): void {
-    favoriteOpenId.value = openId
+  function openFavorites(): void {
     showPage('favorites')
     if (compact.value) sidebarOpen.value = true
     else preferences.value.sidebarCollapsed = false
@@ -246,12 +252,13 @@ export const useInterfaceStore = defineStore('interface', () => {
     notify,
     dismissToast,
     activePage,
+    isConversationPage,
+    returnToConversation,
     calendarTarget,
     openCalendar,
     archiveTab,
     appMode,
     setAppMode,
-    favoriteOpenId,
     openFavorites,
     settingsPage,
     initialize,

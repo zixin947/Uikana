@@ -158,7 +158,6 @@ async function quote(child: Conversation, message: ChatMessage): Promise<void> {
     }
     draft.snapshots.push({ id, name: '子会话 · ' + child.title, content, size })
   }
-  ui.showPage('chat')
   chat.selectConversation(child.parentId)
   ui.notify('已加入父会话草稿')
 }
@@ -167,7 +166,7 @@ async function quote(child: Conversation, message: ChatMessage): Promise<void> {
 <template>
   <section class="child-page">
     <header class="child-header" data-window-drag>
-      <button type="button" aria-label="返回对话" @click="ui.showPage('chat')">
+      <button type="button" aria-label="返回对话" @click="ui.returnToConversation">
         <ArrowLeft :size="16" />
       </button>
       <GitFork :size="16" />

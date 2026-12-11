@@ -149,7 +149,7 @@ function referencePage(): void {
   }
   const title = tab.title.replace(/[\r\n\t]/g, ' ').trim()
   chat.draft = [chat.draft.trimEnd(), title + '\n' + tab.url].filter(Boolean).join('\n\n')
-  ui.showPage('chat')
+  ui.returnToConversation()
   ui.notify('网页已引用到当前对话')
   void nextTick(() =>
     document.querySelector<HTMLTextAreaElement>('[aria-label="输入消息"]')?.focus()

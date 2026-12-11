@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
-import { MessageSquare, Plus, X } from '@lucide/vue'
+import { Archive, MessageSquare, Plus, X } from '@lucide/vue'
 import { useChatStore } from '../../stores/chat'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
-import { useInterfaceStore } from '../../stores/interface'
 import { useDesktopFeaturesStore } from '../../stores/desktopFeatures'
 
 const chat = useChatStore()
 const preferences = useConversationPreferencesStore()
-const ui = useInterfaceStore()
 const desktop = useDesktopFeaturesStore()
 const opened = computed({
   get: () => desktop.openedTabs,
@@ -19,7 +17,9 @@ const opened = computed({
 const tabs = computed(() =>
   opened.value.flatMap((id) => {
     const item = chat.conversations.find((candidate) => candidate.id === id)
-    return item && !preferences.isConversationArchived(item) ? [item] : []
+    if (!item) return []
+    const archived = preferences.isConversationArchived(item)
+    return !archived || id === chat.visibleConversationId ? [{ item, archived }] : []
   })
 )
 watch(
@@ -39,12 +39,11 @@ function createConversation(): void {
   chat.createConversationInMode()
 }
 function activate(id: string): void {
-  ui.showPage('chat')
   chat.selectConversation(id)
 }
 function close(id: string): void {
-  const index = tabs.value.findIndex((item) => item.id === id)
-  const next = tabs.value[index + 1]?.id || tabs.value[index - 1]?.id
+  const index = tabs.value.findIndex(({ item }) => item.id === id)
+  const next = tabs.value[index + 1]?.item.id || tabs.value[index - 1]?.item.id
   if (id === chat.activeConversationId && !next) return
   opened.value = opened.value.filter((item) => item !== id)
   if (id === chat.activeConversationId && next) activate(next)
@@ -64,13 +63,10 @@ function drop(event: DragEvent, target: string): void {
 <template>
   <nav class="session-tabs" aria-label="已打开的会话" data-window-drag>
     <div
-      v-for="tab in tabs"
+      v-for="{ item: tab, archived } in tabs"
       :key="tab.id"
       class="session-tab"
-      :class="{
-        active:
-          tab.id === chat.activeConversationId && ['chat', 'chat-mode'].includes(ui.activePage)
-      }"
+      :class="{ active: tab.id === chat.visibleConversationId }"
       draggable="true"
       @dragstart="start($event, tab.id)"
       @dragover.prevent
@@ -78,11 +74,13 @@ function drop(event: DragEvent, target: string): void {
     >
       <button
         class="tab-select"
-        :title="tab.title"
-        :aria-current="tab.id === chat.activeConversationId ? 'page' : undefined"
+        :title="archived ? tab.title + ' · 已归档' : tab.title"
+        :aria-current="tab.id === chat.visibleConversationId ? 'page' : undefined"
         @click="activate(tab.id)"
       >
-        <MessageSquare :size="13" /><span>{{ tab.title }}</span>
+        <Archive v-if="archived" :size="13" aria-label="已归档" />
+        <MessageSquare v-else :size="13" />
+        <span>{{ tab.title }}</span>
         <i v-if="desktop.unread.includes(tab.id)" class="tab-unread" aria-label="有未读结果"></i>
       </button>
       <button

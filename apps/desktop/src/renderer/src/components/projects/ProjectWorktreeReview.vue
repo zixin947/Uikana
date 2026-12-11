@@ -77,7 +77,6 @@ async function open(terminal = false): Promise<void> {
         await terminals.register(await window.api.terminal.start(id, { cols: 80, rows: 24 }))
       }
     }
-    ui.showPage('chat')
     chat.selectConversation(id)
     if (terminal) ui.showPage('terminal-input')
     else {

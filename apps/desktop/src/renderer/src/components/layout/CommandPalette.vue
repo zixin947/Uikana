@@ -78,7 +78,6 @@ function close(): void {
 function open(id: string, messageId?: string): void {
   if (messageId) ui.messageTarget = { conversationId: id, messageId }
   else ui.messageTarget = null
-  ui.showPage('chat')
   chat.selectConversation(id)
   close()
 }
@@ -89,7 +88,7 @@ function configure(page: string): void {
 }
 function openFile(entry: WorkspaceEntry): void {
   workspace.activateConversation(chat.activeConversationId)
-  ui.showPage('chat')
+  ui.setAppMode(chat.activeConversation?.mode ?? 'agent')
   ui.explorerOpen = true
   ui.explorerTab = 'files'
   close()

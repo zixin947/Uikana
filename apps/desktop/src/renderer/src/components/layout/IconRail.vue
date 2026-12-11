@@ -126,9 +126,11 @@ function enterProject(folderId: string): void {
       (best, item) => (!best || best.updatedAt < item.updatedAt ? item : best),
       undefined
     )
-  ui.showPage('chat')
   if (latest) chatStore.selectConversation(latest.id)
-  else chatStore.createConversation(folderId)
+  else {
+    ui.setAppMode('agent')
+    chatStore.createConversation(folderId)
+  }
 }
 
 async function importProject(): Promise<void> {
@@ -147,19 +149,12 @@ function isActive(item: RailItem): boolean {
   return ui.activePage === item.id
 }
 
-function openFavorites(): void {
-  const item = chatStore.activeConversation
-  const keepOpen =
-    item && preferences.isStarred(item.id) && !preferences.isConversationArchived(item)
-  ui.openFavorites(keepOpen ? item.id : null)
-}
-
 function open(item: RailItem): void {
   popover.value = null
   if (item.settings) {
     ui.settingsPage = item.id
     settings.openSettings()
-  } else if (item.id === 'favorites') openFavorites()
+  } else if (item.id === 'favorites') ui.openFavorites()
   else ui.showPage(item.id)
 }
 
@@ -216,7 +211,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry"
         title="返回首页"
         aria-label="返回首页"
-        @click="ui.setAppMode(ui.appMode)"
+        @click="ui.returnToConversation"
       >
         <span class="rail-icon"><House /></span>
       </button>

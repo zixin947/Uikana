@@ -24,7 +24,7 @@ onBeforeUnmount(() => drafts.clearSecrets(props.pageId))
 <template>
   <section v-if="definition" class="integration-page" :class="{ embedded }">
     <header class="page-header" data-window-drag>
-      <button v-if="!embedded" class="back" aria-label="返回会话" @click="ui.showPage('chat')">
+      <button v-if="!embedded" class="back" aria-label="返回会话" @click="ui.returnToConversation">
         <ArrowLeft :size="18" />
       </button>
       <div>
