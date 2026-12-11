@@ -19,6 +19,7 @@ export const useVaultStore = defineStore('vault', () => {
   const notes = reactive(new Map<string, Draft>())
   const opened = reactive(new Map<string, string>())
   const folders = reactive(new Map<string, string>())
+  const expandedDirectories = reactive(new Map<string, Set<string>>())
   const loading = reactive(new Set<string>())
   let settingsVersion = 0
 
@@ -32,6 +33,7 @@ export const useVaultStore = defineStore('vault', () => {
       notes.clear()
       opened.clear()
       folders.clear()
+      expandedDirectories.clear()
       loading.clear()
     }
     summary.value = value
@@ -97,6 +99,13 @@ export const useVaultStore = defineStore('vault', () => {
     } catch (cause) {
       if (summary.value?.vaultId === vault.vaultId) report(cause)
     }
+  }
+
+  function expandDirectory(view: string, path: string): void {
+    const expanded = expandedDirectories.get(view)
+    if (expanded) expanded.add(path)
+    else expandedDirectories.set(view, new Set([path]))
+    if (!tree.has(path)) void list(path)
   }
 
   function track(note: VaultNote): void {
@@ -260,6 +269,7 @@ export const useVaultStore = defineStore('vault', () => {
     notes,
     opened,
     folders,
+    expandedDirectories,
     loading,
     report,
     loadConfig,
@@ -267,6 +277,7 @@ export const useVaultStore = defineStore('vault', () => {
     selectCandidate,
     updateSettings,
     list,
+    expandDirectory,
     openNote,
     save,
     createNote,

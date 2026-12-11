@@ -5,13 +5,13 @@ import {
   Blocks,
   Bookmark,
   CalendarDays,
-  Check,
   Clock,
   Folder,
   FolderOpen,
   GitBranch,
   GitFork,
   House,
+  Info,
   LayoutGrid,
   LibraryBig,
   ListTodo,
@@ -27,7 +27,6 @@ import { useChatStore, type ConversationFolder } from '../../stores/chat'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
-import { useServicesStore } from '../../stores/services'
 
 interface RailItem {
   id: string
@@ -41,7 +40,6 @@ const ui = useInterfaceStore()
 const chatStore = useChatStore()
 const preferences = useConversationPreferencesStore()
 const settings = useSettingsStore()
-const services = useServicesStore()
 const favoriteDropActive = ref(false)
 
 // 依次展示日程、Obsidian、收藏、知识库、定时任务和 MCP/Skills。
@@ -286,12 +284,11 @@ function handleFavoriteDrop(event: DragEvent): void {
     <footer class="rail-group">
       <button
         class="rail-entry"
-        :class="{ healthy: services.overall === 'ready' }"
-        :title="`服务状态 ${services.overall}`"
-        aria-label="查看服务状态"
+        title="关于与更新"
+        aria-label="关于与更新"
         @click="openSettings('updates')"
       >
-        <span class="rail-icon"><Check /></span>
+        <span class="rail-icon"><Info /></span>
       </button>
       <button
         class="rail-entry rail-avatar"
@@ -433,8 +430,7 @@ footer.rail-group {
   outline: 2px solid rgba(var(--ui-accent-rgb), 0.6);
   outline-offset: 2px;
 }
-.rail-entry[data-active='true'],
-.rail-entry.healthy {
+.rail-entry[data-active='true'] {
   background: rgba(var(--ui-text-rgb), 0.1);
   color: var(--ui-text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);

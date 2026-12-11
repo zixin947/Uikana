@@ -2298,6 +2298,6 @@ function stopGenerationTimer(): void {
   cursor: default;
 }
 .composer-panel :deep(textarea::placeholder) {
-  color: rgba(var(--ui-text-rgb), 0.35);
+  color: var(--ui-muted);
 }
 </style>

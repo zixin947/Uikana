@@ -1163,7 +1163,7 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .message-time {
   font-size: 13px;
   font-variant-numeric: tabular-nums;
-  color: rgba(var(--ui-text-rgb), 0.45);
+  color: var(--ui-muted);
 }
 .message.user .message-action {
   opacity: 0;

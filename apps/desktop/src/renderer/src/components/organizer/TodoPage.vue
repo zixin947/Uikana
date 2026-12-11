@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Check, ListTodo, Pencil, Plus, Quote, Trash2, X } from '@lucide/vue'
 import { quoteTodo, todoApi, type Todo, type TodoInput } from '../../lib/todos'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import { useChatStore } from '../../stores/chat'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import { useInterfaceStore } from '../../stores/interface'
@@ -14,6 +15,8 @@ const rows = ref<Todo[]>([])
 const query = ref('')
 const editor = ref<string | null>(null)
 const pendingDelete = ref<Todo | null>(null)
+const deleteDialog = ref<HTMLElement | null>(null)
+const deleteDialogOpen = computed(() => pendingDelete.value !== null)
 const error = ref('')
 const working = ref(false)
 const form = reactive({ title: '', notes: '', completed: false, due: '' })
@@ -22,6 +25,17 @@ const visible = computed(() =>
     item.title.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase())
   )
 )
+useDialogFocus(deleteDialog, deleteDialogOpen, cancelDelete)
+
+function confirmDelete(item: Todo, event: MouseEvent): void {
+  if (working.value || pendingDelete.value) return
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+  pendingDelete.value = item
+}
+
+function cancelDelete(): void {
+  if (!working.value) pendingDelete.value = null
+}
 
 function readable(reason: unknown): string {
   return reason instanceof Error ? reason.message : '待办操作失败。'
@@ -150,14 +164,28 @@ function cite(item: Todo): void {
           <button type="button" title="编辑" aria-label="编辑待办" @click="edit(item)">
             <Pencil :size="14" />
           </button>
-          <button type="button" title="删除" aria-label="删除待办" @click="pendingDelete = item">
+          <button
+            type="button"
+            title="删除"
+            aria-label="删除待办"
+            @click="confirmDelete(item, $event)"
+          >
             <Trash2 :size="14" />
           </button>
         </li>
       </ul>
-      <div v-if="pendingDelete" class="todo-delete" role="alertdialog" aria-label="确认删除待办">
+      <div
+        v-if="pendingDelete"
+        ref="deleteDialog"
+        class="todo-delete"
+        role="alertdialog"
+        aria-label="确认删除待办"
+        tabindex="-1"
+      >
         <span>删除「{{ pendingDelete.title }}」？下一次同步也会处理系统中的关联待办。</span>
-        <button type="button" @click="pendingDelete = null"><X :size="13" />取消</button>
+        <button type="button" :disabled="working" @click="cancelDelete">
+          <X :size="13" />取消
+        </button>
         <button type="button" :disabled="working" @click="remove">确认删除</button>
       </div>
     </div>

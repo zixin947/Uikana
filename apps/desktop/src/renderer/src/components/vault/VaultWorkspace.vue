@@ -32,7 +32,7 @@ const compact = computed(
   () => props.compact || (workspaceWidth.value > 0 && workspaceWidth.value < 560)
 )
 let workspaceObserver: ResizeObserver | undefined
-const expanded = ref(new Set<string>())
+const expanded = computed(() => vault.expandedDirectories.get(props.viewKey))
 const showTree = ref(true)
 const source = ref(false)
 const action = ref<'rename' | 'remove' | 'directory' | 'reload' | null>(null)
@@ -44,13 +44,14 @@ const editor = ref<InstanceType<typeof VaultEditor> | null>(null)
 const currentPath = computed(() => vault.opened.get(props.viewKey) ?? '')
 const note = computed(() => vault.notes.get(currentPath.value))
 const directory = computed(() => vault.folders.get(props.viewKey) ?? '')
+const selectedPath = computed(() => currentPath.value || directory.value)
 const dirty = computed(() => !!note.value && note.value.content !== note.value.savedContent)
 const rows = computed(() => {
   const result: { entry: VaultEntry; depth: number }[] = []
   function append(path: string, depth: number): void {
     for (const entry of vault.tree.get(path) ?? []) {
       result.push({ entry, depth })
-      if (entry.kind === 'directory' && expanded.value.has(entry.path))
+      if (entry.kind === 'directory' && expanded.value?.has(entry.path))
         append(entry.path, depth + 1)
     }
   }
@@ -71,7 +72,6 @@ onBeforeUnmount(() => workspaceObserver?.disconnect())
 watch(
   () => vault.summary?.vaultId,
   () => {
-    expanded.value = new Set()
     showTree.value = !currentPath.value
     action.value = null
   }
@@ -86,7 +86,11 @@ watch(
 watch(
   currentPath,
   (path) => {
-    if (path) showTree.value = false
+    if (path) {
+      showTree.value = false
+      for (let branch = parentDirectory(path); branch; branch = parentDirectory(branch))
+        vault.expandDirectory(props.viewKey, branch)
+    }
     ambiguous.value = []
     action.value = null
   },
@@ -107,11 +111,8 @@ async function open(entry: VaultEntry): Promise<void> {
   }
   vault.folders.set(props.viewKey, entry.path)
   if (compact.value) vault.opened.delete(props.viewKey)
-  if (expanded.value.has(entry.path)) expanded.value.delete(entry.path)
-  else {
-    expanded.value.add(entry.path)
-    if (!vault.tree.has(entry.path)) await vault.list(entry.path)
-  }
+  if (expanded.value?.has(entry.path)) expanded.value.delete(entry.path)
+  else vault.expandDirectory(props.viewKey, entry.path)
 }
 
 async function create(): Promise<void> {
@@ -119,19 +120,7 @@ async function create(): Promise<void> {
   busy.value = true
   try {
     vault.error = ''
-    const created = await vault.createNote(props.viewKey)
-    if (created) {
-      const parent = parentDirectory(created)
-      if (parent) {
-        const segments = parent.split('/')
-        for (let index = 1; index <= segments.length; index += 1) {
-          const branch = segments.slice(0, index).join('/')
-          expanded.value.add(branch)
-          if (!vault.tree.has(branch)) await vault.list(branch)
-        }
-      }
-      showTree.value = false
-    }
+    if (await vault.createNote(props.viewKey)) showTree.value = false
   } finally {
     busy.value = false
   }
@@ -139,7 +128,7 @@ async function create(): Promise<void> {
 
 async function reloadTree(): Promise<void> {
   vault.error = ''
-  await Promise.all(['', ...expanded.value].map((path) => vault.list(path)))
+  await Promise.all(['', ...(expanded.value ?? [])].map((path) => vault.list(path)))
 }
 
 function begin(next: NonNullable<typeof action.value>): void {
@@ -277,14 +266,15 @@ async function follow(link: string): Promise<void> {
             :key="entry.path"
             type="button"
             class="vault-tree-row"
-            :class="{ active: currentPath === entry.path || directory === entry.path }"
+            :class="{ active: selectedPath === entry.path }"
             :style="{ paddingInlineStart: 7 + Math.min(depth, 12) * 13 + 'px' }"
-            :aria-expanded="entry.kind === 'directory' ? expanded.has(entry.path) : undefined"
+            :aria-current="selectedPath === entry.path ? 'true' : undefined"
+            :aria-expanded="entry.kind === 'directory' ? !!expanded?.has(entry.path) : undefined"
             :title="entry.path"
             @click="open(entry)"
           >
             <template v-if="entry.kind === 'directory'">
-              <ChevronRight :size="12" :class="{ 'folder-open': expanded.has(entry.path) }" />
+              <ChevronRight :size="12" :class="{ 'folder-open': expanded?.has(entry.path) }" />
               <Folder :size="15" />
             </template>
             <FileText v-else :size="15" />
