@@ -7,7 +7,7 @@ import {
   composerTextMaterials,
   textAttachmentSize
 } from '../lib/composerContext'
-import { computed, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onScopeDispose, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useSettingsStore } from './settings'
 import { useDesktopFeaturesStore } from './desktopFeatures'
@@ -355,6 +355,8 @@ export const useChatStore = defineStore('chat', () => {
   )
   let agentRuntimeGeneration = 0
   let replyRevision = 0
+  // 回复在切走会话后仍会继续接收，保存确认前也可能读到旧历史。
+  const pendingAssistantReplies = new WeakSet<ChatMessage>()
   const runtimeReadControllers = new Set<AbortController>()
   const approvalOwners = new Map<string, AgentRuntimeOwner>()
   const isLoadingAgentRuns = ref(false)
@@ -1014,10 +1016,11 @@ export const useChatStore = defineStore('chat', () => {
 
     const owner = captureRuntimeOwner()
     const revision = replyRevision
-    const pendingIds = new Set<string>()
-    const streamingMessage =
-      isGenerating.value && activeMessages.value.findLast((m) => m.role === 'assistant')
-    if (streamingMessage) pendingIds.add(streamingMessage.id)
+    const pendingIds = new Set(
+      (messages.value[conversationId] ?? [])
+        .filter((message) => pendingAssistantReplies.has(toRaw(message)))
+        .map((message) => message.id)
+    )
     try {
       const data = await requestJson<MessagesOut>(
         `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
@@ -1027,7 +1030,9 @@ export const useChatStore = defineStore('chat', () => {
       if (!ownsRuntime(owner) || revision !== replyRevision) return
       const persisted = data.messages.map(normalizeMessage)
       const ids = new Set(persisted.map((m) => m.id))
-      const live = activeMessages.value.filter((m) => pendingIds.has(m.id) && !ids.has(m.id))
+      const live = (messages.value[conversationId] ?? []).filter(
+        (message) => pendingIds.has(message.id) && !ids.has(message.id)
+      )
       messages.value[conversationId] = [...persisted, ...live]
 
       contextDividers.value[conversationId] = [...new Set(data.contextDividers ?? [])]
@@ -1875,6 +1880,7 @@ export const useChatStore = defineStore('chat', () => {
     isStopRequested.value = false
     const controller = new AbortController()
     const assistant = addMessage('assistant', '', undefined, { persist: false })
+    pendingAssistantReplies.add(assistant)
     waitingReplyByConversation.set(conversationId, assistant.id)
     activeChatStreamController = controller
     activeChatRunId = null
@@ -1955,6 +1961,7 @@ export const useChatStore = defineStore('chat', () => {
       if (assistant.content.trim() && findMessage(assistant.id).message) {
         queueChatHistoryMutation(async () => {
           await createMessageRemote(conversationId, assistant)
+          pendingAssistantReplies.delete(assistant)
         }, '保存助手回复失败')
       } else {
         messages.value[conversationId] = (messages.value[conversationId] ?? []).filter(

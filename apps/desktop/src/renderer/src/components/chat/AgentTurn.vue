@@ -12,6 +12,7 @@ const props = defineProps<{
   process: TurnItem[]
   steps: number
   live: boolean
+  missingReply?: boolean
 }>()
 const emit = defineEmits<{ changes: [] }>()
 
@@ -88,6 +89,7 @@ const hasFileChanges = computed(() =>
       <span v-if="elapsedText" class="turn-meta">{{ elapsedText }}</span>
       <ChevronRight v-if="collapsible" class="turn-chevron" :class="{ open }" :size="14" />
     </button>
+    <p v-if="missingReply" class="turn-reply-notice">本轮没有已保存的回复。</p>
     <div v-if="showProcess" class="turn-process">
       <template v-for="(item, index) in process" :key="index">
         <div
@@ -129,6 +131,10 @@ const hasFileChanges = computed(() =>
   min-width: 0;
   margin-bottom: 10px;
   font-size: 15px;
+}
+.turn-reply-notice {
+  margin: 6px 0 0;
+  color: var(--ui-muted);
 }
 .turn-head {
   display: flex;

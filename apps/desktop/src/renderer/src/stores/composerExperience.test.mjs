@@ -334,4 +334,96 @@ test('窄窗口切换侧栏和文件面板时只保留当前抽屉', async () =>
   }
 })
 
+test('切回会话时保留流式回复，直到历史保存完成', async () => {
+  const f = fixture()
+  const fetchFixture = globalThis.fetch
+  const previousDocument = globalThis.document
+  globalThis.document = { hasFocus: () => true }
+  const stored = []
+  const started = Promise.withResolvers()
+  const saveAcknowledgement = Promise.withResolvers()
+  let savingAssistant = false
+  let stream
+  let streamEnded = false
+  const body = new ReadableStream({
+    start(controller) {
+      stream = controller
+    }
+  })
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).endsWith('/chat/stream')) {
+      started.resolve()
+      return new Response(body)
+    }
+    if (String(url).endsWith('/conversations/a/messages')) {
+      if (init.method === 'POST') {
+        const message = JSON.parse(init.body)
+        if (message.role === 'assistant') {
+          savingAssistant = true
+          await saveAcknowledgement.promise
+        }
+        stored.push(message)
+        return Response.json(message)
+      }
+      return Response.json({ messages: stored })
+    }
+    return fetchFixture(url, init)
+  }
+
+  f.chat.draft = '通读目录'
+  const sent = f.chat.sendDraft()
+  try {
+    await Promise.race([started.promise, sent.then(() => assert.fail('发送未打开回复流'))])
+    const encoder = new TextEncoder()
+    stream.enqueue(encoder.encode('event: delta\ndata: {"delta":"已读目录。"}\n\n'))
+    await flush()
+    const reply = f.chat.messages.a.find((message) => message.role === 'assistant')
+    assert.equal(reply?.content, '已读目录。')
+
+    f.chat.selectConversation('b')
+    f.chat.selectConversation('a')
+    await flush()
+    assert.equal(
+      f.chat.messages.a.find((message) => message.id === reply.id)?.content,
+      '已读目录。'
+    )
+
+    stream.enqueue(
+      encoder.encode(
+        'event: delta\ndata: {"delta":"共八个模块。"}\n\nevent: done\ndata: {"status":"completed"}\n\n'
+      )
+    )
+    stream.close()
+    streamEnded = true
+    await sent
+    await flush()
+    assert.equal(savingAssistant, true)
+
+    f.chat.selectConversation('b')
+    f.chat.selectConversation('a')
+    await flush()
+    assert.equal(
+      f.chat.messages.a.find((message) => message.id === reply.id)?.content,
+      '已读目录。共八个模块。'
+    )
+
+    saveAcknowledgement.resolve()
+    await flush()
+    assert.deepEqual(
+      stored.filter((message) => message.role === 'assistant').map((message) => message.content),
+      ['已读目录。共八个模块。']
+    )
+    f.chat.selectConversation('a')
+    await flush()
+    assert.equal(f.chat.messages.a.filter((message) => message.id === reply.id).length, 1)
+  } finally {
+    if (!streamEnded) stream.close()
+    saveAcknowledgement.resolve()
+    await sent
+    globalThis.document = previousDocument
+    f.dispose()
+  }
+})
+
 hook.deregister()

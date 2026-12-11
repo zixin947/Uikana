@@ -92,7 +92,7 @@ const runPlacement = computed(() => {
       byAssistant.set(assistant, run)
       continue
     }
-    if (!run.steps?.length && !isLiveRun(run)) continue
+    if (!run.steps?.length && !isLiveRun(run) && run.status !== 'completed') continue
     if (trigger !== undefined) {
       const id = messages[trigger].id
       byMessage.set(id, [...(byMessage.get(id) ?? []), run])
@@ -107,9 +107,13 @@ function isLiveRun(run: AgentRun | undefined | null): boolean {
   return run?.status === 'running' || run?.status === 'waiting_approval'
 }
 
-function runOnlyTurn(run: AgentRun): { process: ReturnType<typeof groupTurnItems>; steps: number } {
+function runOnlyTurn(run: AgentRun): {
+  process: ReturnType<typeof groupTurnItems>
+  steps: number
+  missingReply: boolean
+} {
   const process = groupTurnItems(buildTurnBlocks('', '', run.steps ?? []))
-  return { process, steps: countSteps(process) }
+  return { process, steps: countSteps(process), missingReply: run.status === 'completed' }
 }
 
 function showFileDecisions(): void {
