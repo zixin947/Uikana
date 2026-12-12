@@ -9,6 +9,7 @@ import { useServicesStore } from '../stores/services'
 import { useExtensionsStore } from '../stores/extensions'
 import type { AgentApproval, AgentRun, ApprovalDecision, FileToolName } from '../stores/chat'
 import ChatHeader from '../components/chat/ChatHeader.vue'
+import MessageFrame from '../components/chat/MessageFrame.vue'
 import ChatMessage from '../components/chat/ChatMessage.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
 import ContextDivider from '../components/chat/ContextDivider.vue'
@@ -73,15 +74,20 @@ const sortedRuns = computed(() =>
 const runPlacement = computed(() => {
   const messages = activeMessages.value
   const index = new Map(messages.map((message, position) => [message.id, position]))
+  const linked = new Map<string, string>()
+  for (const message of messages) {
+    if (message.completedRunId && !linked.has(message.completedRunId))
+      linked.set(message.completedRunId, message.id)
+  }
   const byAssistant = new Map<string, AgentRun>()
   const byMessage = new Map<string, AgentRun[]>()
   const orphans: AgentRun[] = []
   for (const run of sortedRuns.value) {
-    const linked = messages.find((message) => message.completedRunId === run.id)
-    let assistant = linked?.id
+    let assistant = linked.get(run.id)
     const trigger = run.triggerMessageId ? index.get(run.triggerMessageId) : undefined
     if (!assistant && trigger !== undefined) {
-      for (const message of messages.slice(trigger + 1)) {
+      for (let i = trigger + 1; i < messages.length; i++) {
+        const message = messages[i]
         if (message.role === 'user') break
         if (message.role === 'assistant') {
           assistant = message.id
@@ -381,43 +387,74 @@ function getRelativePath(args?: Record<string, unknown>): string {
               <small>@ 引用文件 · / 使用 Skill · # 引用 MCP 工具</small>
             </section>
 
-            <template v-for="message in activeMessages" :key="message.id">
-              <ChatMessage
-                :data-message-id="message.id"
+            <div
+              v-if="activeMessages.length || runPlacement.orphans.length"
+              class="message-history"
+            >
+              <MessageFrame
+                v-for="(message, index) in activeMessages"
+                :key="activeConversationId + ':' + message.id"
                 :message="message"
-                :conversation-id="activeConversationId"
-                :can-retry="
-                  !isGenerating &&
-                  !hasPendingAgentRun &&
-                  !isSavingConversationSetting &&
-                  !isSavingOverrides &&
-                  message.id === retryableAssistantMessageId
+                :container="messageListRef"
+                :eager="
+                  activeMessages.length <= 32 ||
+                  index >= activeMessages.length - 6 ||
+                  !!runPlacement.byMessage.get(message.id)?.some(isLiveRun) ||
+                  isLiveRun(runPlacement.byAssistant.get(message.id))
                 "
-                :can-edit="
-                  !isGenerating &&
-                  !hasPendingAgentRun &&
-                  !isSavingConversationSetting &&
-                  !isSavingOverrides &&
-                  message.role === 'user'
-                "
-                :can-delete="!isGenerating"
-                :can-branch="!isGenerating && !isBranchingConversation"
-                :run="runPlacement.byAssistant.get(message.id) ?? null"
-                :live="isLiveRun(runPlacement.byAssistant.get(message.id))"
-                :waiting-for-reply="message.id === activeWaitingReplyId"
-                :thought-timings="chatStore.thoughtTimings.get(message.id)"
-                @branch="handleBranchMessage"
-                @delete="handleDeleteMessage"
-                @edit="handleEditMessage"
-                @retry="handleRetryMessage"
-                @changes="showFileDecisions"
-              />
-
-              <div
-                v-for="run in runPlacement.byMessage.get(message.id) ?? []"
-                :key="run.id"
-                class="standalone-turn"
               >
+                <ChatMessage
+                  :message="message"
+                  :conversation-id="activeConversationId"
+                  :can-retry="
+                    !isGenerating &&
+                    !hasPendingAgentRun &&
+                    !isSavingConversationSetting &&
+                    !isSavingOverrides &&
+                    message.id === retryableAssistantMessageId
+                  "
+                  :can-edit="
+                    !isGenerating &&
+                    !hasPendingAgentRun &&
+                    !isSavingConversationSetting &&
+                    !isSavingOverrides &&
+                    message.role === 'user'
+                  "
+                  :can-delete="!isGenerating"
+                  :can-branch="!isGenerating && !isBranchingConversation"
+                  :run="runPlacement.byAssistant.get(message.id) ?? null"
+                  :live="isLiveRun(runPlacement.byAssistant.get(message.id))"
+                  :waiting-for-reply="message.id === activeWaitingReplyId"
+                  :thought-timings="chatStore.thoughtTimings.get(message.id)"
+                  @branch="handleBranchMessage"
+                  @delete="handleDeleteMessage"
+                  @edit="handleEditMessage"
+                  @retry="handleRetryMessage"
+                  @changes="showFileDecisions"
+                />
+
+                <div
+                  v-for="run in runPlacement.byMessage.get(message.id) ?? []"
+                  :key="run.id"
+                  class="standalone-turn"
+                >
+                  <AgentTurn
+                    :run="run"
+                    v-bind="runOnlyTurn(run)"
+                    :live="isLiveRun(run)"
+                    @changes="showFileDecisions"
+                  />
+                  <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
+                </div>
+
+                <ContextDivider
+                  v-if="contextDividerSet.has(message.id)"
+                  :message-id="message.id"
+                  @remove="handleRemoveContextDivider"
+                />
+              </MessageFrame>
+
+              <div v-for="run in runPlacement.orphans" :key="run.id" class="standalone-turn">
                 <AgentTurn
                   :run="run"
                   v-bind="runOnlyTurn(run)"
@@ -426,22 +463,6 @@ function getRelativePath(args?: Record<string, unknown>): string {
                 />
                 <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
               </div>
-
-              <ContextDivider
-                v-if="contextDividerSet.has(message.id)"
-                :message-id="message.id"
-                @remove="handleRemoveContextDivider"
-              />
-            </template>
-
-            <div v-for="run in runPlacement.orphans" :key="run.id" class="standalone-turn">
-              <AgentTurn
-                :run="run"
-                v-bind="runOnlyTurn(run)"
-                :live="isLiveRun(run)"
-                @changes="showFileDecisions"
-              />
-              <RunInputComposer v-if="run.status === 'running'" :run-id="run.id" />
             </div>
           </main>
 
@@ -956,6 +977,13 @@ function getRelativePath(args?: Record<string, unknown>): string {
 }
 .message-list > * {
   flex-shrink: 0;
+}
+.message-history {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  overflow-anchor: none;
+  min-width: 0;
 }
 @media (max-width: 680px) {
   .message-list {

@@ -1,7 +1,4 @@
-<script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Maximize2, Minus, Plus, X } from '@lucide/vue'
-import { useDialogFocus } from '../../lib/useDialogFocus'
+<script lang="ts">
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js/lib/common'
 import katex from 'katex'
@@ -11,71 +8,8 @@ import 'highlight.js/styles/github-dark-dimmed.css'
 import 'katex/dist/katex.min.css'
 import 'markdown-it-texmath/css/texmath.css'
 import { fileIconUrl } from '../../lib/fileIcons'
-import { looksLikeFileName, workspaceRelativePath } from '../../lib/fileReference'
+import { looksLikeFileName } from '../../lib/fileReference'
 import { applyLinkRules } from '../../lib/markdownLinks'
-import { useChatStore } from '../../stores/chat'
-import { useInterfaceStore } from '../../stores/interface'
-import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
-
-const props = defineProps<{
-  content: string
-}>()
-
-const rootRef = ref<HTMLElement | null>(null)
-const lightbox = ref<{ src: string; label: string; owned: boolean } | null>(null)
-const lightboxRef = ref<HTMLElement | null>(null)
-const zoom = ref(1)
-const lightboxOpen = computed(() => Boolean(lightbox.value))
-function closeLightbox(): void {
-  if (lightbox.value?.owned) URL.revokeObjectURL(lightbox.value.src)
-  lightbox.value = null
-  zoom.value = 1
-}
-useDialogFocus(lightboxRef, lightboxOpen, closeLightbox)
-function openMedia(target: Element): boolean {
-  const graph = target.closest<HTMLElement>('.markdown-mermaid.rendered')
-  const svg = graph?.querySelector('svg')
-  const image = target.closest<HTMLImageElement>('img')
-  if (!svg && !image) return false
-  closeLightbox()
-  if (svg)
-    lightbox.value = {
-      src: URL.createObjectURL(
-        new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' })
-      ),
-      label: 'Mermaid 图表',
-      owned: true
-    }
-  else if (image)
-    lightbox.value = {
-      src: image.currentSrc || image.src,
-      label: image.alt || '图片',
-      owned: false
-    }
-  return true
-}
-function mediaKey(event: KeyboardEvent): void {
-  if (event.key !== 'Enter' || !(event.target instanceof Element)) return
-  const fileRef = event.target.closest<HTMLElement>('.file-ref')
-  if (fileRef?.dataset.fileRef) {
-    event.preventDefault()
-    void openFileReference(fileRef.dataset.fileRef)
-    return
-  }
-  if (openMedia(event.target)) event.preventDefault()
-}
-let mermaidRenderVersion = 0
-let mermaidId = 0
-let mermaidRenderTimer: number | null = null
-const mermaidRenderDelayMs = 250
-
-interface CachedMermaidResult {
-  svg: string
-  bindFunctions?: (element: Element) => void
-}
-
-const mermaidRenderCache = new Map<string, CachedMermaidResult>()
-
 const languageAliases: Record<string, string> = {
   csharp: 'csharp',
   html: 'xml',
@@ -90,42 +24,7 @@ const languageAliases: Record<string, string> = {
   zsh: 'bash'
 }
 
-const ui = useInterfaceStore()
-const chatStore = useChatStore()
-const workspaceFiles = useWorkspaceFilesStore()
-const markdown = createMarkdownRenderer()
-const renderedHtml = computed(() =>
-  markdown.render(props.content, { theme: ui.effectiveTheme === 'light' ? 'light' : 'dark' })
-)
-
-// 点击文件标签：有相对路径时直接预览；只有文件名时在工作区里搜索，唯一命中就打开。
-async function openFileReference(text: string): Promise<void> {
-  const root = chatStore.activeWorkspace.workspacePath
-  if (!root) {
-    ui.notify('当前会话没有工作文件夹，无法打开文件')
-    return
-  }
-  const name = text.slice(text.lastIndexOf('/') + 1)
-  const path = workspaceRelativePath(text, root)
-  if (path) {
-    await workspaceFiles.selectWorkspaceEntry({ kind: 'file', path, name, size: 0 })
-    return
-  }
-  workspaceFiles.searchQuery = name
-  await workspaceFiles.searchWorkspace()
-  const matches = workspaceFiles.searchResults.filter(
-    (entry) => entry.kind === 'file' && entry.name === name
-  )
-  if (matches.length === 1) {
-    workspaceFiles.searchQuery = ''
-    await workspaceFiles.selectWorkspaceEntry(matches[0])
-    return
-  }
-  ui.explorerOpen = true
-  ui.explorerTab = 'files'
-  if (!matches.length) ui.notify(`工作区中没有找到 ${name}`)
-}
-
+let mermaidId = 0
 let mermaidModulePromise: Promise<(typeof import('mermaid'))['default']> | null = null
 
 // 仅在消息包含 Mermaid 时加载图表库，避免增加普通消息的首屏负担。
@@ -269,6 +168,112 @@ function escapeAttribute(value: string): string {
 }
 
 // Markdown 更新后重新渲染图表；流式阶段解析失败时保留源码等待下一次更新。
+
+const markdown = createMarkdownRenderer()
+</script>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Maximize2, Minus, Plus, X } from '@lucide/vue'
+import { useDialogFocus } from '../../lib/useDialogFocus'
+import { workspaceRelativePath } from '../../lib/fileReference'
+import { useChatStore } from '../../stores/chat'
+import { useInterfaceStore } from '../../stores/interface'
+import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
+
+const props = defineProps<{
+  content: string
+}>()
+
+const rootRef = ref<HTMLElement | null>(null)
+const lightbox = ref<{ src: string; label: string; owned: boolean } | null>(null)
+const lightboxRef = ref<HTMLElement | null>(null)
+const zoom = ref(1)
+const lightboxOpen = computed(() => Boolean(lightbox.value))
+function closeLightbox(): void {
+  if (lightbox.value?.owned) URL.revokeObjectURL(lightbox.value.src)
+  lightbox.value = null
+  zoom.value = 1
+}
+useDialogFocus(lightboxRef, lightboxOpen, closeLightbox)
+function openMedia(target: Element): boolean {
+  const graph = target.closest<HTMLElement>('.markdown-mermaid.rendered')
+  const svg = graph?.querySelector('svg')
+  const image = target.closest<HTMLImageElement>('img')
+  if (!svg && !image) return false
+  closeLightbox()
+  if (svg)
+    lightbox.value = {
+      src: URL.createObjectURL(
+        new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' })
+      ),
+      label: 'Mermaid 图表',
+      owned: true
+    }
+  else if (image)
+    lightbox.value = {
+      src: image.currentSrc || image.src,
+      label: image.alt || '图片',
+      owned: false
+    }
+  return true
+}
+function mediaKey(event: KeyboardEvent): void {
+  if (event.key !== 'Enter' || !(event.target instanceof Element)) return
+  const fileRef = event.target.closest<HTMLElement>('.file-ref')
+  if (fileRef?.dataset.fileRef) {
+    event.preventDefault()
+    void openFileReference(fileRef.dataset.fileRef)
+    return
+  }
+  if (openMedia(event.target)) event.preventDefault()
+}
+let mermaidRenderVersion = 0
+let mermaidRenderTimer: number | null = null
+const mermaidRenderDelayMs = 250
+
+interface CachedMermaidResult {
+  svg: string
+  bindFunctions?: (element: Element) => void
+}
+
+const mermaidRenderCache = new Map<string, CachedMermaidResult>()
+
+const ui = useInterfaceStore()
+const chatStore = useChatStore()
+const workspaceFiles = useWorkspaceFilesStore()
+const renderedHtml = computed(() =>
+  markdown.render(props.content, { theme: ui.effectiveTheme === 'light' ? 'light' : 'dark' })
+)
+
+// 点击文件标签：有相对路径时直接预览；只有文件名时在工作区里搜索，唯一命中就打开。
+async function openFileReference(text: string): Promise<void> {
+  const root = chatStore.activeWorkspace.workspacePath
+  if (!root) {
+    ui.notify('当前会话没有工作文件夹，无法打开文件')
+    return
+  }
+  const name = text.slice(text.lastIndexOf('/') + 1)
+  const path = workspaceRelativePath(text, root)
+  if (path) {
+    await workspaceFiles.selectWorkspaceEntry({ kind: 'file', path, name, size: 0 })
+    return
+  }
+  workspaceFiles.searchQuery = name
+  await workspaceFiles.searchWorkspace()
+  const matches = workspaceFiles.searchResults.filter(
+    (entry) => entry.kind === 'file' && entry.name === name
+  )
+  if (matches.length === 1) {
+    workspaceFiles.searchQuery = ''
+    await workspaceFiles.selectWorkspaceEntry(matches[0])
+    return
+  }
+  ui.explorerOpen = true
+  ui.explorerTab = 'files'
+  if (!matches.length) ui.notify(`工作区中没有找到 ${name}`)
+}
+
 async function renderMermaidBlocks(): Promise<void> {
   const root = rootRef.value
 
@@ -357,6 +362,7 @@ function scheduleMermaidRender(delay = mermaidRenderDelayMs): void {
     window.clearTimeout(mermaidRenderTimer)
   }
 
+  if (!renderedHtml.value.includes('class="markdown-mermaid"')) return
   mermaidRenderTimer = window.setTimeout(async () => {
     mermaidRenderTimer = null
     await nextTick()

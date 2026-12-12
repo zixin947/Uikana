@@ -8,21 +8,16 @@ const hoveredId = ref('')
 const currentId = ref('')
 const scrollable = ref(false)
 const tickLimit = ref(30)
-const turns = computed(() =>
-  props.messages
-    .filter((message) => message.role === 'user')
-    .map((message) => {
-      const context = parseMessageContext(message.content)
-      return {
-        ...message,
-        preview:
-          context.text.replace(/\s+/g, ' ').trim() ||
-          context.snapshots.map((file) => file.name).join('、') ||
-          '文件引用'
-      }
-    })
-)
-const ticks = computed(() =>
+const turns = computed(() => props.messages.filter((message) => message.role === 'user'))
+function preview(message: ChatMessage): string {
+  const context = parseMessageContext(message.content)
+  return (
+    context.text.replace(/\s+/g, ' ').trim() ||
+    context.snapshots.map((file) => file.name).join('、') ||
+    '文件引用'
+  )
+}
+const sample = computed(() =>
   turns.value.length <= tickLimit.value
     ? turns.value
     : Array.from(
@@ -31,36 +26,44 @@ const ticks = computed(() =>
           turns.value[Math.round((index * (turns.value.length - 1)) / (tickLimit.value - 1))]
       )
 )
+const ticks = computed(() =>
+  sample.value.map((message) => ({ id: message.id, preview: preview(message) }))
+)
+let hoverTimer: number | undefined
+function showPreview(id: string, delay = false): void {
+  window.clearTimeout(hoverTimer)
+  if (!delay) hoveredId.value = id
+  else hoverTimer = window.setTimeout(() => (hoveredId.value = id), 120)
+}
 let observer: ResizeObserver | null = null
 let bound: HTMLElement | null = null
 let frame = 0
 function measure(): void {
   const container = props.scrollContainer
-  if (!container) return
+  frame = 0
+  if (!container?.clientHeight) return
   tickLimit.value = Math.max(3, Math.min(40, Math.floor((container.clientHeight - 48) / 8)))
   scrollable.value = container.scrollHeight > container.clientHeight + 20
-  const top = container.getBoundingClientRect().top
-  const nodes = [...container.querySelectorAll<HTMLElement>('[data-message-id]')]
-  currentId.value =
-    [...nodes]
-      .reverse()
-      .find(
-        (node) =>
-          turns.value.some((message) => message.id === node.dataset.messageId) &&
-          node.getBoundingClientRect().top <= top + container.clientHeight / 3
-      )?.dataset.messageId ||
-    turns.value[0]?.id ||
-    ''
+  const boundary = container.getBoundingClientRect().top + container.clientHeight / 3
+  const rows = ticks.value
+  let low = 0,
+    high = rows.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    const row = container.querySelector<HTMLElement>(
+      '[data-message-id="' + CSS.escape(rows[mid].id) + '"]'
+    )
+    if (row && row.getBoundingClientRect().top <= boundary) low = mid + 1
+    else high = mid
+  }
+  currentId.value = rows[Math.max(0, low - 1)]?.id ?? ''
 }
 function schedule(): void {
-  cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(measure)
+  if (!frame) frame = requestAnimationFrame(measure)
 }
 function scroll(id: string, smooth = true): void {
   const container = props.scrollContainer
-  const node = [...(container?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])].find(
-    (item) => item.dataset.messageId === id
-  )
+  const node = container?.querySelector<HTMLElement>('[data-message-id="' + CSS.escape(id) + '"]')
   if (!node || !container) return
   container.scrollTo({
     top:
@@ -75,7 +78,10 @@ function scroll(id: string, smooth = true): void {
 function edge(bottom: boolean): void {
   props.scrollContainer?.scrollTo({
     top: bottom ? props.scrollContainer.scrollHeight : 0,
-    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+    behavior:
+      props.messages.length > 32 || matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : 'smooth'
   })
 }
 watch(
@@ -86,22 +92,22 @@ watch(
     bound = container
     container?.addEventListener('scroll', schedule, { passive: true })
     await nextTick()
-    if (container) {
+    if (container && bound === container) {
       observer = new ResizeObserver(schedule)
       observer.observe(container)
       if (container.firstElementChild) observer.observe(container.firstElementChild)
     }
-    measure()
+    schedule()
   },
   { immediate: true }
 )
 watch(
-  () => props.messages.map((message) => `${message.id}:${message.content.length}`).join(','),
-  () => {
-    void nextTick(measure)
-  }
+  [() => props.messages, () => props.messages.length, () => props.messages.at(-1)?.content],
+  schedule,
+  { flush: 'post' }
 )
 onBeforeUnmount(() => {
+  window.clearTimeout(hoverTimer)
   bound?.removeEventListener('scroll', schedule)
   observer?.disconnect()
   cancelAnimationFrame(frame)
@@ -119,10 +125,10 @@ onBeforeUnmount(() => {
       :class="{ active: currentId === message.id }"
       type="button"
       :aria-label="`定位消息：${message.preview.slice(0, 80)}`"
-      @mouseenter="hoveredId = message.id"
-      @mouseleave="hoveredId = ''"
-      @focus="hoveredId = message.id"
-      @blur="hoveredId = ''"
+      @mouseenter="showPreview(message.id, true)"
+      @mouseleave="showPreview('')"
+      @focus="showPreview(message.id)"
+      @blur="showPreview('')"
       @click="scroll(message.id)"
       @keydown.enter.prevent="scroll(message.id, false)"
     >

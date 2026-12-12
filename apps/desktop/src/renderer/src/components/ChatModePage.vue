@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, useTemplateRef } from 'vue'
 import { ArrowUp, FileText, ImagePlus, MessageCircle, Paperclip, Square, X } from '@lucide/vue'
+import MessageFrame from './chat/MessageFrame.vue'
 import ChatMessage from './chat/ChatMessage.vue'
 import ArchivedConversationLink from './chat/ArchivedConversationLink.vue'
 import ComposerInput from './chat/ComposerInput.vue'
@@ -85,7 +86,13 @@ function configureModels(): void {
         <p>适合问答、写作和整理想法。</p>
       </div>
       <div v-else class="chat-mode-messages">
-        <div v-for="(message, index) in messages" :key="message.id" :data-message-id="message.id">
+        <MessageFrame
+          v-for="(message, index) in messages"
+          :key="chat.activeConversationId + ':' + message.id"
+          :message="message"
+          :container="log"
+          :eager="messages.length <= 32 || index >= messages.length - 6"
+        >
           <ChatMessage
             :message="message"
             :conversation-id="chat.activeConversationId"
@@ -95,7 +102,7 @@ function configureModels(): void {
             :can-branch="false"
             :live="streaming && index === messages.length - 1"
           />
-        </div>
+        </MessageFrame>
       </div>
     </div>
     <form class="chat-mode-composer" @submit.prevent="submit">
@@ -242,6 +249,7 @@ function configureModels(): void {
   margin-inline: auto;
 }
 .chat-mode-messages {
+  overflow-anchor: none;
   display: grid;
   gap: 22px;
   padding: 22px clamp(12px, 3vw, 28px);
