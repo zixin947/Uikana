@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { useDelayedIndicator, useLatestRequest } from '../../lib/usePending'
+import { useSettingsStore } from '../../stores/settings'
 import {
   AtSign,
   FileText,
@@ -35,7 +37,7 @@ import ChatAttachmentImage from './ChatAttachmentImage.vue'
 import { quoteTodo, todoApi, type Todo } from '../../lib/todos'
 
 const props = defineProps<{ disabled: boolean; placeholder: string; plain?: boolean }>()
-const emit = defineEmits<{ send: []; busy: [value: boolean] }>()
+const emit = defineEmits<{ send: []; busy: [value: boolean]; restricted: [value: boolean] }>()
 const chat = useChatStore()
 const drafts = useComposerDraftsStore()
 const extensions = useExtensionsStore()
@@ -44,14 +46,51 @@ const input = ref<HTMLTextAreaElement | null>(null)
 const imagePicker = ref<HTMLInputElement | null>(null)
 const caret = ref(0)
 const composing = ref(false)
+let compositionEndedAt = -Infinity
 const dismissed = ref(false)
 const index = ref(0)
 const dragOver = ref(false)
 const errors = ref<Record<string, string>>({})
 const reading = ref<Record<string, number>>({})
 const importing = new Set<string>()
-const busy = computed(() => Boolean(reading.value[chat.activeConversationId]))
-watch(busy, (value) => emit('busy', value), { immediate: true })
+const ownerId = computed(() => chat.activePersistedConversationId)
+const workspaceId = computed(() => chat.activeWorkspace.workspaceId || null)
+const restrictionsReady = computed(() =>
+  Boolean(ownerId.value && extensions.canUseOverrides(ownerId.value))
+)
+const unavailableSelection = computed<string>(() => {
+  if (props.plain || (!current.value.skillIds.length && !current.value.tools.length)) return ''
+  if (!restrictionsReady.value)
+    return extensions.overridesError || '会话扩展设置尚未就绪，可继续编辑或移除引用。'
+  const unavailableSkill = current.value.skillIds.find(
+    (id) =>
+      extensions.isSkillDisabled(id) || !extensions.enabledSkills.some((skill) => skill.id === id)
+  )
+  if (unavailableSkill) {
+    const skill = extensions.visibleSkills.find((skill) => skill.id === unavailableSkill)
+    return `${skill?.name ?? '所选 Skill'} 当前不可用，请检查扩展设置或移除该项。`
+  }
+  const missingTool = current.value.tools.find(
+    (tool) =>
+      extensions.isMcpServerDisabled(tool.serverId) ||
+      !extensions.mcpServers.some(
+        (server) =>
+          server.id === tool.serverId &&
+          server.enabled &&
+          (server.transport !== 'stdio' || workspaceId.value)
+      )
+  )
+  return missingTool
+    ? `无法使用 ${missingTool.serverName} 的 ${missingTool.name}，请检查工作区和扩展设置或移除引用。`
+    : ''
+})
+const readingFiles = computed(() => Boolean(reading.value[chat.activeConversationId]))
+const busy = computed(() => readingFiles.value || Boolean(unavailableSelection.value))
+watch(readingFiles, (value) => emit('busy', value), { immediate: true })
+watch(unavailableSelection, (issue) => emit('restricted', Boolean(issue)), {
+  immediate: true,
+  flush: 'sync'
+})
 const tools = computed(() => (props.plain ? [] : current.value.tools))
 const trigger = computed(() => {
   if (props.disabled || composing.value || dismissed.value) return null
@@ -72,9 +111,78 @@ const files = ref<Candidate[]>([])
 const todos = ref<Candidate[]>([])
 const loading = ref(false)
 const searchError = ref('')
-let searchController: AbortController | null = null
+const search = useLatestRequest()
+const searchRetry = ref(0)
+const suggestionId = useId()
+const suggestions = ref<HTMLElement | null>(null)
+const kind = computed(() => trigger.value?.kind)
+const isExtension = computed(() => kind.value === '/' || kind.value === '#')
+const registryError = computed(() =>
+  kind.value === '/' ? extensions.skillRegistryError : extensions.mcpRegistryError
+)
+const moreRegistry = computed(() =>
+  kind.value === '/' ? extensions.skillNextCursor : extensions.mcpNextCursor
+)
+const pageError = computed(() =>
+  kind.value === '/' ? extensions.skillPageError : extensions.mcpPageError
+)
+const loadingPage = computed(() =>
+  kind.value === '/' ? extensions.isLoadingMoreSkills : extensions.isLoadingMoreMcp
+)
+const servers = computed(() => {
+  if (kind.value !== '#' || !restrictionsReady.value) return []
+  return extensions.mcpServers.filter(
+    (server) =>
+      server.enabled &&
+      !extensions.isMcpServerDisabled(server.id) &&
+      (server.transport !== 'stdio' || workspaceId.value) &&
+      !extensions.isMutating('mcp', server.id)
+  )
+})
+const toolPages = computed(() =>
+  servers.value.map((server) => ({
+    server,
+    page: extensions.capabilityPage(server.id, 'tool', workspaceId.value)
+  }))
+)
+const failedTools = computed(() => toolPages.value.filter((item) => item.page?.error))
+const moreTools = computed(() =>
+  toolPages.value.filter((item) => item.page?.nextCursor && !item.page.error)
+)
+const isSearching = computed(
+  () =>
+    loading.value ||
+    (isExtension.value &&
+      (extensions.isLoading ||
+        extensions.isLoadingOverrides ||
+        extensions.isSavingOverrides ||
+        loadingPage.value ||
+        toolPages.value.some((item) => !item.page || item.page.loading)))
+)
+const showSearching = useDelayedIndicator(isSearching)
+const limit = ref(30)
+const queryKey = computed(() => {
+  const token = trigger.value
+  return (
+    token &&
+    JSON.stringify([
+      chat.activeConversationId,
+      workspaceId.value,
+      chat.activeWorkspace.workspacePath,
+      token.kind,
+      token.start,
+      token.query,
+      searchRetry.value
+    ])
+  )
+})
+
+watch([servers, workspaceId], ([available, workspace]) => {
+  for (const server of available) void extensions.loadMcpCapabilities(server.id, 'tool', workspace)
+})
+
 let searchTimer: ReturnType<typeof setTimeout> | undefined
-const candidates = computed<Candidate[]>(() => {
+const matches = computed<Candidate[]>(() => {
   const query = trigger.value?.query.toLowerCase() || ''
   if (trigger.value?.kind === '@') return [...todos.value, ...files.value]
   if (trigger.value?.kind === '&')
@@ -86,91 +194,102 @@ const candidates = computed<Candidate[]>(() => {
           item.title.toLowerCase().includes(query)
       )
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 30)
+      .slice(0, limit.value + 1)
       .map((item) => ({
         id: item.id,
         name: item.title || '新对话',
         detail: `${item.mode === 'chat' ? '对话' : 'Agent'} · ${new Date(item.updatedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`,
         kind: 'conversation' as const
       }))
-  if (trigger.value?.kind === '/')
-    return extensions.enabledSkills
-      .filter(
-        (item) =>
-          !extensions.disabledSkillIds.includes(item.id) &&
-          `${item.name} ${item.description}`.toLowerCase().includes(query)
+  if (!isExtension.value || !restrictionsReady.value) return []
+  const options: Candidate[] = []
+  if (kind.value === '/') {
+    for (const item of extensions.enabledSkills) {
+      if (
+        extensions.isSkillDisabled(item.id) ||
+        !`${item.name} ${item.description}`.toLowerCase().includes(query)
       )
-      .map((item) => ({
-        id: item.id,
-        name: item.name,
-        detail: item.description,
-        kind: 'skill' as const
-      }))
-      .slice(0, 30)
-  if (trigger.value?.kind === '#')
-    return extensions.mcpServers
-      .filter((server) => server.enabled && !extensions.disabledMcpServerIds.includes(server.id))
-      .flatMap((server) =>
-        (extensions.mcpCapabilities[server.id]?.tool ?? []).map((tool) => ({
+        continue
+      options.push({ id: item.id, name: item.name, detail: item.description, kind: 'skill' })
+      if (options.length > limit.value) break
+    }
+  } else {
+    for (const { server, page } of toolPages.value) {
+      for (const tool of page?.items ?? []) {
+        if (!`${tool.name} ${server.name} ${tool.description}`.toLowerCase().includes(query))
+          continue
+        options.push({
           id: `${server.id}:${tool.name}`,
           name: tool.name,
           detail: `${server.name} · ${tool.description}`,
-          kind: 'tool' as const,
+          kind: 'tool',
           serverId: server.id,
           serverName: server.name
-        }))
-      )
-      .filter((item) => `${item.name} ${item.detail}`.toLowerCase().includes(query))
-      .slice(0, 40)
-  return []
+        })
+        if (options.length > limit.value) return options
+      }
+    }
+  }
+  return options
 })
+const candidates = computed(() => matches.value.slice(0, limit.value))
+const emptyReason = computed(() => {
+  if (isExtension.value) {
+    if (!ownerId.value) return '会话保存后可以选择扩展。'
+    if (!restrictionsReady.value) return extensions.overridesError || '会话扩展设置尚未就绪。'
+    if (registryError.value) return registryError.value
+    if (kind.value === '/') {
+      if (!extensions.skills.length) return '还没有安装 Skill。'
+      if (!extensions.enabledSkills.length) return '已加载的 Skill 均已停用或校验失败。'
+      if (!extensions.enabledSkills.some((item) => !extensions.isSkillDisabled(item.id)))
+        return '当前会话已停用这些 Skill。'
+    } else {
+      if (!extensions.mcpServers.length) return '还没有配置 MCP 服务。'
+      const enabled = extensions.mcpServers.filter((server) => server.enabled)
+      if (!enabled.length) return '已加载的 MCP 服务均已停用。'
+      if (enabled.every((server) => extensions.isMcpServerDisabled(server.id)))
+        return '当前会话已停用这些 MCP 服务。'
+      if (!servers.value.length)
+        return !workspaceId.value ? '使用本地服务前请先绑定工作区。' : '正在更新 MCP 服务。'
+      if (failedTools.value.length) return ''
+      if (!toolPages.value.some((item) => item.page?.items.length))
+        return '当前可用的服务没有工具。'
+    }
+  }
+  if (kind.value === '@' && !chat.activeWorkspace.workspacePath)
+    return '没有匹配的待办。绑定工作区后还可以引用文件。'
+  return '已加载的内容中没有匹配项。可继续输入，或按 Esc 关闭。'
+})
+
+let direction: { key: string; step: number; expires: number } | null = null
+let pressed: { pointerId: number; item: Candidate } | null = null
 watch(
-  [
-    () => trigger.value?.kind,
-    () => trigger.value?.query,
-    () => chat.activeConversationId,
-    () => chat.activeWorkspace.workspacePath
-  ],
-  async () => {
+  queryKey,
+  () => {
     clearTimeout(searchTimer)
-    searchController?.abort()
+    search.cancel()
     files.value = []
     todos.value = []
+    direction = null
+    pressed = null
     index.value = 0
+    limit.value = kind.value === '#' ? 40 : 30
     loading.value = false
     searchError.value = ''
-    if (trigger.value?.kind === '#') {
-      const servers = extensions.mcpServers.filter(
-        (server) => server.enabled && !extensions.disabledMcpServerIds.includes(server.id)
-      )
-      await Promise.allSettled(
-        servers
-          .filter((server) => !extensions.mcpCapabilities[server.id]?.tool.length)
-          .map((server) =>
-            extensions.loadMcpCapabilities(
-              server.id,
-              'tool',
-              chat.activeWorkspace.workspaceId ?? null
-            )
-          )
-      )
-      return
-    }
     if (trigger.value?.kind !== '@') return
     const owner = chat.activeConversationId
     const workspace = chat.activeWorkspace.workspacePath
     const query = trigger.value.query
-    const controller = new AbortController()
-    searchController = controller
+    const signal = search.begin()
     loading.value = true
     searchTimer = setTimeout(
       async () => {
         const onlyTodos = /^(?:todo|待办)[:：]/i.test(query)
         const todoQuery = query.replace(/^(?:todo|待办)[:：]?/i, '').toLowerCase()
         const readTodos = todoApi
-          .list(controller.signal)
+          .list(signal)
           .then((items) => {
-            if (controller.signal.aborted || owner !== chat.activeConversationId) return
+            if (signal.aborted || owner !== chat.activeConversationId) return
             todos.value = items
               .filter((item) => item.title.toLowerCase().includes(todoQuery))
               .slice(0, 8)
@@ -183,7 +302,7 @@ watch(
               }))
           })
           .catch(() => {
-            if (onlyTodos && !controller.signal.aborted) searchError.value = '读取待办失败。'
+            if (!signal.aborted) searchError.value = '读取待办失败。'
           })
         try {
           if (!workspace || onlyTodos) return
@@ -194,12 +313,12 @@ watch(
           )
           const response = await fetch(
             `http://127.0.0.1:8000/api/v1/conversations/${encodeURIComponent(owner)}/workspace/${query ? 'search' : 'tree'}?${params}`,
-            { signal: controller.signal }
+            { signal }
           )
           if (!response.ok) throw new Error('读取工作区候选失败，请稍后重试。')
           const data = await response.json()
           if (
-            controller.signal.aborted ||
+            signal.aborted ||
             owner !== chat.activeConversationId ||
             workspace !== chat.activeWorkspace.workspacePath
           )
@@ -220,35 +339,98 @@ watch(
               detail: item.path
             }))
         } catch {
-          if (!controller.signal.aborted) searchError.value = '读取工作区候选失败，请稍后重试。'
+          if (!signal.aborted) searchError.value = '读取工作区候选失败，请稍后重试。'
         } finally {
           await readTodos
-          if (!controller.signal.aborted) loading.value = false
+          if (!signal.aborted) loading.value = false
         }
       },
       query ? 140 : 0
     )
-  }
+  },
+  { flush: 'pre' }
 )
+
+function dismiss(): void {
+  direction = null
+  pressed = null
+  dismissed.value = true
+  search.cancel()
+  clearTimeout(searchTimer)
+}
 
 watch(
   () => chat.activeConversationId,
   () => {
-    dismissed.value = true
+    dismiss()
+    composing.value = false
     caret.value = current.value.text.length
-  }
+  },
+  { flush: 'sync' }
 )
+function compositionStart(): void {
+  dismiss()
+  composing.value = true
+}
+function closeActions(): void {
+  dismiss()
+  returnToInput()
+}
 function compositionEnd(): void {
+  compositionEndedAt = performance.now()
   composing.value = false
   updateCaret()
 }
 function updateCaret(): void {
-  caret.value = input.value?.selectionStart ?? 0
+  if (!input.value || document.activeElement !== input.value || composing.value) return
+  caret.value = input.value.selectionStart
   dismissed.value = false
+}
+function blur(event: FocusEvent): void {
+  direction = null
+  pressed = null
+  const next = event.relatedTarget as Node | null
+  if (next !== input.value && !suggestions.value?.contains(next)) dismiss()
+}
+function returnToInput(): void {
+  input.value?.focus({ preventScroll: true })
+}
+function clearQuery(): void {
+  const token = trigger.value
+  if (!token) return
+  current.value.text =
+    current.value.text.slice(0, token.start + 1) + current.value.text.slice(token.end)
+  caret.value = token.start + 1
+  returnToInput()
+  void nextTick(() => input.value?.setSelectionRange(caret.value, caret.value))
+}
+function openExtensions(): void {
+  extensions.panelTab = kind.value === '#' ? 'mcp' : 'skills'
+  dismiss()
+  useSettingsStore().openSettings('extensions')
+}
+function press(event: PointerEvent, item: Candidate): void {
+  pressed = event.isPrimary && event.button === 0 ? { pointerId: event.pointerId, item } : null
+}
+function commitClick(event: MouseEvent, item: Candidate): void {
+  const origin = pressed
+  pressed = null
+  if (event.button !== 0 || event.ctrlKey) return
+  if (
+    event.detail &&
+    (origin?.item !== item ||
+      (event instanceof PointerEvent && origin.pointerId !== event.pointerId) ||
+      !(event.currentTarget as HTMLElement).contains(
+        document.elementFromPoint(event.clientX, event.clientY)
+      ))
+  )
+    return
+  select(item)
 }
 function select(item: Candidate): void {
   const token = trigger.value
-  if (!token) return
+  if (!token || props.disabled || composing.value || !candidates.value.includes(item)) return
+  if ((item.kind === 'skill' || item.kind === 'tool') && !restrictionsReady.value) return
   if (item.kind === 'file' || item.kind === 'directory')
     chat.addWorkspaceReference({ kind: item.kind, path: item.path || '', name: item.name })
   else if (item.kind === 'conversation') {
@@ -266,7 +448,9 @@ function select(item: Candidate): void {
       return
     }
   } else if (item.kind === 'skill') {
-    if (!current.value.skillIds.includes(item.id)) current.value.skillIds.push(item.id)
+    if (!current.value.skillIds.includes(item.id))
+      extensions.toggleConversationSkill(chat.activeConversationId, item.id)
+    if (!current.value.skillIds.includes(item.id)) return
   } else if (!current.value.tools.some((tool) => tool.id === item.id))
     current.value.tools.push({
       id: item.id,
@@ -274,49 +458,88 @@ function select(item: Candidate): void {
       serverId: item.serverId!,
       serverName: item.serverName!
     })
+  const owner = chat.activeConversationId
+  dismiss()
   current.value.text = removeComposerTrigger(current.value.text, token)
-  dismissed.value = true
   void nextTick(() => {
+    if (owner !== chat.activeConversationId) return
     input.value?.focus()
     input.value?.setSelectionRange(token.start, token.start)
     caret.value = token.start
   })
 }
-function keydown(event: KeyboardEvent): void {
-  if (event.isComposing || composing.value || event.keyCode === 229) return
+function move(step: number): void {
+  const length = candidates.value.length
+  if (!length) return
+  index.value = (index.value + step + length) % length
+  void nextTick(() => {
+    if (trigger.value)
+      document
+        .getElementById(`${suggestionId}-${index.value}`)
+        ?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+watch(candidates, (items, previous) => {
+  const active = previous[index.value]
+  const retained = active
+    ? items.findIndex((item) => item.kind === active.kind && item.id === active.id)
+    : -1
+  index.value = retained >= 0 ? retained : 0
+  if (!items.length || !direction) return
+  const buffered = direction
+  direction = null
   if (
-    trigger.value &&
-    ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key) &&
-    !event.shiftKey
-  ) {
-    event.preventDefault()
-    if (event.key === 'Escape') {
-      event.stopPropagation()
-      dismissed.value = true
-    } else if (event.key === 'Enter') {
-      if (candidates.value[index.value]) select(candidates.value[index.value])
-    } else {
-      index.value = Math.max(
-        0,
-        Math.min(candidates.value.length - 1, index.value + (event.key === 'ArrowDown' ? 1 : -1))
-      )
-      void nextTick(() =>
-        document
-          .getElementById(`composer-option-${index.value}`)
-          ?.scrollIntoView({ block: 'nearest' })
-      )
+    buffered.key === queryKey.value &&
+    buffered.expires >= performance.now() &&
+    document.activeElement === input.value
+  )
+    move(buffered.step)
+})
+
+function keydown(event: KeyboardEvent): void {
+  if (
+    event.isComposing ||
+    composing.value ||
+    event.keyCode === 229 ||
+    event.shiftKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.metaKey
+  )
+    return
+  if (trigger.value && event.key === 'Tab') {
+    const first = suggestions.value?.querySelector<HTMLElement>(
+      '.suggestion-actions button:enabled'
+    )
+    if (first) {
+      event.preventDefault()
+      first.focus()
     }
     return
   }
-  if (
-    event.key === 'Enter' &&
-    !event.shiftKey &&
-    !event.ctrlKey &&
-    !event.altKey &&
-    !event.metaKey
-  ) {
+  if (event.key === 'Enter') {
     event.preventDefault()
-    if (!busy.value) emit('send')
+    if (props.disabled || event.repeat || performance.now() - compositionEndedAt < 40) return
+    if (!trigger.value) {
+      if (!busy.value) emit('send')
+      return
+    }
+    const item = candidates.value[index.value]
+    if (item) select(item)
+    return
+  }
+  if (!trigger.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    dismiss()
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    if (candidates.value.length) move(step)
+    else if (isSearching.value && queryKey.value && !event.repeat)
+      direction = { key: queryKey.value, step, expires: performance.now() + 500 }
   }
 }
 
@@ -397,7 +620,7 @@ function supportedImageType(file: File, name: string): ImageDraft['mediaType'] |
   return undefined
 }
 async function selectImages(): Promise<void> {
-  if (props.disabled || busy.value) return
+  if (props.disabled || readingFiles.value) return
   const owner = chat.activeConversationId
   const select = window.api?.fileContext?.selectImageFiles
   if (!select) {
@@ -428,6 +651,7 @@ function paste(event: ClipboardEvent): void {
   const files = Array.from(event.clipboardData?.files ?? [])
   if (!files.length) return
   event.preventDefault()
+  if (props.disabled) return
   void acceptFiles(files, chat.activeConversationId)
 }
 function drag(event: DragEvent): void {
@@ -512,9 +736,15 @@ async function drop(event: DragEvent): Promise<void> {
     reading.value[owner] -= 1
   }
 }
+function onVisibilityChange(): void {
+  if (document.hidden) dismiss()
+}
+document.addEventListener('visibilitychange', onVisibilityChange)
+window.addEventListener('blur', dismiss)
 onBeforeUnmount(() => {
-  searchController?.abort()
-  clearTimeout(searchTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('blur', dismiss)
+  dismiss()
 })
 </script>
 
@@ -572,10 +802,10 @@ onBeforeUnmount(() => {
         :key="tool.id"
         class="draft-chip"
         :title="`${tool.serverName} / ${tool.name}`"
-        ><Hash :size="13" /><span class="draft-name">{{ tool.name }}</span
+        ><Hash :size="13" /><span class="draft-name">{{ tool.serverName }} · {{ tool.name }}</span
         ><button
           type="button"
-          :aria-label="`移除工具 ${tool.name}`"
+          :aria-label="`移除工具 ${tool.serverName} 的 ${tool.name}`"
           @click="current.tools = current.tools.filter((item) => item.id !== tool.id)"
         >
           <X :size="13" /></button
@@ -607,7 +837,10 @@ onBeforeUnmount(() => {
           <X :size="14" /></button
       ></span>
     </div>
-    <p v-if="busy" class="input-notice" role="status">
+    <p v-if="unavailableSelection" class="input-notice error" role="status">
+      {{ unavailableSelection }}
+    </p>
+    <p v-if="readingFiles" class="input-notice" role="status">
       <LoaderCircle class="spin" :size="13" />正在读取文件…
     </p>
     <p
@@ -629,27 +862,39 @@ onBeforeUnmount(() => {
       ref="input"
       v-model="current.text"
       rows="1"
-      :disabled="disabled"
-      :placeholder="placeholder"
+      :disabled="disabled && !chat.activeConversation"
+      :placeholder="
+        disabled && chat.activeConversation
+          ? '可继续编辑草稿，服务恢复后手动发送'
+          : placeholder.split('（')[0]
+      "
+      :title="placeholder"
+      :aria-description="placeholder"
+      aria-autocomplete="list"
       aria-label="输入消息"
       :aria-expanded="Boolean(trigger)"
-      aria-controls="composer-suggestions"
-      :aria-activedescendant="trigger && candidates.length ? `composer-option-${index}` : undefined"
+      :aria-controls="trigger ? suggestionId : undefined"
+      :aria-activedescendant="trigger && candidates[index] ? `${suggestionId}-${index}` : undefined"
       @input="updateCaret"
       @click="updateCaret"
       @keyup.left="updateCaret"
       @keyup.right="updateCaret"
       @keydown="keydown"
-      @compositionstart="composing = true"
+      @compositionstart="compositionStart"
       @compositionend="compositionEnd"
       @paste="paste"
-      @blur="dismissed = true"
+      @blur="blur"
     />
     <div v-if="dragOver" class="drop-label">
       {{ plain ? '放开以添加附件或引用会话' : '放开以引用文件 · 支持多文件与文件夹' }}
     </div>
     <FloatingPanel :open="Boolean(trigger)" :anchor="input" :width="420">
-      <div id="composer-suggestions" class="suggestions" role="listbox" aria-label="上下文联想">
+      <div
+        ref="suggestions"
+        class="suggestions"
+        @focusout="blur"
+        @keydown.esc.stop.prevent="closeActions"
+      >
         <header>
           <AtSign v-if="trigger?.kind === '@'" :size="14" /><Sparkles
             v-else-if="trigger?.kind === '/'"
@@ -667,37 +912,104 @@ onBeforeUnmount(() => {
                   : '已配置 MCP 工具'
           }}<small>↑↓ 选择 · Enter 引用</small>
         </header>
-        <p v-if="loading">正在搜索…</p>
-        <p v-else-if="searchError">{{ searchError }}</p>
-        <p v-else-if="!candidates.length">
-          {{
-            trigger?.kind === '#' && extensions.loadingCapabilityKeys.length
-              ? '正在读取工具列表…'
-              : '没有匹配项，可继续输入或按 Esc 关闭。'
-          }}
-        </p>
-        <button
-          v-for="(item, at) in candidates"
-          :id="`composer-option-${at}`"
-          :key="item.id"
-          type="button"
-          role="option"
-          :aria-selected="at === index"
-          :class="{ selected: at === index }"
-          @mousedown.prevent="select(item)"
-          @mouseenter="index = at"
-        >
-          <Folder v-if="item.kind === 'directory'" :size="15" /><FileText
-            v-else-if="item.kind === 'file'"
-            :size="15"
-          /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><MessagesSquare
-            v-else-if="item.kind === 'conversation'"
-            :size="15"
-          /><ListTodo v-else-if="item.kind === 'todo'" :size="15" /><Hash v-else :size="15" /><span
-            ><strong>{{ item.name }}</strong
-            ><small>{{ item.detail }}</small></span
+        <div role="status">
+          <p v-if="showSearching">正在读取候选…</p>
+          <p v-if="searchError">{{ searchError }}</p>
+          <p v-else-if="!isSearching && !candidates.length && emptyReason">{{ emptyReason }}</p>
+          <p v-if="isExtension && pageError">{{ pageError }}</p>
+          <p v-for="{ server, page } in failedTools" :key="server.id">
+            {{ server.name }} · {{ page?.error }}
+          </p>
+        </div>
+        <div :id="suggestionId" role="listbox" aria-label="上下文联想" :aria-busy="isSearching">
+          <button
+            v-for="(item, at) in candidates"
+            :id="`${suggestionId}-${at}`"
+            :key="item.kind + ':' + item.id"
+            type="button"
+            role="option"
+            tabindex="-1"
+            :aria-selected="at === index"
+            :class="{ selected: at === index }"
+            @pointerdown.prevent="press($event, item)"
+            @pointerleave="$event.buttons && (pressed = null)"
+            @pointercancel="pressed = null"
+            @click="commitClick($event, item)"
+            @pointermove="!$event.buttons && (index = at)"
           >
-        </button>
+            <Folder v-if="item.kind === 'directory'" :size="15" /><FileText
+              v-else-if="item.kind === 'file'"
+              :size="15"
+            /><Sparkles v-else-if="item.kind === 'skill'" :size="15" /><MessagesSquare
+              v-else-if="item.kind === 'conversation'"
+              :size="15"
+            /><ListTodo v-else-if="item.kind === 'todo'" :size="15" /><Hash
+              v-else
+              :size="15"
+            /><span
+              ><strong>{{ item.name }}</strong
+              ><small>{{ item.detail }}</small></span
+            >
+          </button>
+        </div>
+        <div class="suggestion-actions" @mousedown.prevent @click.capture="returnToInput">
+          <button v-if="searchError && kind === '@'" type="button" @click="searchRetry++">
+            重试
+          </button>
+          <button
+            v-if="isExtension && ownerId && extensions.overridesError && !restrictionsReady"
+            type="button"
+            @click="extensions.activateConversationOverrides(ownerId, true, true)"
+          >
+            重读会话设置
+          </button>
+          <button
+            v-if="isExtension && registryError"
+            type="button"
+            :disabled="extensions.isLoading"
+            @click="extensions.refreshGlobalRegistry(true, kind === '/' ? 'skill' : 'mcp')"
+          >
+            重读扩展列表
+          </button>
+          <button
+            v-for="{ server } in failedTools"
+            :key="server.id"
+            type="button"
+            @click="extensions.loadMcpCapabilities(server.id, 'tool', workspaceId, 'retry')"
+          >
+            重试 {{ server.name }}
+          </button>
+          <button v-if="matches.length > candidates.length" type="button" @click="limit += 40">
+            显示更多匹配项
+          </button>
+          <button
+            v-if="isExtension && !registryError && moreRegistry"
+            type="button"
+            :disabled="loadingPage || extensions.isLoading"
+            @click="kind === '/' ? extensions.loadMoreSkills() : extensions.loadMoreMcpServers()"
+          >
+            {{ pageError ? '重试' : '继续加载' }}{{ kind === '/' ? ' Skill' : ' MCP 服务' }}
+          </button>
+          <button
+            v-for="{ server, page } in moreTools"
+            :key="server.id"
+            type="button"
+            :disabled="page?.loading"
+            @click="extensions.loadMoreMcpCapabilities(server.id, 'tool', workspaceId)"
+          >
+            继续加载 {{ server.name }} 的工具
+          </button>
+          <button v-if="!candidates.length && trigger?.query" type="button" @click="clearQuery">
+            清除关键词
+          </button>
+          <button
+            v-if="isExtension && !candidates.length && !isSearching"
+            type="button"
+            @click="openExtensions"
+          >
+            查看扩展和会话设置
+          </button>
+        </div>
       </div>
     </FloatingPanel>
   </div>
@@ -806,8 +1118,8 @@ textarea:disabled {
 }
 .draft-items button {
   display: grid;
-  width: 22px;
-  height: 22px;
+  width: 32px;
+  height: 32px;
   flex: 0 0 auto;
   place-items: center;
   padding: 0;
@@ -865,10 +1177,11 @@ textarea:disabled {
 .suggestions header small {
   margin-left: auto;
   font-size: 10px;
-  color: var(--ui-subtle);
+  color: var(--ui-muted);
 }
 .suggestions button {
   display: flex;
+  min-height: 44px;
   width: 100%;
   gap: 9px;
   align-items: center;
@@ -882,6 +1195,27 @@ textarea:disabled {
 }
 .suggestions button.selected {
   background: var(--ui-hover);
+  box-shadow: inset 3px 0 var(--ui-accent);
+}
+.suggestion-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.suggestion-actions button {
+  width: auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+}
+.suggestion-actions button:focus-visible {
+  outline-offset: -2px;
+}
+@media (any-pointer: coarse) {
+  .draft-items button {
+    width: 44px;
+    height: 44px;
+  }
 }
 .suggestions button > span {
   min-width: 0;
@@ -889,6 +1223,7 @@ textarea:disabled {
   gap: 3px;
 }
 .suggestions strong {
+  overflow-wrap: anywhere;
   font-weight: 500;
   font-size: 12px;
 }
@@ -896,7 +1231,7 @@ textarea:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ui-subtle);
+  color: var(--ui-muted);
   font-size: 10px;
 }
 .suggestions p {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import {
   ArrowDownUp,
@@ -29,6 +29,8 @@ import {
   type RunDays,
   type ScheduleKind
 } from '../../lib/scheduleApi'
+import { useDialogFocus } from '../../lib/useDialogFocus'
+import { useDelayedIndicator, useLatestRequest } from '../../lib/usePending'
 import { useChatStore } from '../../stores/chat'
 import { useSettingsStore } from '../../stores/settings'
 
@@ -43,9 +45,23 @@ const selectedId = ref<string | null>(null)
 const query = ref('')
 const newestFirst = ref(true)
 const loadError = ref('')
-const formError = ref('')
-const busy = ref(false)
+const createError = ref('')
+const runsError = ref('')
+const deleteError = ref('')
+const creating = ref(false)
+const loading = ref(true)
+let readingTasks = false
+const showLoading = useDelayedIndicator(loading)
+const taskRequest = useLatestRequest()
+const runsRequest = useLatestRequest()
+const deleteDialog = ref<HTMLElement | null>(null)
 const confirmingDelete = ref(false)
+const titleInput = ref<HTMLInputElement | null>(null)
+const searchInput = ref<HTMLInputElement | null>(null)
+let previousRow: HTMLElement | null = null
+let selectionVersion = 0
+let disposed = false
+let readingRuns = false
 let timer: ReturnType<typeof setInterval> | undefined
 let textSave: ReturnType<typeof setTimeout> | undefined
 let wasRunning = new Set<string>()
@@ -97,148 +113,310 @@ const followedModel = computed(
 )
 const projectOptions = computed(() => folders.value.filter((folder) => !folder.missing))
 
-// 正在编辑的副本：文本字段延迟保存，其余字段立即保存。
-const form = reactive({
-  title: '',
-  prompt: '',
-  schedule: null as AutomationSchedule | null,
-  // type="number" 的 v-model 会把输入转成数字，清空时仍为空字符串。
-  maxRuns: '' as string | number,
-  folderId: null as string | null,
-  channelId: null as string | null,
-  notify: 'always' as AutomationNotify
+interface TaskDraft extends Pick<
+  Automation,
+  'id' | 'title' | 'prompt' | 'schedule' | 'folderId' | 'channelId' | 'notify'
+> {
+  maxRuns: string
+  textDirty: boolean
+  titleTouched: boolean
+  promptTouched: boolean
+  checkSchedule: boolean
+  checkLimit: boolean
+  pending: AutomationPatch | null
+  saving: Promise<void> | null
+  saveError: string
+  action: 'toggle' | 'run' | 'delete' | ''
+  actionError: string
+}
+
+const edits = reactive(new Map<string, TaskDraft>())
+const form = computed(() => edits.get(selectedId.value ?? ''))
+const saving = computed(() => !!form.value?.saving)
+const showSaving = useDelayedIndicator(saving)
+const targetProject = computed(() =>
+  form.value?.folderId
+    ? (projectOptions.value.find((folder) => folder.id === form.value?.folderId)?.name ??
+      '未分组（原项目不可用）')
+    : '未分组'
+)
+const textIssue = computed(() => {
+  if (!form.value?.title.trim()) return '请填写任务名称。'
+  if (selected.value?.enabled && !form.value.prompt.trim()) return '已启用的任务需要填写描述。'
+  return ''
 })
+const showTextIssue = computed(() => {
+  const draft = form.value
+  return (
+    draft && (!draft.title.trim() ? draft.titleTouched : draft.promptTouched) && textIssue.value
+  )
+})
+const scheduleIssue = computed(() => {
+  const schedule = form.value?.schedule
+  if (!schedule) return ''
+  if (schedule.kind === 'interval') {
+    const minutes = schedule.intervalMinutes
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080)
+      return '运行间隔应为 1 到 10080 的整数。'
+    if (schedule.window && (!schedule.window.start || !schedule.window.end))
+      return '请补全运行时段。'
+  }
+  if (schedule.kind === 'monthly') {
+    const day = schedule.dayOfMonth
+    if (!Number.isInteger(day) || day < 1 || day > 31) return '每月运行日应为 1 到 31 的整数。'
+  }
+  if (schedule.kind === 'once' && schedule.at === null) return '请填写有效的运行时间。'
+  if (['daily', 'weekly', 'monthly'].includes(schedule.kind) && !schedule.time)
+    return '请填写运行时间。'
+  return ''
+})
+const limitValue = computed(() => form.value?.maxRuns.normalize('NFKC').trim() ?? '')
+const limitInvalid = computed(() => {
+  const value = limitValue.value
+  return !!value && (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100000)
+})
+const targetChanged = computed(
+  () =>
+    selected.value?.prompt !== form.value?.prompt ||
+    selected.value?.folderId !== form.value?.folderId ||
+    selected.value?.channelId !== form.value?.channelId
+)
+const canRun = computed(
+  () =>
+    !!form.value?.prompt.trim() &&
+    !textIssue.value &&
+    !scheduleIssue.value &&
+    !limitInvalid.value &&
+    !form.value.saveError &&
+    !form.value.action
+)
+
+useDialogFocus(deleteDialog, confirmingDelete, cancelDelete)
 
 // 任务对象来自 Vue 响应式代理，structuredClone 无法复制代理，按纯 JSON 深拷贝。
 function cloneSchedule(schedule: AutomationSchedule): AutomationSchedule {
   return JSON.parse(JSON.stringify(schedule)) as AutomationSchedule
 }
 
-function syncForm(task: Automation | null): void {
-  formError.value = ''
-  confirmingDelete.value = false
-  if (!task) return
-  form.title = task.title
-  form.prompt = task.prompt
-  form.schedule = cloneSchedule(task.schedule)
-  form.maxRuns = task.maxRuns ? String(task.maxRuns) : ''
-  form.folderId = task.folderId
-  form.channelId = task.channelId
-  form.notify = task.notify
+function newDraft(task: Automation): TaskDraft {
+  return {
+    id: task.id,
+    title: task.title,
+    prompt: task.prompt,
+    schedule: cloneSchedule(task.schedule),
+    maxRuns: task.maxRuns?.toString() ?? '',
+    folderId: task.folderId,
+    channelId: task.channelId,
+    notify: task.notify,
+    textDirty: false,
+    titleTouched: false,
+    promptTouched: false,
+    checkSchedule: false,
+    checkLimit: false,
+    pending: null,
+    saving: null,
+    saveError: '',
+    action: '',
+    actionError: ''
+  }
 }
 
-watch(selectedId, () => {
-  syncForm(selected.value)
-  runs.value = []
-  void loadRuns()
-})
+function releaseDraft(draft: TaskDraft): void {
+  if (
+    draft.id !== selectedId.value &&
+    !draft.pending &&
+    !draft.textDirty &&
+    !draft.checkSchedule &&
+    !draft.checkLimit &&
+    !draft.action &&
+    !draft.actionError
+  ) {
+    edits.delete(draft.id)
+  }
+}
+
+function invalidateTasks(): void {
+  taskRequest.cancel()
+  readingTasks = false
+  loading.value = false
+}
 
 function replaceTask(task: Automation): void {
+  invalidateTasks()
   const index = tasks.value.findIndex((item) => item.id === task.id)
-  if (index >= 0) tasks.value.splice(index, 1, task)
-  else tasks.value.unshift(task)
+  if (index >= 0 && tasks.value[index].updatedAt <= task.updatedAt)
+    tasks.value.splice(index, 1, task)
 }
 
 async function loadTasks(): Promise<void> {
+  if (readingTasks || disposed) return
+  const signal = taskRequest.begin()
+  readingTasks = true
   try {
     const items = await automationApi.list()
+    if (signal.aborted) return
     const running = new Set(items.filter((task) => task.running).map((task) => task.id))
     const finished = [...wasRunning].some((id) => !running.has(id))
     wasRunning = running
     tasks.value = items
     loadError.value = ''
+    if (selectedId.value && !selected.value) selectTask(null)
     if (finished) {
       void chat.loadChatHistory()
       void loadRuns()
     }
   } catch (error) {
-    loadError.value = (error as Error).message
+    if (!signal.aborted) loadError.value = (error as Error).message
+  } finally {
+    if (!signal.aborted) {
+      readingTasks = false
+      loading.value = false
+    }
   }
 }
 
 async function loadRuns(): Promise<void> {
   const id = selectedId.value
-  if (!id) return
+  if (!id || readingRuns || disposed) return
+  const signal = runsRequest.begin()
+  readingRuns = true
   try {
     const items = await automationApi.runs(id)
-    if (selectedId.value === id) runs.value = items
-  } catch {
-    if (selectedId.value === id) runs.value = []
+    if (signal.aborted || selectedId.value !== id) return
+    runs.value = items
+    runsError.value = ''
+  } catch (error) {
+    if (!signal.aborted && selectedId.value === id) runsError.value = (error as Error).message
+  } finally {
+    if (!signal.aborted) readingRuns = false
   }
 }
 
 async function createTask(): Promise<void> {
-  if (busy.value) return
-  busy.value = true
+  if (creating.value) return
+  const version = selectionVersion
+  const trigger = document.activeElement
+  creating.value = true
+  createError.value = ''
   try {
     const task = await automationApi.create({ title: `定时任务 ${tasks.value.length + 1}` })
-    replaceTask(task)
-    selectedId.value = task.id
+    if (disposed) return
+    invalidateTasks()
+    if (!tasks.value.some((item) => item.id === task.id)) tasks.value.unshift(task)
+    if (
+      selectionVersion === version &&
+      !confirmingDelete.value &&
+      (document.activeElement === trigger || document.activeElement === document.body)
+    )
+      selectTask(task.id)
   } catch (error) {
-    loadError.value = (error as Error).message
+    createError.value = (error as Error).message
+    invalidateTasks()
+    await loadTasks()
   } finally {
-    busy.value = false
+    creating.value = false
   }
 }
 
-async function save(patch: AutomationPatch): Promise<void> {
-  const task = selected.value
-  if (!task) return
-  try {
-    replaceTask(await automationApi.update(task.id, patch))
-    formError.value = ''
-  } catch (error) {
-    formError.value = (error as Error).message
-    // 失败时回到服务端状态，例如启用条件不满足。
-    const fresh = tasks.value.find((item) => item.id === task.id)
-    if (fresh && 'schedule' in patch) form.schedule = cloneSchedule(fresh.schedule)
-    if (fresh && 'channelId' in patch) form.channelId = fresh.channelId
+async function persist(draft: TaskDraft): Promise<void> {
+  while (draft.pending) {
+    const patch = draft.pending
+    try {
+      const task = await automationApi.update(draft.id, patch)
+      replaceTask(task)
+      for (const key of Object.keys(patch) as (keyof AutomationPatch)[]) {
+        if (draft.pending[key] === patch[key]) delete draft.pending[key]
+      }
+      if (!Object.keys(draft.pending).length) draft.pending = null
+    } catch (error) {
+      if (draft.pending !== patch) continue
+      draft.saveError = (error as Error).message
+      invalidateTasks()
+      void loadTasks()
+      break
+    }
   }
+  draft.saving = null
+  releaseDraft(draft)
 }
 
-function saveText(): void {
-  if (textSave) clearTimeout(textSave)
+function save(patch: AutomationPatch): void {
+  const draft = form.value
+  if (!draft) return
+  draft.pending = { ...draft.pending, ...patch }
+  retrySave()
+}
+
+function retrySave(): void {
+  const draft = form.value
+  if (!draft?.pending || draft.saving) return
+  draft.saveError = ''
+  draft.saving = persist(draft)
+}
+
+function saveText(event: Event): void {
+  const draft = form.value
+  if (!draft || (event instanceof InputEvent && event.isComposing)) return
+  draft.textDirty = true
+  clearTimeout(textSave)
   textSave = setTimeout(() => {
-    void save({ title: form.title, prompt: form.prompt })
+    if (form.value === draft) flushText()
   }, 500)
 }
 
 function flushText(): void {
-  if (!textSave) return
   clearTimeout(textSave)
   textSave = undefined
-  const task = selected.value
-  if (task && (task.title !== form.title || task.prompt !== form.prompt)) {
-    void save({ title: form.title, prompt: form.prompt })
-  }
+  const draft = form.value
+  if (!draft?.textDirty || textIssue.value) return
+  draft.textDirty = false
+  save({ title: draft.title.trim(), prompt: draft.prompt })
+}
+
+function finishText(field: 'title' | 'prompt'): void {
+  const draft = form.value
+  if (!draft) return
+  if (field === 'title') {
+    draft.titleTouched = true
+    draft.title = draft.title.trim()
+  } else draft.promptTouched = true
+  flushText()
 }
 
 function saveSchedule(): void {
-  if (form.schedule) void save({ schedule: cloneSchedule(form.schedule) })
+  const draft = form.value
+  if (!draft) return
+  draft.checkSchedule = !!scheduleIssue.value
+  if (!draft.checkSchedule) save({ schedule: cloneSchedule(draft.schedule) })
 }
 
 function setKind(kind: ScheduleKind): void {
-  if (!form.schedule) return
-  form.schedule.kind = kind
-  if (kind === 'once' && !form.schedule.at) {
+  const draft = form.value
+  if (!draft || !selected.value) return
+  if (scheduleIssue.value)
+    draft.schedule = cloneSchedule(draft.pending?.schedule ?? selected.value.schedule)
+  draft.schedule.kind = kind
+  if (kind === 'once' && draft.schedule.at === null) {
     const next = new Date()
     next.setMinutes(0, 0, 0)
     next.setHours(next.getHours() + 1)
-    form.schedule.at = next.getTime()
+    draft.schedule.at = next.getTime()
   }
   saveSchedule()
 }
 
 function toggleWindow(): void {
-  if (!form.schedule) return
-  form.schedule.window = form.schedule.window ? null : { start: '09:00', end: '18:00' }
+  const schedule = form.value?.schedule
+  if (!schedule) return
+  schedule.window = schedule.window ? null : { start: '09:00', end: '18:00' }
   saveSchedule()
 }
 
 function toggleDay(list: number[], day: number): void {
   const index = list.indexOf(day)
   if (index >= 0) {
-    if (list.length > 1) list.splice(index, 1)
+    if (list.length === 1) return
+    list.splice(index, 1)
   } else {
     list.push(day)
     list.sort()
@@ -247,90 +425,169 @@ function toggleDay(list: number[], day: number): void {
 }
 
 function setDays(days: RunDays): void {
-  if (!form.schedule) return
-  form.schedule.days = days
-  if (days === 'custom' && !form.schedule.customDays.length)
-    form.schedule.customDays = [0, 1, 2, 3, 4]
+  const schedule = form.value?.schedule
+  if (!schedule) return
+  schedule.days = days
+  if (days === 'custom' && !schedule.customDays.length) schedule.customDays = [0, 1, 2, 3, 4]
   saveSchedule()
 }
 
 const onceValue = computed({
   get(): string {
-    const at = form.schedule?.at
-    if (!at) return ''
+    const at = form.value?.schedule.at
+    if (at == null) return ''
     const date = new Date(at)
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
   },
   set(value: string) {
-    if (!form.schedule) return
+    if (!form.value) return
     const ms = new Date(value).getTime()
-    if (Number.isFinite(ms)) {
-      form.schedule.at = ms
-      saveSchedule()
-    }
+    form.value.schedule.at = ms >= 0 ? ms : null
   }
 })
 
 function saveMaxRuns(): void {
-  const value = String(form.maxRuns).trim()
-  const parsed = value ? Math.max(1, Math.floor(Number(value))) : null
-  if (value && !Number.isFinite(parsed)) return
-  form.maxRuns = parsed ? String(parsed) : ''
-  void save({ maxRuns: parsed })
+  const draft = form.value
+  if (!draft) return
+  draft.checkLimit = limitInvalid.value
+  if (draft.checkLimit) return
+  const value = limitValue.value ? Number(limitValue.value) : null
+  draft.maxRuns = value?.toString() ?? ''
+  save({ maxRuns: value })
 }
 
-async function toggleEnabled(): Promise<void> {
+function resetDraft(): void {
   const task = selected.value
-  if (!task) return
-  // 一并提交未保存的文本，后端先更新描述再判断能否启用。
-  if (textSave) clearTimeout(textSave)
-  textSave = undefined
-  await save({ enabled: !task.enabled, title: form.title, prompt: form.prompt })
+  const draft = form.value
+  if (!task || !draft || draft.saving || draft.action) return
+  clearTimeout(textSave)
+  edits.set(task.id, newDraft(task))
+  titleInput.value?.focus()
 }
 
-async function runOnce(): Promise<void> {
+function confirmDelete(event: MouseEvent): void {
+  if (!form.value || form.value.action || confirmingDelete.value) return
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+  deleteError.value = ''
+  confirmingDelete.value = true
+}
+
+function cancelDelete(): void {
+  if (form.value?.action !== 'delete') confirmingDelete.value = false
+}
+
+async function perform(action: 'toggle' | 'run' | 'delete'): Promise<void> {
   const task = selected.value
-  if (!task || busy.value) return
+  const draft = form.value
+  if (!task || !draft || draft.action || confirmingDelete.value !== (action === 'delete')) return
+  const pausing = action === 'toggle' && task.enabled
+  if (action !== 'delete' && !pausing && !canRun.value) return
+  if (action === 'run' && task.running) return
+  const version = selectionVersion
+  const trigger = document.activeElement
   flushText()
-  busy.value = true
+  draft.action = action
+  draft.actionError = ''
+  deleteError.value = ''
   try {
-    if (task.prompt !== form.prompt || task.title !== form.title) {
-      replaceTask(await automationApi.update(task.id, { title: form.title, prompt: form.prompt }))
+    await draft.saving
+    if (disposed || selectionVersion !== version || selected.value?.id !== task.id) return
+    if (action === 'delete') {
+      await automationApi.remove(task.id)
+      invalidateTasks()
+      tasks.value = tasks.value.filter((item) => item.id !== task.id)
+      edits.delete(task.id)
+      if (!disposed && selectedId.value === task.id) selectTask(null)
+      return
     }
+    if (draft.pending && !pausing) return
+    if (!pausing && targetChanged.value) {
+      draft.actionError = '任务内容或执行目标已变更，请核对后再操作。'
+      return
+    }
+    if (action === 'toggle') {
+      if (selected.value.enabled !== task.enabled) return
+      replaceTask(await automationApi.update(task.id, { enabled: !task.enabled }))
+      if (pausing && form.value === draft && !draft.saveError) flushText()
+      return
+    }
+    if (selected.value.running) return
     const run = await automationApi.run(task.id)
-    runs.value = [run, ...runs.value]
+    if (disposed) return
+    const current = tasks.value.find((item) => item.id === task.id)
+    if (current) replaceTask({ ...current, running: true })
+    if (selectedId.value === task.id) {
+      runsRequest.cancel()
+      readingRuns = false
+      runs.value = [run, ...runs.value.filter((item) => item.id !== run.id)]
+      runsError.value = ''
+    }
     wasRunning.add(task.id)
-    formError.value = ''
-    await Promise.all([loadTasks(), chat.loadChatHistory()])
+    void loadTasks()
+    void chat.loadChatHistory()
   } catch (error) {
-    formError.value = (error as Error).message
+    if (action === 'delete') deleteError.value = (error as Error).message
+    else
+      draft.actionError =
+        (action === 'run' ? '启动失败，' : '启停失败，') + (error as Error).message
+    invalidateTasks()
+    await loadTasks()
   } finally {
-    busy.value = false
-  }
-}
-
-async function deleteTask(): Promise<void> {
-  const task = selected.value
-  if (!task) return
-  try {
-    await automationApi.remove(task.id)
-    tasks.value = tasks.value.filter((item) => item.id !== task.id)
-    selectedId.value = null
-  } catch (error) {
-    formError.value = (error as Error).message
+    draft.action = ''
+    releaseDraft(draft)
+    await nextTick()
+    if (
+      !disposed &&
+      selectionVersion === version &&
+      trigger instanceof HTMLElement &&
+      trigger.isConnected &&
+      document.activeElement === document.body &&
+      !document.querySelector('[aria-modal="true"]')
+    )
+      trigger.focus({ preventScroll: true })
   }
 }
 
 async function openRun(run: AutomationRun): Promise<void> {
+  const version = selectionVersion
   if (!chat.conversations.some((item) => item.id === run.conversationId)) {
     await chat.loadChatHistory()
   }
-  chat.selectConversation(run.conversationId)
+  if (!disposed && version === selectionVersion) chat.selectConversation(run.conversationId)
 }
 
-function selectTask(id: string | null): void {
-  flushText()
+function selectTask(id: string | null, event?: MouseEvent): void {
+  if (selectedId.value === id) return
+  const previous = form.value
+  if (selected.value) flushText()
+  else clearTimeout(textSave)
+  const version = ++selectionVersion
+  confirmingDelete.value = false
   selectedId.value = id
+  if (previous) releaseDraft(previous)
+  if (id && selected.value && !edits.has(id)) edits.set(id, newDraft(selected.value))
+  runsRequest.cancel()
+  readingRuns = false
+  runs.value = []
+  runsError.value = ''
+  void loadRuns()
+  if (id) previousRow = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  void nextTick(() => {
+    if (disposed || version !== selectionVersion || document.querySelector('[aria-modal="true"]'))
+      return
+    if (id) titleInput.value?.focus()
+    else if (previousRow?.isConnected) previousRow.focus()
+    else searchInput.value?.focus()
+  })
+}
+
+function editStatus(id: string): string {
+  const draft = edits.get(id)
+  if (draft?.saveError) return '保存失败'
+  if (draft?.actionError) return '操作失败'
+  if (draft?.pending) return '正在保存…'
+  if (draft?.textDirty || draft?.checkLimit || draft?.checkSchedule) return '有未保存的修改'
+  return ''
 }
 
 function taskStatus(task: Automation): string {
@@ -353,22 +610,28 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   flushText()
   if (timer) clearInterval(timer)
 })
 </script>
 
 <template>
-  <section class="automations-page" :class="{ 'editing-task': selected && form.schedule }">
+  <section class="automations-page" :class="{ 'editing-task': !!selected && !!form }">
     <aside class="task-panel">
       <header class="panel-head" data-window-drag><h1>定时任务</h1></header>
-      <button type="button" class="create" :disabled="busy" @click="createTask">
+      <button
+        type="button"
+        class="create"
+        :disabled="creating"
+        @click="$event.detail < 2 && createTask()"
+      >
         <Plus :size="16" />创建定时任务
       </button>
       <div class="filter">
         <label class="search">
           <Search :size="14" />
-          <input v-model="query" placeholder="搜索任务" aria-label="搜索任务" />
+          <input ref="searchInput" v-model="query" placeholder="搜索任务" aria-label="搜索任务" />
         </label>
         <button
           type="button"
@@ -382,29 +645,42 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="loadError" class="panel-error" role="alert">{{ loadError }}</p>
 
-      <div v-if="!tasks.length" class="panel-empty">
+      <p v-if="createError" class="panel-error" role="alert">创建失败，{{ createError }}</p>
+      <p v-if="!tasks.length && showLoading" role="status">正在读取定时任务…</p>
+      <div v-if="!tasks.length && !loading && !loadError" class="panel-empty">
         <span class="empty-icon"><Clock :size="18" /></span>
         <strong>还没有定时任务</strong>
         <p>让 Uikana 定期执行检查、汇总与跟进工作，也可以在会话里让 Agent 创建。</p>
-        <button type="button" class="create small" :disabled="busy" @click="createTask">
+        <button
+          type="button"
+          class="create small"
+          :disabled="creating"
+          @click="$event.detail < 2 && createTask()"
+        >
           <Plus :size="15" />新建定时任务
         </button>
       </div>
 
-      <ul v-else class="task-list">
+      <ul v-if="tasks.length" class="task-list">
         <li v-for="task in visibleTasks" :key="task.id">
           <button
             type="button"
             class="task-row"
             :class="{ active: task.id === selectedId }"
-            @click="selectTask(task.id)"
+            :aria-current="task.id === selectedId ? 'true' : undefined"
+            @click="selectTask(task.id, $event)"
           >
             <span class="task-dot" :class="{ on: task.enabled, running: task.running }" />
             <span class="task-text">
               <strong>{{ task.title }}</strong>
               <small>{{ taskStatus(task) }}</small>
+              <small v-if="editStatus(task.id)">{{ editStatus(task.id) }}</small>
             </span>
           </button>
+          <p v-if="task.id === selectedId && runsError" class="panel-error" role="alert">
+            运行记录读取失败，{{ runsError }}
+            <button type="button" class="ghost" @click="loadRuns">重试</button>
+          </p>
           <ul v-if="task.id === selectedId && runs.length" class="run-list">
             <li v-for="run in runs" :key="run.id">
               <button type="button" class="run-row" @click="openRun(run)">
@@ -419,7 +695,7 @@ onBeforeUnmount(() => {
       </ul>
     </aside>
 
-    <main v-if="!selected" class="intro" data-window-drag>
+    <main v-if="!selected || !form" class="intro" data-window-drag>
       <div class="intro-body">
         <span class="intro-icon"><Clock :size="26" /></span>
         <h2>把重复的工作交给定时任务</h2>
@@ -450,44 +726,88 @@ onBeforeUnmount(() => {
             </div>
           </li>
         </ul>
-        <button type="button" class="create inline" :disabled="busy" @click="createTask">
+        <button
+          type="button"
+          class="create inline"
+          :disabled="creating"
+          @click="$event.detail < 2 && createTask()"
+        >
           <Plus :size="16" />新建定时任务
         </button>
       </div>
     </main>
 
-    <main v-else-if="form.schedule" class="editor">
+    <main v-else :key="selected.id" class="editor">
       <header class="editor-bar" data-window-drag>
         <button type="button" class="back" @click="selectTask(null)">
           <ArrowLeft :size="15" />定时任务
         </button>
         <Clock :size="16" class="title-icon" />
         <input
+          ref="titleInput"
           v-model="form.title"
+          :readonly="!!form.action"
+          :aria-invalid="form.titleTouched && !form.title.trim()"
+          :aria-describedby="
+            form.titleTouched && !form.title.trim() ? 'task-text-error' : undefined
+          "
           class="title-input"
           aria-label="任务名称"
           maxlength="120"
           @input="saveText"
-          @blur="flushText"
+          @blur="finishText('title')"
         />
         <button
-          v-if="!confirmingDelete"
+          :disabled="!!form.action"
           type="button"
           class="icon"
           title="删除任务"
           aria-label="删除任务"
-          @click="confirmingDelete = true"
+          @click="confirmDelete"
         >
           <Trash2 :size="15" />
         </button>
-        <span v-else class="confirm-delete">
-          确认删除？
-          <button type="button" class="danger" @click="deleteTask">删除</button>
-          <button type="button" class="ghost" @click="confirmingDelete = false">取消</button>
-        </span>
       </header>
+      <Teleport to="body">
+        <div v-if="confirmingDelete" class="delete-overlay">
+          <div
+            ref="deleteDialog"
+            class="confirm-delete"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="确认删除定时任务"
+            aria-describedby="task-delete-description"
+            tabindex="-1"
+          >
+            <span id="task-delete-description">
+              删除「{{
+                form.title.trim() || selected.title
+              }}」及其运行记录？任务如在运行也会停止，此操作无法撤销。
+            </span>
+            <p v-if="deleteError" class="panel-error" role="alert">{{ deleteError }}</p>
+            <div>
+              <button
+                type="button"
+                class="ghost"
+                :aria-disabled="!!form.action"
+                @click="cancelDelete"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                class="danger"
+                :aria-disabled="!!form.action"
+                @click="perform('delete')"
+              >
+                {{ form.action ? '删除中…' : '确认删除' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
 
-      <div class="editor-body">
+      <div class="editor-body" :inert="!!form.action">
         <section class="compose">
           <span class="section-label">任务编写</span>
           <div class="hint-card">
@@ -502,9 +822,15 @@ onBeforeUnmount(() => {
             class="prompt"
             placeholder="写下 Agent 每次运行要完成的工作…"
             aria-label="任务描述"
+            :aria-invalid="form.promptTouched && selected.enabled && !form.prompt.trim()"
+            :aria-describedby="
+              form.promptTouched && selected.enabled && !form.prompt.trim()
+                ? 'task-text-error'
+                : undefined
+            "
             maxlength="20000"
             @input="saveText"
-            @blur="flushText"
+            @blur="finishText('prompt')"
           />
         </section>
 
@@ -533,8 +859,11 @@ onBeforeUnmount(() => {
                 class="switch"
                 role="switch"
                 :aria-checked="selected.enabled"
+                aria-describedby="task-target task-permission"
                 aria-label="启用任务"
-                @click="toggleEnabled"
+                :disabled="!!form.action || (!selected.enabled && !canRun)"
+                @keydown.enter="$event.repeat && $event.preventDefault()"
+                @click="$event.detail < 2 && perform('toggle')"
               />
             </div>
 
@@ -612,6 +941,7 @@ onBeforeUnmount(() => {
                   :key="day"
                   type="button"
                   :class="{ active: form.schedule.weekdays.includes(day) }"
+                  :aria-pressed="form.schedule.weekdays.includes(day)"
                   @click="toggleDay(form.schedule.weekdays, day)"
                 >
                   {{ label }}
@@ -635,7 +965,7 @@ onBeforeUnmount(() => {
 
             <label v-if="form.schedule.kind === 'once'" class="field">
               <span>运行时间</span>
-              <input v-model="onceValue" type="datetime-local" />
+              <input v-model="onceValue" type="datetime-local" @change="saveSchedule" />
             </label>
 
             <template v-if="['interval', 'daily'].includes(form.schedule.kind)">
@@ -656,6 +986,7 @@ onBeforeUnmount(() => {
                   :key="day"
                   type="button"
                   :class="{ active: form.schedule.customDays.includes(day) }"
+                  :aria-pressed="form.schedule.customDays.includes(day)"
                   @click="toggleDay(form.schedule.customDays, day)"
                 >
                   {{ label }}
@@ -668,13 +999,25 @@ onBeforeUnmount(() => {
               <div class="suffix-input">
                 <input
                   v-model="form.maxRuns"
-                  type="number"
-                  min="1"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-invalid="form.checkLimit && limitInvalid"
+                  :aria-describedby="
+                    form.checkLimit && limitInvalid ? 'task-limit-error' : undefined
+                  "
                   placeholder="不限"
                   @change="saveMaxRuns"
                 />
                 <em>次后停止</em>
               </div>
+              <small
+                v-if="form.checkLimit && limitInvalid"
+                id="task-limit-error"
+                class="field-error"
+                role="alert"
+              >
+                请填写 1 到 100000 的整数，或留空。
+              </small>
               <small
                 >留空表示不限次。按实际执行次数计（成功 /
                 失败都算），达到上限后任务自动停用。</small
@@ -729,27 +1072,62 @@ onBeforeUnmount(() => {
               </select>
             </label>
 
-            <p class="warning">
+            <p id="task-permission" class="warning">
               <ShieldAlert :size="15" />
               <span
                 >此任务将以完全自动权限无人值守运行，可自主读写文件、执行命令。请确认任务内容安全可信。</span
               >
             </p>
-            <p v-if="formError" class="form-error" role="alert">
-              <CircleAlert :size="14" />{{ formError }}
+            <p v-if="!scheduleIssue" class="schedule-summary">
+              {{ describeSchedule(form.schedule) }}
             </p>
-            <p class="schedule-summary">{{ describeSchedule(form.schedule) }}</p>
           </div>
         </aside>
       </div>
       <footer class="editor-footer">
+        <p v-if="showTextIssue" id="task-text-error" class="form-error" role="alert">
+          {{ textIssue }}
+        </p>
+        <p v-if="form.checkSchedule && scheduleIssue" class="form-error" role="alert">
+          {{ scheduleIssue }}
+        </p>
+        <p v-if="form.saveError" class="form-error" role="alert">
+          <CircleAlert :size="14" />未保存，{{ form.saveError }}
+          <button
+            type="button"
+            class="ghost"
+            :disabled="!!form.action || !!scheduleIssue || limitInvalid || !!textIssue"
+            @click="retrySave"
+          >
+            重试
+          </button>
+        </p>
+        <p v-if="form.actionError" class="form-error" role="alert">{{ form.actionError }}</p>
+        <button
+          v-if="form.saveError || (form.actionError && targetChanged)"
+          type="button"
+          class="ghost"
+          :disabled="!!form.action || saving"
+          @click="resetDraft"
+        >
+          放弃修改并恢复已保存内容
+        </button>
+        <small v-if="form.action === 'toggle' || showSaving" role="status">正在保存…</small>
+        <small id="task-target">
+          完全自动 · 可读写文件、执行命令
+          <span :title="targetProject">项目 · {{ targetProject }}</span>
+        </small>
         <button
           type="button"
           class="run-once"
-          :disabled="busy || selected.running || !form.prompt.trim()"
-          @click="runOnce"
+          aria-describedby="task-target task-permission"
+          :disabled="!canRun || selected.running"
+          @keydown.enter="$event.repeat && $event.preventDefault()"
+          @click="$event.detail < 2 && perform('run')"
         >
-          <Play :size="14" />{{ selected.running ? '运行中…' : '运行一次' }}
+          <Play :size="14" />{{
+            selected.running ? '运行中…' : form.action === 'run' ? '正在启动…' : '运行一次'
+          }}
         </button>
       </footer>
     </main>
@@ -1108,12 +1486,37 @@ onBeforeUnmount(() => {
 .title-input:focus {
   border-color: var(--ui-border);
 }
+.delete-overlay {
+  position: fixed;
+  z-index: 500;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgb(0 0 0 / 30%);
+}
 .confirm-delete {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: rgba(var(--ui-text-rgb), 0.7);
+  display: grid;
+  gap: 12px;
+  width: min(100%, 360px);
+  max-height: 80vh;
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-bg);
   font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.confirm-delete > div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.confirm-delete button[aria-disabled='true'],
+.switch:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .editor-body {
   display: contents;
@@ -1233,6 +1636,7 @@ onBeforeUnmount(() => {
   transform: translateX(16px);
 }
 .field {
+  min-width: 0;
   display: grid;
   gap: 8px;
 }
@@ -1244,6 +1648,7 @@ onBeforeUnmount(() => {
 .field select,
 .field input,
 .time-pair input {
+  min-width: 0;
   height: 36px;
   padding: 0 10px;
   border: 1px solid var(--ui-border);
@@ -1254,6 +1659,13 @@ onBeforeUnmount(() => {
   font-size: 14px;
   outline: none;
   color-scheme: light dark;
+}
+.automations-page :is(input, textarea, select):focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
+}
+.field small.field-error {
+  color: var(--ui-danger);
 }
 .field select option {
   background: var(--ui-surface);
@@ -1333,10 +1745,33 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 .editor-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-column: 2;
+  min-width: 0;
+  gap: 6px;
+  overflow-wrap: anywhere;
   padding: 12px 18px 16px;
   border-top: 1px solid var(--ui-border);
   border-left: 1px solid var(--ui-border);
+}
+.editor-footer small {
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.editor-footer #task-target span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editor-footer .form-error {
+  max-height: 5rem;
+  overflow-y: auto;
+  padding: 4px 8px;
+}
+.form-error button {
+  flex: none;
 }
 .run-once {
   display: inline-flex;

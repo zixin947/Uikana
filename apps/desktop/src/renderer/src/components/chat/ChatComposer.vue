@@ -45,6 +45,7 @@ const chatStore = useChatStore()
 const composerDrafts = useComposerDraftsStore()
 const activeDraft = computed(() => composerDrafts.get(chatStore.activeConversationId))
 const isReadingAttachments = ref(false)
+const selectionRestricted = ref(false)
 const settingsStore = useSettingsStore()
 const servicesStore = useServicesStore()
 const ragStore = useRagStore()
@@ -168,6 +169,7 @@ const canSend = computed(
     Boolean(activePersistedConversationId.value) &&
     canUseAi.value &&
     !isReadingAttachments.value &&
+    !selectionRestricted.value &&
     !isSelectingContextFile.value &&
     !isPreparingAttachments.value &&
     !hasPendingAgentRun.value &&
@@ -181,12 +183,7 @@ const activeRagRetrieval = computed(() => {
     .filter((item) => item.conversationId === activeConversationId.value)
     .at(-1)
 })
-const selectedSkillIds = computed(() => [
-  ...new Set([
-    ...extensionsStore.selectedSkillIds(activeConversationId.value),
-    ...activeDraft.value.skillIds
-  ])
-])
+const selectedSkillIds = computed(() => activeDraft.value.skillIds)
 const selectedSkills = computed(() =>
   selectedSkillIds.value.map(
     (id) =>
@@ -461,9 +458,7 @@ function toggleSkillMenu(): void {
 }
 
 function toggleSkill(skillId: string): void {
-  if (activeDraft.value.skillIds.includes(skillId))
-    activeDraft.value.skillIds = activeDraft.value.skillIds.filter((id) => id !== skillId)
-  else extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
+  extensionsStore.toggleConversationSkill(activeConversationId.value, skillId)
 }
 
 // 选择 Demo 阶段的推理力度；后续接模型参数时再发送给主进程。
@@ -762,6 +757,7 @@ function stopGenerationTimer(): void {
         "
         @send="handleSend"
         @busy="isReadingAttachments = $event"
+        @restricted="selectionRestricted = $event"
       />
 
       <div class="toolbar">
@@ -995,7 +991,10 @@ function stopGenerationTimer(): void {
                     <span>本轮显式启用</span>
                     <small>空选为自动发现</small>
                   </div>
-                  <p v-if="isLoadingExtensions" class="skill-popover-state">
+                  <p
+                    v-if="isLoadingExtensions && !availableSkills.length"
+                    class="skill-popover-state"
+                  >
                     <LoaderCircle class="loading-icon" :size="14" /> 正在读取
                   </p>
                   <p
