@@ -16,6 +16,8 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useRagStore } from '../../stores/rag'
+import { useDialogFocus } from '../../lib/useDialogFocus'
+import { useDelayedIndicator } from '../../lib/usePending'
 import type {
   RagEmbeddingProvider,
   RagSettingsInput,
@@ -59,6 +61,19 @@ const {
 const draft = ref<RagSettingsInput | null>(null)
 const onlineApiKeyDraft = ref('')
 const pendingDeleteSource = ref<RagSource | null>(null)
+const deleteDialog = ref<HTMLElement | null>(null)
+const showRefresh = useDelayedIndicator(isLoading)
+useDialogFocus(
+  deleteDialog,
+  computed(() => !!pendingDeleteSource.value),
+  () => {
+    if (
+      pendingDeleteSource.value &&
+      !deletingSourceIds.value.includes(pendingDeleteSource.value.id)
+    )
+      pendingDeleteSource.value = null
+  }
+)
 const runtimeLastRefreshedAt = ref<number | null>(null)
 let runtimeRefreshTimer: number | null = null
 let runtimeRefreshInFlight = false
@@ -280,7 +295,7 @@ function canCancelTask(task: RagTask): boolean {
         <p>检索当前工作区与全局来源；故障时继续普通聊天。</p>
       </div>
       <button type="button" :disabled="isLoading" @click="ragStore.loadControlPlane">
-        <LoaderCircle v-if="isLoading" class="spin" :size="14" />
+        <LoaderCircle v-if="showRefresh" class="spin" :size="14" />
         <RefreshCw v-else :size="14" />
         重试读取
       </button>
@@ -582,7 +597,7 @@ function canCancelTask(task: RagTask): boolean {
               aria-valuemin="0"
               aria-valuemax="100"
             >
-              <span :style="{ width: `${taskProgressPercent(task)}%` }" />
+              <span :style="{ transform: `scaleX(${taskProgressPercent(task) / 100})` }" />
             </div>
             <small v-if="task.errorMessage" class="task-error">{{ task.errorMessage }}</small>
           </div>
@@ -614,6 +629,7 @@ function canCancelTask(task: RagTask): boolean {
     <Teleport to="body">
       <div v-if="pendingDeleteSource" class="confirm-backdrop">
         <section
+          ref="deleteDialog"
           class="confirm-dialog"
           role="dialog"
           aria-modal="true"
@@ -1028,7 +1044,8 @@ input:focus {
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--ui-accent), var(--ui-success));
-  transition: width 180ms ease;
+  transform-origin: left;
+  transition: transform var(--motion-panel) var(--motion-ease);
 }
 
 .status-indexed,

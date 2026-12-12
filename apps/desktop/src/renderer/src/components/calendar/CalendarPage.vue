@@ -2,6 +2,7 @@
 import SystemSync from '../organizer/SystemSync.vue'
 import RecurrenceFields from './RecurrenceFields.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import { storeToRefs } from 'pinia'
 import { ChevronLeft, ChevronRight, Plus, Repeat, Trash2, X } from '@lucide/vue'
 import {
@@ -238,6 +239,12 @@ const groupFormOpen = ref(false)
 const groupName = ref('')
 const groupColor = ref(swatches[0])
 const titleInput = ref<HTMLInputElement | null>(null)
+const eventDialog = ref<HTMLElement | null>(null)
+useDialogFocus(
+  eventDialog,
+  computed(() => !!draft.value),
+  closeDialog
+)
 const draftStart = computed(() => (draft.value ? fromInput(draft.value.start) : Number.NaN))
 const ruleChanged = computed(
   () =>
@@ -335,7 +342,7 @@ function toggleAllDay(): void {
 }
 
 function closeDialog(): void {
-  draft.value = null
+  if (!saving.value) draft.value = null
 }
 
 async function saveDraft(scope?: EventScope): Promise<void> {
@@ -434,13 +441,6 @@ function monthCellClick(day: Date): void {
   openCreate(start)
 }
 
-function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && draft.value) {
-    event.stopPropagation()
-    closeDialog()
-  }
-}
-
 function onNewEventRequest(): void {
   openCreate()
 }
@@ -462,7 +462,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="calendar-page" @keydown="onKeydown">
+  <section class="calendar-page">
     <header class="page-bar" data-window-drag>
       <h1>日程</h1>
       <button type="button" class="new-event" @click="openCreate()">
@@ -618,6 +618,7 @@ onBeforeUnmount(() => {
 
     <div v-if="draft" class="dialog-backdrop" @click.self="closeDialog">
       <form
+        ref="eventDialog"
         class="event-dialog"
         role="dialog"
         aria-modal="true"

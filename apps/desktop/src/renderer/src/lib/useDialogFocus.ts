@@ -1,5 +1,22 @@
 import { nextTick, onBeforeUnmount, watch, type Ref } from 'vue'
 
+const tabbable =
+  'button, input, textarea, select, a[href], summary, [tabindex], [contenteditable="true"]'
+function canFocus(node: HTMLElement): boolean {
+  return (
+    node.tabIndex >= 0 &&
+    !node.matches(':disabled') &&
+    !node.closest('[inert], [aria-hidden="true"]') &&
+    node.checkVisibility({ visibilityProperty: true })
+  )
+}
+
+function topModal(): HTMLElement | undefined {
+  return [...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')]
+    .filter((item) => item.checkVisibility({ visibilityProperty: true }))
+    .at(-1)
+}
+
 export function useDialogFocus(
   element: Ref<HTMLElement | null>,
   opened: Ref<boolean>,
@@ -7,10 +24,14 @@ export function useDialogFocus(
 ): void {
   let previous: HTMLElement | null = null
   function keyboard(event: KeyboardEvent): void {
-    if (!opened.value || event.isComposing) return
-    const top = [...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')]
-      .filter((item) => item.getClientRects().length)
-      .at(-1)
+    if (
+      !opened.value ||
+      event.isComposing ||
+      event.defaultPrevented ||
+      (event.key !== 'Escape' && event.key !== 'Tab')
+    )
+      return
+    const top = topModal()
     if (top && top !== element.value) return
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -18,12 +39,9 @@ export function useDialogFocus(
       close()
       return
     }
-    if (event.key !== 'Tab') return
-    const items = Array.from(
-      element.value?.querySelectorAll<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]'
-      ) ?? []
-    ).filter((item) => item.getClientRects().length)
+    const items = Array.from(element.value?.querySelectorAll<HTMLElement>(tabbable) ?? []).filter(
+      canFocus
+    )
     const first = items[0]
     const last = items.at(-1)
     if (!first) {
@@ -43,23 +61,43 @@ export function useDialogFocus(
       first.focus()
     }
   }
+  function release(): void {
+    document.removeEventListener('keydown', keyboard, true)
+    const trigger = previous
+    previous = null
+    if (!trigger) return
+    void nextTick(() => {
+      const top = topModal()
+      if (
+        trigger.isConnected &&
+        (!top || top.contains(trigger)) &&
+        (!document.activeElement || document.activeElement === document.body)
+      )
+        trigger.focus({ preventScroll: true })
+    })
+  }
   watch(
     opened,
-    async (value) => {
-      if (value) {
-        previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-        document.addEventListener('keydown', keyboard, true)
-        await nextTick()
-        if (opened.value)
-          element.value
-            ?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)')
-            ?.focus()
-      } else {
-        document.removeEventListener('keydown', keyboard, true)
-        previous?.focus()
-      }
+    (active) => {
+      if (!active) return release()
+      previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      document.addEventListener('keydown', keyboard, true)
     },
-    { immediate: true }
+    { immediate: opened.value }
   )
-  onBeforeUnmount(() => document.removeEventListener('keydown', keyboard, true))
+  watch(
+    [opened, element],
+    ([active, dialog]) => {
+      if (!active || !dialog || dialog.contains(document.activeElement)) return
+      const top = topModal()
+      if (top && top !== dialog) return
+      const first = Array.from(dialog.querySelectorAll<HTMLElement>(tabbable)).find(canFocus)
+      if (!first && !dialog.hasAttribute('tabindex')) dialog.tabIndex = -1
+      ;(first ?? dialog).focus({ preventScroll: true })
+    },
+    { flush: 'post' }
+  )
+  onBeforeUnmount(() => {
+    if (opened.value || previous) release()
+  })
 }

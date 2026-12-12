@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
 import { boundedSize } from '../../lib/interfacePreferences'
+import { isPrimaryPress, trackPointer } from '../../lib/pointerGesture'
 
 const props = withDefaults(
   defineProps<{
@@ -15,39 +16,72 @@ const props = withDefaults(
   { axis: 'horizontal', reverse: false }
 )
 const emit = defineEmits<{ 'update:modelValue': [value: number] }>()
+const SNAP_IN = 4
+const SNAP_OUT = 10
+const pressed = ref(false)
 const dragging = ref(false)
-let origin = 0
-let initial = 0
-let savedCursor = ''
-let savedSelection = ''
+const snapped = ref(false)
+let cancelGesture: (() => void) | undefined
 
 function update(value: number): void {
   emit('update:modelValue', boundedSize(value, props.min, props.max))
 }
+
 function begin(event: PointerEvent): void {
-  if (event.button !== 0) return
+  if (!isPrimaryPress(event) || pressed.value) return
   event.preventDefault()
-  ;(event.currentTarget as HTMLElement).focus()
-  initial = props.modelValue
-  origin = props.axis === 'horizontal' ? event.clientX : event.clientY
-  savedCursor = document.body.style.cursor
-  savedSelection = document.body.style.userSelect
-  document.body.style.cursor = props.axis === 'horizontal' ? 'col-resize' : 'row-resize'
-  document.body.style.userSelect = 'none'
-  dragging.value = true
-  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+  const handle = event.currentTarget as HTMLElement
+  handle.focus({ preventScroll: true })
+  const initial = props.modelValue
+  const origin = Math.min(props.max, Math.max(props.min, initial))
+  const direction = props.reverse ? -1 : 1
+  const style = document.body.style
+  const { cursor, userSelect } = style
+  let applied = initial
+  let pending = initial
+  let frame: number | undefined
+  let atDefault = origin === props.defaultValue
+
+  function flush(): void {
+    frame = undefined
+    snapped.value = atDefault
+    if (pending === applied) return
+    applied = pending
+    emit('update:modelValue', applied)
+  }
+
+  pressed.value = true
+  style.cursor = props.axis === 'horizontal' ? 'col-resize' : 'row-resize'
+  style.userSelect = 'none'
+  cancelGesture = trackPointer(event, {
+    axis: props.axis,
+    threshold: 3,
+    capture: 'press',
+    move(distance) {
+      dragging.value = true
+      const raw = origin + direction * distance
+      const preset = props.defaultValue
+      atDefault =
+        preset >= props.min &&
+        preset <= props.max &&
+        Math.abs(raw - preset) <= (atDefault ? SNAP_OUT : SNAP_IN)
+      pending = boundedSize(atDefault ? preset : raw, props.min, props.max)
+      if (frame === undefined) frame = requestAnimationFrame(flush)
+    },
+    finish(result) {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      if (result === 'drag') flush()
+      else if (applied !== initial) emit('update:modelValue', initial)
+      pressed.value = false
+      dragging.value = false
+      snapped.value = false
+      style.cursor = cursor
+      style.userSelect = userSelect
+      cancelGesture = undefined
+    }
+  })
 }
-function move(event: PointerEvent): void {
-  if (!dragging.value) return
-  const current = props.axis === 'horizontal' ? event.clientX : event.clientY
-  update(initial + (current - origin) * (props.reverse ? -1 : 1))
-}
-function end(): void {
-  if (!dragging.value) return
-  dragging.value = false
-  document.body.style.cursor = savedCursor
-  document.body.style.userSelect = savedSelection
-}
+
 function keyboard(event: KeyboardEvent): void {
   const keys = props.axis === 'horizontal' ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
   if (event.key === 'Home') update(props.min)
@@ -58,13 +92,14 @@ function keyboard(event: KeyboardEvent): void {
   } else return
   event.preventDefault()
 }
-onBeforeUnmount(end)
+
+onBeforeUnmount(() => cancelGesture?.())
 </script>
 
 <template>
   <div
     class="resize-handle"
-    :class="[axis, { dragging }]"
+    :class="[axis, { pressed, dragging, snapped }]"
     role="separator"
     tabindex="0"
     :aria-label="label"
@@ -73,10 +108,6 @@ onBeforeUnmount(end)
     :aria-valuemin="min"
     :aria-valuemax="max"
     @pointerdown="begin"
-    @pointermove="move"
-    @pointerup="end"
-    @pointercancel="end"
-    @lostpointercapture="end"
     @keydown="keyboard"
     @dblclick="update(defaultValue)"
   />
@@ -110,7 +141,14 @@ onBeforeUnmount(end)
 }
 .resize-handle:hover::after,
 .resize-handle:focus-visible::after,
-.dragging::after {
+.resize-handle.pressed::after {
   background: var(--ui-accent);
+}
+.pressed::after {
+  box-shadow: 0 0 0 1px rgba(var(--ui-accent-rgb), 0.4);
+}
+.resize-handle.snapped::after {
+  background: var(--ui-info);
+  box-shadow: 0 0 0 1px var(--ui-info);
 }
 </style>

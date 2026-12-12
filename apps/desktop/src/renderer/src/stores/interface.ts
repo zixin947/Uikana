@@ -1,5 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
+import { deferredSave } from '../lib/deferredSave'
 import { parseInterfacePreferences, type ThemeMode } from '../lib/interfacePreferences'
 import {
   isConversationPage as isConversationRoute,
@@ -102,6 +103,13 @@ export const useInterfaceStore = defineStore('interface', () => {
   let chromeLifecycle = 0
   let chromeRevision = -1
   let nativeTheme: ThemeMode | null = null
+  const preferenceSave = deferredSave(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences.value))
+    } catch {
+      /* 当前窗口可继续使用内存中的偏好。 */
+    }
+  }, 140)
 
   function applyWindowChrome(state: WindowChromeState, lifecycle: number): void {
     if (lifecycle !== chromeLifecycle || state.revision < chromeRevision) return
@@ -141,8 +149,8 @@ export const useInterfaceStore = defineStore('interface', () => {
         .then((state) => applyWindowChrome(state, lifecycle))
         .catch(() => undefined)
     }
-    stopWatching = watch(
-      [preferences, effectiveTheme],
+    const stopTheme = watch(
+      [() => preferences.value.theme, effectiveTheme],
       () => {
         document.documentElement.dataset.theme = effectiveTheme.value
         document.documentElement.style.colorScheme = effectiveTheme.value
@@ -155,14 +163,17 @@ export const useInterfaceStore = defineStore('interface', () => {
               if (lifecycle === chromeLifecycle) nativeTheme = null
             })
         }
-        try {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences.value))
-        } catch {
-          /* 存储不可用时，本次会话仍可调整界面。 */
-        }
       },
-      { deep: true, immediate: true }
+      { immediate: true }
     )
+    const stopPreferences = watch(preferences, preferenceSave.schedule, { deep: true })
+    window.addEventListener('pagehide', preferenceSave.flush)
+    stopWatching = () => {
+      stopTheme()
+      stopPreferences()
+      window.removeEventListener('pagehide', preferenceSave.flush)
+      preferenceSave.flush()
+    }
   }
 
   function dispose(): void {

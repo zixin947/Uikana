@@ -1,4 +1,7 @@
 :root {
+  --motion-quick: 120ms;
+  --motion-panel: 180ms;
+  --motion-ease: cubic-bezier(0.2, 0.75, 0.3, 1);
   --ui-header-height: 44px;
   --ui-bg: #fafafa;
   --ui-surface: #ffffff;
@@ -118,6 +121,26 @@ button {
 button:disabled {
   cursor: not-allowed;
 }
+:where([aria-modal='true'], [role='menu'], [role='listbox']),
+:where([aria-modal='true'])
+  :where(
+    main,
+    aside,
+    section,
+    form,
+    ul,
+    textarea,
+    .settings-content,
+    .palette-content,
+    .resource-list,
+    .resource-detail
+  ) {
+  overscroll-behavior: contain;
+}
+:is(.palette, .session-tab-bar, .settings-tabs, .event-dialog, .rail) button:enabled:active {
+  background-color: var(--ui-hover);
+  scale: 0.97;
+}
 :focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: 3px;
@@ -130,11 +153,19 @@ button:disabled {
   scrollbar-color: var(--ui-border) transparent;
 }
 @media (prefers-reduced-motion: reduce) {
+  button:enabled:active {
+    scale: none !important;
+  }
+  :root {
+    --motion-quick: 0ms;
+    --motion-panel: 0ms;
+  }
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
+    animation: none !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
   }
 }

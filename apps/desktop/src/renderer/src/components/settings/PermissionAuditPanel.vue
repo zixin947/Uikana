@@ -13,6 +13,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore, type ToolApprovalMode } from '../../stores/chat'
 import { permissionModes } from '../../lib/agentPermissionMode'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import {
   usePermissionAuditStore,
   type CreatePermissionRuleInput,
@@ -82,6 +83,14 @@ const auditDraft = reactive({
   createdTo: ''
 })
 const pendingDeleteRule = ref<ToolPermissionRule | null>(null)
+const deleteDialog = ref<HTMLElement | null>(null)
+useDialogFocus(
+  deleteDialog,
+  computed(() => !!pendingDeleteRule.value),
+  () => {
+    if (!deletingRuleId.value) pendingDeleteRule.value = null
+  }
+)
 const copiedDigestId = ref<string | null>(null)
 
 const workspaceAvailable = computed(() => Boolean(activeWorkspace.value.workspaceId))
@@ -606,6 +615,7 @@ async function copyDigest(event: ToolAuditEvent): Promise<void> {
 
   <div v-if="pendingDeleteRule" class="confirm-layer" role="presentation">
     <section
+      ref="deleteDialog"
       class="confirm-dialog"
       role="alertdialog"
       aria-modal="true"

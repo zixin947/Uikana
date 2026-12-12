@@ -19,6 +19,7 @@ import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
 import { useWorkspaceFilesStore, type WorkspaceEntry } from '../../stores/workspaceFiles'
 import { useDialogFocus } from '../../lib/useDialogFocus'
+import { useDelayedIndicator, useLatestRequest } from '../../lib/usePending'
 import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useConversationPreferencesStore } from '../../stores/conversationPreferences'
 import { useDesktopFeaturesStore } from '../../stores/desktopFeatures'
@@ -50,6 +51,11 @@ const selected = ref(0)
 const messageHits = ref<MessageHit[]>([])
 const fileHits = ref<WorkspaceEntry[]>([])
 const searching = ref(false)
+const indicator = useDelayedIndicator(searching, 300)
+const search = useLatestRequest()
+const facet = ref('')
+const searchField = ref<HTMLInputElement | null>(null)
+const retry = ref(0)
 const partialError = ref(false)
 const keyword = computed(() => query.value.trim().toLocaleLowerCase())
 const base = 'http://127.0.0.1:8000/api/v1'
@@ -165,7 +171,7 @@ const activeConversations = computed(() =>
 )
 const activeIds = computed(() => new Set(activeConversations.value.map((item) => item.id)))
 
-const groups = computed(() => {
+const matchesByGroup = computed(() => {
   const term = keyword.value
   const matches = (value: string): boolean => !term || value.toLocaleLowerCase().includes(term)
   return [
@@ -219,6 +225,20 @@ const groups = computed(() => {
     }
   ].filter((group) => group.items.length)
 })
+const groups = computed(() =>
+  facet.value
+    ? matchesByGroup.value.filter((group) => group.name === facet.value)
+    : matchesByGroup.value
+)
+function setFacet(name: string): void {
+  facet.value = name
+  selected.value = 0
+  searchField.value?.focus()
+}
+function resetSearch(): void {
+  query.value = ''
+  setFacet('')
+}
 const results = computed(() => groups.value.flatMap((group) => group.items))
 
 async function get<T>(url: string, signal: AbortSignal): Promise<T> {
@@ -231,31 +251,36 @@ async function get<T>(url: string, signal: AbortSignal): Promise<T> {
 
 watch(paletteOpen, () => {
   query.value = ''
+  facet.value = ''
   selected.value = 0
 })
 watch(
-  [paletteOpen, keyword, () => chat.activeConversationId],
+  [
+    paletteOpen,
+    keyword,
+    () => chat.activeConversationId,
+    () => chat.activeWorkspace.workspacePath,
+    retry
+  ],
   ([visible, term, id], _, onCleanup) => {
     messageHits.value = []
     fileHits.value = []
     partialError.value = false
     selected.value = 0
+    facet.value = ''
     searching.value = Boolean(visible && term)
     if (!visible || !term) return
-    const controller = new AbortController()
+    const signal = search.begin()
     const timer = setTimeout(async () => {
       const scope = base + '/conversations/' + encodeURIComponent(id) + '/workspace/search'
       const q = encodeURIComponent(term)
       const [messages, files] = await Promise.allSettled([
-        get<MessageHit[]>(base + '/workbench/search?q=' + q, controller.signal),
+        get<MessageHit[]>(base + '/workbench/search?q=' + q, signal),
         activeIds.value.has(id) && chat.activeWorkspace.workspacePath
-          ? get<{ items: WorkspaceEntry[] }>(
-              scope + '?kind=file&limit=20&q=' + q,
-              controller.signal
-            )
+          ? get<{ items: WorkspaceEntry[] }>(scope + '?kind=file&limit=20&q=' + q, signal)
           : Promise.resolve({ items: [] as WorkspaceEntry[] })
       ])
-      if (controller.signal.aborted) return
+      if (signal.aborted) return
       if (messages.status === 'fulfilled') messageHits.value = messages.value
       if (files.status === 'fulfilled') fileHits.value = files.value.items
       partialError.value = messages.status === 'rejected' || files.status === 'rejected'
@@ -263,7 +288,7 @@ watch(
     }, 170)
     onCleanup(() => {
       clearTimeout(timer)
-      controller.abort()
+      search.cancel()
     })
   }
 )
@@ -276,12 +301,17 @@ function keydown(event: KeyboardEvent): void {
   }
   if (!['ArrowDown', 'ArrowUp'].includes(event.key) || !results.value.length) return
   event.preventDefault()
+  if (event.target instanceof HTMLElement && event.target.matches('[data-palette-result]'))
+    selected.value = Array.from(
+      dialog.value?.querySelectorAll('[data-palette-result]') ?? []
+    ).indexOf(event.target)
   selected.value =
     (selected.value + (event.key === 'ArrowDown' ? 1 : -1) + results.value.length) %
     results.value.length
-  dialog.value
-    ?.querySelectorAll('[data-palette-result]')
-    [selected.value]?.scrollIntoView({ block: 'nearest' })
+  const target =
+    dialog.value?.querySelectorAll<HTMLElement>('[data-palette-result]')[selected.value]
+  if (event.target !== searchField.value) target?.focus()
+  target?.scrollIntoView({ block: 'nearest' })
 }
 useDialogFocus(dialog, paletteOpen, close)
 </script>
@@ -300,6 +330,7 @@ useDialogFocus(dialog, paletteOpen, close)
       >
         <div class="search-field">
           <Search :size="19" /><input
+            ref="searchField"
             v-model="query"
             maxlength="160"
             placeholder="搜索会话、消息、文件和命令…"
@@ -307,7 +338,19 @@ useDialogFocus(dialog, paletteOpen, close)
           />
           <button aria-label="关闭搜索" @click="close"><X :size="17" /></button>
         </div>
-        <div class="palette-content">
+        <nav v-if="keyword && matchesByGroup.length > 1" class="filters" aria-label="搜索类别">
+          <button type="button" :aria-pressed="!facet" @click="setFacet('')">全部</button>
+          <button
+            v-for="group in matchesByGroup"
+            :key="group.name"
+            type="button"
+            :aria-pressed="facet === group.name"
+            @click="setFacet(group.name)"
+          >
+            {{ group.name }} {{ group.items.length }}
+          </button>
+        </nav>
+        <div class="palette-content" :aria-busy="searching">
           <section v-for="group in groups" :key="group.name" class="result-group">
             <h2 class="results-label">{{ group.name }}</h2>
             <button
@@ -324,9 +367,13 @@ useDialogFocus(dialog, paletteOpen, close)
               ><small v-if="item.detail" :title="item.detail">{{ item.detail }}</small>
             </button>
           </section>
-          <p v-if="searching" class="empty-search" role="status">正在检索…</p>
-          <p v-else-if="partialError" class="empty-search" role="status">部分结果暂不可用。</p>
-          <p v-else-if="!results.length" class="empty-search">没有匹配的结果</p>
+          <p v-if="indicator" class="empty-search" role="status">正在检索…</p>
+          <p v-if="partialError" class="empty-search" role="status">
+            部分结果暂不可用。<button @click="retry++">重试</button>
+          </p>
+          <p v-if="!searching && !results.length" class="empty-search" role="status">
+            没有匹配结果。试试较短的关键词。<button @click="resetSearch">清空并查看快捷动作</button>
+          </p>
         </div>
         <footer>↑ ↓ 选择 · Enter 打开 · Esc 关闭</footer>
       </section>
@@ -335,6 +382,28 @@ useDialogFocus(dialog, paletteOpen, close)
 </template>
 
 <style scoped>
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 6px 10px 0;
+  gap: 4px;
+}
+.filters button,
+.empty-search button {
+  border: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-secondary);
+  font-size: 12px;
+}
+.filters button:is([aria-pressed='true'], :hover),
+.empty-search button {
+  background: var(--ui-hover);
+}
+.empty-search button {
+  margin-left: 6px;
+}
 .result.chosen {
   background: var(--ui-hover);
 }
@@ -397,6 +466,7 @@ useDialogFocus(dialog, paletteOpen, close)
   color: var(--ui-muted);
 }
 .palette-content {
+  min-height: 72px;
   overflow: auto;
   padding: 10px;
 }
