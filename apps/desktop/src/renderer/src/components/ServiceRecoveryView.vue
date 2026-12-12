@@ -3,8 +3,17 @@ import { AlertTriangle, LoaderCircle, RefreshCcw, ScrollText } from '@lucide/vue
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useServicesStore } from '../stores/services'
+import { useChatStore } from '../stores/chat'
+import { useComposerDraftsStore } from '../stores/composerDrafts'
 
 const servicesStore = useServicesStore()
+const chat = useChatStore()
+const drafts = useComposerDraftsStore()
+const current = computed(() =>
+  chat.activeConversation && chat.activeConversationId
+    ? drafts.get(chat.activeConversationId)
+    : null
+)
 const {
   actionError,
   actionPending,
@@ -36,6 +45,11 @@ const description = computed(() => {
       <h1>{{ title }}</h1>
       <p>{{ description }}</p>
       <p v-if="actionError" class="action-error">{{ actionError }}</p>
+      <label v-if="current" class="draft">
+        {{ chat.activeConversation?.title }} · 离线草稿
+        <textarea v-model="current.text" placeholder="恢复连接后可以继续编辑和发送" rows="4" />
+        <small v-if="drafts.persistenceError">{{ drafts.persistenceError }}</small>
+      </label>
       <div class="recovery-actions">
         <button
           class="primary"
@@ -65,7 +79,24 @@ const description = computed(() => {
 </template>
 
 <style scoped>
+.draft {
+  display: grid;
+  gap: 8px;
+  color: var(--ui-muted);
+  text-align: left;
+  font-size: 13px;
+}
+.draft textarea {
+  resize: vertical;
+  color: var(--ui-text);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-border);
+  padding: 10px;
+  border-radius: 8px;
+  font: inherit;
+}
 .recovery-view {
+  overflow: auto;
   display: grid;
   min-width: 0;
   min-height: 0;

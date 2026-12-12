@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore } from './stores/chat'
 import { useServicesStore } from './stores/services'
@@ -13,12 +13,8 @@ import { useRagStore } from './stores/rag'
 import { useInterfaceStore } from './stores/interface'
 import IntegrationPage from './components/integrations/IntegrationPage.vue'
 import CalendarPage from './components/calendar/CalendarPage.vue'
-import AutomationsPage from './components/automations/AutomationsPage.vue'
 import ChatModePage from './components/ChatModePage.vue'
 import TerminalDock from './components/terminal/TerminalDock.vue'
-import TodoPage from './components/organizer/TodoPage.vue'
-import ChildSessionsPage from './components/child/ChildSessionsPage.vue'
-import ProjectTeamsPage from './components/projects/ProjectTeamsPage.vue'
 import ReminderRail from './components/calendar/ReminderRail.vue'
 import SessionTabs from './components/layout/SessionTabs.vue'
 import DesktopDialogs from './components/layout/DesktopDialogs.vue'
@@ -27,11 +23,24 @@ import ResizeHandle from './components/layout/ResizeHandle.vue'
 import IconRail from './components/layout/IconRail.vue'
 import BrowserWorkspace from './components/browser/BrowserWorkspace.vue'
 import { useBrowserStore } from './stores/browser'
-import ArchivedConversations from './components/layout/ArchivedConversations.vue'
 import VaultWorkspace from './components/vault/VaultWorkspace.vue'
 import { useVaultStore } from './stores/vault'
 import { useDesktopFeaturesStore } from './stores/desktopFeatures'
 import { CircleCheck, AlertCircle, X } from '@lucide/vue'
+
+const AutomationsPage = defineAsyncComponent(
+  () => import('./components/automations/AutomationsPage.vue')
+)
+const TodoPage = defineAsyncComponent(() => import('./components/organizer/TodoPage.vue'))
+const ProjectTeamsPage = defineAsyncComponent(
+  () => import('./components/projects/ProjectTeamsPage.vue')
+)
+const ChildSessionsPage = defineAsyncComponent(
+  () => import('./components/child/ChildSessionsPage.vue')
+)
+const ArchivedConversations = defineAsyncComponent(
+  () => import('./components/layout/ArchivedConversations.vue')
+)
 
 const ui = useInterfaceStore()
 const settingsStore = useSettingsStore()
@@ -68,6 +77,7 @@ watch([conversationVisible, () => chatStore.activeConversationId], markVisibleRe
 
 function applyShortcut(key: string): boolean {
   if (!businessDataReady.value) return false
+  if (document.querySelector('[aria-modal=true]:not(.settings-panel,.palette)')) return false
   if (key === 'escape') {
     if (ui.paletteOpen) ui.paletteOpen = false
     else if (settingsStore.isSettingsOpen) settingsStore.closeSettings()
@@ -112,24 +122,27 @@ function shortcut(event: KeyboardEvent): void {
   if (applyShortcut(event.key.toLowerCase())) event.preventDefault()
 }
 
+let restored = false
 const unregisterReadyLoader = servicesStore.registerBusinessReadyLoader(async (reason) => {
   await Promise.all([
     chatStore.loadChatHistory(),
     settingsStore.loadSettings(),
     settingsStore.loadChannels().catch(() => {}),
-    ragStore.loadControlPlane(),
-    vault.loadConfig()
+    ragStore.loadControlPlane()
   ])
   if (chatStore.chatHistoryError || settingsStore.settingsError) {
     throw new Error('只读业务数据加载失败')
   }
 
-  if (reason === 'initial') {
-    chatStore.initializeChat()
+  if (!servicesStore.businessReady) return
+  void vault.loadConfig()
+  if (!restored) {
+    if (reason === 'initial') chatStore.initializeChat()
     ui.restoreNavigation(chatStore.activeConversation?.mode ?? 'agent')
     desktop.checkIntro(
       settingsStore.isModelReady || Boolean(settingsStore.routeFor(ui.appMode)?.hasCredential)
     )
+    restored = true
   }
 })
 

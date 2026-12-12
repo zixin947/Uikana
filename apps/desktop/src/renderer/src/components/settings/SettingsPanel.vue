@@ -13,13 +13,10 @@ import {
   Network,
   BookOpen
 } from '@lucide/vue'
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useSettingsStore } from '../../stores/settings'
 import ModelSettingsPanel from './ModelSettingsPanel.vue'
-import ModelChannelsPanel from './ModelChannelsPanel.vue'
-import PermissionAuditPanel from './PermissionAuditPanel.vue'
-import RagSettingsPanel from '../rag/RagSettingsPanel.vue'
 import ExtensionsPanel from './ExtensionsPanel.vue'
 import UpdatePanel from './UpdatePanel.vue'
 import AppearancePanel from './AppearancePanel.vue'
@@ -31,6 +28,28 @@ import ProxySettingsPanel from './ProxySettingsPanel.vue'
 import { visibleIntegrationPages } from '../../lib/integrationPages'
 import { useInterfaceStore } from '../../stores/interface'
 import { useDialogFocus } from '../../lib/useDialogFocus'
+
+const panels = {
+  channels: () => import('./ModelChannelsPanel.vue'),
+  permissions: () => import('./PermissionAuditPanel.vue'),
+  rag: () => import('../rag/RagSettingsPanel.vue')
+}
+const ModelChannelsPanel = defineAsyncComponent(panels.channels)
+const PermissionAuditPanel = defineAsyncComponent(panels.permissions)
+const RagSettingsPanel = defineAsyncComponent(panels.rag)
+let warmup: number | undefined
+function cancelWarmup(): void {
+  window.clearTimeout(warmup)
+}
+function warm(id: string): void {
+  cancelWarmup()
+  if (Object.hasOwn(panels, id))
+    warmup = window.setTimeout(
+      () => void panels[id as keyof typeof panels]().catch(() => undefined),
+      100
+    )
+}
+onBeforeUnmount(cancelWarmup)
 
 const ui = useInterfaceStore()
 const panelRef = ref<HTMLElement | null>(null)
@@ -94,6 +113,10 @@ watch(
                 :aria-label="item.title"
                 :class="{ active: activeTab === item.id }"
                 :aria-current="activeTab === item.id ? 'page' : undefined"
+                @pointerenter="warm(item.id)"
+                @pointerleave="cancelWarmup"
+                @focus="warm(item.id)"
+                @blur="cancelWarmup"
                 @click="activeTab = item.id"
               >
                 <component :is="item.icon" :size="16" /><span>{{ item.title }}</span>

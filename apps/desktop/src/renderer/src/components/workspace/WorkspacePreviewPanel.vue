@@ -21,15 +21,15 @@ import { useChatStore } from '../../stores/chat'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import type { WorkspaceEntry } from '../../stores/workspaceFiles'
 import hljs from 'highlight.js/lib/common'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
 import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
 import WorkspaceOfficePreview from './WorkspaceOfficePreview.vue'
-import WorkspacePdfPreview from './WorkspacePdfPreview.vue'
 import { maxQuoteChars, maxQuotes } from '../../lib/quotedSelection'
 
+const WorkspacePdfPreview = defineAsyncComponent(() => import('./WorkspacePdfPreview.vue'))
 const ui = useInterfaceStore()
 const chat = useChatStore()
 const drafts = useComposerDraftsStore()

@@ -84,7 +84,12 @@ function syncSurface(): void {
 
 function scheduleSurface(): void {
   if (!alive) return
-  if (blocked.value) void browser.setSurface(false)
+  if (blocked.value) {
+    if (frame) cancelAnimationFrame(frame)
+    frame = 0
+    void browser.setSurface(false)
+    return
+  }
   if (!frame) frame = requestAnimationFrame(syncSurface)
 }
 
@@ -220,6 +225,7 @@ watch(() => [browser.ready, browser.state.epoch], scheduleSurface)
 watch(
   () => props.active,
   (active) => {
+    observeSurface(active)
     if (active) {
       if (!browser.ready) void browser.initialize().then(scheduleSurface)
       checkOverlays()
@@ -229,10 +235,16 @@ watch(
   { flush: 'post' }
 )
 
-onMounted(async () => {
-  resizeObserver = new ResizeObserver(scheduleSurface)
+function observeSurface(active: boolean): void {
+  resizeObserver?.disconnect()
+  overlayObserver?.disconnect()
+  window.removeEventListener('resize', scheduleSurface)
+  window.removeEventListener('scroll', scheduleSurface, true)
+  document.removeEventListener('keydown', keydown)
+  if (!active) return
+  resizeObserver ??= new ResizeObserver(scheduleSurface)
   if (surface.value) resizeObserver.observe(surface.value)
-  overlayObserver = new MutationObserver(checkOverlays)
+  overlayObserver ??= new MutationObserver(checkOverlays)
   overlayObserver.observe(document.body, {
     subtree: true,
     childList: true,
@@ -242,19 +254,18 @@ onMounted(async () => {
   window.addEventListener('resize', scheduleSurface)
   window.addEventListener('scroll', scheduleSurface, true)
   document.addEventListener('keydown', keydown)
+}
+onMounted(async () => {
+  observeSurface(props.active)
   await browser.initialize()
   if (!alive) return
   if (browser.ready && !browser.state.tabs.length) await browser.createTab()
-  checkOverlays()
+  if (alive && props.active) checkOverlays()
 })
 
 onBeforeUnmount(() => {
   alive = false
-  resizeObserver?.disconnect()
-  overlayObserver?.disconnect()
-  window.removeEventListener('resize', scheduleSurface)
-  window.removeEventListener('scroll', scheduleSurface, true)
-  document.removeEventListener('keydown', keydown)
+  observeSurface(false)
   clearTimeout(findTimer)
   cancelAnimationFrame(frame)
   browser.dispose()

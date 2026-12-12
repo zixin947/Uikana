@@ -11,13 +11,22 @@ import {
   Settings,
   Trash2
 } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch
+} from 'vue'
 import { parentDirectory, useVaultStore } from '../../stores/vault'
 import { useInterfaceStore } from '../../stores/interface'
 import { useSettingsStore } from '../../stores/settings'
 import { vaultQuery, vaultRequestJson } from '../../lib/vault'
 import type { VaultEntry } from '../../lib/vault'
-import VaultEditor from './VaultEditor.vue'
+const loadEditor = (): Promise<typeof import('./VaultEditor.vue')> => import('./VaultEditor.vue')
+const VaultEditor = defineAsyncComponent(loadEditor)
 
 const props = withDefaults(defineProps<{ viewKey?: string; compact?: boolean }>(), {
   viewKey: 'library',
@@ -40,6 +49,12 @@ const name = ref('')
 const busy = ref(false)
 const ambiguous = ref<string[]>([])
 const editor = ref<InstanceType<typeof VaultEditor> | null>(null)
+let warmup: number | undefined
+function warmEditor(): void {
+  window.clearTimeout(warmup)
+  warmup = window.setTimeout(() => void loadEditor().catch(() => undefined), 120)
+}
+onBeforeUnmount(() => window.clearTimeout(warmup))
 
 const currentPath = computed(() => vault.opened.get(props.viewKey) ?? '')
 const note = computed(() => vault.notes.get(currentPath.value))
@@ -271,6 +286,8 @@ async function follow(link: string): Promise<void> {
             :aria-current="selectedPath === entry.path ? 'true' : undefined"
             :aria-expanded="entry.kind === 'directory' ? !!expanded?.has(entry.path) : undefined"
             :title="entry.path"
+            @focus="warmEditor"
+            @pointerenter="warmEditor"
             @click="open(entry)"
           >
             <template v-if="entry.kind === 'directory'">

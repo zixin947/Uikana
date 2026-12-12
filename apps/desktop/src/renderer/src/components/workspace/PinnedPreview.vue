@@ -2,7 +2,8 @@
 import { X } from '@lucide/vue'
 import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
-import WorkspacePdfPreview from './WorkspacePdfPreview.vue'
+import { defineAsyncComponent } from 'vue'
+const WorkspacePdfPreview = defineAsyncComponent(() => import('./WorkspacePdfPreview.vue'))
 defineProps<{ path: string; content: string; kind: string; sourceUrl: string; html: string }>()
 const emit = defineEmits<{ close: [] }>()
 </script>

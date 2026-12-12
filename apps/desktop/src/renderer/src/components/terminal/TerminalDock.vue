@@ -1,9 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import { Copy, Play, RotateCcw, Square, Terminal as TerminalIcon, X } from '@lucide/vue'
-import { Terminal } from '@xterm/xterm'
-import '@xterm/xterm/css/xterm.css'
-import { FitAddon } from '@xterm/addon-fit'
 import type { DesktopTerminal } from '../../../../preload/terminalTypes'
 import { useChatStore } from '../../stores/chat'
 import { useInterfaceStore } from '../../stores/interface'
@@ -88,11 +85,23 @@ watch(
 
 watch(
   [() => mount.value, () => terminal.value?.id],
-  ([node, id], _, dispose) => {
+  async ([node, id], _, dispose) => {
     if (!node || !id || !window.api?.terminal) return
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     let cursor = 0
+    dispose(() => {
+      active = false
+    })
+    const modules = await Promise.all([
+      import('@xterm/xterm'),
+      import('@xterm/addon-fit'),
+      import('@xterm/xterm/css/xterm.css')
+    ]).catch((reason: unknown) => {
+      if (active) showError(reason, '终端组件加载失败，请重新打开终端。')
+    })
+    if (!active || !modules || !node.isConnected) return
+    const [{ Terminal }, { FitAddon }] = modules
     const styles = getComputedStyle(node)
     const view = new Terminal({
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',

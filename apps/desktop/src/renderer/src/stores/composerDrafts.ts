@@ -1,6 +1,8 @@
 // @ts-expect-error Node 直接执行 TypeScript 模块时需要扩展名。
 import { isUuid } from '../lib/uuid.ts'
-import { ref, watch } from 'vue'
+// @ts-expect-error Node 直接执行 TypeScript 模块时需要扩展名。
+import { deferredSave } from '../lib/deferredSave.ts'
+import { effectScope, onScopeDispose, ref, toRaw, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { TextFileAttachment, WorkspaceContextReference } from './chat'
 import type { ConversationReference, QuotedSelection } from '../lib/quotedSelection'
@@ -55,9 +57,23 @@ const emptyDraft = (): ComposerDraft => ({
   updatedAt: Date.now()
 })
 
+function hasContent(item: ComposerDraft): boolean {
+  return Boolean(
+    item.text ||
+    item.attachments.length ||
+    item.references.length ||
+    item.snapshots.length ||
+    item.tools.length ||
+    item.skillIds.length ||
+    item.images.length ||
+    item.quotes.length ||
+    item.conversations.length
+  )
+}
+
 // 图片草稿只保存业务服务签发的引用与显示信息。
 export const useComposerDraftsStore = defineStore('composer-drafts', () => {
-  const drafts = ref<Record<string, ComposerDraft>>({})
+  const drafts = ref<Record<string, ComposerDraft>>(Object.create(null))
   const persistenceError = ref('')
   try {
     const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(storageKey)
@@ -175,73 +191,123 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
     persistenceError.value = '本地草稿无法读取，本次输入仍会保留在当前窗口。'
   }
 
+  const scope = effectScope()
+  const subscriptions = new Map<string, () => void>()
+  const versions = new Map<string, number>()
+  let revision = 0
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  const { schedule, flush } = deferredSave(persist, 250)
+
+  function persist(): void {
+    clearTimeout(deadline)
+    deadline = undefined
+    try {
+      if (typeof localStorage === 'undefined') return
+      const entries = Object.entries(toRaw(drafts.value))
+        .filter(([, item]) => hasContent(item))
+        .slice(-32)
+      const serialized = JSON.stringify(
+        entries.map(([id, item]) => [
+          id,
+          {
+            ...item,
+            images: item.images
+              .filter((image) => isUuid(image.id))
+              .map(({ id, name, size, mediaType }) => ({ id, name, size, mediaType }))
+          }
+        ])
+      )
+      if (serialized.length > 2_000_000) throw new Error('limit')
+      localStorage.setItem(storageKey, serialized)
+      persistenceError.value = ''
+    } catch {
+      persistenceError.value = '本地草稿空间不足，本次输入只保留在当前窗口。'
+    }
+  }
+
+  function version(id: string): number {
+    return versions.get(id) ?? 0
+  }
+
+  // 监听归属仓库，输入组件卸载后仍接收后台附件回执。
+  function observe(id: string): void {
+    let empty = !hasContent(toRaw(drafts.value[id]))
+    function changed(): void {
+      versions.set(id, ++revision)
+      const wasEmpty = empty
+      empty = !hasContent(toRaw(drafts.value[id]))
+      if (empty && wasEmpty) return
+      schedule()
+      deadline ??= setTimeout(flush, 2000)
+    }
+    scope.run(() => {
+      const text = watch(() => drafts.value[id].text, changed, { flush: 'sync' })
+      const materials = watch(
+        () => {
+          const item = drafts.value[id]
+          return [
+            item.workspacePath,
+            item.attachments,
+            item.references,
+            item.snapshots,
+            item.tools,
+            item.skillIds,
+            item.images,
+            item.quotes,
+            item.conversations,
+            item.updatedAt
+          ]
+        },
+        changed,
+        { deep: true, flush: 'sync' }
+      )
+      subscriptions.set(id, () => {
+        text()
+        materials()
+      })
+    })
+  }
+  for (const id of Object.keys(drafts.value)) observe(id)
+  const page = typeof window === 'undefined' ? undefined : window
+  page?.addEventListener?.('pagehide', flush)
+  page?.addEventListener?.('beforeunload', flush)
+  onScopeDispose(() => {
+    page?.removeEventListener?.('pagehide', flush)
+    page?.removeEventListener?.('beforeunload', flush)
+    flush()
+  })
+
   function get(id: string): ComposerDraft {
-    if (!Object.hasOwn(drafts.value, id)) drafts.value = { ...drafts.value, [id]: emptyDraft() }
+    if (!Object.hasOwn(drafts.value, id)) {
+      drafts.value[id] = emptyDraft()
+      observe(id)
+    }
     return drafts.value[id]
   }
   function clear(id: string): void {
-    drafts.value[id] = emptyDraft()
+    drafts.value[id] = { ...emptyDraft(), workspacePath: get(id).workspacePath }
+    flush()
   }
   function remove(id: string): void {
+    if (!Object.hasOwn(drafts.value, id)) return
+    subscriptions.get(id)?.()
+    subscriptions.delete(id)
+    versions.delete(id)
     delete drafts.value[id]
+    schedule()
+    flush()
   }
   function capture(id: string): ComposerDraft {
-    return JSON.parse(JSON.stringify(get(id))) as ComposerDraft
+    flush()
+    return JSON.parse(JSON.stringify(toRaw(get(id)))) as ComposerDraft
   }
   function restoreIfEmpty(id: string, draft: ComposerDraft): void {
     const current = get(id)
-    if (
-      !current.text &&
-      !current.attachments.length &&
-      !current.references.length &&
-      !current.snapshots.length &&
-      !current.tools.length &&
-      !current.images.length &&
-      !current.quotes.length &&
-      !current.conversations.length &&
-      !current.skillIds.length
-    )
-      drafts.value[id] = { ...draft }
+    if (hasContent(current)) return
+    drafts.value[id] = { ...draft }
+    flush()
   }
-  watch(
-    drafts,
-    () => {
-      if (typeof localStorage === 'undefined') return
-      try {
-        const entries = Object.entries(drafts.value)
-          .filter(
-            ([, item]) =>
-              item.text ||
-              item.attachments.length ||
-              item.references.length ||
-              item.snapshots.length ||
-              item.tools.length ||
-              item.skillIds.length ||
-              item.images.length ||
-              item.quotes.length ||
-              item.conversations.length
-          )
-          .slice(-32)
-        const serialized = JSON.stringify(
-          entries.map(([id, item]) => [
-            id,
-            {
-              ...item,
-              images: item.images
-                .filter((image) => isUuid(image.id))
-                .map(({ id, name, size, mediaType }) => ({ id, name, size, mediaType }))
-            }
-          ])
-        )
-        if (serialized.length > 2_000_000) throw new Error('limit')
-        localStorage.setItem(storageKey, serialized)
-        persistenceError.value = ''
-      } catch {
-        persistenceError.value = '本地草稿空间不足，本次输入只保留在当前窗口。'
-      }
-    },
-    { deep: true }
-  )
+
   // 把另一个会话加入草稿引用；返回不能加入的原因。
   function referenceConversation(id: string, conversation: ConversationReference): string {
     if (conversation.id === id) return '不能引用当前会话。'
@@ -256,6 +322,8 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
   return {
     drafts,
     persistenceError,
+    flush,
+    version,
     get,
     clear,
     remove,
