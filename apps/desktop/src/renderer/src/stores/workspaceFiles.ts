@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useServicesStore } from './services'
 import { useChatStore } from './chat'
@@ -21,6 +21,8 @@ export interface WorkspaceEntry {
 
 export interface WorkspaceTreeRow extends WorkspaceEntry {
   depth: number
+  position: number
+  siblings: number
   expanded: boolean
   loading: boolean
 }
@@ -82,8 +84,17 @@ const businessApiBaseUrl = 'http://127.0.0.1:8000'
 export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   const chatStore = useChatStore()
   const loadedConversationId = ref('')
-  const entriesByDirectory = ref<Record<string, WorkspaceEntry[]>>({})
-  const expandedPaths = ref<string[]>([])
+  const entriesByDirectory = shallowReactive<Record<string, WorkspaceTreeRow[]>>(
+    Object.create(null)
+  )
+  const expandedPaths = shallowRef<string[]>([])
+  const expanded = computed(() => new Set(expandedPaths.value))
+  const reads = shallowReactive(new Map<string, Promise<void>>())
+  const fresh = new Set<string>()
+  const waiting: Array<() => void> = []
+  let reading = 0
+  let treeVisible = false
+  let loadedWorkspaceId: string | null = null
   let expansionKey = ''
   function restoreExpanded(key: string): string[] {
     try {
@@ -116,7 +127,6 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     },
     { flush: 'sync' }
   )
-  const loadingPaths = ref<string[]>([])
   const truncatedPaths = ref<string[]>([])
   const includeHidden = ref(false)
   const selectedEntry = ref<WorkspaceEntry | null>(null)
@@ -151,36 +161,67 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   const controllersByScope = new Map<string, AbortController>()
 
   const activeConversationId = computed(() => chatStore.activeConversationId)
-  const isTreeLoading = computed(() => loadingPaths.value.includes(''))
+  const isTreeLoading = computed(() => reads.has(''))
   const isPreviewEditable = computed(() => isEditableTextPreview(preview.value))
   const isPreviewDirty = computed(
     () => isPreviewEditable.value && previewDraft.value !== (preview.value?.content ?? '')
   )
   const treeRows = computed<WorkspaceTreeRow[]>(() => {
     const rows: WorkspaceTreeRow[] = []
-
-    const appendDirectory = (directoryPath: string, depth: number): void => {
-      for (const entry of entriesByDirectory.value[directoryPath] ?? []) {
-        const expanded = expandedPaths.value.includes(entry.path)
-        rows.push({
-          ...entry,
-          depth,
-          expanded,
-          loading: loadingPaths.value.includes(entry.path)
-        })
-
-        if (entry.kind === 'directory' && expanded) {
-          appendDirectory(entry.path, depth + 1)
-        }
+    function append(path: string): void {
+      for (const row of entriesByDirectory[path] ?? []) {
+        rows.push(row)
+        if (row.kind === 'directory' && row.expanded) append(row.path)
       }
     }
-
-    appendDirectory('', 0)
+    append('')
     return rows
   })
 
+  function replaceDirectory(path: string, entries: WorkspaceEntry[]): void {
+    const depth = path ? path.split('/').length : 0
+    const previous = entriesByDirectory[path]
+    if (previous) {
+      const retained = new Set(entries.filter((e) => e.kind === 'directory').map((e) => e.path))
+      for (const entry of previous) {
+        if (entry.kind === 'directory' && !retained.has(entry.path)) forgetDirectory(entry.path)
+      }
+    }
+    entriesByDirectory[path] = entries.map((entry, index) => {
+      const meta = { depth, position: index + 1, siblings: entries.length }
+      if (entry.kind === 'file') return { ...entry, ...meta, expanded: false, loading: false }
+      const key = entry.path
+      return {
+        ...entry,
+        ...meta,
+        get expanded() {
+          return expanded.value.has(key)
+        },
+        get loading() {
+          return reads.has(key)
+        }
+      }
+    })
+  }
+
+  function forgetDirectory(path: string): void {
+    for (const row of entriesByDirectory[path] ?? []) {
+      if (row.kind === 'directory') forgetDirectory(row.path)
+    }
+    delete entriesByDirectory[path]
+    fresh.delete(path)
+    if (truncatedPaths.value.includes(path)) setTruncated(path, false)
+  }
+
   function activateConversation(conversationId: string, force = false): void {
-    if (!force && loadedConversationId.value === conversationId) {
+    const workspaceId = chatStore.activeWorkspace.workspaceId ?? null
+    const workspacePath = chatStore.activeWorkspace.workspacePath || ''
+    if (
+      !force &&
+      loadedConversationId.value === conversationId &&
+      loadedWorkspaceId === workspaceId &&
+      expansionKey === workspacePath
+    ) {
       return
     }
 
@@ -193,10 +234,13 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     latestRequestIds.clear()
     revokeMediaObjectUrl()
     loadedConversationId.value = conversationId
-    entriesByDirectory.value = {}
-    expansionKey = chatStore.activeWorkspace.workspacePath || ''
-    expandedPaths.value = restoreExpanded(expansionKey)
-    loadingPaths.value = []
+    loadedWorkspaceId = workspaceId
+    reads.clear()
+    fresh.clear()
+    for (const path of Object.keys(entriesByDirectory)) delete entriesByDirectory[path]
+    expansionKey = ''
+    expandedPaths.value = workspacePath ? restoreExpanded(workspacePath) : []
+    expansionKey = workspacePath
     truncatedPaths.value = []
     selectedEntry.value = null
     previewEntry.value = null
@@ -223,109 +267,153 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     pendingOperation.value = ''
   }
 
+  function cancelReads(root = ''): void {
+    for (const path of reads.keys()) {
+      if (root && path !== root && !path.startsWith(`${root}/`)) continue
+      invalidateScope(`tree:${path}`)
+      reads.delete(path)
+    }
+  }
+
+  function setTreeVisible(visible: boolean): void {
+    treeVisible = visible
+    if (!visible) cancelReads()
+    else void loadTree()
+  }
+
+  function reachable(path: string): boolean {
+    while (path) {
+      const parent = normalizeParentPath(path)
+      if (
+        !expanded.value.has(path) ||
+        !fresh.has(parent) ||
+        !entriesByDirectory[parent]?.some((row) => row.path === path && row.kind === 'directory')
+      )
+        return false
+      path = parent
+    }
+    return true
+  }
+
   async function loadTree(
     path = '',
     force = false,
     contextToken?: WorkspaceContextToken
   ): Promise<void> {
     if (contextToken && !isContextTokenActive(contextToken)) return
-    const conversationId = contextToken?.conversationId ?? requireConversationId()
     const normalizedPath = normalizeRelativePath(path)
-
     if (path && !normalizedPath) {
       treeError.value = '无法读取无效的工作区路径。'
       return
     }
-
-    if (!force && entriesByDirectory.value[normalizedPath]) {
-      return
+    if (force) {
+      cancelReads(normalizedPath)
+      fresh.delete(normalizedPath)
+    }
+    if (!treeVisible || !reachable(normalizedPath)) return
+    const token = contextToken ?? captureContextToken()
+    if (!fresh.has(normalizedPath)) {
+      const pending = reads.get(normalizedPath)
+      if (pending) return pending
+      if (!reads.size) treeError.value = ''
+      const request = createRequestContext(token.conversationId, `tree:${normalizedPath}`)
+      const read = readDirectory(normalizedPath, request)
+      reads.set(normalizedPath, read)
+      await read
+      if (!isRequestCurrent(request) || !fresh.has(normalizedPath) || !treeVisible) return
     }
 
-    const request = createRequestContext(conversationId, `tree:${normalizedPath}`)
-    setPathLoading(normalizedPath, true)
-    treeError.value = ''
+    const children: Promise<void>[] = []
+    for (const row of entriesByDirectory[normalizedPath] ?? []) {
+      if (row.kind !== 'directory') break
+      if (row.expanded) children.push(loadTree(row.path, false, token))
+    }
+    await Promise.all(children)
+  }
 
+  async function readDirectory(path: string, request: RequestContext): Promise<void> {
+    // 只在实际读取一层时占用并发名额，等待子目录前先释放。
+    if (reading >= 4) await new Promise<void>((resolve) => waiting.push(resolve))
+    else reading++
     try {
+      if (!isRequestCurrent(request)) return
       const query = new URLSearchParams({
-        path: normalizedPath,
+        path,
         depth: '1',
         includeHidden: String(includeHidden.value)
       })
       const data = await requestJson<WorkspaceTreeOut>(
-        `/api/v1/conversations/${encodeURIComponent(conversationId)}/workspace/tree?${query.toString()}`,
+        `/api/v1/conversations/${encodeURIComponent(request.conversationId)}/workspace/tree?${query.toString()}`,
         { signal: request.controller.signal },
         '读取工作区文件失败'
       )
       if (!isRequestCurrent(request)) return
-      entriesByDirectory.value[normalizedPath] = normalizeEntries(data.entries)
-      setTruncated(normalizedPath, data.truncated === true)
-      const token = captureContextToken()
-      for (const entry of entriesByDirectory.value[normalizedPath]) {
-        if (!isContextTokenActive(token)) break
-        if (
-          entry.kind === 'directory' &&
-          expandedPaths.value.includes(entry.path) &&
-          !entriesByDirectory.value[entry.path] &&
-          !loadingPaths.value.includes(entry.path)
-        )
-          await loadTree(entry.path, false, token)
-      }
+      replaceDirectory(path, normalizeEntries(data.entries))
+      fresh.add(path)
+      setTruncated(path, data.truncated === true)
     } catch (error) {
       if (!isRequestCurrent(request) || isAbortError(error)) return
       treeError.value = getReadableError(error, '读取工作区文件失败')
     } finally {
       releaseRequest(request)
-      if (isRequestCurrent(request)) setPathLoading(normalizedPath, false)
+      if (isRequestCurrent(request)) reads.delete(path)
+      const next = waiting.shift()
+      if (next) next()
+      else reading--
     }
   }
 
   async function toggleDirectory(entry: WorkspaceEntry): Promise<void> {
-    if (entry.kind !== 'directory') {
-      return
-    }
-
-    if (expandedPaths.value.includes(entry.path)) {
+    if (entry.kind !== 'directory') return
+    if (expanded.value.has(entry.path)) {
+      cancelReads(entry.path)
       expandedPaths.value = expandedPaths.value.filter((path) => path !== entry.path)
       return
     }
-
+    if (!fresh.has(entry.path) && entriesByDirectory[entry.path]) forgetDirectory(entry.path)
     expandedPaths.value = [...expandedPaths.value, entry.path]
     await loadTree(entry.path)
   }
 
   async function refreshTree(): Promise<void> {
-    const paths = ['', ...expandedPaths.value]
-    entriesByDirectory.value = {}
+    cancelReads()
+    fresh.clear()
     truncatedPaths.value = []
-    await Promise.all(paths.map((path) => loadTree(path, true)))
+    await loadTree()
   }
 
   async function setIncludeHidden(value: boolean): Promise<void> {
-    if (includeHidden.value === value) {
-      return
-    }
-
-    const generation = contextGeneration
+    if (includeHidden.value === value) return
     includeHidden.value = value
-    await refreshTree()
-    if (generation === contextGeneration && searchQuery.value.trim()) {
-      await searchWorkspace()
+    if (!value) {
+      for (const path of Object.keys(entriesByDirectory)) {
+        const rows = entriesByDirectory[path]
+        if (rows?.some((row) => row.name.startsWith('.'))) {
+          replaceDirectory(
+            path,
+            rows.filter((row) => !row.name.startsWith('.'))
+          )
+        }
+      }
     }
+    await refreshTree()
   }
 
+  function resetSearch(): void {
+    invalidateScope('search')
+    isSearching.value = false
+    searchResults.value = []
+    searchError.value = ''
+    searchTruncated.value = false
+  }
+
+  watch([searchQuery, searchKind, includeHidden], resetSearch, { flush: 'sync' })
+
   async function searchWorkspace(): Promise<void> {
-    const conversationId = requireConversationId()
     const queryText = searchQuery.value.trim()
-
-    if (!queryText) {
-      invalidateScope('search')
-      isSearching.value = false
-      searchResults.value = []
-      searchError.value = ''
-      searchTruncated.value = false
-      return
-    }
-
+    if (!queryText) return resetSearch()
+    const conversationId = requireConversationId()
+    if (queryText !== searchQuery.value.trim()) return
     const request = createRequestContext(conversationId, 'search')
     isSearching.value = true
     searchError.value = ''
@@ -565,10 +653,17 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
       )
       if (!isRequestCurrent(request)) return false
       selectedEntry.value = null
+      if (searchQuery.value.trim()) {
+        searchResults.value = searchResults.value.filter(
+          (row) => row.path !== entry.path && !row.path.startsWith(`${entry.path}/`)
+        )
+      }
       if (
         previewEntry.value?.path === entry.path ||
         previewEntry.value?.path.startsWith(`${entry.path}/`)
       ) {
+        invalidateScope('preview')
+        isPreviewLoading.value = false
         previewEntry.value = null
         isPreviewOpen.value = false
         preview.value = null
@@ -787,7 +882,9 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   ): Promise<boolean> {
     if (contextToken && !isContextTokenActive(contextToken)) return false
     await Promise.all([...new Set(paths)].map((path) => loadTree(path, true, contextToken)))
-    return contextToken ? isContextTokenActive(contextToken) : true
+    if (contextToken && !isContextTokenActive(contextToken)) return false
+    if (searchQuery.value.trim()) void searchWorkspace()
+    return true
   }
 
   function captureContextToken(): WorkspaceContextToken {
@@ -804,7 +901,8 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
       token.generation === contextGeneration &&
       token.conversationId === loadedConversationId.value &&
       token.conversationId === activeConversationId.value &&
-      token.workspaceId === (chatStore.activeWorkspace.workspaceId ?? null)
+      token.workspaceId === (chatStore.activeWorkspace.workspaceId ?? null) &&
+      expansionKey === (chatStore.activeWorkspace.workspacePath || '')
     )
   }
 
@@ -828,11 +926,7 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
 
   function isRequestCurrent(request: RequestContext): boolean {
     return (
-      request.generation === contextGeneration &&
-      request.conversationId === loadedConversationId.value &&
-      request.conversationId === activeConversationId.value &&
-      request.workspaceId === (chatStore.activeWorkspace.workspaceId ?? null) &&
-      latestRequestIds.get(request.scope) === request.requestId
+      isContextTokenActive(request) && latestRequestIds.get(request.scope) === request.requestId
     )
   }
 
@@ -858,16 +952,8 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     if (!conversationId) {
       throw new Error('当前没有可用会话。')
     }
-    if (loadedConversationId.value !== conversationId) {
-      activateConversation(conversationId)
-    }
+    activateConversation(conversationId)
     return conversationId
-  }
-
-  function setPathLoading(path: string, loading: boolean): void {
-    loadingPaths.value = loading
-      ? [...new Set([...loadingPaths.value, path])]
-      : loadingPaths.value.filter((item) => item !== path)
   }
 
   function setTruncated(path: string, truncated: boolean): void {
@@ -912,6 +998,7 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
     searchTruncated,
     pendingOperation,
     activateConversation,
+    setTreeVisible,
     loadTree,
     toggleDirectory,
     refreshTree,
@@ -930,6 +1017,8 @@ export const useWorkspaceFilesStore = defineStore('workspace-files', () => {
   }
 })
 
+const byName = new Intl.Collator('zh-CN')
+
 function normalizeEntries(value: unknown): WorkspaceEntry[] {
   if (!Array.isArray(value)) {
     return []
@@ -942,7 +1031,7 @@ function normalizeEntries(value: unknown): WorkspaceEntry[] {
       if (left.kind !== right.kind) {
         return left.kind === 'directory' ? -1 : 1
       }
-      return left.name.localeCompare(right.name, 'zh-CN') || left.path.localeCompare(right.path)
+      return byName.compare(left.name, right.name) || left.path.localeCompare(right.path)
     })
 }
 

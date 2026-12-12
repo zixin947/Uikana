@@ -27,7 +27,7 @@ import {
 import type { Component } from 'vue'
 import ObsidianIcon from '../layout/ObsidianIcon.vue'
 import FileIcon from './FileIcon.vue'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import KernelFiles from '../chat/KernelFiles.vue'
 import GitWorkspacePanel from './GitWorkspacePanel.vue'
@@ -35,6 +35,8 @@ import VaultWorkspace from '../vault/VaultWorkspace.vue'
 import ResizeHandle from '../layout/ResizeHandle.vue'
 import { useInterfaceStore, type ExplorerExtraTab, type ExplorerTab } from '../../stores/interface'
 import { workspaceReferenceType } from '../../lib/workspaceDrag'
+import { treeRowHeight, useTreeWindow } from '../../lib/treeWindow'
+import { useDialogFocus } from '../../lib/useDialogFocus'
 import { useChatStore } from '../../stores/chat'
 import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 import type {
@@ -145,18 +147,27 @@ const explorerWidth = computed(() => {
   const savedWidth = ui.preferences.explorerWidth
   return ui.explorerDocked ? Math.min(savedWidth, maxDockedWidth.value) : savedWidth
 })
-const menu = ref<{ x: number; y: number; entry: WorkspaceEntry | null } | null>(null)
+const menu = ref<{
+  x: number
+  y: number
+  entry: WorkspaceEntry | null
+  trigger: HTMLElement
+} | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
 const menuNotice = ref('')
 // entry 为空表示在列表空白处打开的根目录菜单。
 function openMenu(event: MouseEvent | KeyboardEvent, entry: WorkspaceEntry | null): void {
   event.preventDefault()
   selectedEntry.value = entry
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const target = event.currentTarget as HTMLElement
+  const trigger = target.closest<HTMLElement>('[role=treeitem]') ?? target
+  if (entry) cursor.value = Number(trigger.dataset.treeIndex)
+  const rect = target.getBoundingClientRect()
   const fromButton = event.currentTarget instanceof HTMLButtonElement
   const x = event instanceof MouseEvent && !fromButton ? event.clientX : rect.right - 216
   const y = event instanceof MouseEvent && !fromButton ? event.clientY : rect.bottom + 4
   menu.value = {
+    trigger,
     x: Math.max(8, Math.min(x, window.innerWidth - 224)),
     y: Math.max(8, Math.min(y, window.innerHeight - 300)),
     entry
@@ -178,18 +189,21 @@ function runMenu(
   else requestDelete(entry)
 }
 async function revealEntry(entry: WorkspaceEntry): Promise<void> {
+  const version = scopeVersion
   const root = activeWorkspace.value.workspacePath
   if (!root) return
   const target = `${root.replace(/\/+$/, '')}/${entry.path}`
   try {
-    if (!(await window.api.workspace.revealPath(target)))
+    if (!(await window.api.workspace.revealPath(target)) && version === scopeVersion)
       menuNotice.value = '文件不存在或无法打开。'
   } catch {
-    menuNotice.value = '无法在文件夹中显示。'
+    if (version === scopeVersion) menuNotice.value = '无法在文件夹中显示。'
   }
 }
 function closeMenu(): void {
+  const trigger = menu.value?.trigger
   menu.value = null
+  if (trigger?.isConnected) trigger.focus({ preventScroll: true })
 }
 function menuKey(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
@@ -212,12 +226,13 @@ function menuKey(event: KeyboardEvent): void {
   buttons[next]?.focus()
 }
 async function copyRelativePath(entry: WorkspaceEntry): Promise<void> {
+  const version = scopeVersion
   closeMenu()
   try {
     await navigator.clipboard.writeText(entry.path)
-    menuNotice.value = '已复制相对路径'
+    if (version === scopeVersion) menuNotice.value = '已复制相对路径'
   } catch {
-    menuNotice.value = '复制失败，请重试。'
+    if (version === scopeVersion) menuNotice.value = '复制失败，请重试。'
   }
 }
 const diffPath = ref('')
@@ -226,10 +241,6 @@ function locateDiff(path: string): void {
   diffPath.value = path
   ui.explorerTab = 'changes'
 }
-watch(activeConversationId, () => {
-  closeMenu()
-  menuNotice.value = ''
-})
 const createKind = ref<WorkspaceEntryKind>('file')
 const isCreateFormOpen = ref(false)
 const isRenameFormOpen = ref(false)
@@ -237,10 +248,13 @@ const newEntryName = ref('')
 const renameDraft = ref('')
 const pendingDeleteEntry = ref<WorkspaceEntry | null>(null)
 const isNameInputComposing = ref(false)
-let searchTimer: number | null = null
+const nameInput = useTemplateRef<HTMLInputElement>('nameInput')
+watch(nameInput, (input) => input?.focus({ preventScroll: true }), { flush: 'post' })
 
 const hasWorkspace = computed(() => Boolean(activeWorkspace.value.workspacePath))
-const accessStatus = computed(() => activeWorkspace.value.accessStatus ?? 'unknown')
+const accessStatus = computed(() =>
+  activeWorkspace.value.missing ? 'missing' : (activeWorkspace.value.accessStatus ?? 'unknown')
+)
 const isWorkspaceUnavailable = computed(() => ['missing', 'denied'].includes(accessStatus.value))
 const canEditWorkspace = computed(
   () => hasWorkspace.value && !isWorkspaceUnavailable.value && accessStatus.value !== 'partial'
@@ -263,60 +277,172 @@ const selectedParentPath = computed(() => {
 })
 const isSearchMode = computed(() => Boolean(searchQuery.value.trim()))
 
-watch(
-  [activePersistedConversationId, () => activeWorkspace.value.workspacePath, accessStatus],
-  ([conversationId, workspacePath, status], previous) => {
-    const [previousConversationId, previousWorkspacePath, previousStatus] = previous ?? []
-    const scopeChanged =
-      conversationId !== previousConversationId || workspacePath !== previousWorkspacePath
-    const accessLost = status !== previousStatus && isWorkspaceUnavailable.value
-    workspaceFilesStore.activateConversation(conversationId, scopeChanged || accessLost)
-    closeForms()
-    if (scopeChanged || accessLost) {
-      closeMenu()
-      diffPath.value = ''
-    }
+const filesVisible = computed(() =>
+  Boolean(
+    activePersistedConversationId.value &&
+    chatStore.visibleConversationId &&
+    hasWorkspace.value &&
+    !isWorkspaceUnavailable.value &&
+    isOpen.value &&
+    ui.explorerTab === 'files' &&
+    fileScope.value === 'project'
+  )
+)
+const workspaceScope = [
+  activePersistedConversationId,
+  () => activeWorkspace.value.workspaceId,
+  () => activeWorkspace.value.workspacePath,
+  isWorkspaceUnavailable
+] as const
+let scopeVersion = 0
+const rows = computed<WorkspaceTreeRow[]>(() =>
+  isSearchMode.value
+    ? searchResults.value.map((entry, index, results) => ({
+        ...entry,
+        depth: 0,
+        position: index + 1,
+        siblings: results.length,
+        expanded: false,
+        loading: false
+      }))
+    : treeRows.value
+)
+const { windowRows, cursor, scroll, focusRow, reset } = useTreeWindow(rows, isSearchMode)
+const deleteDialog = ref<HTMLElement | null>(null)
+useDialogFocus(
+  deleteDialog,
+  computed(() => !!pendingDeleteEntry.value),
+  cancelDelete
+)
 
-    if (conversationId && workspacePath && status !== 'missing' && status !== 'denied') {
-      void workspaceFilesStore.loadTree('', true)
+watch(
+  workspaceScope,
+  ([id], previous) => {
+    scopeVersion++
+    workspaceFilesStore.activateConversation(
+      id,
+      previous.length > 0 || isWorkspaceUnavailable.value
+    )
+    reset()
+    closeForms()
+    pendingDeleteEntry.value = null
+    menu.value = null
+    menuNotice.value = ''
+    diffPath.value = ''
+  },
+  { immediate: true }
+)
+
+watch(canEditWorkspace, (allowed) => {
+  if (allowed) return
+  closeForms()
+  pendingDeleteEntry.value = null
+})
+
+watch(
+  [...workspaceScope, filesVisible, isSearchMode],
+  () => {
+    workspaceFilesStore.setTreeVisible(filesVisible.value && !isSearchMode.value)
+    if (!filesVisible.value) {
+      menu.value = null
+      pendingDeleteEntry.value = null
     }
   },
   { immediate: true }
 )
 
+onBeforeUnmount(() => {
+  scopeVersion++
+  workspaceFilesStore.setTreeVisible(false)
+})
+
 async function refreshWorkspaceFiles(): Promise<void> {
-  const conversationId = activePersistedConversationId.value
-  await chatStore.checkWorkspaceAccess(conversationId)
-  if (conversationId === activePersistedConversationId.value && !isWorkspaceUnavailable.value) {
-    await workspaceFilesStore.refreshTree()
-  }
+  const version = scopeVersion
+  await chatStore.checkWorkspaceAccess(activePersistedConversationId.value)
+  if (version !== scopeVersion || !filesVisible.value) return
+  await workspaceFilesStore.refreshTree()
+  if (version === scopeVersion && isSearchMode.value && filesVisible.value)
+    await workspaceFilesStore.searchWorkspace()
 }
 
-watch([searchQuery, searchKind], () => {
-  if (searchTimer !== null) {
-    window.clearTimeout(searchTimer)
-  }
-  searchTimer = window.setTimeout(() => {
-    void workspaceFilesStore.searchWorkspace()
-  }, 260)
-})
-
-onBeforeUnmount(() => {
-  if (searchTimer !== null) {
-    window.clearTimeout(searchTimer)
-  }
-})
+const searchQueued = ref(false)
+watch(
+  [searchQuery, searchKind, includeHidden, filesVisible],
+  ([query], _, cleanup) => {
+    if (!query.trim() || !filesVisible.value || isSearching.value || searchResults.value.length)
+      return
+    searchQueued.value = true
+    const timer = window.setTimeout(() => {
+      searchQueued.value = false
+      if (!isSearching.value) void workspaceFilesStore.searchWorkspace()
+    }, 260)
+    cleanup(() => {
+      window.clearTimeout(timer)
+      searchQueued.value = false
+    })
+  },
+  { immediate: true }
+)
 
 function togglePanel(): void {
   isOpen.value = !isOpen.value
 }
 
+let pressedPath = ''
+function sameTarget(event: MouseEvent, row: WorkspaceTreeRow): boolean {
+  return !event.detail || (event.detail === 1 && row.path === pressedPath)
+}
+
+function rowKey(event: KeyboardEvent, row: WorkspaceTreeRow, index: number): void {
+  if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
+  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+    openMenu(event, row)
+    return
+  }
+  const list = rows.value
+  switch (event.key) {
+    case 'Home':
+      focusRow(0)
+      break
+    case 'End':
+      focusRow(list.length - 1)
+      break
+    case 'ArrowUp':
+    case 'ArrowDown':
+      focusRow(index + (event.key === 'ArrowUp' ? -1 : 1))
+      break
+    case 'ArrowRight':
+      if (isSearchMode.value || row.kind !== 'directory') return
+      if (!row.expanded) void workspaceFilesStore.toggleDirectory(row)
+      else if (list[index + 1]?.depth > row.depth) focusRow(index + 1)
+      break
+    case 'ArrowLeft':
+      if (isSearchMode.value) return
+      if (row.expanded) void workspaceFilesStore.toggleDirectory(row)
+      else if (row.depth) {
+        const parent = parentPath(row.path)
+        focusRow(list.findIndex((item) => item.path === parent))
+      }
+      break
+    case 'Enter':
+    case ' ':
+      if (!event.repeat) void handleTreeEntry(row)
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+}
+
 async function handleTreeEntry(entry: WorkspaceEntry): Promise<void> {
+  const version = scopeVersion
   await workspaceFilesStore.selectWorkspaceEntry(entry)
-  if (entry.kind === 'file' && !ui.explorerDocked) isOpen.value = false
+  if (version === scopeVersion && entry.kind === 'file' && !ui.explorerDocked) isOpen.value = false
 }
 
 function dragReference(event: DragEvent, entry: WorkspaceEntry): void {
+  const source = event.currentTarget as HTMLElement
+  source.focus({ preventScroll: true })
   event.dataTransfer?.setData(
     workspaceReferenceType,
     JSON.stringify({
@@ -341,7 +467,7 @@ function openCreateForm(kind: WorkspaceEntryKind): void {
 }
 
 async function submitCreate(): Promise<void> {
-  if (isNameInputComposing.value || !newEntryName.value.trim()) {
+  if (!canEditWorkspace.value || isNameInputComposing.value || !newEntryName.value.trim()) {
     return
   }
   const created = await workspaceFilesStore.createEntry(
@@ -366,7 +492,12 @@ function openRenameForm(): void {
 }
 
 async function submitRename(): Promise<void> {
-  if (isNameInputComposing.value || !selectedEntry.value || !renameDraft.value.trim()) {
+  if (
+    !canEditWorkspace.value ||
+    isNameInputComposing.value ||
+    !selectedEntry.value ||
+    !renameDraft.value.trim()
+  ) {
     return
   }
   const renamed = await workspaceFilesStore.renameEntry(selectedEntry.value, renameDraft.value)
@@ -393,6 +524,7 @@ function handleNameKeydown(event: KeyboardEvent, submit: () => void): void {
 }
 
 function closeForms(): void {
+  isNameInputComposing.value = false
   isCreateFormOpen.value = false
   isRenameFormOpen.value = false
   newEntryName.value = ''
@@ -404,20 +536,30 @@ function requestDelete(entry: WorkspaceEntry): void {
   pendingDeleteEntry.value = entry
 }
 
+function cancelDelete(): void {
+  if (pendingOperation.value) return
+  pendingDeleteEntry.value = null
+  const version = scopeVersion
+  void nextTick(() => {
+    if (
+      version === scopeVersion &&
+      filesVisible.value &&
+      !pendingDeleteEntry.value &&
+      document.activeElement === document.body
+    )
+      focusRow(cursor.value)
+  })
+}
+
 async function confirmDelete(): Promise<void> {
   const entry = pendingDeleteEntry.value
-  if (!entry) {
-    return
-  }
+  if (!entry || pendingOperation.value || !canEditWorkspace.value) return
   const deleted = await workspaceFilesStore.deleteEntry(entry)
-  if (deleted) {
-    pendingDeleteEntry.value = null
-  }
+  if (deleted && pendingDeleteEntry.value === entry) cancelDelete()
 }
 
 function clearSearch(): void {
   searchQuery.value = ''
-  workspaceFilesStore.searchWorkspace()
 }
 
 function rowPadding(row: WorkspaceTreeRow): string {
@@ -544,7 +686,7 @@ function parentPath(path: string): string {
             type="search"
             placeholder="搜索文件..."
             aria-label="搜索文件"
-            :disabled="fileScope === 'session' || !hasWorkspace"
+            :disabled="!filesVisible"
           />
           <button v-if="searchQuery" type="button" aria-label="清除搜索" @click="clearSearch">
             <X :size="13" />
@@ -635,10 +777,10 @@ function parentPath(path: string): string {
             <FilePlus2 v-if="createKind === 'file'" :size="14" />
             <FolderPlus v-else :size="14" />
             <input
+              ref="nameInput"
               v-model="newEntryName"
               :placeholder="createKind === 'file' ? '文件名' : '目录名'"
               :aria-label="createKind === 'file' ? '新文件名' : '新目录名'"
-              autofocus
               @compositionstart="isNameInputComposing = true"
               @compositionend="isNameInputComposing = false"
               @keydown="handleNameKeydown($event, submitCreate)"
@@ -654,9 +796,9 @@ function parentPath(path: string): string {
           <form v-if="isRenameFormOpen" class="inline-form" @submit.prevent="submitRename">
             <Pencil :size="14" />
             <input
+              ref="nameInput"
               v-model="renameDraft"
               aria-label="新名称"
-              autofocus
               @compositionstart="isNameInputComposing = true"
               @compositionend="isNameInputComposing = false"
               @keydown="handleNameKeydown($event, submitRename)"
@@ -674,110 +816,94 @@ function parentPath(path: string): string {
           </p>
 
           <section
+            ref="panel"
             class="browser-panel"
             aria-label="工作区文件列表"
             role="tree"
-            @contextmenu.self="openMenu($event, null)"
+            tabindex="-1"
+            @scroll.passive="scroll"
+            @contextmenu="openMenu($event, null)"
           >
             <p class="reference-hint">支持拖拽文件或文件夹到输入框，实现引用</p>
-            <div v-if="isSearching" class="explorer-state compact">
-              <LoaderCircle class="spin" :size="22" />
-              <p>正在搜索...</p>
-            </div>
-
-            <template v-else-if="isSearchMode">
+            <div
+              ref="treeBody"
+              class="tree-rows"
+              role="presentation"
+              :style="{ height: `${rows.length * treeRowHeight}px` }"
+            >
               <div
-                v-for="entry in searchResults"
-                :key="`search:${entry.path}`"
-                class="tree-row search-result"
-                :class="{ selected: selectedEntry?.path === entry.path }"
-                draggable="true"
-                role="treeitem"
-                tabindex="0"
-                @dragstart="dragReference($event, entry)"
-                @contextmenu="openMenu($event, entry)"
-                @keydown.shift.f10="openMenu($event, entry)"
-                @click="handleTreeEntry(entry)"
-                @keydown.enter.prevent="handleTreeEntry(entry)"
-                @keydown.space.prevent="handleTreeEntry(entry)"
-              >
-                <span class="row-hover" aria-hidden="true" />
-                <FileIcon :name="entry.name" :directory="entry.kind === 'directory'" />
-                <span class="row-name" :title="entry.path">{{ entry.name }}</span>
-                <small class="row-meta" :title="entry.path">{{ parentPath(entry.path) }}</small>
-                <button
-                  type="button"
-                  class="row-more"
-                  title="更多操作"
-                  aria-label="更多操作"
-                  @click.stop="openMenu($event, entry)"
-                >
-                  <Ellipsis :size="14" />
-                </button>
-              </div>
-              <div v-if="!searchResults.length" class="explorer-state compact">
-                <p>没有匹配的文件或目录。</p>
-              </div>
-              <p v-if="searchTruncated" class="truncated-note">
-                搜索结果已达到上限，请缩小关键词范围。
-              </p>
-            </template>
-
-            <template v-else>
-              <div v-if="isTreeLoading && !treeRows.length" class="explorer-state compact">
-                <LoaderCircle class="spin" :size="22" />
-                <p>正在读取文件树...</p>
-              </div>
-              <div
-                v-for="row in treeRows"
-                v-else
-                :key="row.path"
+                v-for="{ row, index, slot } in windowRows"
+                :key="slot"
                 class="tree-row"
-                :class="{ selected: selectedEntry?.path === row.path }"
+                :class="{
+                  selected: selectedEntry?.path === row.path,
+                  'search-result': isSearchMode
+                }"
                 draggable="true"
                 role="treeitem"
-                tabindex="0"
-                :aria-expanded="row.kind === 'directory' ? row.expanded : undefined"
-                :style="{ paddingLeft: rowPadding(row) }"
+                :data-tree-index="index"
+                :tabindex="cursor === index ? 0 : -1"
+                :aria-selected="selectedEntry?.path === row.path"
+                :aria-level="row.depth + 1"
+                :aria-posinset="row.position"
+                :aria-setsize="row.siblings"
+                :aria-expanded="
+                  !isSearchMode && row.kind === 'directory' ? row.expanded : undefined
+                "
+                :style="{ top: `${index * treeRowHeight}px`, paddingLeft: rowPadding(row) }"
+                @focusin="cursor = index"
+                @pointerdown="pressedPath = row.path"
                 @dragstart="dragReference($event, row)"
-                @contextmenu="openMenu($event, row)"
-                @keydown.shift.f10="openMenu($event, row)"
-                @click="handleTreeEntry(row)"
-                @keydown.enter.prevent="handleTreeEntry(row)"
-                @keydown.space.prevent="handleTreeEntry(row)"
+                @contextmenu.stop="openMenu($event, row)"
+                @keydown.self="rowKey($event, row, index)"
+                @click="sameTarget($event, row) && handleTreeEntry(row)"
               >
                 <span class="row-hover" aria-hidden="true" />
-                <LoaderCircle v-if="row.loading" class="row-chevron spin" :size="14" />
-                <ChevronRight
-                  v-else-if="row.kind === 'directory'"
-                  class="row-chevron"
-                  :class="{ open: row.expanded }"
-                  :size="14"
-                />
-                <span v-else class="row-chevron-spacer" />
+                <template v-if="!isSearchMode">
+                  <LoaderCircle v-if="row.loading" class="row-chevron spin" :size="14" />
+                  <ChevronRight
+                    v-else-if="row.kind === 'directory'"
+                    class="row-chevron"
+                    :class="{ open: row.expanded }"
+                    :size="14"
+                  />
+                  <span v-else class="row-chevron-spacer" />
+                </template>
                 <FileIcon
                   :name="row.name"
                   :directory="row.kind === 'directory'"
                   :open="row.kind === 'directory' && row.expanded"
                 />
                 <span class="row-name" :title="row.path">{{ row.name }}</span>
+                <small v-if="isSearchMode" class="row-meta" :title="row.path">{{
+                  parentPath(row.path)
+                }}</small>
                 <button
                   type="button"
                   class="row-more"
+                  tabindex="-1"
                   title="更多操作"
                   aria-label="更多操作"
-                  @click.stop="openMenu($event, row)"
+                  @click.stop="sameTarget($event, row) && openMenu($event, row)"
                 >
                   <Ellipsis :size="14" />
                 </button>
               </div>
-              <div v-if="!isTreeLoading && !treeRows.length" class="explorer-state compact">
-                <p>工作区为空。</p>
-              </div>
-              <p v-if="truncatedPaths.length" class="truncated-note">
-                目录内容已截断，可使用搜索定位更多文件。
-              </p>
-            </template>
+            </div>
+            <div v-if="!rows.length" class="explorer-state compact">
+              <template v-if="isSearchMode ? isSearching || searchQueued : isTreeLoading">
+                <LoaderCircle class="spin" :size="22" />
+                <p>{{ isSearchMode ? '正在搜索...' : '正在读取文件树...' }}</p>
+              </template>
+              <p v-else>{{ isSearchMode ? '没有匹配的文件或目录。' : '工作区为空。' }}</p>
+            </div>
+            <p v-if="isSearchMode ? searchTruncated : truncatedPaths.length" class="truncated-note">
+              {{
+                isSearchMode
+                  ? '搜索结果已达到上限，请缩小关键词范围。'
+                  : '目录内容已截断，可使用搜索定位更多文件。'
+              }}
+            </p>
           </section>
         </template>
       </div>
@@ -884,6 +1010,7 @@ function parentPath(path: string): string {
       </div>
       <div v-if="pendingDeleteEntry" class="confirm-backdrop">
         <section
+          ref="deleteDialog"
           role="dialog"
           aria-modal="true"
           aria-labelledby="workspace-delete-title"
@@ -897,7 +1024,9 @@ function parentPath(path: string): string {
           </p>
           <p>该操作会永久删除工作区内容，无法撤销。</p>
           <div>
-            <button type="button" @click="pendingDeleteEntry = null">取消</button>
+            <button type="button" :disabled="Boolean(pendingOperation)" @click="cancelDelete">
+              取消
+            </button>
             <button
               class="danger"
               type="button"
@@ -1452,6 +1581,21 @@ button {
   color: rgba(var(--ui-text-rgb), 0.75);
   font-size: 13px;
   line-height: 1.5;
+}
+.browser-panel {
+  position: relative;
+  overflow-anchor: none;
+}
+.tree-rows {
+  position: relative;
+}
+.tree-rows > .tree-row {
+  position: absolute;
+  inset-inline: 0;
+}
+.tree-row:focus-visible .row-hover {
+  outline: 2px solid var(--ui-text);
+  outline-offset: -2px;
 }
 .browser-panel,
 .session-attachments {
