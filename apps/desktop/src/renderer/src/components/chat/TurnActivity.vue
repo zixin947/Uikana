@@ -138,7 +138,7 @@ function isStderr(line: string): boolean {
         <span class="activity-label">{{ heading.label }}</span>
         <template v-if="heading.summary">
           <span class="activity-dot">·</span>
-          <span class="activity-summary" :class="{ streaming: active }">{{ heading.summary }}</span>
+          <span class="activity-summary">{{ heading.summary }}</span>
         </template>
         <span v-if="!active && count > 1" class="activity-count">· {{ count }} 步</span>
       </span>
@@ -248,7 +248,7 @@ function isStderr(line: string): boolean {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.6);
+  color: var(--ui-note);
   font: inherit;
   font-size: 15px;
   text-align: left;
@@ -271,10 +271,10 @@ function isStderr(line: string): boolean {
   height: 16px;
   align-items: center;
   justify-content: center;
-  color: rgba(var(--ui-text-rgb), 0.4);
+  color: var(--ui-note);
 }
 .activity-icon.active {
-  color: rgba(var(--ui-text-rgb), 0.6);
+  color: var(--ui-text);
 }
 .activity-icon :deep(svg) {
   width: 16px;
@@ -292,31 +292,23 @@ function isStderr(line: string): boolean {
 }
 .activity-dot {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.25);
+  color: var(--ui-note);
 }
 .activity-summary {
   min-width: 0;
   overflow: hidden;
-  color: rgba(var(--ui-text-rgb), 0.45);
+  color: var(--ui-note);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.activity-summary.streaming {
-  animation: summary-pulse 1.6s ease-in-out infinite;
-}
-@keyframes summary-pulse {
-  50% {
-    opacity: 0.55;
-  }
-}
 .activity-count {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.3);
+  color: var(--ui-note);
   font-variant-numeric: tabular-nums;
 }
 .activity-chevron {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.3);
+  color: var(--ui-note);
   opacity: 0;
   transition:
     opacity 150ms ease,
@@ -352,7 +344,7 @@ function isStderr(line: string): boolean {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.55);
+  color: var(--ui-note);
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -361,7 +353,7 @@ function isStderr(line: string): boolean {
   cursor: default;
 }
 .tool-head:not(:disabled):hover {
-  opacity: 0.9;
+  color: var(--ui-text);
 }
 .tool-icon,
 .tool-spinner,
@@ -379,7 +371,6 @@ function isStderr(line: string): boolean {
 }
 .tool-failed {
   color: var(--ui-danger);
-  opacity: 0.7;
 }
 .tool-label {
   min-width: 0;
@@ -391,8 +382,8 @@ function isStderr(line: string): boolean {
 }
 .tool-meta {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.45);
-  font-size: 11px;
+  color: var(--ui-note);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .tool-meta.failed {
@@ -400,7 +391,7 @@ function isStderr(line: string): boolean {
 }
 .tool-chevron {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.4);
+  color: var(--ui-note);
   transition: transform 150ms ease;
 }
 .tool-chevron.open {
@@ -467,7 +458,7 @@ function isStderr(line: string): boolean {
   user-select: text;
 }
 .tool-args td:first-child {
-  color: rgba(var(--ui-text-rgb), 0.5);
+  color: var(--ui-note);
   white-space: nowrap;
 }
 .tool-args td:last-child {
@@ -485,7 +476,7 @@ function isStderr(line: string): boolean {
   overflow: auto;
   border-radius: 6px;
   background: rgba(var(--ui-text-rgb), 0.04);
-  color: rgba(var(--ui-text-rgb), 0.6);
+  color: var(--ui-note);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
   white-space: pre-wrap;

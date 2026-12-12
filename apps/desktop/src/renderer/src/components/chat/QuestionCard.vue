@@ -1,6 +1,21 @@
+<script lang="ts">
+import type { AgentQuestion, QuestionDraft } from '../../lib/agentQuestions'
+
+interface CardDraft {
+  tab: number
+  focused: number
+  answers: Record<string, QuestionDraft>
+}
+
+// 切换会话会卸载卡片。只在本窗口暂存最近的未提交答案。
+const savedDrafts = new Map<string, CardDraft>()
+const draftKey = (question: AgentQuestion): string =>
+  JSON.stringify([question.conversationId, question.runId, question.id])
+</script>
+
 <script setup lang="ts">
 import { MessageCircleQuestionMark, Send, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
 import {
   draftAnswered,
@@ -10,21 +25,13 @@ import {
   toggleCustom,
   toggleOption
 } from '../../lib/agentQuestions'
-import type { AgentQuestion, QuestionDraft } from '../../lib/agentQuestions'
-
-// 草稿按提问保存，切换会话再回来仍保留已选内容。
-interface CardDraft {
-  tab: number
-  focused: number
-  answers: Record<string, QuestionDraft>
-}
-const savedDrafts = new Map<string, CardDraft>()
 
 const props = defineProps<{ question: AgentQuestion }>()
 const chat = useChatStore()
 const card = ref<HTMLElement | null>(null)
 const customInput = ref<HTMLInputElement | null>(null)
-const draft = ref<CardDraft>({ tab: 0, focused: -1, answers: {} })
+const hintId = useId()
+const draft = ref<CardDraft>({ tab: 0, focused: 0, answers: {} })
 let advanceTimer: ReturnType<typeof setTimeout> | undefined
 
 const items = computed(() => props.question.questions)
@@ -36,24 +43,48 @@ const canSubmit = computed(() =>
   items.value.some((item) => draftAnswered(draft.value.answers[item.id]))
 )
 
-// 每题第一次显示时默认选中第一个选项。
+function focusOption(index: number): void {
+  card.value?.querySelectorAll<HTMLButtonElement>('.question-options button')[index]?.focus()
+}
+
+function focusCurrent(): void {
+  const root = card.value
+  if (!root || !document.hasFocus() || !root.getClientRects().length) return
+  if (document.activeElement !== document.body && !root.contains(document.activeElement)) return
+  const dialogs = document.querySelectorAll('dialog[open], [aria-modal="true"]')
+  for (const dialog of dialogs) {
+    if (dialog.getClientRects().length && !dialog.contains(root)) return
+  }
+  focusOption(draft.value.focused)
+}
+
 function visit(tab: number): void {
   const item = items.value[tab]
   if (!item) return
+  clearTimeout(advanceTimer)
   draft.value.tab = tab
-  draft.value.focused = -1
   draft.value.answers[item.id] ??= initialDraft(item)
+  const answer = draft.value.answers[item.id]
+  draft.value.focused = answer.custom
+    ? item.options.length
+    : Math.max(
+        0,
+        item.options.findIndex((option) => answer.selected.includes(option.label))
+      )
+  void nextTick(focusCurrent)
 }
 
 watch(
-  () => props.question.id,
+  () => draftKey(props.question),
   (id) => {
     clearTimeout(advanceTimer)
     const saved = savedDrafts.get(id)
-    draft.value = saved ?? { tab: 0, focused: -1, answers: {} }
+    savedDrafts.delete(id)
+    draft.value = saved ?? { tab: 0, focused: 0, answers: {} }
     savedDrafts.set(id, draft.value)
-    if (!saved) visit(0)
-    void nextTick(() => card.value?.focus({ preventScroll: true }))
+    if (savedDrafts.size > 32) savedDrafts.delete(savedDrafts.keys().next().value!)
+    if (saved) void nextTick(focusCurrent)
+    else visit(0)
   },
   { immediate: true }
 )
@@ -67,11 +98,12 @@ function choose(label: string): void {
   clearTimeout(advanceTimer)
   const tab = draft.value.tab
   advanceTimer = setTimeout(() => {
-    if (draft.value.tab === tab) visit(tab + 1)
+    if (draft.value.tab === tab && card.value?.contains(document.activeElement)) visit(tab + 1)
   }, 150)
 }
 
 function chooseCustom(): void {
+  clearTimeout(advanceTimer)
   const item = current.value
   const next = toggleCustom(currentDraft.value ?? initialDraft(item))
   draft.value.answers[item.id] = next
@@ -91,54 +123,67 @@ function advance(): void {
 
 async function submit(): Promise<void> {
   if (!canSubmit.value || submitting.value) return
-  if (
-    await chat.answerQuestion(props.question, questionAnswers(props.question, draft.value.answers))
-  )
-    savedDrafts.delete(props.question.id)
+  clearTimeout(advanceTimer)
+  const question = props.question
+  if (await chat.answerQuestion(question, questionAnswers(question, draft.value.answers)))
+    savedDrafts.delete(draftKey(question))
 }
 
 async function skip(): Promise<void> {
   if (submitting.value) return
-  if (await chat.answerQuestion(props.question, [])) savedDrafts.delete(props.question.id)
+  clearTimeout(advanceTimer)
+  const question = props.question
+  if (await chat.answerQuestion(question, [])) savedDrafts.delete(draftKey(question))
 }
 
-// ↑↓ 移动并选中，Enter 下一题或提交；自由回答框内只响应 Enter。
 function handleKeydown(event: KeyboardEvent): void {
-  if (event.isComposing) return
-  const inInput = event.target instanceof HTMLInputElement
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || submitting.value)
+    return
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (event.repeat && (event.key === 'Enter' || event.key === 'Escape')) {
+    event.preventDefault()
+    return
+  }
   if (event.key === 'Escape') {
     event.preventDefault()
     void skip()
     return
   }
-  if (event.key === 'Enter' && !event.shiftKey) {
-    // 底部按钮和题目切换保留按钮自身的 Enter，选项上的 Enter 与卡片一致。
-    const target = event.target as HTMLElement
-    if (target instanceof HTMLButtonElement && !target.closest('.question-options')) return
+  const target = event.target as HTMLElement
+  if (target instanceof HTMLButtonElement && !target.closest('.question-options')) return
+  if (event.key === 'Enter') {
     event.preventDefault()
     advance()
     return
   }
-  if (inInput || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+  if (target instanceof HTMLInputElement) return
+  const item = current.value
+  const count = item.options.length + 1
+  let next = draft.value.focused
+  switch (event.key) {
+    case 'ArrowDown':
+      next = (next + 1) % count
+      break
+    case 'ArrowUp':
+      next = (next + count - 1) % count
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = count - 1
+      break
+    default:
+      return
+  }
   event.preventDefault()
-  const count = current.value.options.length + 1
-  const focused = draft.value.focused
-  const next =
-    focused === -1
-      ? event.key === 'ArrowDown'
-        ? 0
-        : count - 1
-      : (focused + (event.key === 'ArrowDown' ? 1 : count - 1)) % count
-  draft.value.focused = next
-  const option = current.value.options[next]
-  if (option) {
-    clearTimeout(advanceTimer)
-    draft.value.answers[current.value.id] = toggleOption(
-      current.value,
-      currentDraft.value ?? initialDraft(current.value),
-      option.label
-    )
-  } else if (!currentDraft.value?.custom) chooseCustom()
+  clearTimeout(advanceTimer)
+  focusOption(next)
+  if (item.multiSelect) return
+  const option = item.options[next]
+  const answer = currentDraft.value ?? initialDraft(item)
+  if (option) draft.value.answers[item.id] = toggleOption(item, answer, option.label)
+  else if (!answer.custom) chooseCustom()
 }
 </script>
 
@@ -157,7 +202,8 @@ function handleKeydown(event: KeyboardEvent): void {
       <button
         type="button"
         class="icon-button"
-        title="跳过，让 Agent 停下来等你的消息"
+        title="跳过，让 Agent 停下来等你的消息（Esc）"
+        aria-keyshortcuts="Escape"
         aria-label="跳过提问"
         :disabled="submitting"
         @click="skip"
@@ -176,6 +222,7 @@ function handleKeydown(event: KeyboardEvent): void {
           answered: draftAnswered(draft.answers[item.id])
         }"
         :aria-current="index === draft.tab ? 'step' : undefined"
+        :disabled="submitting"
         @click="visit(index)"
       >
         {{ questionTabLabel(item, index) }}
@@ -187,17 +234,21 @@ function handleKeydown(event: KeyboardEvent): void {
         {{ questionTabLabel(current, 0) }}
       </span>
       <p class="question-text">{{ current.question }}</p>
-      <div class="question-options" :role="current.multiSelect ? 'group' : 'radiogroup'">
+      <div
+        class="question-options"
+        :role="current.multiSelect ? 'group' : 'radiogroup'"
+        :aria-label="current.question"
+        :aria-describedby="hintId"
+      >
         <button
           v-for="(option, index) in current.options"
           :key="option.label"
           type="button"
           :role="current.multiSelect ? 'checkbox' : 'radio'"
           :aria-checked="currentDraft?.selected.includes(option.label) ?? false"
-          :class="{
-            selected: currentDraft?.selected.includes(option.label),
-            focused: draft.focused === index
-          }"
+          :tabindex="draft.focused === index ? 0 : -1"
+          :disabled="submitting"
+          @focus="draft.focused = index"
           @click="choose(option.label)"
         >
           <span class="option-index">{{ index + 1 }}</span>
@@ -210,10 +261,9 @@ function handleKeydown(event: KeyboardEvent): void {
           type="button"
           :role="current.multiSelect ? 'checkbox' : 'radio'"
           :aria-checked="currentDraft?.custom ?? false"
-          :class="{
-            selected: currentDraft?.custom,
-            focused: draft.focused === current.options.length
-          }"
+          :tabindex="draft.focused === current.options.length ? 0 : -1"
+          :disabled="submitting"
+          @focus="draft.focused = current.options.length"
           @click="chooseCustom"
         >
           <span class="option-index">{{ current.options.length + 1 }}</span>
@@ -229,12 +279,16 @@ function handleKeydown(event: KeyboardEvent): void {
         placeholder="输入你的回答"
         aria-label="其他回答"
         :value="currentDraft.text"
+        :disabled="submitting"
         @input="setCustomText"
       />
     </div>
 
     <footer class="question-foot">
-      <span class="question-hint">↑↓ 选择 · Enter {{ lastTab ? '确认' : '下一个' }}</span>
+      <span :id="hintId" class="question-hint">
+        {{ current.multiSelect ? '多选 · ↑↓ 移动 · 空格切换勾选' : '单选 · ↑↓ 选择' }} · Enter
+        {{ lastTab ? '确认' : '下一个' }} · Esc 跳过
+      </span>
       <button type="button" class="ghost" :disabled="submitting" @click="skip">跳过</button>
       <button
         v-if="!lastTab"
@@ -270,6 +324,8 @@ function handleKeydown(event: KeyboardEvent): void {
   margin: 8px auto 0;
   padding: 12px 14px;
   overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
   border: 1px solid color-mix(in srgb, var(--ui-border) 70%, var(--ui-accent));
   border-radius: var(--ui-radius);
   background: var(--ui-surface);
@@ -277,8 +333,10 @@ function handleKeydown(event: KeyboardEvent): void {
   outline: none;
 }
 
-.question-card:focus-visible {
-  box-shadow: 0 0 0 2px rgba(var(--ui-accent-rgb), 0.35);
+.question-card:focus-visible,
+.question-card :is(button, input):focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
 }
 
 .question-head {
@@ -341,7 +399,7 @@ function handleKeydown(event: KeyboardEvent): void {
 .question-tabs button.active,
 .question-badge {
   background: var(--ui-accent);
-  color: #fff;
+  color: var(--ui-on-accent);
 }
 
 .question-badge {
@@ -370,12 +428,13 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 .question-options button {
+  position: relative;
   display: flex;
   align-items: baseline;
   gap: 8px;
   border: 0;
   border-radius: 8px;
-  padding: 8px 12px;
+  padding: 8px 30px 8px 12px;
   background: rgba(var(--ui-text-rgb), 0.04);
   color: var(--ui-text);
   font-size: 13px;
@@ -387,19 +446,27 @@ function handleKeydown(event: KeyboardEvent): void {
   background: var(--ui-hover);
 }
 
-.question-options button.selected {
+.question-options button[aria-checked='true'] {
   background: var(--ui-accent);
-  color: #fff;
+  color: var(--ui-on-accent);
 }
 
-.question-options button.focused {
-  box-shadow: 0 0 0 2px rgba(var(--ui-accent-rgb), 0.45);
+.question-options button[aria-checked='true']::after {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  width: 6px;
+  height: 10px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  content: '';
+  transform: translateY(-60%) rotate(45deg);
 }
 
 .option-index {
   flex: 0 0 auto;
   font-size: 11px;
-  opacity: 0.55;
+  font-variant-numeric: tabular-nums;
 }
 
 .option-label {
@@ -407,9 +474,7 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 .option-description {
-  color: inherit;
   font-size: 12px;
-  opacity: 0.72;
 }
 
 .custom-answer {
@@ -423,19 +488,21 @@ function handleKeydown(event: KeyboardEvent): void {
 
 .custom-answer:focus {
   border-color: var(--ui-accent);
-  outline: none;
 }
 
 .question-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
 }
 
 .question-hint {
-  flex: 1;
-  color: var(--ui-subtle);
-  font-size: 11px;
+  flex: 1 1 16rem;
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .question-foot button {
@@ -457,11 +524,18 @@ function handleKeydown(event: KeyboardEvent): void {
 .question-foot .primary {
   border: 1px solid var(--ui-accent);
   background: var(--ui-accent);
-  color: #fff;
+  color: var(--ui-on-accent);
 }
 
 .question-foot button:disabled {
   cursor: default;
   opacity: 0.5;
+}
+
+@media (any-pointer: coarse) {
+  .question-card :is(button, input) {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 </style>

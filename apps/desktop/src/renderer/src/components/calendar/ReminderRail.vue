@@ -134,7 +134,7 @@ onBeforeUnmount(() => {
         type="button"
         role="checkbox"
         class="reminder-check"
-        :aria-label="`确认已查看 ${item.title}`"
+        :aria-label="`${acknowledged.has(reminderKey(item)) ? '已查看' : '确认已查看'} ${item.title}`"
         :aria-checked="acknowledged.has(reminderKey(item))"
         :aria-disabled="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
         title="标记为已查看"
@@ -143,21 +143,32 @@ onBeforeUnmount(() => {
       >
         <Check :size="14" aria-hidden="true" />
       </button>
-      <button type="button" class="body" title="在日历中查看" @click="ui.openCalendar(item.start)">
+      <button
+        type="button"
+        class="body"
+        :title="`${item.title}\n在日历中查看`"
+        @click="ui.openCalendar(item.start)"
+      >
         <strong>{{ item.title }}</strong>
         <span>{{ describe(item) }}</span>
       </button>
-      <select
-        aria-label="稍后提醒"
-        data-notice-action
-        :disabled="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
-        @change="snooze(item, $event)"
-      >
-        <option value="">稍后提醒</option>
-        <option v-for="minutes in snoozeOptions" :key="minutes" :value="minutes">
-          {{ minutes === 60 ? '1 小时后' : `${minutes} 分钟后` }}
-        </option>
-      </select>
+      <div class="snooze" data-notice-action>
+        <select
+          data-notice-action
+          :aria-label="`稍后提醒 ${item.title}`"
+          :disabled="settling.has(reminderKey(item)) || acknowledged.has(reminderKey(item))"
+          @change="snooze(item, $event)"
+        >
+          <option value="">稍后提醒</option>
+          <option v-for="minutes in snoozeOptions" :key="minutes" :value="minutes">
+            {{ minutes === 60 ? '1 小时后' : `${minutes} 分钟后` }}
+          </option>
+        </select>
+        <span role="status">
+          <template v-if="acknowledged.has(reminderKey(item))">已查看</template>
+          <template v-else-if="settling.has(reminderKey(item))">处理中…</template>
+        </span>
+      </div>
     </SwipeNotice>
     <small v-if="hidden">另有 {{ hidden }} 条提醒</small>
     <button
@@ -175,14 +186,18 @@ onBeforeUnmount(() => {
 <style scoped>
 .reminder-rail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 7px;
   pointer-events: auto;
 }
 article {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
+  gap: 4px;
+  padding: 6px;
   border: 1px solid var(--ui-border);
   border-radius: 8px;
   background: var(--ui-elevated);
@@ -198,49 +213,63 @@ select {
   font: inherit;
   cursor: pointer;
 }
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
+}
 .body {
   display: grid;
-  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 120px;
   min-width: 0;
+  min-height: 44px;
+  align-content: center;
+  gap: 2px;
   padding: 0;
   text-align: left;
+  overflow-wrap: anywhere;
 }
 .body strong {
-  position: relative;
+  display: -webkit-box;
   overflow: hidden;
-  align-self: start;
-  justify-self: start;
-  max-width: 100%;
   font-size: 13px;
   font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.body strong::after {
-  position: absolute;
-  inset: 51% 0 auto;
-  height: 1px;
-  background: currentColor;
-  transform: scaleX(0);
-  transform-origin: left;
-  transition: transform 100ms 145ms cubic-bezier(0.23, 1, 0.32, 1);
-  content: '';
+  line-height: 1.4;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .acknowledged .body strong {
   color: var(--ui-muted);
-}
-.acknowledged .body strong::after {
-  transform: scaleX(1);
+  text-decoration: line-through;
 }
 .body span,
 small {
   color: var(--ui-muted);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-select {
-  width: 84px;
-  height: 26px;
+.snooze {
+  display: grid;
+  width: 88px;
+  min-height: 44px;
+  margin-left: auto;
   font-size: 12px;
+}
+.snooze > * {
+  grid-area: 1 / 1;
+}
+.snooze span {
+  place-self: center;
+  font-weight: 600;
+  pointer-events: none;
+}
+.snooze select {
+  width: 100%;
+  min-height: 44px;
+}
+.snooze select:disabled {
+  visibility: hidden;
 }
 select:hover:not(:disabled) {
   background: var(--ui-hover);
@@ -251,23 +280,20 @@ option {
 .reminder-check {
   position: relative;
   display: grid;
-  width: 19px;
-  height: 19px;
+  width: 44px;
+  height: 44px;
   flex: none;
   place-items: center;
   padding: 0;
-  border: 1px solid var(--ui-muted);
 }
 .reminder-check::before {
   position: absolute;
-  inset: -1px;
+  inset: 0;
+  width: 19px;
+  height: 19px;
+  margin: auto;
+  border: 1px solid var(--ui-muted);
   border-radius: inherit;
-  background: var(--ui-success);
-  opacity: 0;
-  transform: scale(0.9);
-  transition:
-    opacity 90ms ease,
-    transform 90ms cubic-bezier(0.23, 1, 0.32, 1);
   content: '';
 }
 .reminder-check svg {
@@ -281,24 +307,26 @@ option {
   background: var(--ui-hover);
 }
 .acknowledged .reminder-check::before {
-  opacity: 1;
-  transform: scale(1);
+  border-color: var(--ui-success);
+  background: var(--ui-success);
 }
 .acknowledged .reminder-check svg {
   stroke-dashoffset: 0;
 }
 @media (prefers-reduced-motion: reduce) {
-  .reminder-check::before,
-  .reminder-check svg,
-  .body strong::after {
+  .reminder-check svg {
     transition: none;
   }
 }
 small {
   justify-self: end;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--ui-elevated);
 }
 .reminder-summary {
   display: inline-flex;
+  min-height: 44px;
   align-items: center;
   justify-self: end;
   gap: 6px;
@@ -311,5 +339,12 @@ small {
 }
 .reminder-summary:hover {
   color: var(--ui-text);
+}
+@media (max-height: 520px) {
+  .reminder-rail {
+    max-height: calc(100dvh - var(--window-titlebar-inset, 0px) - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 </style>

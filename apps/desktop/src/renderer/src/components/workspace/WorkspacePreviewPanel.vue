@@ -20,10 +20,10 @@ import { useInterfaceStore } from '../../stores/interface'
 import { useChatStore } from '../../stores/chat'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'
 import type { WorkspaceEntry } from '../../stores/workspaceFiles'
-import hljs from 'highlight.js/lib/common'
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import 'highlight.js/styles/github-dark-dimmed.css'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
+import MarkdownRenderer from '../chat/AsyncMarkdown'
 import { useWorkspaceFilesStore } from '../../stores/workspaceFiles'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
 import WorkspaceOfficePreview from './WorkspaceOfficePreview.vue'
@@ -212,6 +212,19 @@ const extension = computed(() => {
 })
 const isMarkdown = computed(() => extension.value === 'md' || extension.value === 'markdown')
 const language = computed(() => languageForExtension(extension.value))
+const highlighter = shallowRef<typeof import('highlight.js/lib/common').default>()
+watch(
+  language,
+  async (value) => {
+    if (!value || highlighter.value) return
+    try {
+      highlighter.value = (await import('highlight.js/lib/common')).default
+    } catch {
+      // 高亮模块不可用时沿用纯文本预览。
+    }
+  },
+  { immediate: true }
+)
 const fileTypeLabel = computed(() => {
   const kind = preview.value?.previewKind
   if (kind === 'image') return '图片'
@@ -358,7 +371,8 @@ function languageDisplayName(value: string): string {
 }
 
 function highlightLine(line: string, selectedLanguage: string): string {
-  if (selectedLanguage && hljs.getLanguage(selectedLanguage)) {
+  const hljs = highlighter.value
+  if (selectedLanguage && hljs?.getLanguage(selectedLanguage)) {
     return hljs.highlight(line || ' ', {
       language: selectedLanguage,
       ignoreIllegals: true

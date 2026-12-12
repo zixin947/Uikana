@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronRight } from '@lucide/vue'
 import { formatDuration, formatElapsed, type TurnItem } from '../../lib/agentTurn'
 import type { AgentRun } from '../../stores/chat'
-import MarkdownRenderer from './MarkdownRenderer.vue'
+import MarkdownRenderer from './AsyncMarkdown'
 import TurnActivity from './TurnActivity.vue'
 
 // 一轮回复的过程区：标题行概括状态，完成后默认收起。最后一段正文由消息自身显示。
@@ -147,7 +147,7 @@ const hasFileChanges = computed(() =>
   border-bottom: 1px solid rgba(var(--ui-text-rgb), 0.08);
   border-radius: 0;
   background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.6);
+  color: var(--ui-note);
   font: inherit;
   text-align: left;
   cursor: default;
@@ -164,12 +164,12 @@ const hasFileChanges = computed(() =>
 }
 .turn-meta {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.35);
+  color: var(--ui-note);
   font-variant-numeric: tabular-nums;
 }
 .turn-chevron {
   flex-shrink: 0;
-  color: rgba(var(--ui-text-rgb), 0.35);
+  color: var(--ui-note);
   opacity: 0;
   transition:
     opacity 150ms ease,
@@ -199,7 +199,7 @@ const hasFileChanges = computed(() =>
   border: 1px solid var(--ui-border);
   border-radius: 6px;
   background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.6);
+  color: var(--ui-note);
   font-size: 12px;
   cursor: pointer;
 }

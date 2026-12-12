@@ -31,7 +31,7 @@ import RunInputComposer from './RunInputComposer.vue'
 import { formatRagCitationLocation } from '../../stores/rag'
 import CopyButton from './CopyButton.vue'
 import ChatAttachmentImage from './ChatAttachmentImage.vue'
-import MarkdownRenderer from './MarkdownRenderer.vue'
+import MarkdownRenderer from './AsyncMarkdown'
 import type { VaultAttribution } from '../../lib/vault'
 import { useInterfaceStore } from '../../stores/interface'
 import { useVaultStore } from '../../stores/vault'
@@ -1090,13 +1090,8 @@ function getRoleLabel(role: ChatMessage['role']): string {
   display: none;
 }
 .message.user :deep(.markdown-body),
-.message.user :deep(p),
-.message.user .message-actions {
+.message.user :deep(p) {
   color: var(--ui-user-text);
-}
-.message.user .message-actions {
-  margin-top: 8px;
-  opacity: 0.55;
 }
 .message.assistant {
   background: transparent;
@@ -1133,12 +1128,6 @@ function getRoleLabel(role: ChatMessage['role']): string {
 .message.user :deep(.markdown-body code.file-ref:is(:hover, :focus-visible)) {
   background: color-mix(in srgb, currentColor 16%, transparent);
 }
-.message.user .message-actions {
-  justify-content: flex-end;
-  color: var(--ui-muted);
-  margin-top: 7px;
-  opacity: 0.7;
-}
 
 /* 助手正文不显示角色名，用户消息下方保留时间与复制，其余操作悬停显示。 */
 .message.assistant > .message-role {
@@ -1155,24 +1144,27 @@ function getRoleLabel(role: ChatMessage['role']): string {
   line-height: 24px;
 }
 .message.user .message-actions {
+  justify-content: flex-end;
   gap: 10px;
   margin-top: 8px;
   opacity: 1;
-  color: rgba(var(--ui-text-rgb), 0.45);
+  color: var(--ui-note);
 }
 .message-time {
   font-size: 13px;
   font-variant-numeric: tabular-nums;
-  color: var(--ui-muted);
+  color: inherit;
 }
-.message.user .message-action {
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-.message.user:hover .message-action,
-.message.user:focus-within .message-action,
-.message.user .copy-action {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  .message.user .message-action {
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .message.user:hover .message-action,
+  .message.user:focus-within .message-action,
+  .message.user .copy-action {
+    opacity: 1;
+  }
 }
 /* 隐藏的操作排在前面，时间与复制始终贴住气泡右缘。 */
 .message.user .message-time {

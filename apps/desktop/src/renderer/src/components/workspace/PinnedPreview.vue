@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { X } from '@lucide/vue'
-import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
+import MarkdownRenderer from '../chat/AsyncMarkdown'
 import WorkspaceImagePreview from './WorkspaceImagePreview.vue'
 import { defineAsyncComponent } from 'vue'
 const WorkspacePdfPreview = defineAsyncComponent(() => import('./WorkspacePdfPreview.vue'))

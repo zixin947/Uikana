@@ -257,6 +257,7 @@ const endedActivity = new Set<string>()
 const watermarks = new Map<string, { key: string; value: number }>()
 // 记住每个分组最近打开的会话，点击项目时回到它。
 const lastOpenedInGroup = new Map<string, string>()
+const revealed = new Map<string, string>()
 let activityTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let activityRead: AbortController | undefined
@@ -265,12 +266,20 @@ const currentGroupKey = computed(() =>
   chatStore.visibleConversationId ? (chatStore.activeConversation?.folderId ?? UNGROUPED_KEY) : null
 )
 
+const grouped = computed(() => {
+  const members = new Map<string, Conversation[]>()
+  for (const conversation of visibleConversations.value) {
+    const key = conversation.folderId ?? UNGROUPED_KEY
+    const list = members.get(key)
+    if (list) list.push(conversation)
+    else members.set(key, [conversation])
+  }
+  return members
+})
 const folderGroups = computed<SessionGroup[]>(() => {
   return activeFolders.value
     .map((folder) => {
-      const folderConversations = sortConversations(
-        visibleConversations.value.filter((conversation) => conversation.folderId === folder.id)
-      )
+      const folderConversations = sortConversations(grouped.value.get(folder.id) ?? [])
       const childActiveTime = Math.max(
         0,
         ...folderConversations.map((conversation) => conversation.updatedAt)
@@ -286,12 +295,7 @@ const folderGroups = computed<SessionGroup[]>(() => {
 })
 
 const ungroupedGroup = computed<SessionGroup>(() =>
-  buildGroup(
-    UNGROUPED_KEY,
-    null,
-    sortConversations(visibleConversations.value.filter((conversation) => !conversation.folderId)),
-    0
-  )
+  buildGroup(UNGROUPED_KEY, null, sortConversations(grouped.value.get(UNGROUPED_KEY) ?? []), 0)
 )
 
 const groups = computed(() =>
@@ -325,11 +329,21 @@ watch(
   }
 )
 
-watch(activeConversationId, (id) => {
-  if (!id) return
-  const conversation = conversations.value.find((item) => item.id === id)
-  if (conversation) lastOpenedInGroup.set(conversation.folderId ?? UNGROUPED_KEY, id)
-})
+watch(
+  () => chatStore.visibleConversationId,
+  async (id) => {
+    if (!id || !chatStore.activeConversation || ui.activePage === 'favorites') return
+    const group = chatStore.activeConversation.folderId ?? UNGROUPED_KEY
+    lastOpenedInGroup.set(group, id)
+    if (ui.appMode === 'agent' && collapsedFolderIds.value.has(group)) toggleFolder(group)
+    await nextTick()
+    if (id === chatStore.visibleConversationId)
+      document
+        .querySelector<HTMLElement>('.sidebar-scroll .session-row.active')
+        ?.scrollIntoView({ block: 'nearest' })
+  },
+  { immediate: true }
+)
 
 onMounted(() => {
   document.addEventListener('pointerdown', handleDocumentPointerDown)
@@ -447,12 +461,24 @@ function buildGroup(
   })
   mark.value = Math.max(mark.value, base, required)
   const count = Math.min(items.length, mark.value)
+  const visible = items.slice(0, count)
+  // 从搜索打开很早的会话时，只补入目标，不展开其前面的数百行。
+  if (
+    currentGroupKey.value === key &&
+    !visible.some((item) => item.id === activeConversationId.value)
+  )
+    revealed.set(key, activeConversationId.value)
+  const revealedId = revealed.get(key)
+  if (revealedId && count < items.length && !visible.some((item) => item.id === revealedId)) {
+    const extraRow = items.find((item) => item.id === revealedId)
+    if (extraRow) visible.push(extraRow)
+  }
   return {
     key,
     folder,
     conversations: items,
-    visible: items.slice(0, count),
-    hiddenCount: items.length - count,
+    visible,
+    hiddenCount: items.length - visible.length,
     extra,
     activeTime,
     isCollapsed
@@ -479,6 +505,7 @@ function showMore(key: string): void {
 }
 
 function collapseExtra(key: string): void {
+  revealed.delete(key)
   const next = { ...extraCounts.value }
   delete next[key]
   extraCounts.value = next
@@ -1925,7 +1952,7 @@ function clearDragState(): void {
   margin-left: 2px;
   border-radius: 4px;
   background: rgba(var(--ui-text-rgb), 0.06);
-  color: rgba(var(--ui-text-rgb), 0.55);
+  color: var(--ui-secondary);
   font-size: 10px;
   line-height: 16px;
   padding: 0 4px;
@@ -2011,13 +2038,15 @@ function clearDragState(): void {
 .session-row.active {
   background: rgba(var(--ui-text-rgb), 0.08);
   color: var(--ui-text);
+  box-shadow: inset 2px 0 0 var(--ui-accent);
 }
 .session-row.status-blocked {
   background: rgba(249, 115, 22, 0.08);
   color: var(--ui-text);
 }
 .session-row:focus-visible {
-  box-shadow: inset 0 0 0 1px rgba(var(--ui-accent-rgb), 0.55);
+  outline: 2px solid var(--ui-focus);
+  outline-offset: -2px;
 }
 .session-row.dragging {
   opacity: 0.44;
@@ -2134,7 +2163,7 @@ function clearDragState(): void {
 }
 .session-time {
   display: block;
-  color: rgba(var(--ui-text-rgb), 0.35);
+  color: var(--ui-note);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 22px;
@@ -2202,7 +2231,7 @@ function clearDragState(): void {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: rgba(var(--ui-text-rgb), 0.4);
+  color: var(--ui-note);
   cursor: pointer;
   font-size: 12px;
   line-height: 20px;
@@ -2217,7 +2246,6 @@ function clearDragState(): void {
   padding: 2px 10px;
   color: var(--ui-muted);
   font-size: 12px;
-  opacity: 0.75;
   user-select: none;
 }
 
@@ -2580,5 +2608,42 @@ function clearDragState(): void {
   color: rgba(var(--ui-text-rgb), 0.35);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+@media (hover: none), (any-pointer: coarse) {
+  .project-add-button,
+  .project-menu-button,
+  .project-heading button,
+  .session-star,
+  .session-more,
+  .new-task,
+  .project-search {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .project-row,
+  .session-row,
+  .session-actions,
+  .project-button {
+    min-height: 44px;
+  }
+  .session-actions {
+    min-width: 44px;
+  }
+  .project-button {
+    padding-right: 90px;
+  }
+  .project-menu-button {
+    right: 44px;
+  }
+  .session-time {
+    display: none;
+  }
+  .session-star,
+  .session-more,
+  .project-menu-button {
+    opacity: 1;
+    pointer-events: auto;
+    color: var(--ui-secondary);
+  }
 }
 </style>

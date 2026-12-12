@@ -10,6 +10,7 @@ import 'markdown-it-texmath/css/texmath.css'
 import { fileIconUrl } from '../../lib/fileIcons'
 import { looksLikeFileName } from '../../lib/fileReference'
 import { applyLinkRules } from '../../lib/markdownLinks'
+import { alignOpeningPunctuation } from '../../lib/markdownTypography'
 const languageAliases: Record<string, string> = {
   csharp: 'csharp',
   html: 'xml',
@@ -64,6 +65,7 @@ function createMarkdownRenderer(): MarkdownIt {
   })
 
   applyLinkRules(renderer)
+  alignOpeningPunctuation(renderer)
   renderer.use(taskLists, {
     enabled: false,
     label: false
@@ -590,6 +592,11 @@ watch(
 
 .markdown-body :deep(p) {
   margin: 0.55em 0;
+}
+@supports not (hanging-punctuation: first allow-end) {
+  .markdown-body :deep(p.leading-punctuation) {
+    text-indent: -0.35em;
+  }
 }
 
 .markdown-body :deep(h1),

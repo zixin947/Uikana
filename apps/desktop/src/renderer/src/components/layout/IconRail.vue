@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from 'vue'
 import {
   Archive,
   Blocks,
@@ -61,7 +61,14 @@ const collapsedTools: RailItem[] = [...tools, { id: 'archived', label: '已归�
 const onHome = computed(() => ['chat', 'chat-mode'].includes(ui.activePage))
 // 侧栏收起时，导航栏补上新建任务、项目、搜索，工具收进一个弹出菜单。
 const sidebarCollapsed = computed(() => onHome.value && !ui.sidebarVisible)
-const popover = ref<{ kind: 'projects' | 'tools'; top: number; left: number } | null>(null)
+const popover = ref<{
+  kind: 'projects' | 'tools'
+  trigger: HTMLButtonElement
+  top: number
+  left: number
+} | null>(null)
+const menu = ref<HTMLElement | null>(null)
+const hint = ref<{ label: string; top: number } | null>(null)
 const openingProject = ref(false)
 
 const projects = computed(() =>
@@ -70,25 +77,74 @@ const projects = computed(() =>
     .sort((first, second) => second.updatedAt - first.updatedAt)
 )
 
-function togglePopover(kind: 'projects' | 'tools', event: MouseEvent): void {
-  if (popover.value?.kind === kind) {
-    popover.value = null
+function showHint(): void {
+  const trigger = document.activeElement
+  if (!(trigger instanceof HTMLButtonElement) || !trigger.matches('.rail-entry:focus-visible'))
     return
-  }
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  const top = Math.max(8, Math.min(rect.top, window.innerHeight - 380))
-  popover.value = { kind, top, left: rect.right + 10 }
+  const rect = trigger.getBoundingClientRect()
+  const group = trigger.parentElement?.getBoundingClientRect()
+  const top = rect.top + rect.height / 2
+  hint.value =
+    group && top >= group.top && top <= group.bottom ? { label: trigger.title, top } : null
 }
 
-function closeOnEscape(event: KeyboardEvent): void {
-  if (event.key === 'Escape') popover.value = null
+function closePopover(): void {
+  const trigger = popover.value?.trigger
+  popover.value = null
+  if (trigger?.isConnected && !trigger.disabled && trigger.getClientRects().length) {
+    trigger.focus({ preventScroll: true })
+  }
 }
+
+function togglePopover(kind: 'projects' | 'tools', event: MouseEvent): void {
+  if (popover.value?.kind === kind) {
+    closePopover()
+    return
+  }
+  const trigger = event.currentTarget as HTMLButtonElement
+  const rect = trigger.getBoundingClientRect()
+  hint.value = null
+  popover.value = { kind, trigger, top: rect.top, left: rect.right + 10 }
+  void nextTick(() => menu.value?.querySelector<HTMLButtonElement>('button:enabled')?.focus())
+}
+
+function menuKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || !menu.value) return
+  const inside = event.target instanceof Node && menu.value.contains(event.target)
+  if (event.key === 'Escape' && (inside || event.target === document.body)) {
+    event.preventDefault()
+    closePopover()
+    return
+  }
+  if (!inside || event.metaKey || event.ctrlKey || event.altKey) return
+  if (event.repeat && event.key === 'Enter') {
+    event.preventDefault()
+    return
+  }
+  if (event.key === 'Tab') {
+    closePopover()
+    return
+  }
+  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const entries = Array.from(menu.value.querySelectorAll<HTMLButtonElement>('button:enabled'))
+  if (!entries.length) return
+  const index = entries.indexOf(event.target as HTMLButtonElement)
+  const step = event.key === 'ArrowDown' ? 1 : -1
+  if (event.key === 'Home') entries[0].focus()
+  else if (event.key === 'End') entries[entries.length - 1].focus()
+  else entries[(index + step + entries.length) % entries.length].focus()
+}
+
 watch(popover, (value) => {
-  if (value) window.addEventListener('keydown', closeOnEscape)
-  else window.removeEventListener('keydown', closeOnEscape)
+  if (value) window.addEventListener('keydown', menuKeydown)
+  else window.removeEventListener('keydown', menuKeydown)
 })
-watch(sidebarCollapsed, () => (popover.value = null))
-onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
+watch(sidebarCollapsed, () => {
+  popover.value = null
+  hint.value = null
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', menuKeydown))
 
 function newTask(): void {
   popover.value = null
@@ -108,7 +164,7 @@ function projectMeta(folder: ConversationFolder): string {
 
 // 打开项目里最近的会话；空项目新建一个会话。
 function enterProject(folderId: string): void {
-  popover.value = null
+  closePopover()
   if (preferences.has('archivedProjects', folderId)) {
     ui.archiveTab = 'projects'
     ui.showPage('archived')
@@ -148,7 +204,7 @@ function isActive(item: RailItem): boolean {
 }
 
 function open(item: RailItem): void {
-  popover.value = null
+  closePopover()
   if (item.settings) {
     ui.settingsPage = item.id
     settings.openSettings()
@@ -193,7 +249,15 @@ function handleFavoriteDrop(event: DragEvent): void {
 }
 </script>
 <template>
-  <aside class="icon-rail" aria-label="应用导航">
+  <aside
+    class="icon-rail"
+    aria-label="应用导航"
+    @focusin="showHint"
+    @focusout="hint = null"
+    @pointerdown="hint = null"
+    @keydown.esc.enter.space="hint = null"
+    @scroll.capture="hint && showHint()"
+  >
     <div class="rail-group rail-top">
       <button
         v-if="onHome"
@@ -233,6 +297,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry"
         title="查看项目"
         aria-label="查看项目"
+        aria-haspopup="menu"
         :aria-expanded="popover?.kind === 'projects'"
         :data-active="popover?.kind === 'projects' ? 'true' : undefined"
         @click="togglePopover('projects', $event)"
@@ -246,6 +311,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         class="rail-entry"
         title="工作区工具"
         aria-label="工作区工具"
+        aria-haspopup="menu"
         :aria-expanded="popover?.kind === 'tools'"
         :data-active="popover?.kind === 'tools' || tools.some(isActive) ? 'true' : undefined"
         @click="togglePopover('tools', $event)"
@@ -265,6 +331,7 @@ function handleFavoriteDrop(event: DragEvent): void {
         "
         :aria-label="item.id === 'favorites' && favoriteDropActive ? '收藏此会话' : item.label"
         :data-active="isActive(item) ? 'true' : undefined"
+        :aria-current="isActive(item) ? 'page' : undefined"
         :class="{ 'drop-active': item.id === 'favorites' && favoriteDropActive }"
         @click="open(item)"
         @dragenter="item.id === 'favorites' && handleFavoriteDragOver($event)"
@@ -300,11 +367,20 @@ function handleFavoriteDrop(event: DragEvent): void {
       </button>
     </footer>
     <Teleport to="body">
-      <div v-if="popover" class="rail-popover-scrim" @click.self="popover = null">
+      <span
+        v-if="hint && !popover"
+        class="rail-hint"
+        aria-hidden="true"
+        :style="{ top: `${hint.top}px` }"
+      >
+        {{ hint.label }}
+      </span>
+      <div v-if="popover" class="rail-popover-scrim" @click.self="closePopover">
         <section
+          ref="menu"
           class="rail-popover"
           :class="popover.kind"
-          :style="{ top: `${popover.top}px`, left: `${popover.left}px` }"
+          :style="{ '--rail-top': `${popover.top}px`, '--rail-left': `${popover.left}px` }"
           role="menu"
           :aria-label="popover.kind === 'projects' ? '项目' : '工作区工具'"
         >
@@ -313,6 +389,8 @@ function handleFavoriteDrop(event: DragEvent): void {
               <span>AGENT 模式 · 项目</span>
               <button
                 type="button"
+                role="menuitem"
+                tabindex="-1"
                 title="打开本地项目"
                 aria-label="打开本地项目"
                 :disabled="openingProject"
@@ -327,6 +405,7 @@ function handleFavoriteDrop(event: DragEvent): void {
                 :key="folder.id"
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="project-item"
                 :title="folder.workspacePath || folder.name"
                 @click="enterProject(folder.id)"
@@ -344,7 +423,9 @@ function handleFavoriteDrop(event: DragEvent): void {
               :key="item.id"
               type="button"
               role="menuitem"
+              tabindex="-1"
               class="tool-item"
+              :aria-current="isActive(item) ? 'page' : undefined"
               :data-active="isActive(item) ? 'true' : undefined"
               @click="open(item)"
             >
@@ -360,7 +441,6 @@ function handleFavoriteDrop(event: DragEvent): void {
   </aside>
 </template>
 <style scoped>
-/* 导航栏宽 60px，按钮宽 38px，间距 4px。 */
 .icon-rail {
   position: relative;
   display: flex;
@@ -369,7 +449,7 @@ function handleFavoriteDrop(event: DragEvent): void {
   width: 60px;
   flex: 0 0 60px;
   min-height: 0;
-  padding: calc(var(--window-titlebar-inset, 0px) + 12px) 11px 8px;
+  padding: calc(var(--window-titlebar-inset, 0px) + 12px) 0 8px;
   background: var(--ui-rail);
 }
 .icon-rail::after {
@@ -384,6 +464,7 @@ function handleFavoriteDrop(event: DragEvent): void {
 }
 .rail-group {
   display: flex;
+  flex-shrink: 0;
   flex-direction: column;
   align-items: center;
   gap: 4px;
@@ -394,8 +475,12 @@ function handleFavoriteDrop(event: DragEvent): void {
   border-bottom: 1px solid rgba(var(--ui-text-rgb), 0.06);
 }
 nav.rail-group {
+  width: 100%;
   min-height: 0;
+  flex-shrink: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
 }
 footer.rail-group {
   margin-top: auto;
@@ -416,19 +501,28 @@ footer.rail-group {
   color: rgba(var(--ui-text-rgb), 0.56);
   transition:
     background-color 150ms ease,
-    color 150ms ease,
-    transform 150ms ease;
+    color 150ms ease;
+  -webkit-app-region: no-drag;
+}
+.rail-entry::before {
+  position: absolute;
+  inset: 0;
+  content: '';
 }
 .rail-entry:hover {
   background: rgba(var(--ui-text-rgb), 0.055);
   color: rgba(var(--ui-text-rgb), 0.82);
 }
-.rail-entry:active {
+.rail-entry > * {
+  transition: transform 150ms ease;
+}
+.rail-entry:active > * {
   transform: scale(0.96);
 }
-.rail-entry:focus-visible {
-  outline: 2px solid rgba(var(--ui-accent-rgb), 0.6);
-  outline-offset: 2px;
+.rail-entry:focus-visible,
+.rail-popover button:focus-visible {
+  outline: 2px solid var(--ui-focus);
+  outline-offset: -2px;
 }
 .rail-entry[data-active='true'] {
   background: rgba(var(--ui-text-rgb), 0.1);
@@ -439,6 +533,8 @@ footer.rail-group {
   border: 1px solid rgba(245, 159, 10, 0.75);
   background: rgba(245, 159, 10, 0.15);
   color: #f59f0a;
+}
+.rail-entry.drop-active > * {
   transform: scale(1.06);
 }
 .rail-icon {
@@ -467,28 +563,51 @@ footer.rail-group {
   background: var(--ui-accent-soft);
   color: var(--ui-text);
 }
+.rail-hint {
+  position: fixed;
+  left: 64px;
+  z-index: 400;
+  max-width: calc(100dvw - 72px);
+  padding: 5px 9px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  background: var(--ui-elevated);
+  box-shadow: var(--ui-shadow);
+  color: var(--ui-text);
+  font-size: 12px;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
 .rail-popover-scrim {
   position: fixed;
   inset: 0;
   z-index: 400;
 }
 .rail-popover {
+  --menu-height: min(380px, 100dvh - 16px);
+  --menu-inset: 6px;
+  --item-radius: 7px;
   position: absolute;
+  top: clamp(8px, var(--rail-top), 100dvh - var(--menu-height) - 8px);
+  left: var(--rail-left);
   display: flex;
   flex-direction: column;
-  padding: 6px;
+  max-width: calc(100dvw - var(--rail-left) - 8px);
+  max-height: var(--menu-height);
+  overscroll-behavior: contain;
+  padding: var(--menu-inset);
   border: 1px solid var(--ui-border);
-  border-radius: 12px;
+  border-radius: calc(var(--item-radius) + var(--menu-inset) + 1px);
   background: var(--ui-elevated);
   box-shadow: var(--ui-shadow);
   color: var(--ui-text);
 }
 .rail-popover.projects {
   width: 280px;
-  max-height: 360px;
 }
 .rail-popover.tools {
   width: 180px;
+  overflow-y: auto;
 }
 .rail-popover header {
   display: flex;
@@ -518,16 +637,18 @@ footer.rail-group {
 .popover-list {
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .project-item,
 .tool-item {
   display: flex;
+  flex-shrink: 0;
   width: 100%;
   align-items: center;
   gap: 8px;
   padding: 7px 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--item-radius);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -580,6 +701,43 @@ footer.rail-group {
   }
   .rail-entry {
     height: 32px;
+  }
+}
+@media (display-mode: fullscreen) and (any-pointer: fine) {
+  .rail-entry::before {
+    left: calc(50% - 30px);
+  }
+}
+@media (any-pointer: coarse) {
+  .rail-popover.tools {
+    --menu-height: min(500px, 100dvh - 16px);
+  }
+  .rail-entry,
+  .rail-popover button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (max-height: 300px) {
+  .icon-rail {
+    margin-top: var(--window-titlebar-inset, 0px);
+    padding-top: 12px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  nav.rail-group {
+    flex: none;
+    overflow: visible;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-entry,
+  .rail-entry > * {
+    transition: none;
+  }
+  .rail-entry:active > *,
+  .rail-entry.drop-active > * {
+    transform: none;
   }
 }
 </style>

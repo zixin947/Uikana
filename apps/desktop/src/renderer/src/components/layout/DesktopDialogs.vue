@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Camera, X, Zap } from '@lucide/vue'
 import { storeToRefs } from 'pinia'
-import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
+import MarkdownRenderer from '../chat/AsyncMarkdown'
 import { useChatStore, type Conversation } from '../../stores/chat'
 import { useChildSessionsStore } from '../../stores/childSessions'
 import { useComposerDraftsStore } from '../../stores/composerDrafts'

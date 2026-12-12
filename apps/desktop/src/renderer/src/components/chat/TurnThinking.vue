@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { Brain, ChevronRight } from '@lucide/vue'
 import { formatDuration, type ThoughtTiming } from '../../lib/agentTurn'
-import MarkdownRenderer from './MarkdownRenderer.vue'
+import MarkdownRenderer from './AsyncMarkdown'
 
 const props = defineProps<{ text: string; active: boolean; timing?: ThoughtTiming }>()
 const expanded = ref(false)

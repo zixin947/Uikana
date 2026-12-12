@@ -1,6 +1,13 @@
+<script lang="ts">
+import { computed, shallowRef } from 'vue'
+import plainFile from 'material-icon-theme/icons/file.svg?url'
+import plainFolder from 'material-icon-theme/icons/folder.svg?url'
+
+const resolveIcon = shallowRef<typeof import('../../lib/fileIcons').fileIconUrl>()
+let requested = false
+</script>
+
 <script setup lang="ts">
-import { computed } from 'vue'
-import { fileIconUrl } from '../../lib/fileIcons'
 import { useInterfaceStore } from '../../stores/interface'
 
 // 文件或文件夹图标，按名称与扩展名匹配 Material Icon Theme。
@@ -9,13 +16,21 @@ const props = withDefaults(
   { directory: false, open: false, size: 18 }
 )
 const ui = useInterfaceStore()
-const url = computed(() =>
-  fileIconUrl(
-    props.name,
-    props.directory,
-    props.open,
-    ui.effectiveTheme === 'light' ? 'light' : 'dark'
+if (!requested) {
+  requested = true
+  void import('../../lib/fileIcons').then(
+    (icons) => (resolveIcon.value = icons.fileIconUrl),
+    () => (requested = false)
   )
+}
+const url = computed(
+  () =>
+    resolveIcon.value?.(
+      props.name,
+      props.directory,
+      props.open,
+      ui.effectiveTheme === 'light' ? 'light' : 'dark'
+    ) ?? (props.directory ? plainFolder : plainFile)
 )
 </script>
 

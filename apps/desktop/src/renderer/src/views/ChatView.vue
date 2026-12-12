@@ -384,7 +384,11 @@ function getRelativePath(args?: Record<string, unknown>): string {
                   分析问题</button
                 ><button type="button" @click="ui.explorerOpen = true">查看文件</button>
               </div>
-              <small>@ 引用文件 · / 使用 Skill · # 引用 MCP 工具</small>
+              <small>
+                <span>@ 引用文件</span>
+                <span>/ 使用 Skill</span>
+                <span># 引用 MCP 工具</span>
+              </small>
             </section>
 
             <div
@@ -631,8 +635,15 @@ function getRelativePath(args?: Record<string, unknown>): string {
   overflow-wrap: anywhere;
 }
 .chat-welcome small {
-  color: var(--ui-subtle);
-  font-size: 11px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 12px;
+  color: var(--ui-note);
+  font-size: 12px;
+}
+.chat-welcome small span {
+  text-wrap: balance;
 }
 .chat-welcome > div {
   display: flex;
@@ -1004,5 +1015,11 @@ function getRelativePath(args?: Record<string, unknown>): string {
 }
 .chat-main-column {
   grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.chat-main-column:has(> .question-card) {
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+.chat-main-column:has(> .question-card) > .composer {
+  max-height: min(38dvh, 240px);
 }
 </style>

@@ -338,6 +338,20 @@ onBeforeUnmount(() => {
   max-width: min(380px, calc(100vw - 32px));
   pointer-events: none;
 }
+@supports (bottom: anchor(top)) {
+  .app-workspace :deep(:is(.composer, .chat-mode-composer)) {
+    anchor-name: --chat-input;
+  }
+  .workbench-toasts {
+    position-anchor: --chat-input;
+    bottom: calc(anchor(top, 8px) + 8px);
+    max-height: calc(100dvh - anchor-size(height, 8px) - 68px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 6px;
+    right: 10px;
+  }
+}
 .workbench-toast {
   display: flex;
   align-items: center;

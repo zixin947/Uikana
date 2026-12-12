@@ -1,7 +1,54 @@
 @import './base.css';
+:root {
+  --ui-note: #575757;
+  --ui-focus: #275d94;
+}
+:root[data-theme='dark'] {
+  --ui-note: #b1b1b1;
+  --ui-focus: #a8cdf4;
+}
+@supports (color: oklch(50% 0 0)) {
+  :root {
+    --ui-note: oklch(44% 0.004 255);
+    --ui-focus: oklch(46% 0.102 252);
+  }
+  :root[data-theme='dark'] {
+    --ui-note: oklch(77% 0.006 255);
+    --ui-focus: oklch(83% 0.071 252);
+  }
+}
+.launch-status {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  height: 100%;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  color: var(--ui-muted);
+  background: var(--ui-bg);
+}
+.launch-status span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .launch-status {
+    background: #101010;
+    color: #a3a3a3;
+  }
+}
 body {
   overflow: hidden;
   user-select: text;
+  font-kerning: normal;
+  font-optical-sizing: auto;
+}
+.unformatted-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 #app {
   width: 100vw;
@@ -26,6 +73,8 @@ textarea,
 code,
 pre {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-kerning: none;
+  font-variant-ligatures: none;
 }
 a {
   color: var(--ui-accent);
@@ -35,4 +84,57 @@ input,
 select,
 textarea {
   -webkit-tap-highlight-color: transparent;
+}
+:is(h1, h2, h3, .question-text, .empty-state strong, .chat-welcome p, .recovery-view p) {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+:where(.markdown-body, .vault-document) :where(p, li) {
+  text-wrap: pretty;
+  line-break: strict;
+  hanging-punctuation: first allow-end;
+}
+:where(.markdown-body, .vault-document) :where(button, a) svg {
+  vertical-align: -0.14em;
+}
+:where(
+  .turn-head,
+  .activity-head,
+  .generation-control,
+  .tool-head,
+  .status-slot,
+  .registry-filter,
+  .session-time,
+  .tool-meta,
+  .message-actions,
+  .run-row
+) {
+  font-variant-numeric: tabular-nums;
+}
+:where(.chat-main-column, .settings-panel, .task-panel)
+  :where(button, input, select, textarea):focus-visible {
+  outline-color: var(--ui-focus);
+}
+@supports (corner-shape: squircle) {
+  :is(.palette, .editor-dialog, .question-card, .floating-panel, .workbench-toast) {
+    corner-shape: superellipse(1.45);
+  }
+}
+@media (any-pointer: coarse) {
+  :is(
+      .session-tab-bar,
+      .palette,
+      .settings-tabs,
+      .question-card,
+      .floating-panel,
+      .task-panel,
+      .todo-page,
+      .editor-dialog
+    )
+    button,
+  .composer .composer-toolbar button,
+  .message .message-actions button {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }

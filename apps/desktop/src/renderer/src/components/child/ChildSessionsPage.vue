@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowLeft, ChevronRight, GitFork, Quote, Square, Trash2 } from '@lucide/vue'
-import MarkdownRenderer from '../chat/MarkdownRenderer.vue'
+import MarkdownRenderer from '../chat/AsyncMarkdown'
 import { maxComposerFiles, maxComposerTotalBytes } from '../../lib/composerContext'
 import { useChatStore, type ChatMessage, type Conversation } from '../../stores/chat'
 import { useChildSessionsStore } from '../../stores/childSessions'

@@ -6,7 +6,7 @@ const emit = defineEmits<{ confirm: [] }>()
 const HOLD_MS = 1000
 const button = ref<HTMLButtonElement | null>(null)
 const holding = ref(false)
-type Press = { kind: 'pointer'; id: number } | { kind: 'key'; key: string }
+type Press = { kind: 'pointer'; id: number; x: number; y: number } | { kind: 'key'; key: string }
 let press: Press | undefined
 let timer: number | undefined
 
@@ -14,39 +14,52 @@ function cancel(): void {
   const previous = press
   press = undefined
   holding.value = false
+  window.removeEventListener('keydown', cancelOnEscape, true)
   window.clearTimeout(timer)
   timer = undefined
   if (previous?.kind === 'pointer' && button.value?.hasPointerCapture(previous.id))
     button.value.releasePointerCapture(previous.id)
 }
 
+function cancelOnEscape(event: KeyboardEvent): void {
+  if (event.key === 'Escape') cancel()
+}
+
+function stillPressed(active: Press): boolean {
+  const target = button.value
+  if (!target?.isConnected || target.disabled || document.hidden || !document.hasFocus())
+    return false
+  if (active.kind === 'key') return document.activeElement === target
+  return (
+    target.hasPointerCapture(active.id) &&
+    target.contains(document.elementFromPoint(active.x, active.y))
+  )
+}
+
 function start(next: Press): void {
   if (props.disabled || press) return
   press = next
   holding.value = true
+  window.addEventListener('keydown', cancelOnEscape, true)
   timer = window.setTimeout(() => {
-    const confirm = Boolean(press && !props.disabled && !document.hidden && document.hasFocus())
+    if (press !== next) return
+    const confirm = !props.disabled && stillPressed(next)
     cancel()
     if (confirm) emit('confirm')
   }, HOLD_MS)
 }
 
 function pointerDown(event: PointerEvent): void {
-  if (props.disabled || press || event.button !== 0 || !event.isPrimary) return
+  if (props.disabled || press || event.button !== 0 || !event.isPrimary || event.ctrlKey) return
   button.value?.setPointerCapture(event.pointerId)
-  start({ kind: 'pointer', id: event.pointerId })
+  start({ kind: 'pointer', id: event.pointerId, x: event.clientX, y: event.clientY })
 }
 
 function pointerMove(event: PointerEvent): void {
-  if (press?.kind !== 'pointer' || press.id !== event.pointerId || !button.value) return
-  const rect = button.value.getBoundingClientRect()
-  if (
-    event.clientX < rect.left ||
-    event.clientX > rect.right ||
-    event.clientY < rect.top ||
-    event.clientY > rect.bottom
-  )
-    cancel()
+  if (press?.kind !== 'pointer' || press.id !== event.pointerId) return
+  press.x = event.clientX
+  press.y = event.clientY
+  if (event.buttons !== 1 || !stillPressed(press)) cancel()
 }
 
 function pointerEnd(event: PointerEvent): void {
@@ -55,9 +68,10 @@ function pointerEnd(event: PointerEvent): void {
 
 function keyDown(event: KeyboardEvent): void {
   if (event.key !== ' ' && event.key !== 'Enter') return
-  if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+  if (event.isComposing || event.keyCode === 229) return
   event.preventDefault()
-  if (!event.repeat) start({ kind: 'key', key: event.key })
+  if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return
+  start({ kind: 'key', key: event.key })
 }
 
 function keyUp(event: KeyboardEvent): void {
@@ -101,9 +115,11 @@ onBeforeUnmount(() => {
     :class="{ holding }"
     :disabled="disabled"
     :style="{ '--hold-duration': `${HOLD_MS}ms` }"
-    title="按住约 1 秒，键盘可按住空格或回车"
+    title="按住约 1 秒确认，松开或按 Esc 取消。键盘可按住空格或回车"
     aria-keyshortcuts="Space Enter"
     @blur="cancel"
+    @contextmenu="cancel"
+    @dragstart="cancel"
     @pointerdown="pointerDown"
     @pointermove="pointerMove"
     @pointerup="pointerEnd"
@@ -132,14 +148,14 @@ onBeforeUnmount(() => {
   overflow: hidden;
   touch-action: none;
   user-select: none;
-  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.hold-confirm:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
 }
 .hold-confirm:disabled {
   opacity: 0.5;
   cursor: default;
-}
-.hold-confirm.holding {
-  transform: scale(0.985);
 }
 .hold-fill {
   position: absolute;
@@ -147,7 +163,6 @@ onBeforeUnmount(() => {
   inset: 0;
   background: rgba(var(--ui-danger-rgb), 0.18);
   transform: translateY(100%);
-  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
   pointer-events: none;
 }
 .holding .hold-fill {
@@ -158,13 +173,20 @@ onBeforeUnmount(() => {
   position: relative;
   pointer-events: none;
 }
+@media (any-pointer: coarse) {
+  .hold-confirm {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .hold-confirm.holding {
-    transform: none;
     background: var(--ui-hover);
+    box-shadow: inset 0 0 0 2px currentColor;
   }
-  .hold-fill {
+  .holding .hold-fill {
     display: none;
+    transition: none;
   }
 }
 </style>
