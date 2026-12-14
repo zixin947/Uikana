@@ -33,6 +33,7 @@ const hook = registerHooks({
 })
 
 const { useComposerDraftsStore } = await import('./composerDrafts.ts')
+const { useExtensionsStore } = await import('./extensions.ts')
 const { useChatStore } = await import('./chat.ts')
 const { useServicesStore } = await import('./services.ts')
 const { useSettingsStore } = await import('./settings.ts')
@@ -374,7 +375,13 @@ test('文本快照和 MCP 引用分别上传，原始文字、Skill 和多附件
     ]
     draft.snapshots = [{ id: 's', name: 'pasted.txt', size: 9, content: '文本内容' }]
     draft.tools = [{ id: 't', serverId: 'server', serverName: 'fixture-mcp', name: 'search' }]
-    draft.skillIds = ['skill-fixture']
+    const registry = useExtensionsStore()
+    registry.activeConversationId = 'a'
+    registry.overridesKnown = true
+    registry.skills = [
+      { id: 'skill-fixture', name: '资料', enabled: true, validationStatus: 'valid' }
+    ]
+    registry.toggleConversationSkill('a', 'skill-fixture')
     await f.chat.sendDraft()
     const uploads = f.requests.filter((r) => r.url.endsWith('/attachments')).map((r) => r.body)
     assert.deepEqual(

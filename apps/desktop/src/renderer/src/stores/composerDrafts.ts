@@ -2,7 +2,7 @@
 import { isUuid } from '../lib/uuid.ts'
 // @ts-expect-error Node 直接执行 TypeScript 模块时需要扩展名。
 import { deferredSave } from '../lib/deferredSave.ts'
-import { effectScope, onScopeDispose, ref, toRaw, watch } from 'vue'
+import { effectScope, onScopeDispose, reactive, ref, toRaw, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { TextFileAttachment, WorkspaceContextReference } from './chat'
 import type { ConversationReference, QuotedSelection } from '../lib/quotedSelection'
@@ -74,6 +74,7 @@ function hasContent(item: ComposerDraft): boolean {
 // 图片草稿只保存业务服务签发的引用与显示信息。
 export const useComposerDraftsStore = defineStore('composer-drafts', () => {
   const drafts = ref<Record<string, ComposerDraft>>(Object.create(null))
+  const importing = reactive(new Set<string>())
   const persistenceError = ref('')
   try {
     const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(storageKey)
@@ -321,6 +322,7 @@ export const useComposerDraftsStore = defineStore('composer-drafts', () => {
 
   return {
     drafts,
+    importing,
     persistenceError,
     flush,
     version,

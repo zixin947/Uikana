@@ -47,12 +47,13 @@ export function sliceRows(
   const end = Math.min(start + count, list.length)
   const items: WindowRow[] = []
   if (!count) return items
-  const focusSlot = index % count
+  // 视口高度会改变挂载行数，复用槽位只依赖固定上限，保留焦点节点。
+  const focusSlot = index % limit
   const pinned = index < start || index >= end
   if (index < start) items.push({ row: list[index], index, slot: focusSlot })
   for (let i = start; i < end; i++) {
-    const slot = i % count
-    items.push({ row: list[i], index: i, slot: pinned && slot === focusSlot ? count : slot })
+    const slot = i % limit
+    items.push({ row: list[i], index: i, slot: pinned && slot === focusSlot ? limit : slot })
   }
   if (index >= end && index < list.length) items.push({ row: list[index], index, slot: focusSlot })
   return items

@@ -1458,6 +1458,25 @@ export const useExtensionsStore = defineStore('extensions', () => {
     )
   }
 
+  // 切换会话后当前面板的禁用集合属于另一个会话，按发起者重读，不切换面板。
+  async function readDisabledSkills(
+    conversationId: string,
+    signal: AbortSignal
+  ): Promise<string[]> {
+    const data = await requestJson<unknown>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/extension-overrides`,
+      { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) }
+    )
+    if (
+      !isRecord(data) ||
+      data.conversationId !== conversationId ||
+      !Array.isArray(data.disabledSkillIds) ||
+      !data.disabledSkillIds.every((id) => typeof id === 'string')
+    )
+      throw new Error('无法确认原会话的 Skill 权限，请核对后重试。')
+    return data.disabledSkillIds
+  }
+
   function consumeSseEvent(data: unknown, conversationId: string): boolean {
     if (!isRecord(data)) return false
     const kind = stringValue(data.kind)
@@ -1991,6 +2010,7 @@ export const useExtensionsStore = defineStore('extensions', () => {
     saveConversationOverrides,
     toggleConversationSkill,
     selectedSkillIds,
+    readDisabledSkills,
     consumeSseEvent,
     resolveMcpApprovalActivity,
     clearConversationActivities,

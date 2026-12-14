@@ -51,8 +51,7 @@ const dismissed = ref(false)
 const index = ref(0)
 const dragOver = ref(false)
 const errors = ref<Record<string, string>>({})
-const reading = ref<Record<string, number>>({})
-const importing = new Set<string>()
+const importing = drafts.importing
 const ownerId = computed(() => chat.activePersistedConversationId)
 const workspaceId = computed(() => chat.activeWorkspace.workspaceId || null)
 const restrictionsReady = computed(() =>
@@ -84,7 +83,7 @@ const unavailableSelection = computed<string>(() => {
     ? `无法使用 ${missingTool.serverName} 的 ${missingTool.name}，请检查工作区和扩展设置或移除引用。`
     : ''
 })
-const readingFiles = computed(() => Boolean(reading.value[chat.activeConversationId]))
+const readingFiles = computed(() => importing.has(chat.activeConversationId))
 const busy = computed(() => readingFiles.value || Boolean(unavailableSelection.value))
 watch(readingFiles, (value) => emit('busy', value), { immediate: true })
 watch(unavailableSelection, (issue) => emit('restricted', Boolean(issue)), {
@@ -543,19 +542,27 @@ function keydown(event: KeyboardEvent): void {
   }
 }
 
-async function acceptFiles(files: File[], owner: string, names?: string[]): Promise<void> {
+async function acceptFiles(files: File[], owner: string): Promise<void> {
   if (importing.has(owner)) {
     errors.value[owner] = '正在添加附件，请等当前批次处理完再试。'
     return
   }
   importing.add(owner)
-  reading.value[owner] = (reading.value[owner] || 0) + 1
+  try {
+    await readBatch(files, owner)
+  } finally {
+    importing.delete(owner)
+  }
+}
+
+async function readBatch(files: File[], owner: string, names?: string[]): Promise<void> {
+  if (!chat.conversations.some((item) => item.id === owner)) return
+  const draft = drafts.get(owner)
   errors.value[owner] = ''
   const failures: string[] = []
   try {
     for (const [index, file] of files.slice(0, maxComposerFiles).entries()) {
-      if (!chat.conversations.some((conversation) => conversation.id === owner)) break
-      const draft = drafts.get(owner)
+      if (drafts.drafts[owner] !== draft) break
       const name = names?.[index] || file.name
       if (draft.snapshots.length + draft.images.length >= maxComposerFiles) {
         failures.push('每份草稿最多添加 20 个文件。')
@@ -604,8 +611,6 @@ async function acceptFiles(files: File[], owner: string, names?: string[]): Prom
   } catch {
     failures.push('部分文件无法读取，请确认文件为 UTF-8 文本。')
   } finally {
-    importing.delete(owner)
-    reading.value[owner] -= 1
     errors.value[owner] = failures.join(' ')
   }
 }
@@ -627,16 +632,16 @@ async function selectImages(): Promise<void> {
     imagePicker.value?.click()
     return
   }
-  reading.value[owner] = 1
+  importing.add(owner)
   try {
     const files = (await select()).map(
       ({ name, mediaType, data }) => new File([new Uint8Array(data)], name, { type: mediaType })
     )
-    if (files.length) await acceptFiles(files, owner)
+    if (files.length) await readBatch(files, owner)
   } catch (error) {
     errors.value[owner] = error instanceof Error ? error.message : '无法读取所选图片。'
   } finally {
-    reading.value[owner] -= 1
+    importing.delete(owner)
   }
 }
 function pickImages(event: Event): void {
@@ -724,16 +729,20 @@ async function drop(event: DragEvent): Promise<void> {
       for (const child of batch) await visit(child, `${path}/`, depth + 1)
     }
   }
-  reading.value[owner] = (reading.value[owner] || 0) + 1
+  if (importing.has(owner)) {
+    errors.value[owner] = '正在添加附件，请等当前批次处理完再试。'
+    return
+  }
+  importing.add(owner)
   try {
     for (const entry of entries) await visit(entry)
-    await acceptFiles(files, owner, names)
+    await readBatch(files, owner, names)
     if (visited >= 200 || files.length >= maxComposerFiles)
       errors.value[owner] += ' 文件夹导入已达上限，其余文件未读取。'
   } catch {
     errors.value[owner] = '文件夹读取失败，请改为拖入单个文件。'
   } finally {
-    reading.value[owner] -= 1
+    importing.delete(owner)
   }
 }
 function onVisibilityChange(): void {

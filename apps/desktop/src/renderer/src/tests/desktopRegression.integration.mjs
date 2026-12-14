@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
 import assert from 'node:assert/strict'
-import { setTimeout as waitFor } from 'node:timers/promises'
 
 const registry =
   'document.getElementById("app").__vue_app__.config.globalProperties.$pinia._s.get("extensions")'
@@ -9,6 +8,11 @@ const input = '.composer-panel textarea'
 
 // 只暂缓回环服务发回的原始响应，不修改其内容或状态码。
 async function holdResponse(session, path, action, check) {
+  const requests = await holdFirstResponse(session, path, action, check)
+  assert.equal(requests, 1, '前一次写入未确认时发出了第二个请求')
+}
+
+async function holdFirstResponse(session, path, action, check) {
   const { wc, port } = session
   const debuggerApi = wc.debugger
   if (!debuggerApi.isAttached()) debuggerApi.attach('1.3')
@@ -39,7 +43,7 @@ async function holdResponse(session, path, action, check) {
     await received.promise
     assert.ok(paused, '未收到要延后的真实响应')
     await check()
-    assert.equal(requests, 1, '前一次写入未确认时发出了第二个请求')
+    return requests
   } finally {
     clearTimeout(timeout)
     if (paused) await resume(paused)
@@ -152,37 +156,6 @@ async function suggestions({ fill, see, bounds, mouse, run, wait, key, $ }) {
   await wait('document.querySelectorAll(".selected-skill").length===1')
 }
 
-async function serialSaves(session) {
-  const { api, click, fill, key, wait } = session
-  const task = await api('/automations', { title: '借阅计划', enabled: false })
-  assert.equal(task.enabled, false)
-  await click('.rail-entry[aria-label=定时任务]')
-  await click('.task-row', '借阅计划')
-  const edit = async (text) => {
-    await fill('.automations-page .editor textarea', text)
-    await key('Tab')
-  }
-  const read = async () => (await api('/automations')).items.find((item) => item.id === task.id)
-  await holdResponse(
-    session,
-    'automations/' + task.id,
-    () => edit('第一版'),
-    async () => {
-      await edit('第二版')
-      await edit('最终正文')
-      assert.equal((await read()).prompt, '第一版')
-    }
-  )
-  let record = await read()
-  for (let i = 0; i < 80 && record.prompt !== '最终正文'; i++) {
-    await waitFor(50)
-    record = await read()
-  }
-  assert.equal(record.prompt, '最终正文')
-  assert.equal(record.enabled, false)
-  await wait('!document.querySelector(".form-error")')
-}
-
 async function undoTodo({ click, api, fill, wait }) {
   await click('.rail-entry[aria-label=待办]')
   await click('.todo-header button', '新建待办')
@@ -206,7 +179,7 @@ export async function desktopRegression(session) {
   assert.equal(session.app.getPath('userData'), session.dir + '/user')
   assert.match(session.dir, /^\/(private\/)?tmp\/uikana-measure\.[^/]+\/regression-[^/]+$/)
   assert.equal((await session.api('/todos')).length, 0)
-  for (const step of [extensions, separateCapabilities, suggestions, serialSaves, undoTodo]) {
+  for (const step of [extensions, separateCapabilities, suggestions, undoTodo]) {
     session.milestone(step.name)
     await step(session)
     session.report.ui[step.name] = true

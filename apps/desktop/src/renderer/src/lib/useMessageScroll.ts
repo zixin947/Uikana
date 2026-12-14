@@ -112,15 +112,18 @@ export function useMessageScroll(
       () => chat.visibleConversationId,
       () => ui.messageTarget
     ],
-    ([element, , , , visibleId, target]) => {
-      const changed = owner !== visibleId
+    ([element, , , , visibleId, target], [previous]) => {
+      resize?.disconnect()
+      if (!element || !visibleId) {
+        owner = ''
+        return
+      }
+      const changed = owner !== visibleId || element !== previous
       owner = visibleId
-      if (!element || !visibleId) return
       if (changed) {
         positionedTop = null
         following = !saved.has(visibleId)
       }
-      resize?.disconnect()
       if (typeof ResizeObserver !== 'undefined') {
         resize ??= new ResizeObserver(resized)
         resize.observe(element)
